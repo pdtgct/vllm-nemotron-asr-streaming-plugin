@@ -377,9 +377,11 @@ result is inconclusive; the hook configuration exceeded the bound in one block.
 
 ## Segment-graph memory and `--max-num-seqs` on the target core
 
-No tier is met by this round. It measures how the segment graphs' retained memory grows with
-`--max-num-seqs`, and it supports one cause for the growth under `--enforce-eager`; no run has yet
-changed that cause alone.
+The second round's tier 2 serving checks pass for the plain default serve command at every chunk
+size; this section claims no other tier. The first round measures how the segment graphs' retained memory grows with
+`--max-num-seqs` under `--enforce-eager`. The second round changed the cause of that growth alone,
+which confirms it, and it measured the plain default (no runner flag, `--async-scheduling`) at
+64 to 512 rows.
 
 - Build: `pdtgct/vllm` `pstate-impl-20261122` @ `9503e3b878`, with precompiled wheel `842f74fa8d`
   (cu132); plugin `feat/core-graphs-20261123` @ `4dbbc2c` (chunked prefill on); card revision
@@ -412,7 +414,7 @@ changed that cause alone.
   rows add 2.06 to 2.40 GiB each to the graph pool. The hook configuration's graph pool holds
   0.57 GiB at 128 rows. The decoder graphs add 24 to 30 MiB to the graph pool under
   `--enforce-eager` and nothing in the hook configuration.
-- Supported cause, not yet tested by changing it alone: under `--enforce-eager` the plugin stages and
+- Cause, confirmed by intervention in the second round below: under `--enforce-eager` the plugin stages and
   captures its segment graphs in core's first profiling step (REG-MEM-018 keeps capture out of
   `prepare_execution_memory`). Core runs that step with the caching allocator's `max_split_size_mb`
   at 21 (`vllm/v1/worker/gpu_worker.py:230`, `:458-484` and `:792` at `9503e3b878`), and the run's
@@ -427,6 +429,64 @@ changed that cause alone.
 - Capture time grew with the number of captures under `--enforce-eager`: 15.4, 37.2 and 121.0 s for
   32, 64 and 128 captures. At 128 rows a capture took 0.95 s on average under `--enforce-eager` and
   0.89 s in the hook configuration.
+
+### Second round: split limit and plain default
+
+- Build: as above, `pdtgct/vllm` @ `9503e3b878`, wheel `842f74fa8d` (cu132), plugin @ `4dbbc2c`, card
+  revision `ea30d66d`, one NVIDIA A40 at FP32, 2026-11-29. Evidence: `pdtgct/nemotron-omni-port`
+  `experiments/2026-11-29-plugin-split-default-9503e3b878/` on branch `exp/plugin-core-graphs-a40-20261125`
+  (prepared `784becf`, inputs frozen `348a6a2`, results `84227ae`).
+- The cause is confirmed by intervention. Two `--enforce-eager --no-async-scheduling` servers at 320 ms
+  and 128 rows changed core's split limit inside the profiling step only (weight loading kept 21 MiB):
+
+| Split limit in the profiling step | Segment graphs retained (MiB) | Available KV cache (GiB) | KV blocks |
+| --- | ---: | ---: | ---: |
+| 21 MiB (core's, first round) | 17,704 | 21.32 | 3,156 |
+| none | 3,000 | 35.77 | 5,623 |
+| 23 MiB | 18,890 | 20.17 | 2,959 |
+
+  With the limit off, no capture adds the repeated 22 MiB graph-pool bands, and the retained memory is within 76 MiB of the
+  hook configuration's 2,924 MiB. At 23 MiB, the bands at 83 to 86 rows disappear and move to 91 to 94
+  rows, where each capture adds 144 segments of 24 MiB (3,456 MiB), as the rounding rule predicts
+  (253,952 B per row falls between 22 and 23 MiB at those rows). The available KV cache without the limit,
+  35.77 GiB, is 3.97 GiB below the hook configuration's 39.74 GiB; this gap is unexplained. Inferred, not
+  tested: without the limit the default pool fragments more during the profiling step, which raises the
+  peak that core sizes the KV cache from.
+- The plain default at 320 ms (no runner flag, `--async-scheduling`, chunked prefill on), by
+  `--max-num-seqs`:
+
+| `--max-num-seqs` | Ready (s) | Segment graphs retained (MiB) | Capture (s) | Available KV cache (GiB) | KV blocks |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 | 76.0 | 1,544 | 36.9 | 40.73 | 6,441 |
+| 128 | 172.2 | 2,924 | 114.1 | 39.74 | 5,946 |
+| 256 | 534.7 | 5,690 | 402.2 | 37.82 | 4,911 |
+| 512 | 1,938.4 | 11,170 | 1,507.6 | 33.90 | 2,837 |
+
+  Retained memory is approximately linear in rows over these measurements, about 22 MiB per row. Capture time
+  is consistent with quadratic growth: it rises 3.09, 3.52 and 3.75 times per doubling, and so is the eager
+  staging before the captures: staging and
+  capture took 12.6 and 23.8 s at 64 rows, 39.4 and 74.1 s at 128, 139.7 and 261.8 s at 256, and 534.8
+  and 971.8 s at 512 (about 35 % staging). The 512-row server needed no `--max-num-batched-tokens`
+  (default budget 2048 with chunked prefill on). The 512-row figure is one measurement, and its
+  startup took 32.3 min on an extended ready timeout of 2,400 s.
+- Tier 2 at every chunk size, plain default at 64 rows (passes 32:200 and 1:20):
+
+| Chunk (ms) | Ready (s) | Segment graphs retained (MiB) | Capture (s) | Available KV cache (GiB) | WER, 32:200 (%) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 80 | 67.9 | 1,358 | 32.0 | 40.84 | 3.15 |
+| 160 | 65.8 | 1,408 | 31.5 | 40.81 | 2.63 |
+| 320 | 76.0 | 1,544 | 36.9 | 40.73 | 2.55 |
+| 560 | 81.0 | 1,820 | 41.8 | 40.60 | 2.70 |
+| 1120 | 96.3 | 2,344 | 54.4 | 40.36 | 2.44 |
+
+  Every server's 32:200 finals equal the matrix round's `--enforce-eager --no-async-scheduling` server of
+  the same chunk size (200 of 200), and every 1:20 equals its own 32:200 on the same 20 utterances (20 of
+  20); WER matches the matrix round at every chunk size (+0.00 pp). The 320 ms servers at 128, 256 and
+  512 rows equal the 64-row server (200 of 200). No request finished `abort`, `error` or `length`, and
+  `vllm:kv_cache_usage_perc` read 0 before the first pass and after every pass.
+- Limits: one A40, one execution of each planned pass, no latency comparison, and chunk sizes other than 320 ms only at
+  64 rows. A JSONDecodeError traceback in several server logs comes from vLLM's usage-report thread
+  (`usage_lib.py`, `cpuinfo`), not from the model.
 
 ## Transaction graphs, tier 5
 
@@ -577,8 +637,9 @@ and `E ≤ N` make up at least 99 % of served steps. At `N` = 63 they make up 10
   Tier 2 is met for the README's configuration and the hook configuration with chunked prefill off
   ([Tier 2 on the target core](#tier-2-on-the-target-core)); with chunked prefill on, the README
   command's default now, it is owed; REG-ENG-035 found equal transcripts at 320 ms
-  ([Chunked prefill on and off on the target core](#chunked-prefill-on-and-off-on-the-target-core)). Tier 2 with asynchronous scheduling
-  outside the batch-invariant configuration is owed. Served transcript
+  ([Chunked prefill on and off on the target core](#chunked-prefill-on-and-off-on-the-target-core)). Tier 2's serving checks pass for the plain default serve command (asynchronous scheduling, chunked prefill on,
+  outside the batch-invariant configuration) at every chunk size
+  ([Second round: split limit and plain default](#second-round-split-limit-and-plain-default)). Served transcript
   equality across runner modes, scheduling and batch invariance is measured
   ([Runner-mode matrix on the target core](#runner-mode-matrix-on-the-target-core)).
 - Served latency on the target core, with repeats (Served accuracy on the target core gives one
