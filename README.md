@@ -100,8 +100,10 @@ vllm serve nvidia/nemotron-3.5-asr-streaming-0.6b \
   `--enforce-eager` and in the hook configuration
   ([evidence](docs/evidence.md#tier-2-on-the-target-core)). Those runs were measured with chunked
   prefill off, before the plugin declared chunked-prefill support. The command now runs with
-  chunked prefill on, and that configuration is pending the A40 comparison of chunked prefill on
-  and off (REG-ENG-035).
+  chunked prefill on. On one A40 at 320 ms it gave the same 200 stream transcripts, the same
+  304.5 s and 589.6 s file transcripts and the same finish reasons with chunked prefill on as with it
+  off, and 13.67 GiB more available KV cache memory ([evidence](docs/evidence.md#chunked-prefill-on-and-off-on-the-target-core)); tier 2 was
+  not rerun with chunked prefill on.
 - The hook configuration replaces `--enforce-eager` with `-cc.cudagraph_mode none -cc.mode none`;
   core then captures the model's graphs through vllm#67583's capture hook. On the earlier
   state-pool build, `--max-num-seqs 64` fit one A40 at 320 ms in that configuration.
@@ -132,8 +134,8 @@ vllm serve nvidia/nemotron-3.5-asr-streaming-0.6b \
 On the target core, tier 2 is met for the serve command above and the hook configuration at every
 chunk size, measured with chunked prefill off
 ([evidence](docs/evidence.md#tier-2-on-the-target-core)); with chunked prefill on, the command's
-default now, it is pending the A40 comparison of chunked prefill on and off (REG-ENG-035). No
-latency tier is met there.
+default now, tier 2 was not rerun; at 320 ms its transcripts equal those with chunked prefill off
+([evidence](docs/evidence.md#chunked-prefill-on-and-off-on-the-target-core)). No latency tier is met there.
 All figures below come from one serving run of the last release, `v0.1.0b2`, on the earlier state-pool build (`hook-build-20261114b`, which carried
 the state pool and stream admission of vllm#67374 and #67375), on one NVIDIA A40 at FP32, at
 320 ms, in the hook configuration with `--max-num-seqs 64` and the default segment arms, with
@@ -157,10 +159,13 @@ unmeasured.
   the capture peak at 18.3 GiB for 64 and 44.4 GiB of the card's 45 GiB for 128
   ([evidence](docs/evidence.md#unpublished-measurement-under---enforce-eager)). The startup log
   reports each capture's retained memory and capture time.
-- Mixed load: whole files slow concurrent streams on the same server. On an earlier build, one
-  293 s file in flight raised the p95 final latency of eight streams from 0.55 s to 3.64 s. Tier 4
-  (mixed load) has not been run on the target core. Serve file traffic from a separate server, or keep files
-  short ([evidence](docs/evidence.md#historical-entries)).
+- Mixed load: whole files slow concurrent streams on the same server. On the target core at
+  320 ms, with chunked prefill off, one 304.5 s file in flight changed the p95 final latency of 32
+  paced streams by a factor of 1.02 to 1.11 per block; tier 4 (mixed load) is not met
+  ([evidence](docs/evidence.md#tier-4-at-320-ms-on-the-target-core)). On an earlier build, one
+  293 s file in flight raised the p95 final latency of eight streams from 0.55 s to 3.64 s
+  ([evidence](docs/evidence.md#historical-entries)). Until tier 4 is met, serve file traffic from a
+  separate server, or keep files short.
 - Transaction graphs, at 80 or 160 ms, are opt-in. They did not meet tier 5 on the state-pool
   build and have not been run on the target core
   ([evidence](docs/evidence.md#transaction-graphs-tier-5)).

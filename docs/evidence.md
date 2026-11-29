@@ -31,6 +31,8 @@ figures, and the [user manual](manual.md) explains the settings they depend on.
 - [Stream-only servers at `--max-model-len 144`](#stream-only-servers-at---max-model-len-144)
 - [Runner-mode matrix on the target core](#runner-mode-matrix-on-the-target-core)
 - [Tier 2 on the target core](#tier-2-on-the-target-core)
+- [Chunked prefill on and off on the target core](#chunked-prefill-on-and-off-on-the-target-core)
+- [Tier 4 at 320 ms on the target core](#tier-4-at-320-ms-on-the-target-core)
 - [Transaction graphs, tier 5](#transaction-graphs-tier-5)
 - [Owed](#owed)
 - [Historical entries](#historical-entries)
@@ -44,11 +46,13 @@ figures, and the [user manual](manual.md) explains the settings they depend on.
   command's default now, no tier is met yet (Owed). The served
   accuracy round below ran on its ancestor `cbf13fed4a`; the light round below ran on `de0b0bccdb`,
   the parent of `cbf13fed4a`, which differs only in core's persistent-state detokenizer. Every
-  round on `9503e3b878` below was measured with chunked prefill off: the plugin revisions those
-  rounds ran did not declare `persistent_state_chunked_prefill`, so core kept chunked prefill off for the
-  model, raised the unset token budget to at least `--max-model-len` and refused an explicit
-  `enable_chunked_prefill`. The plugin now declares the setting (REG-TASK-006), and core then turns
-  chunked prefill on by default; no round has measured that configuration on `9503e3b878` (Owed).
+  round on `9503e3b878` below except
+  [Chunked prefill on and off on the target core](#chunked-prefill-on-and-off-on-the-target-core)
+  was measured with chunked prefill off: the plugin revisions those rounds ran did not declare
+  `persistent_state_chunked_prefill`, so core kept chunked prefill off for the model, raised the
+  unset token budget to at least `--max-model-len` and refused an explicit
+  `enable_chunked_prefill`. The plugin declares the setting from `4dbbc2c` on (REG-TASK-006), and
+  core then turns chunked prefill on by default.
   Cores `cbf13fed4a` and `de0b0bccdb` predate that refusal and ran the model with chunked prefill
   on.
 - State-pool build (historical; the baseline for retiring the state pool, with plugin `v0.1.0b2`):
@@ -206,7 +210,8 @@ server of this round ran on `9503e3b878` with chunked prefill off (Builds).
   `--max-model-len 77000` core raises the token budget to the context length, which takes about
   14 GiB of available KV cache memory on the A40 (`experiments/2026-11-26-plugin-budget-9503e3b878/`).
   With chunked prefill on, the default now that the plugin declares it, the budget does not follow
-  `--max-model-len`; the comparison of the two settings (REG-ENG-035) is owed.
+  `--max-model-len`
+  ([Chunked prefill on and off on the target core](#chunked-prefill-on-and-off-on-the-target-core)).
 - One unprofiled run per setting with no repeats: no latency claim rests on this round.
 
 ## Runner-mode matrix on the target core
@@ -255,8 +260,10 @@ README's configuration (`--enforce-eager --no-async-scheduling`) and in the hook
 (`-cc.cudagraph_mode none -cc.mode none --no-async-scheduling`), with transaction graphs off and
 chunked prefill off: plugin `f64c83a` did not declare `persistent_state_chunked_prefill`, so core
 kept chunked prefill off and raised the token budget to the manual's `--max-model-len` (Builds).
-The serve command is unchanged since, but core now resolves chunked prefill on for it; the A40
-comparison of chunked prefill on and off (REG-ENG-035) is owed.
+The serve command is unchanged since, but core now resolves chunked prefill on for it; at 320 ms
+that configuration gave the same transcripts as chunked prefill off
+([Chunked prefill on and off on the target core](#chunked-prefill-on-and-off-on-the-target-core)),
+and tier 2 was not rerun with it.
 
 - Build: `pdtgct/vllm` `pstate-impl-20261122` @ `9503e3b878`, with precompiled wheel `842f74fa8d`
   (cu132); plugin `feat/core-graphs-20261123` @ `f64c83a`; card revision `ea30d66d`; one NVIDIA
@@ -281,6 +288,88 @@ comparison of chunked prefill on and off (REG-ENG-035) is owed.
   20 utterances, the hook configuration's transcripts equal the README configuration's, and the
   word-error rate at 32 sessions is the matrix round's (3.15 % at 80 ms to 2.44 % at 1120 ms).
 - One unprofiled run per server, with no repeats: no latency claim rests on this round.
+
+## Chunked prefill on and off on the target core
+
+No tier is met by this round. It meets REG-ENG-035 and REG-ENG-034 on stage 1 (core `9503e3b878`,
+plugin `4dbbc2c`) at 320 ms in the README's configuration (`--enforce-eager --no-async-scheduling`),
+with transaction graphs off. The serve command with chunked prefill unset (on, because the plugin declares
+`persistent_state_chunked_prefill`) and the same command with `--no-enable-chunked-prefill` gave
+equal final transcripts and finish reasons for 200 streams and for two whole files.
+
+- Build: `pdtgct/vllm` `pstate-impl-20261122` @ `9503e3b878`, with precompiled wheel `842f74fa8d`
+  (cu132); plugin `feat/core-graphs-20261123` @ `4dbbc2c`; card revision `ea30d66d`; one NVIDIA
+  A40 at FP32; 2026-11-29. Evidence: `pdtgct/nemotron-omni-port`
+  `experiments/2026-11-29-plugin-chunked-prefill-9503e3b878/`.
+- Servers: `320-ES-cpu` (chunked prefill unset) and `320-ES-cpoff` (`--no-enable-chunked-prefill`),
+  each at `--max-model-len 77000` and `--max-num-seqs 64`. Each served one paced pass of 32
+  `/v1/realtime` sessions over the first 200 LibriSpeech test-clean utterances, then, with no
+  stream running, two files sent one at a time to `/v1/audio/transcriptions`: 41 test-other
+  utterances concatenated to 304.5 s, and 96 test-other utterances concatenated to 589.6 s (the
+  most that fit within core's 600 s `VLLM_MAX_AUDIO_DECODE_DURATION_S`).
+
+| Server | Chunked prefill (core's log) | Token budget | Encoder cache budget | Available KV cache memory | KV blocks |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `320-ES-cpu` | on | 2048 | 2048 tokens | 37.86 GiB | 6,170 (36.29 GiB) |
+| `320-ES-cpoff` | off | 77,000 | 77,000 tokens | 24.19 GiB | 2,742 (16.13 GiB) |
+
+- The 200 stream transcripts are equal across the two servers; every utterance finalized `ok`, and
+  core's finish counts were 200 `stop` on each server. Finish reasons were compared as these
+  per-server counts, not per request. WER was 2.55 % on both, equal to the PR 6 build's 320 ms
+  figure on the same utterances.
+- Both files returned HTTP 200 with finish reason `stop` on both servers, with equal transcripts
+  (748 and 1,474 words); each took 39.9 to 40.0 s (304.5 s file) and 77.1 to 77.3 s (589.6 s file).
+- The KV cache usage gauge read 0 before and after the stream pass; no request was length-capped,
+  and neither server log holds an `ERROR` line or a traceback.
+- With chunked prefill off, core logged its warning that disabling chunked prefill may give
+  incorrect outputs; the transcripts above are equal regardless.
+- REG-ENG-034: the plugin's CUDA test that core resolves the README's serve command passed
+  (3 passed).
+- Not claimed by this record: tier 2 with chunked prefill on (one 32-session pass, no one-session
+  pass), other chunk sizes, the hook configuration, and latency (one unprofiled pass per server).
+
+## Tier 4 at 320 ms on the target core
+
+Not met, tier 4 (mixed load), on stage 1 (core `9503e3b878`, plugin `f64c83a`) at 320 ms, in the
+README's configuration (`--enforce-eager --no-async-scheduling`) and in the hook configuration
+(`-cc.cudagraph_mode none -cc.mode none --no-async-scheduling`), with transaction graphs off and
+chunked prefill off. With one whole-file request in flight beside 32 paced streams, the streams'
+p95 final latency stayed within 10 % of the same server's run without the file in every block in
+the README's configuration, but that server's three baselines spread by more than 10 %, so its
+result is inconclusive; the hook configuration exceeded the bound in one block.
+
+- Build: `pdtgct/vllm` `pstate-impl-20261122` @ `9503e3b878`, with precompiled wheel `842f74fa8d`
+  (cu132); plugin `feat/core-graphs-20261123` @ `f64c83a` (chunked prefill off, Builds); card
+  revision `ea30d66d`; one NVIDIA A40 at FP32; 2026-11-29. Evidence: `pdtgct/nemotron-omni-port`
+  `experiments/2026-11-28-plugin-tier4-9503e3b878/` (prepared at `312af37`, inputs frozen at
+  `cf381d7`, results recorded at `e7edb30`).
+- Servers: `320-ES` (`--enforce-eager --no-async-scheduling`) and `320-HS` (the hook configuration,
+  `--no-async-scheduling`), each at `--max-model-len 77000` and `--max-num-seqs 64`, unprofiled.
+- Procedure per server: one warm-up pass, then three blocks of a pass without the file (A) and a
+  pass with it (B). Every pass is 32 paced `/v1/realtime` sessions over the first 200 LibriSpeech
+  test-clean utterances. In a B pass the client keeps one request to `/v1/audio/transcriptions` in
+  flight from 10 s after the first session opens. The file is 41 LibriSpeech test-other utterances
+  concatenated to 304.5 s.
+- Pass rule: p95(B) ≤ 1.10 × p95(A) in each block; the result is inconclusive when the three A
+  passes' p95 spread (max / min) exceeds 1.10.
+
+| Server | p95 A per block (ms) | p95 B / p95 A per block | Verdict |
+| --- | --- | --- | --- |
+| `320-ES` | 229.1, 221.0, 258.3 | 1.048, 1.074, 1.058 | inconclusive: A spread 1.169 |
+| `320-HS` | 267.0, 269.6, 276.6 | 1.058, 1.110, 1.023 | not met in block 2 |
+
+- In every block of both servers, the B pass's 200 final transcripts equal the A pass's.
+- Every pass finished 200 of 200 sessions with finish reason `stop`, with no preemption, `error` or
+  `length`. p95 TTFS was 1,337 to 1,359 ms in every pass, with and without the file.
+- Each B pass held one file request, which finished after the last session ended: 69.3 to 76.7 s,
+  HTTP 200, word-error rate 4.41 % against the concatenated references.
+- Startup, with chunked prefill off: both servers logged a 77,000-token encoder cache (5.14 GiB),
+  and available KV cache memory was 24.19 GiB (`320-ES`) and 26.54 GiB (`320-HS`).
+- The one earlier tier 4 measurement, on integration build `c7cf80ac45` with eight gRPC streams,
+  moved p95 final latency from 0.548 s to 3.638 s with one 293 s file in flight
+  ([Historical entries](#historical-entries)).
+- One round per server. The A spread shows run-to-run variation of the same size as the bound, so
+  a tier 4 claim needs more repeats per server or a lower-variance baseline.
 
 ## Transaction graphs, tier 5
 
@@ -426,15 +515,13 @@ and `E ≤ N` make up at least 99 % of served steps. At `N` = 63 they make up 10
 
 ## Owed
 
-- REG-ENG-035 on the target core: the README's serve command with chunked prefill unset (on, now
-  that the plugin declares `persistent_state_chunked_prefill`) against `--no-enable-chunked-prefill`,
-  on one A40 at 320 ms, for streams and two whole files, with each server's resolved token budget
-  and available KV cache memory. Every target-core record above was measured with chunked prefill
-  off.
-- Tiers 1, 3 and 4 on the target core at the current plugin. Tier 2 is met for the README's
-  configuration and the hook configuration with chunked prefill off
+- Tiers 1, 3 and 4 on the target core at the current plugin. Tier 4 at 320 ms is not met with
+  chunked prefill off ([Tier 4 at 320 ms on the target core](#tier-4-at-320-ms-on-the-target-core)).
+  Tier 2 is met for the README's configuration and the hook configuration with chunked prefill off
   ([Tier 2 on the target core](#tier-2-on-the-target-core)); with chunked prefill on, the README
-  command's default now, it is owed (REG-ENG-035 above). With asynchronous scheduling outside the batch-invariant configuration it is owed. Served transcript
+  command's default now, it is owed; REG-ENG-035 found equal transcripts at 320 ms
+  ([Chunked prefill on and off on the target core](#chunked-prefill-on-and-off-on-the-target-core)). Tier 2 with asynchronous scheduling
+  outside the batch-invariant configuration is owed. Served transcript
   equality across runner modes, scheduling and batch invariance is measured
   ([Runner-mode matrix on the target core](#runner-mode-matrix-on-the-target-core)).
 - Served latency on the target core, with repeats (Served accuracy on the target core gives one

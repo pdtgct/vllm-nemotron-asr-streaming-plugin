@@ -179,9 +179,11 @@ vllm serve nvidia/nemotron-3.5-asr-streaming-0.6b \
 Tier 2 verified `--max-num-seqs 64` on one A40 at FP32 at every chunk size, under
 `--enforce-eager` and in the hook configuration ([evidence](evidence.md#tier-2-on-the-target-core)).
 That record was measured with chunked prefill off, before the plugin declared chunked-prefill
-support. The same command now runs with chunked prefill on, and that configuration is pending the
-A40 comparison of chunked prefill on and off (REG-ENG-035;
-[Chunked prefill and the token budget](#chunked-prefill-and-the-token-budget)).
+support. The same command now runs with chunked prefill on. At 320 ms on one A40 it gave the same
+transcripts and finish reasons with chunked prefill on as with it off, for 200 streams and for a
+304.5 s and a 589.6 s file ([evidence](evidence.md#chunked-prefill-on-and-off-on-the-target-core)); tier
+2 was not rerun with chunked prefill on
+([Chunked prefill and the token budget](#chunked-prefill-and-the-token-budget)).
 
 `--config-format nemotron_asr_streaming` and `--tokenizer-mode nemotron_asr_streaming` are required.
 They select the plugin's translation of the Hub card and its tokenizer mode. Core resolves no
@@ -339,11 +341,16 @@ times the model's hidden size, and this model's hidden size is the carrier width
 header plus the 17,920 samples of the largest chunk, 1120 ms), whatever chunk size the server runs.
 The plugin keeps the carrier width and does not size it per chunk size.
 
-Every measurement on core `9503e3b878` in this manual was taken with chunked prefill off, because
-the plugin revisions measured did not declare `persistent_state_chunked_prefill`. The measurements
-on the state-pool build and on core `cbf13fed4a` were taken with chunked prefill on, which those
-cores turned on for the model by default. The comparison of the serve command with chunked prefill
-on and off on core `9503e3b878` is owed ([evidence](evidence.md#owed)).
+At 320 ms on one A40 at FP32, core `9503e3b878` and plugin `4dbbc2c` running the serve command
+reported 37.86 GiB of available KV cache memory with chunked prefill on and a 2048-token budget,
+and 24.19 GiB with chunked prefill off and a 77,000-token budget; the encoder cache budget was
+2048 and 77,000 tokens
+([evidence](evidence.md#chunked-prefill-on-and-off-on-the-target-core)).
+
+Every other measurement on core `9503e3b878` in this manual was taken with chunked prefill off,
+because the plugin revisions measured did not declare `persistent_state_chunked_prefill`. The
+measurements on the state-pool build and on core `cbf13fed4a` were taken with chunked prefill on,
+which those cores turned on for the model by default.
 
 ### `--max-num-seqs` and graph memory
 
@@ -899,11 +906,13 @@ which only a client that bypasses the plugin's packer and processor can send.
     HTTP 200. On a core without vllm#67151, so does a file ending in a server-caused `length`.
   - The target core, and so stage 1 and stage 2, carries neither vllm#67144 nor vllm#67151, so every
     limit in the three items above applies to it.
-- Whole-file requests slow concurrent streams on the same server. The last mixed-load measurement
-  ran on an earlier build ([evidence, historical entries](evidence.md#historical-entries)). With one
+- Whole-file requests slow concurrent streams on the same server. On the target core at 320 ms,
+  with chunked prefill off, one 304.5 s file in flight changed the p95 final latency of 32 paced
+  streams by a factor of 1.02 to 1.11 per block, and tier 4 (mixed load) is not met
+  ([evidence](evidence.md#tier-4-at-320-ms-on-the-target-core)). On an earlier build, with one
   293 s file in flight, the p95 final latency of eight concurrent streams rose from 0.55 s to
-  3.64 s. Tier 4 (mixed load) has not been run on the target core. Serve file traffic from a
-  separate server, or keep files short.
+  3.64 s ([evidence, historical entries](evidence.md#historical-entries)). Until tier 4 is met,
+  serve file traffic from a separate server, or keep files short.
 - The plugin's routes set no endpoint policy, so every stream and file they serve runs with
   endpointing disabled and the model emits no end-of-utterance token. A direct engine client may set
   one in the request's sampling parameters: `extra_args={"endpoint_policy": {"mode": "greedy_blank",
