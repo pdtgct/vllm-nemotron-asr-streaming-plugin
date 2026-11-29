@@ -280,17 +280,24 @@ refuses:
   setting the build does not have counts as 1);
 - a runner configuration other than the two of Runner configurations, below.
 
-Chunked prefill is accepted in every setting (`enable_chunked_prefill` `True`, `False` or unset),
-and core turns it on when the setting is unset, because the model declares
+Chunked prefill is accepted in every setting (`enable_chunked_prefill` `True`, `False` or unset;
+REG-ENG-033), and core turns it on when the setting is unset, because the model declares
 `persistent_state_chunked_prefill` (Supported tasks). With chunked prefill on, an unset
-`max_num_batched_tokens` keeps the default of core's entry point and device (`EngineArgs`; 2048 for
-the API server on an A40 or an A100, larger for the `LLM` class and on larger devices); with it
+`max_num_batched_tokens` keeps the default of core's entry point, device and performance mode
+(`EngineArgs`; 2048 for the API server in the balanced performance mode on an A40 or an A100, larger
+for the `LLM` class, on larger devices and in the throughput mode, and capped at
+`max_num_seqs × max_model_len`); with it
 off, core raises an unset budget to at least `max_model_len` and rejects an explicit budget below
 `max_model_len`. Core sizes per-token buffers from the budget, among them `inputs_embeds` (the
 budget times the carrier width, 17,927 values), so a server that turns chunked prefill off at a
 whole-file `max_model_len` pays for that budget in device memory. Core also requires
 `max_num_batched_tokens` to be at least `max_num_seqs`, so with chunked prefill on a
-`--max-num-seqs` above the default budget needs an explicit `--max-num-batched-tokens`. The plugin sets neither option.
+`--max-num-seqs` above the default budget needs an explicit `--max-num-batched-tokens`. The plugin neither sets nor changes `enable_chunked_prefill`, `max_num_batched_tokens` or
+`max_num_seqs`, and the README's serve command sets neither of the first two (REG-ENG-007,
+REG-ENG-033); core resolves both (REG-ENG-034). The user manual states these rules (REG-DOC-007),
+and the README links it for the token budget (REG-DOC-008). With chunked prefill on, the
+README's serve command runs a different scheduler configuration than with it off, so REG-ENG-035
+compares the transcripts and finish reasons of the two.
 
 The model state's construction re-checks these rules against the final engine configuration, where
 an unset `cudagraph_mode` or compilation mode is not accepted.
@@ -893,18 +900,20 @@ carrying a file's item. Every other request is a stream: a fresh stream's first 
 stream carrier, so its first row is a CHUNK, which registers the stream with the session registry;
 from its `num_computed_tokens` on, no position may hold the file carrier, every stream-carrier token
 must carry exactly one feature, every feature must sit on one, and each must carry a stream unit's
-item. Every request, stream or file, holds exactly one token from its `num_computed_tokens` on: a
+item. Every request, stream or file, holds exactly one token from the `num_computed_tokens` its
+`add_request` delivered (core refuses an empty prompt, so the rule refuses more than one): a
 fresh request is one token long, and a continuing turn is its compacted prompt, the frontier token
 and one new token, at `num_computed_tokens` 1. With chunked prefill on, core may schedule a prefix
 of a longer input as a row of its own; the length clause makes the verdict recorded at
 `add_request` fail whichever chunk core schedules first, so every split of a longer input ends as
-the unsplit input does (Supported tasks). The rule refuses no other token of a continuing turn:
+the unsplit input does (Supported tasks; REG-STATE-015, REG-STATE-023). The rule refuses no other token of a continuing turn:
 its one new token may be a control token, which the transaction's protocol checks judge, and a
 direct engine client's EOU token there is a forced-EOU candidate (the `transaction-graph` design,
 Forced-EOU candidates). The model state checks
 the rule at each `add_request`, a continuing turn's compacted prompt included, records the verdict
-with the request, and fails its rows at planning; envelope resolution and the window checks still
-judge each row. Without the rule, a fresh row whose token is not the stream carrier (a label, park,
+with the request, and fails its rows at planning: the window checks judge each row first, and a
+row of a request with a recorded verdict then fails before envelope resolution, so no envelope
+fault of that row raises (REG-STATE-015). Without the rule, a fresh row whose token is not the stream carrier (a label, park,
 EOU or continuation token, alone or before a unit) never registered its stream, so the session
 registry raised at binding for the whole step; and a stream carrier without its feature, a feature
 on another token, the file carrier in a stream or a longer file prompt ran as a request the
@@ -1138,7 +1147,7 @@ core reads from the class:
   its `max_tokens` without parking has broken the model's per-unit emission bound
   (`realtime_max_tokens`), and ends the stream; making that stop resumable would fold the next
   input into a stream whose last unit never parked.
-- **`persistent_state_chunked_prefill = True`.** Core's contract for the setting is that the
+- **`persistent_state_chunked_prefill = True`** (REG-TASK-006). Core's contract for the setting is that the
   forward gives the output and page contents of an unsplit input for any split of it into prefill
   chunks, one-token chunks included. Every input the plugin sends holds one token to prefill: a
   stream unit's prompt, the stream carrier alone (SESS-PACK-001); a file prompt, the file carrier
@@ -1152,7 +1161,7 @@ core reads from the class:
   first row would commit state, after which whether the request fails or succeeds depends on the
   split, and so on the step's token budget and load. The request-shape rule therefore refuses every request that holds more
   than one token from its `num_computed_tokens` on (Request shape), and the model state fails the
-  request at planning on whichever chunk core schedules first (REG-STATE-015). Without the
+  request at planning on whichever chunk core schedules first (REG-STATE-015, REG-STATE-023). Without the
   setting, core turns chunked prefill off for this model and raises an unset token budget to at
   least `max_model_len`, which the user manual sets to 77,000 tokens for a whole-file server at the
   checkpoint's default lookahead (the user manual, Serving configurations).
