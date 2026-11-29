@@ -339,7 +339,8 @@ difference is core's `inputs_embeds` buffer, which takes 5.14 GiB at 77,000 toke
 prefill off and 0.14 GiB at 2048 tokens with chunked prefill on: core sizes it as the token budget
 times the model's hidden size, and this model's hidden size is the carrier width 17,927 (a 7-value
 header plus the 17,920 samples of the largest chunk, 1120 ms), whatever chunk size the server runs.
-The plugin keeps the carrier width and does not size it per chunk size.
+With chunked prefill on, the default, the buffer follows the 2048-token budget, not
+`--max-model-len`.
 
 At 320 ms on one A40 at FP32, core `9503e3b878` and plugin `4dbbc2c` running the serve command
 reported 37.86 GiB of available KV cache memory with chunked prefill on and a 2048-token budget,
