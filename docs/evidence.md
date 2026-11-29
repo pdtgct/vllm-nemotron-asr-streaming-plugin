@@ -75,7 +75,7 @@ Figures from the same run (state-pool build `9c40a6ffd6`, plugin `8166d85`, one 
 | Segment graphs retained, serving capture | 716 MiB, captured in 41.4 s |
 | Core's graph pool | 0.70 GiB, against its 1.57 GiB estimate |
 | Device memory in use (`nvidia-smi`), peak | 16,445 MiB, on the memory-profiling step |
-| Available KV memory | 35.74 GiB; the KV budget admits 65 requests at 77,000 tokens |
+| Available KV memory | 35.74 GiB. The persistent state pool (vllm#67374) reserves `max_num_seqs + 1` state pages by default, so the 65 requests its KV budget admitted at 77,000 tokens are that fixed page count, not a measured stream capacity; not a current result |
 | Final latency, concurrency 32, p50 / p99 | 206 / 430 ms (test-clean), 198 / 417 ms (test-other) |
 | Final latency, concurrency 64, p50 / p99 | 234 / 499 ms (first 640 test-clean utterances) |
 
@@ -296,7 +296,8 @@ Tier 5 is not met at either lookahead.
 - Not run: tier 4 with the option on, on any build.
 
 `N` = 63 and `--max-num-seqs 64` are the values the tier 5 run verified to fit at 80 ms and at
-160 ms: the `N = 63` engines captured 126 cells per capture, the KV budget admitted 65 requests, and
+160 ms: the `N = 63` engines captured 126 cells per capture, the persistent state pool reserved its fixed
+`max_num_seqs + 1` = 65 state pages (not a current result), and
 the engines served the tier 5 `Q` and `M` workloads with no fallback. The inventory runs, at `N` =
 64, served 512 streams at concurrency 64 in steps of up to 64 rows.
 

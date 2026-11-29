@@ -325,10 +325,13 @@ Figures at 320 ms on one A40, measured with release `v0.1.0b2` on the earlier st
 | `--enforce-eager` | 64 | about 2.3 GiB | 18.3 GiB | about 78 s | unpublished measurement |
 | `--enforce-eager` | 128 | about 17.4 GiB | 44.4 GiB of 45 GiB | about 182 s | unpublished measurement |
 
-In the hook configuration run, 35.74 GiB was available for KV memory, and the KV budget admitted 65
-requests. The largest sampled step held 38 rows; no 64-row step was observed. Under
-`--enforce-eager` at 64 rows, 160 ms retained 1.8 GiB and 80 ms retained 1.6 GiB (unpublished
-measurement). On the target core, tier 2 recorded the retained segment-graph memory at every
+In the hook configuration run on the persistent state pool, 35.74 GiB was available for KV memory,
+and the KV budget admitted 65 requests. That figure is not a current result: the persistent state
+pool reserves `max_num_seqs + 1` state pages by default, so 65 is its fixed page count at
+`--max-num-seqs 64`, not a stream capacity of the target core. The largest sampled step held 38
+rows; no 64-row step was observed. Under `--enforce-eager` at 64 rows, 160 ms retained 1.8 GiB and
+80 ms retained 1.6 GiB (unpublished measurement). On the target core, tier 2 recorded the retained
+segment-graph memory at every
 lookahead in both configurations ([evidence](evidence.md#tier-2-on-the-target-core)): under `--enforce-eager` it grows from 1,636 MiB
 at 80 ms to 5,882 MiB at 1120 ms.
 
