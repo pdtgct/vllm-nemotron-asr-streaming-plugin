@@ -274,7 +274,11 @@ explicit budget below it (`vllm/engine/arg_utils.py:3217-3226` and
 KV cache memory under `--enforce-eager`, and 14.19 GiB less with no runner flag, than core
 `cbf13fed4a` with chunked prefill and a 2048-token budget
 ([evidence](evidence.md#stream-only-servers-at---max-model-len-144)). These figures are available
-memory, not the memory of the allocated KV blocks.
+memory, not the memory of the allocated KV blocks. About 5.0 GiB of that difference is core's `inputs_embeds`
+buffer (5.14 GiB at 77,000 tokens, 0.14 GiB at 2048): core sizes it as the token budget times the model's hidden size,
+and this model's hidden size is the carrier width 17,927 (a 7-value header plus the 17,920 samples of the largest
+chunk, 1120 ms), whatever chunk size the server runs.
+The plugin keeps this cost and does not size the carrier per chunk size.
 
 #### Serving streams only
 
