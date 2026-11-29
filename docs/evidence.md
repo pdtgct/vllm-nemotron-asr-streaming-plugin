@@ -33,6 +33,7 @@ figures, and the [user manual](manual.md) explains the settings they depend on.
 - [Tier 2 on the target core](#tier-2-on-the-target-core)
 - [Chunked prefill on and off on the target core](#chunked-prefill-on-and-off-on-the-target-core)
 - [Tier 4 at 320 ms on the target core](#tier-4-at-320-ms-on-the-target-core)
+- [Segment-graph memory and `--max-num-seqs` on the target core](#segment-graph-memory-and---max-num-seqs-on-the-target-core)
 - [Transaction graphs, tier 5](#transaction-graphs-tier-5)
 - [Owed](#owed)
 - [Historical entries](#historical-entries)
@@ -113,6 +114,9 @@ command's former interim `--max-num-seqs 64`, which the target core's tier 2 rec
 
 With the eager arms, startup took about 25 s. At 64 rows, 160 ms retained 1.8 GiB and 80 ms
 retained 1.6 GiB.
+
+The target core reproduces the 128-row growth; the evidence supports core's allocator split limit as its cause
+([Segment-graph memory and `--max-num-seqs` on the target core](#segment-graph-memory-and---max-num-seqs-on-the-target-core)).
 
 ## Served accuracy on the target core
 
@@ -370,6 +374,59 @@ result is inconclusive; the hook configuration exceeded the bound in one block.
   ([Historical entries](#historical-entries)).
 - One round per server. The A spread shows run-to-run variation of the same size as the bound, so
   a tier 4 claim needs more repeats per server or a lower-variance baseline.
+
+## Segment-graph memory and `--max-num-seqs` on the target core
+
+No tier is met by this round. It measures how the segment graphs' retained memory grows with
+`--max-num-seqs`, and it supports one cause for the growth under `--enforce-eager`; no run has yet
+changed that cause alone.
+
+- Build: `pdtgct/vllm` `pstate-impl-20261122` @ `9503e3b878`, with precompiled wheel `842f74fa8d`
+  (cu132); plugin `feat/core-graphs-20261123` @ `4dbbc2c` (chunked prefill on); card revision
+  `ea30d66d`; one NVIDIA A40 at FP32; 2026-11-29. Evidence: `pdtgct/nemotron-omni-port`
+  `experiments/2026-11-29-plugin-graph-memory-9503e3b878/` (prepared at `39c33da`, inputs frozen at
+  `60ad710`, results recorded at `39f851a`).
+- Servers: the README's serve command at 320 ms (`--enforce-eager --no-async-scheduling`,
+  `--max-model-len 77000`) with `--max-num-seqs` 32, 64, 128 and 256, and the hook configuration
+  (`-cc.cudagraph_mode none -cc.mode none --no-async-scheduling`) at 128. A harness probe logged the
+  CUDA caching allocator's state per memory pool at each capture stage. A server at 64 rows without
+  the probe retained the same memory and reported the same available KV cache and block count.
+
+| Runner | `--max-num-seqs` | Ready (s) | Segment graphs retained (MiB) | Capture (s) | Available KV cache (GiB) | KV blocks |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `--enforce-eager` | 32 | 60.4 | 1,102 | 15.4 | 39.91 | 6,559 |
+| `--enforce-eager` | 64 | 73.7 | 2,404 | 37.2 | 37.86 | 6,170 |
+| `--enforce-eager` | 128 | 178.1 | 17,704 | 121.0 | 21.32 | 3,156 |
+| `--enforce-eager` | 256 | not ready: out of memory capturing the encoder graph at 84 rows | - | - | - | - |
+| hook configuration | 128 | 171.9 | 2,924 | 114.4 | 39.74 | 5,946 |
+
+- Transcripts: each served pass (32 paced `/v1/realtime` sessions over the first 200 LibriSpeech
+  test-clean utterances) gave 200 of 200 finals equal to the 64-row server's, at 32 and 128 rows and
+  in the hook configuration; WER 2.55 % each; every request finished with `stop`.
+- Staging allocated 194, 389, 778 and 1,553 MiB at 32, 64, 128 and 256 rows, close to the encoder's
+  shared staging bank of 6,361,720 B per row at 320 ms (194.1, 388.3, 776.6 and 1,553.2 MiB).
+- The graph pool is shared across captures, and most captures add nothing to it. Under
+  `--enforce-eager` at 128 rows, the captures at 86, 85, 84 and 83 rows each add 3.09 to 3.31 GiB to
+  the graph pool, predominantly as new 22 MiB segments (591 of the pool's 628 segments at the end, all free); the
+  capture at 95 rows adds 3.69 GiB to the default pool only. At 256 rows, the captures at 214 to 223
+  rows add 2.06 to 2.40 GiB each to the graph pool. The hook configuration's graph pool holds
+  0.57 GiB at 128 rows. The decoder graphs add 24 to 30 MiB to the graph pool under
+  `--enforce-eager` and nothing in the hook configuration.
+- Supported cause, not yet tested by changing it alone: under `--enforce-eager` the plugin stages and
+  captures its segment graphs in core's first profiling step (REG-MEM-018 keeps capture out of
+  `prepare_execution_memory`). Core runs that step with the caching allocator's `max_split_size_mb`
+  at 21 (`vllm/v1/worker/gpu_worker.py:230`, `:458-484` and `:792` at `9503e3b878`), and the run's
+  history snapshot records that setting. Under it, the allocator gives a request below 21 MiB no
+  cached block of 21 MiB or more, and it rounds a new request between 20 and 21 MiB up to a 22 MiB
+  segment. Once no smaller cached block fits, each such request therefore takes a new segment. At
+  320 ms an attention window of (56 + 6) × 1024 FP32 values per row, 253,952 B, falls between 20 and
+  21 MiB at 83 to 86 rows, the captures that add the 22 MiB segments. Core's capture hook runs after
+  that scope, so the hook configuration's staging and capture do not run under the limit. Under
+  `--enforce-eager`, staging at 128 rows raised the default pool's reserved memory by 41.3 GiB
+  (staging allocated 0.76 GiB); the first capture released most of it.
+- Capture time grew with the number of captures under `--enforce-eager`: 15.4, 37.2 and 121.0 s for
+  32, 64 and 128 captures. At 128 rows a capture took 0.95 s on average under `--enforce-eager` and
+  0.89 s in the hook configuration.
 
 ## Transaction graphs, tier 5
 
