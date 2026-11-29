@@ -341,20 +341,26 @@ def test_readme_serve_command_shows_every_required_flag(readme):
     ):
         assert flag in command, f"{flag} missing from: {command}"
     assert flag_value(command, "--max-model-len") == "77000", command
-    max_num_seqs = flag_value(command, "--max-num-seqs")
-    assert max_num_seqs is not None and max_num_seqs.isdigit(), command
+    assert flag_value(command, "--max-num-seqs") == "64", command
 
 
 # @spec REG-ENG-007
-def test_readme_serve_command_uses_exactly_one_runner_configuration(readme):
-    """``--enforce-eager``, or the hook configuration's flags; not both and not
-    neither. Until the hook configuration meets tier 2, the design keeps
-    ``--enforce-eager``."""
+def test_readme_serve_command_sets_no_runner_or_scheduling_flag(readme):
+    """The plain command: no runner flag and no scheduling flag, so core's
+    defaults apply (the hook configuration's segment graphs, REG-ENG-012, and
+    asynchronous scheduling). ``--enforce-eager`` is a reference configuration
+    the manual documents, never the default."""
     command = serve_command(readme)
-    eager = "--enforce-eager" in command
-    hook = "-cc.cudagraph_mode none" in command or "cudagraph_mode" in command
-    hook = hook and ("-cc.mode none" in command or "-O0" in command)
-    assert eager != hook, command
+    for flag in (
+        "--enforce-eager",
+        "--compilation-config",
+        "--no-async-scheduling",
+        "--async-scheduling",
+    ):
+        assert flag not in command, f"{flag} in: {command}"
+    # Any ``-cc`` form (``-cc.x``, ``-cc {}``, ``-cc=...``) or ``-O<n>`` level.
+    assert not re.search(r"(?<![\w-])-cc(?![\w-])|(?<![\w-])-cc\.", command), command
+    assert not re.search(r"(?<![\w-])-O\s*=?\s*\d", command), command
 
 
 # @spec REG-ENG-007
@@ -374,8 +380,9 @@ def test_readme_serve_command_serves_the_defaults(readme):
 
 # @spec REG-ENG-007
 def test_readme_serve_command_turns_on_no_refused_setting(readme):
-    """``--no-async-scheduling`` and ``--no-enable-prefix-caching`` may be
-    omitted (core resolves both off for this model); nothing turns on a
+    """``--no-enable-prefix-caching`` may be omitted (core resolves it off for
+    this model); an unset ``--async-scheduling`` resolves to asynchronous
+    scheduling (on), which the plugin accepts; nothing turns on a
     setting REG-ENG-001 to REG-ENG-005 refuses."""
     command = serve_command(readme)
     for refused in (
@@ -409,17 +416,24 @@ def test_readme_serve_command_leaves_chunked_prefill_and_the_budget_to_core(read
 
 
 # @spec REG-ENG-007
-def test_readme_marks_an_unverified_max_num_seqs_as_interim(readme):
-    """The ``--max-num-seqs`` value is either one tier 2 verified (a passage
-    naming tier 2 and the value) or the interim value of the unpublished A40
-    measurement, marked so."""
+def test_readme_names_the_verified_max_num_seqs_and_no_interim_value(readme):
+    """The ``--max-num-seqs`` value is the one tier 2's serving checks verified
+    (a passage naming tier 2 and the value); the README marks nothing interim."""
     value = flag_value(serve_command(readme), "--max-num-seqs")
-    assert value is not None
-    verified = find(readme, "--max-num-seqs", "tier 2", value)
-    interim = find(readme, "--max-num-seqs", "interim", "unpublished", value)
-    assert verified or interim, (
-        f"no passage says whether --max-num-seqs {value} met tier 2 or is interim "
-        "and unpublished"
+    assert value == "64"
+    assert find(readme, "--max-num-seqs", "tier 2", value), (
+        f"no passage says tier 2 verified --max-num-seqs {value}"
+    )
+    assert not find(readme, "--max-num-seqs", "interim"), "interim value is retired"
+
+
+# @spec REG-ENG-007
+def test_readme_calls_enforce_eager_a_reference_and_states_no_latency_tier(readme):
+    assert find(readme, "--enforce-eager", "reference configuration"), (
+        "the README does not call --enforce-eager a reference configuration"
+    )
+    assert find(readme, "no latency tier", "asynchronous"), (
+        "the README does not say that no latency tier is met for asynchronous scheduling"
     )
 
 
@@ -474,12 +488,18 @@ def test_manual_says_how_max_model_len_scales_with_the_lookahead(manual):
 
 
 # @spec REG-ENG-010
-def test_manual_says_segment_graph_memory_grows_faster_than_linearly(manual):
+def test_manual_scopes_superlinear_segment_graph_memory_to_enforce_eager(manual):
     assert find_re(
-        manual, r"--max-num-seqs", r"faster than linear|super-?linear|more than linear"
+        manual,
+        r"--enforce-eager",
+        r"--max-num-seqs",
+        r"faster than linear|super-?linear|more than linear",
     ), (
-        "no passage says segment-graph memory grows faster than linearly with "
-        "--max-num-seqs"
+        "no passage says that, under --enforce-eager, segment-graph memory grows "
+        "faster than linearly with --max-num-seqs"
+    )
+    assert find_re(manual, r"about linearly", r"startup"), (
+        "no passage says the serve command's retained memory grows about linearly"
     )
 
 

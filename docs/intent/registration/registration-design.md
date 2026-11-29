@@ -509,12 +509,14 @@ option on a core without it (TXG-CFG-016).
 The README's serve command is the default configuration: the default segment arms and the
 checkpoint's default lookahead (3, which is 320 ms, on the published card), so it sets no `num_lookahead_tokens` and no
 `supported_num_lookahead_tokens`. It shows `--dtype float32`, `--config-format
-nemotron_asr_streaming`, `--tokenizer-mode nemotron_asr_streaming`, one of the two runner
-configurations, chosen from those that acceptance tier 2 has met with the default arms (until the
-hook configuration meets it, `--enforce-eager`) with the runner and scheduling flags tier 2 was met
-with (`--no-async-scheduling` until a tier is met with asynchronous scheduling, which core
-resolves on when the option is unset), an explicit `--max-num-seqs` that tier 2 verified
-to fit the A40 at 320 ms in that runner configuration, and `--max-model-len 77000`, which holds a 600 s
+nemotron_asr_streaming`, `--tokenizer-mode nemotron_asr_streaming`, an explicit `--max-num-seqs`
+that tier 2's serving checks verified to fit the A40 at 320 ms in the command's own configuration
+(64), and `--max-model-len 77000`. It sets no runner flag and no scheduling flag: on the target
+core an unset runner flag resolves to `cudagraph_mode` NONE with the hook configuration's
+segment-graph entries (REG-ENG-012), and an unset `--async-scheduling` resolves to asynchronous
+scheduling. `--enforce-eager` is a reference configuration, which the README names and the user
+manual explains how to select. No latency tier is met with asynchronous scheduling, and the README
+says so (REG-ENG-007). The command's `--max-model-len 77000` holds a 600 s
 file at 320 ms (core's default decode limit; at most 76,918 tokens: 1,875 whole chunks of 5,120
 samples, the tail chunk, at most 41 tokens per chunk, and the first and last tokens). Beside it the README links the user manual's Serving configurations section (`docs/manual.md`), which states how
 `num_lookahead_tokens` selects one of the other four geometries and how `--max-model-len` scales
@@ -522,16 +524,14 @@ with it: by the same bound, `1 + (floor(N / s) + 1) × Q + 1` tokens for `N` sam
 `s = 1280 × (r + 1)` and `Q = 10 × (r + 1) + 1` at lookahead `r`, a 600 s file needs at most
 82,513 tokens at lookahead 0 (80 ms), 78,773 at 1 (160 ms), 76,918 at 3, 76,114 at 6 and 75,578
 at 13, so 77,000 covers 3, 6 and 13, and an override to 0 or 1 needs a correspondingly larger
-`--max-model-len` (at least 82,513 or 78,773 for 600 s files); that encoder graph memory grows faster than linearly with `--max-num-seqs`; the
+`--max-model-len` (at least 82,513 or 78,773 for 600 s files); that, under `--enforce-eager`, encoder graph memory grows faster than linearly with `--max-num-seqs` (core's split limit in the profiling step), while under the serve command retained memory grows about linearly and startup time faster than linearly; the
 `--hf-overrides` that select the eager arms and the `--enforce-eager` they need; and that a fixed
 `--kv-cache-memory-bytes` must leave room for the segment graphs. The transaction-graph section of
 the user manual belongs to that component. The README carries the overview, the build definitions, this serve
 command and a performance summary; acceptance claims and their figures are in `docs/evidence.md` (REG-DOC-002, REG-DOC-004).
 
-Until the tier 2 measurement verifies a value, the serve command may carry an interim
-`--max-num-seqs` taken from an unpublished A40 measurement (64 at 320 ms under `--enforce-eager`),
-marked in the README as interim and unpublished, as REG-DOC-002 marks evidence that has not met its
-tier.
+The plain default's tier 2 serving checks verified `--max-num-seqs` 64 (evidence, Second round:
+split limit and plain default), so the serve command carries no interim value.
 
 ## Segment arms
 
@@ -645,8 +645,8 @@ workspace, which core locks after the serving capture.
   `MambaSpec` group, unless the operator overrides the block count. A request holds one block,
   because the block size is `max_model_len`. The scheduler fails construction unless the group
   holds a page for every request that can be active (`max_num_active_seqs`, by default
-  `max_num_seqs`) besides core's null block; whether the budget yields that many pages at the
-  README's settings is unmeasured. Core builds the scheduler after the model's graph captures, so
+  `max_num_seqs`) besides core's null block; the README's
+  serve command at 320 ms and 64 rows yielded 6,441 KV blocks ([evidence](../../evidence.md#second-round-split-limit-and-plain-default)). Core builds the scheduler after the model's graph captures, so
   a block count that is too small fails only after them; while transaction graphs are on, the
   plugin refuses such an override in the configuration hook and, under a fixed or profiled
   budget, such a page count at the serving capture's pool access (TXG-CFG-005, TXG-CAP-008);
@@ -1324,12 +1324,13 @@ Each item names what is deferred, the trigger that reopens it and the shape of t
    encoder counts and failing before capturing the rest, to save startup time on a
    `max_num_seqs` that cannot fit. Trigger: A40 measurements that validate a projection rule.
    Shape: a check after the first count's capture.
-3. **Hook-configuration fit.** The retained memory, capture peak and startup time of the default
-   arms under the hook configuration, where they are captured twice, are unmeasured, as is the
-   larger profiling KV cache (more temporary state pages) when a graphed mode reduces to NONE.
-   Trigger:
-   acceptance tier 2 met in the hook configuration. Shape: the README's serve command moves to
-   that configuration.
+3. **Hook-configuration fit.** The README's serve command already runs the hook configuration
+   (tier 2's serving checks met at every chunk size), and the evidence records its retained
+   segment-graph memory, capture time and available KV cache. The harness records the whole-device startup
+   peak (`nvidia-smi`, 41.8 to 44.4 GiB of the A40's 45.0 GiB in the plain-default round), not the
+   capture's own transient peak, and no record isolates the larger profiling KV cache (more temporary
+   state pages) when a graphed mode reduces to NONE. Trigger: a measurement that records them. Shape: the user manual's
+   Serving configurations cites it.
 4. **Hook capture of the other graphed arms.** The compiled `dense-graphed` encoder and
    CHUNK-bucket graphs. Trigger: their exactness, fit and serving benefit are measured. Shape:
    compilation and warm-up in `prepare_execution_memory`, profiling capture over core's minimal

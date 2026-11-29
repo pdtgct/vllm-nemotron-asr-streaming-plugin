@@ -147,18 +147,19 @@ the arms. The figures in
 this section and in Key Design Decisions come from unpublished project measurements; the tier 2
 and tier 5 results published with the plugin replace them.
 
-The cost is graph memory and startup time. Encoder graphs grow faster than linearly with
-`max_num_seqs`, one graph per CHUNK count. On an A40 at the 320 ms geometry under `--enforce-eager`, the default arms
+The cost is graph memory and startup time. Encoder graphs are captured once per CHUNK count, so their number grows with
+`max_num_seqs`; under `--enforce-eager` their memory grows faster than linearly. On an A40 at the 320 ms geometry under `--enforce-eager`, the default arms
 retained about 1.1, 2.3 and 17.4 GiB of graph memory at `max_num_seqs` 32, 64 and 128, of which
 the decoder's tiers were about 0.17 GiB at 64. During capture the device's memory in use, weights
 included, peaked at 7.0, 18.3 and 44.4 GiB of the card's 45 GiB, so 128 leaves no headroom. Startup took about 41, 78 and 182 s,
 against about 25 s for the eager arms. At 64 rows the 160 ms and 80 ms geometries retained 1.8
-and 1.6 GiB. Under the hook configuration the retained memory, capture peak and startup time
-are unmeasured. Graphs are captured only for the server's one geometry (Constraints). The README's
-serve command therefore sets `--max-num-seqs` to a value the tier 2 measurement verified to fit
-the A40 at the default geometry; until that measurement exists, the README may carry an interim
-value, marked interim and unpublished, that qualifies neither runner configuration (the
-`registration` design). The model logs the segment graphs' retained memory and capture
+and 1.6 GiB. Under the hook configuration (the README's serve command), the retained memory at 320 ms
+was 1,544 MiB at 64 rows and 2,924 MiB at 128, and startup took 76 and 172 s
+([evidence](evidence.md#second-round-split-limit-and-plain-default)). Graphs are captured only for the server's one geometry (Constraints). The README's
+serve command therefore sets `--max-num-seqs` to a value that a tier 2 measurement verified to
+fit the A40 at the default geometry in the command's own configuration (64: the plain default's
+serving checks, which retained 1,544 MiB at 320 ms); a value from an unpublished measurement
+qualifies neither runner configuration (the `registration` design). The model logs the segment graphs' retained memory and capture
 time, `max_num_seqs` and the geometry when it captures them: under `--enforce-eager`, on the
 profiling dummy step, before core plans capacity; under the hook configuration with the
 extensible KV cache on, whatever the budget or estimate setting, at the one serving capture,
@@ -652,6 +653,10 @@ that retained more graph memory than that profiling capture.
   Trigger: the qualification covers the reduced modes and asynchronous scheduling. Shape: the
   `registration` design, Future roadmap item 8, and the `transaction-graph` design's Future
   roadmap.
+- **Latency tier for the plain default.** The README's serve command leaves scheduling at core's
+  default, asynchronous, and no latency tier is met for it or for any other configuration on the
+  target core. Trigger: an unprofiled served latency run with repeats on the target core. Shape: the
+  run is recorded in `docs/evidence.md` and the README's Expected performance cites it.
 - **Multi-unit rows.** A row that schedules several tokens, which only a direct engine client can
   send, fails its request alone (the `registration` design, REG-STATE-014). Trigger: a client or
   frontend needs to submit several units in one input. Shape and costs: the `registration`

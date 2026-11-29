@@ -4,9 +4,12 @@ This manual covers `vllm-nemotron-asr-streaming` at `main` on the target core, R
 layer (`pdtgct/vllm` at `9503e3b878`). For the shortest path to a running server, use the
 [quick start](quickstart.md).
 
-On the target core, tier 2 (the installed-engine cycle) is met at all five chunk sizes for the
-serve command's configuration and the hook configuration, both with `--no-async-scheduling`
-([evidence](evidence.md#tier-2-on-the-target-core)), and for batch invariance (`VLLM_BATCH_INVARIANT=1`, `--async-scheduling`, no
+On the target core, tier 2 (the installed-engine cycle) is met at all five chunk sizes for
+`--enforce-eager` and the hook configuration, both with `--no-async-scheduling` and chunked prefill
+off ([evidence](evidence.md#tier-2-on-the-target-core)). Tier 2's serving checks pass at all five
+chunk sizes for the serve command (no runner flag, asynchronous scheduling, chunked prefill on) at
+`--max-num-seqs 64`
+([evidence](evidence.md#second-round-split-limit-and-plain-default)). Tier 2 is also met for batch invariance (`VLLM_BATCH_INVARIANT=1`, `--async-scheduling`, no
 runner flag). The hook configuration, no
 runner flag and asynchronous scheduling with or without `--enforce-eager` gave served transcripts
 equal to `--enforce-eager --no-async-scheduling` at every chunk size, and under batch invariance a
@@ -168,22 +171,24 @@ other serving settings by the decision each one makes:
 ```bash
 vllm serve nvidia/nemotron-3.5-asr-streaming-0.6b \
     --dtype float32 \
-    --enforce-eager \
-    --no-async-scheduling \
     --config-format nemotron_asr_streaming \
     --tokenizer-mode nemotron_asr_streaming \
     --max-num-seqs 64 \
     --max-model-len 77000
 ```
 
-Tier 2 verified `--max-num-seqs 64` on one A40 at FP32 at every chunk size, under
-`--enforce-eager` and in the hook configuration ([evidence](evidence.md#tier-2-on-the-target-core)).
-That record was measured with chunked prefill off, before the plugin declared chunked-prefill
-support. The same command now runs with chunked prefill on. At 320 ms on one A40 it gave the same
-transcripts and finish reasons with chunked prefill on as with it off, for 200 streams and for a
-304.5 s and a 589.6 s file ([evidence](evidence.md#chunked-prefill-on-and-off-on-the-target-core)); tier
-2 was not rerun with chunked prefill on
-([Chunked prefill and the token budget](#chunked-prefill-and-the-token-budget)).
+The command sets no runner flag and no scheduling flag. Tier 2's serving checks pass for it on one
+A40 at FP32 at every chunk size at `--max-num-seqs 64`, with chunked prefill on: every final
+transcript of 200 utterances equals that of the `--enforce-eager --no-async-scheduling` server of the
+same chunk size ([evidence](evidence.md#second-round-split-limit-and-plain-default)). The earlier tier 2
+record for `--enforce-eager` and the hook configuration was measured with chunked prefill off,
+before the plugin declared chunked-prefill support
+([evidence](evidence.md#tier-2-on-the-target-core)). At 320 ms on one A40, chunked prefill on and
+off, with `--enforce-eager --no-async-scheduling` added to the command, gave the same transcripts and
+finish reasons for 200 streams and for a 304.5 s and a 589.6 s file
+([evidence](evidence.md#chunked-prefill-on-and-off-on-the-target-core)); see
+[Chunked prefill and the token budget](#chunked-prefill-and-the-token-budget). No latency tier is met
+for this command, and its latency is unmeasured against a tier.
 
 `--config-format nemotron_asr_streaming` and `--tokenizer-mode nemotron_asr_streaming` are required.
 They select the plugin's translation of the Hub card and its tokenizer mode. Core resolves no
@@ -196,10 +201,11 @@ With transaction graphs off, the plugin accepts asynchronous scheduling: core's 
 for state models advances each stream one step at a time. On the target core,
 asynchronous scheduling with no runner flag or with `--enforce-eager` gave served transcripts equal
 to `--enforce-eager --no-async-scheduling` at every chunk size
-([evidence](evidence.md#runner-mode-matrix-on-the-target-core)), but no latency tier has been met
-with it, so the serve command sets `--no-async-scheduling`. On the target core
-an unset option means asynchronous scheduling. With transaction graphs on, the plugin requires
-`--no-async-scheduling` ([Transaction graphs](#transaction-graphs-opt-in)).
+([evidence](evidence.md#runner-mode-matrix-on-the-target-core)). The serve command leaves the option
+unset, which means asynchronous scheduling on the target core; no latency tier has been met with
+asynchronous scheduling. Add `--no-async-scheduling` to run synchronously, as the reference
+configuration does. With transaction graphs on, the plugin requires `--no-async-scheduling`
+([Transaction graphs](#transaction-graphs-opt-in)).
 
 ### Runner configuration
 
@@ -208,7 +214,7 @@ that:
 
 | | Hook configuration | `--enforce-eager` |
 | --- | --- | --- |
-| Flags | no `--enforce-eager`; `-cc.cudagraph_mode none -cc.mode none`; a CUDA platform | `--enforce-eager` |
+| Flags | no `--enforce-eager`; no runner flag (the serve command) or `-cc.cudagraph_mode none -cc.mode none`; a CUDA platform | `--enforce-eager` |
 | Who captures the segment graphs | core, through #67583's capture hook | the model, on core's first memory-profiling step |
 | Graph memory charged by | core's graph-memory estimate | the profiled budget |
 | Transaction graphs | accepted (opt-in) | refused |
@@ -220,8 +226,11 @@ encoder, the `dense-graphed` decoder or transaction graphs. The default segment 
 these. Startup refuses a command that gives neither configuration, and the message names each unmet
 condition and its remedy ([Troubleshooting](#troubleshooting)).
 
-To run the hook configuration, replace `--enforce-eager` in the command above with
-`-cc.cudagraph_mode none -cc.mode none`. Use `--enforce-eager` for the eager arms, the compiled
+The serve command above runs the hook configuration: on the target core an unset runner flag
+resolves to `cudagraph_mode` NONE for this model, with the same segment-graph entries as
+`-cc.cudagraph_mode none -cc.mode none` (REG-ENG-012), which transaction graphs need stated
+explicitly. To run the reference configuration, add `--enforce-eager` (with `--no-async-scheduling`
+for the synchronous reference). Use `--enforce-eager` for the eager arms, the compiled
 `dense-graphed` encoder or `chunk_bucket_graph_populations`, or on a platform other than CUDA.
 
 ### Lookahead selection
@@ -286,13 +295,12 @@ off. On one A40, the `--enforce-eager` stream-only servers at 80, 320 and 1120 m
 transcripts of the corresponding servers on core `cbf13fed4a`, which ran with chunked prefill on at
 the manual's full context lengths
 ([evidence](evidence.md#stream-only-servers-at---max-model-len-144)). Core stops a file request at 144 tokens, so send files to a server whose `--max-model-len` holds the
-longest file. Change only the last flag of the serve command:
+longest file. The stream-only measurements ran under `--enforce-eager`; the serve command at
+`--max-model-len 144` is unmeasured. Change only the last flag of the serve command:
 
 ```bash
 vllm serve nvidia/nemotron-3.5-asr-streaming-0.6b \
     --dtype float32 \
-    --enforce-eager \
-    --no-async-scheduling \
     --config-format nemotron_asr_streaming \
     --tokenizer-mode nemotron_asr_streaming \
     --max-num-seqs 64 \
@@ -342,8 +350,8 @@ header plus the 17,920 samples of the largest chunk, 1120 ms), whatever chunk si
 With chunked prefill on, the default, the buffer follows the 2048-token budget, not
 `--max-model-len`.
 
-At 320 ms on one A40 at FP32, core `9503e3b878` and plugin `4dbbc2c` running the serve command
-reported 37.86 GiB of available KV cache memory with chunked prefill on and a 2048-token budget,
+At 320 ms on one A40 at FP32, core `9503e3b878` and plugin `4dbbc2c` running the serve command with
+`--enforce-eager --no-async-scheduling` added reported 37.86 GiB of available KV cache memory with chunked prefill on and a 2048-token budget,
 and 24.19 GiB with chunked prefill off and a 77,000-token budget; the encoder cache budget was
 2048 and 77,000 tokens
 ([evidence](evidence.md#chunked-prefill-on-and-off-on-the-target-core)).
@@ -360,8 +368,12 @@ streams and actively scheduled files; `--max-num-active-seqs`, when set, lowers 
 admits. Each running request holds one state page, and core refuses to start when the KV cache
 holds fewer pages than requests that can be active. `--max-num-seqs` also sets the size of the
 segment graphs. The default `eager-graphed` encoder is
-captured at every CHUNK count from 1 to `max_num_seqs`, so segment-graph memory grows faster than
-linearly with `--max-num-seqs`.
+captured at every CHUNK count from 1 to `max_num_seqs`. Under `--enforce-eager`, segment-graph memory
+grows faster than linearly with `--max-num-seqs`, because core's split limit applies in the profiling
+step where the model captures
+([evidence](evidence.md#second-round-split-limit-and-plain-default)). Under the serve command,
+retained memory grows about linearly (1,544, 2,924, 5,690 and 11,170 MiB at 64, 128, 256 and 512
+rows at 320 ms, one A40, chunked prefill on), while startup time grows about quadratically (76, 172, 535 and 1,938 s).
 
 The table gives two memory figures. Retained memory is what the captured graphs hold for the life
 of the server. The capture peak is the device memory in use during capture, weights included.
@@ -946,10 +958,10 @@ The design is in [`docs/high-level-design.md`](high-level-design.md) and [`docs/
 Each item names a limit this manual states, the trigger that lifts it and what changes here. The
 [high-level design's Future roadmap](high-level-design.md#future-roadmap) owns the design of each.
 
-- **Asynchronous scheduling in the serve command.** The serve command runs `--no-async-scheduling`.
-  Trigger: tier 2 and the latency tier 4 met with asynchronous scheduling (`registration`,
-  REG-ENG-007, REG-ENG-014).
-  Change: the serve command and Serving configurations give the verified values and flags.
+- **A latency tier for the serve command.** The serve command leaves scheduling at core's default,
+  asynchronous, and no latency tier is met with it. Trigger: a served latency run with repeats on
+  the target core (`registration`, REG-ENG-007, REG-ENG-014). Change: Serving configurations cites
+  that record.
 - **Frontend streaming on the target core.** The session factory is not available there. Trigger:
   the session factory runs on core's automatic admission. Change: Builds and compatibility records
   a stage 2 commit, and Clients gains the frontend's streaming examples.

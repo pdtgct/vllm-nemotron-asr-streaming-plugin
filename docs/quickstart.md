@@ -14,8 +14,9 @@ The [user manual](manual.md) covers every setting, the clients, operations and t
 
 ## What has been measured
 
-On the target core, tier 2 is met for this page's serve command at every chunk size
-([evidence](evidence.md#tier-2-on-the-target-core)). The last release, `v0.1.0b2`, ran on the
+On the target core, tier 2's serving checks pass for this page's serve command at every chunk size
+with `--max-num-seqs 64` on one A40 at FP32
+([evidence](evidence.md#second-round-split-limit-and-plain-default)). The last release, `v0.1.0b2`, ran on the
 earlier state-pool build, where it partly met tier 2, the installed-engine acceptance tier, on one
 NVIDIA A40 at FP32 at 320 ms in the hook configuration
 ([evidence](evidence.md#tier-2-on-the-state-pool-build)). That release does not run on the target
@@ -74,24 +75,23 @@ pip install "git+https://github.com/pdtgct/vllm-nemotron-asr-streaming-plugin.gi
 ```bash
 vllm serve nvidia/nemotron-3.5-asr-streaming-0.6b \
     --dtype float32 \
-    --enforce-eager \
-    --no-async-scheduling \
     --config-format nemotron_asr_streaming \
     --tokenizer-mode nemotron_asr_streaming \
     --max-num-seqs 64 \
     --max-model-len 77000
 ```
 
-This is the README's serve command. It runs `--enforce-eager`, so the model captures its own segment
-graphs on core's memory-profiling step, inside the profiled budget. Tier 2 verified
-`--max-num-seqs 64` on one A40 at every chunk size ([evidence](evidence.md#tier-2-on-the-target-core)).
-`--no-async-scheduling` keeps the step order every earlier run used; on the target core an unset
-option means asynchronous scheduling, which the plugin accepts but no latency tier has qualified. The command
-serves the checkpoint's default lookahead: 3 (320 ms) on the published card.
+This is the README's serve command. It sets no runner flag and no scheduling flag. On the target
+core, an unset runner flag resolves to the hook configuration for this model, so core captures the
+model's segment graphs through vllm#67583's capture hook, and an unset `--async-scheduling` means
+asynchronous scheduling. Tier 2's serving checks pass for it with `--max-num-seqs 64` on one A40 at
+every chunk size ([evidence](evidence.md#second-round-split-limit-and-plain-default)); no latency
+tier has qualified. The command serves the checkpoint's default lookahead: 3 (320 ms) on the
+published card.
 
-To run the hook configuration instead, replace `--enforce-eager` with
-`-cc.cudagraph_mode none -cc.mode none`. Core then captures the model's segment graphs through
-vllm#67583's capture hook ([manual, Runner configuration](manual.md#runner-configuration)).
+To run the reference configuration instead, add `--enforce-eager --no-async-scheduling`. The model
+then captures its own segment graphs on core's memory-profiling step
+([manual, Runner configuration](manual.md#runner-configuration)).
 
 If `VLLM_PLUGINS` is set, it must include `nemotron_asr_streaming`.
 
@@ -122,7 +122,7 @@ The response is JSON with the transcript in `text`.
 
 ## Future roadmap
 
-- **A measured quick start.** Tier 2 ran this page's serve flags on the target core, but no record
+- **A measured quick start.** Tier 2's serving checks ran this page's serve flags on the target core, but no record
   runs the page's install commands as written. Trigger: an evidence record of this page's install
   and serve commands. Shape: the evidence document records them, and this page links it.
 - **Stage 2.** This page installs no frontend. Trigger: the session factory runs on core's

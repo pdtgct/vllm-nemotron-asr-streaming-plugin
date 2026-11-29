@@ -20,6 +20,10 @@ The raw evidence is in the public harness repository `pdtgct/nemotron-omni-port`
 experiment directories named below. The [README](../README.md#expected-performance) summarizes the
 figures, and the [user manual](manual.md) explains the settings they depend on.
 
+Before 2026-11-29 the README's serve command carried `--enforce-eager --no-async-scheduling`. Records
+below that say "the README's serve command" or "the README's configuration" mean that command, as
+the record states; the README's current serve command sets neither flag.
+
 ## Contents
 
 - [Builds](#builds)
@@ -264,7 +268,8 @@ README's configuration (`--enforce-eager --no-async-scheduling`) and in the hook
 (`-cc.cudagraph_mode none -cc.mode none --no-async-scheduling`), with transaction graphs off and
 chunked prefill off: plugin `f64c83a` did not declare `persistent_state_chunked_prefill`, so core
 kept chunked prefill off and raised the token budget to the manual's `--max-model-len` (Builds).
-The serve command is unchanged since, but core now resolves chunked prefill on for it; at 320 ms
+The README's serve command, then `--enforce-eager --no-async-scheduling` (the command until
+2026-11-29), is unchanged since, but core now resolves chunked prefill on for it; at 320 ms
 that configuration gave the same transcripts as chunked prefill off
 ([Chunked prefill on and off on the target core](#chunked-prefill-on-and-off-on-the-target-core)),
 and tier 2 was not rerun with it.
@@ -634,12 +639,16 @@ and `E ≤ N` make up at least 99 % of served steps. At `N` = 63 they make up 10
 
 - Tiers 1, 3 and 4 on the target core at the current plugin. Tier 4 at 320 ms is not met with
   chunked prefill off ([Tier 4 at 320 ms on the target core](#tier-4-at-320-ms-on-the-target-core)).
-  Tier 2 is met for the README's configuration and the hook configuration with chunked prefill off
-  ([Tier 2 on the target core](#tier-2-on-the-target-core)); with chunked prefill on, the README
-  command's default now, it is owed; REG-ENG-035 found equal transcripts at 320 ms
-  ([Chunked prefill on and off on the target core](#chunked-prefill-on-and-off-on-the-target-core)). Tier 2's serving checks pass for the plain default serve command (asynchronous scheduling, chunked prefill on,
-  outside the batch-invariant configuration) at every chunk size
-  ([Second round: split limit and plain default](#second-round-split-limit-and-plain-default)). Served transcript
+  Tier 2 is met for `--enforce-eager --no-async-scheduling` and the hook configuration with chunked
+  prefill off ([Tier 2 on the target core](#tier-2-on-the-target-core)). For the README's serve
+  command since 2026-11-29 (no runner flag, asynchronous scheduling, chunked prefill on, outside the
+  batch-invariant configuration), tier 2's serving checks pass at every chunk size
+  ([Second round: split limit and plain default](#second-round-split-limit-and-plain-default)).
+  `--enforce-eager --no-async-scheduling` with chunked prefill on is not rerun at tier 2;
+  REG-ENG-035 found equal transcripts at 320 ms with that configuration
+  ([Chunked prefill on and off on the target core](#chunked-prefill-on-and-off-on-the-target-core)).
+  The same comparison (chunked prefill unset against `--no-enable-chunked-prefill`, streams and two
+  files) for the plain command as written is owed. Served transcript
   equality across runner modes, scheduling and batch invariance is measured
   ([Runner-mode matrix on the target core](#runner-mode-matrix-on-the-target-core)).
 - Served latency on the target core, with repeats (Served accuracy on the target core gives one
