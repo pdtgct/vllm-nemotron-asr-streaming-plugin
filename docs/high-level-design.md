@@ -350,7 +350,17 @@ the leaf designs cite them where they depend on them.
     for the default configuration until it is met again with the graphed arms.
 
   Prefix caching, which core resolves off for a model that declares persistent state, is accepted
-  unset; the `registration` design states the rule for each setting.
+  unset; the `registration` design states the rule for each setting. Chunked prefill is accepted on
+  or off and is on by default: the model declares `persistent_state_chunked_prefill`, without which
+  core turns chunked prefill off for a persistent-state model and raises an unset token budget
+  (`max_num_batched_tokens`) to at least `max_model_len`. Every input the plugin sends is one token
+  to prefill: a stream unit's carrier, a file's carrier, and a continuing turn, which core installs
+  as the stream's frontier token and the one new token with one token already computed. The only
+  split of a one-token input into prefill chunks is the unsplit input. The model refuses any request
+  that holds more than one token to prefill, so a direct engine client's longer input fails the
+  same way for every split, and the declaration's contract holds for every request. With chunked
+  prefill on, the token budget, and with it core's per-token buffers, no longer grows with the
+  longest file a server accepts.
 - **Model-owned execution memory.** The model's long-lived working memory outside any graph, the
   peak transient memory of its execution and, under `--enforce-eager`, its captured segment graphs
   must be in place or exercised before core's memory profiling measures the budget that the KV
