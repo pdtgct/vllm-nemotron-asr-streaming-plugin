@@ -372,6 +372,10 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
     # @spec REG-TASK-005: a stop-free EOS (the park) is the only resumable
     # stop.
     persistent_state_resumable_stops = frozenset({"eos"})
+    # @spec REG-TASK-006: every input the model accepts holds one token to
+    # prefill (the request-shape rule, REG-STATE-015), so every split of it
+    # into prefill chunks is the unsplit input.
+    persistent_state_chunked_prefill = True
     is_attention_free = True
     # @spec FILE-IF-002
     supported_languages = _supported_languages()

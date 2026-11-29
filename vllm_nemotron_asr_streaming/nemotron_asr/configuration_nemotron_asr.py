@@ -27,7 +27,8 @@ MODEL_TYPE = "nemotron_asr"
 #: The raw chunk-envelope carrier width: header slots plus the largest
 #: admitted raw cadence (1120 ms at 16 kHz) — DERIVED from the
 #: manifests, never a copied constant (PORT-INT-004; the retired mel
-#: default 15,617 is superseded by this envelope value, 17,926).
+#: default 15,617 is superseded by this envelope value, 7 + 17,920 =
+#: 17,927).
 _CARRIER_WIDTH = len(ENVELOPE_HEADER_FIELDS) + max(RAW_SAMPLES_PER_CHUNK.values())
 
 

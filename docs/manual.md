@@ -178,6 +178,10 @@ vllm serve nvidia/nemotron-3.5-asr-streaming-0.6b \
 
 Tier 2 verified `--max-num-seqs 64` on one A40 at FP32 at every chunk size, under
 `--enforce-eager` and in the hook configuration ([evidence](evidence.md#tier-2-on-the-target-core)).
+That record was measured with chunked prefill off, before the plugin declared chunked-prefill
+support. The same command now runs with chunked prefill on, and that configuration is pending the
+A40 comparison of chunked prefill on and off (REG-ENG-035;
+[Chunked prefill and the token budget](#chunked-prefill-and-the-token-budget)).
 
 `--config-format nemotron_asr_streaming` and `--tokenizer-mode nemotron_asr_streaming` are required.
 They select the plugin's translation of the Hub card and its tokenizer mode. Core resolves no
@@ -267,26 +271,18 @@ needs at least 82,513, and an override to 1 at least 78,773. Streams need only 1
 `--max-model-len` with it. Each token costs no KV memory and about 4 bytes of token history per slot
 (`max_num_seqs × max_model_len` tokens in all).
 
-`--max-model-len` also sets the token budget. Without chunked prefill, which this model does not
-use, core raises an unset `--max-num-batched-tokens` to at least `--max-model-len` and rejects an
-explicit budget below it (`vllm/engine/arg_utils.py:3217-3226` and
-`vllm/config/scheduler.py:402-414` at `9503e3b878`). At 320 ms on one A40 at FP32, core `9503e3b878` with a 77,000-token budget reported 13.67 GiB less available
-KV cache memory under `--enforce-eager`, and 14.19 GiB less with no runner flag, than core
-`cbf13fed4a` with chunked prefill and a 2048-token budget
-([evidence](evidence.md#stream-only-servers-at---max-model-len-144)). These figures are available
-memory, not the memory of the allocated KV blocks. About 5.0 GiB of that difference is core's `inputs_embeds`
-buffer (5.14 GiB at 77,000 tokens, 0.14 GiB at 2048): core sizes it as the token budget times the model's hidden size,
-and this model's hidden size is the carrier width 17,927 (a 7-value header plus the 17,920 samples of the largest
-chunk, 1120 ms), whatever chunk size the server runs.
-The plugin keeps this cost and does not size the carrier per chunk size.
+With chunked prefill on, the default for this model, `--max-model-len` bounds a request's length
+and leaves the token budget to core
+([Chunked prefill and the token budget](#chunked-prefill-and-the-token-budget)).
 
 #### Serving streams only
 
 A server that serves only `/v1/realtime` streams can run `--max-model-len 144`, the smallest value
-that holds one stream unit. Its token budget stays at core's default of 2048. On one A40, the
-`--enforce-eager` stream-only servers at 80, 320 and 1120 ms matched the startup-memory figures and
-all 200 transcripts of the corresponding servers on core `cbf13fed4a`, which used chunked prefill
-and the manual's full context lengths
+that holds one stream unit. Its token budget is core's default of 2048 with chunked prefill on or
+off. On one A40, the `--enforce-eager` stream-only servers at 80, 320 and 1120 ms on core
+`9503e3b878`, measured with chunked prefill off, matched the startup-memory figures and all 200
+transcripts of the corresponding servers on core `cbf13fed4a`, which ran with chunked prefill on at
+the manual's full context lengths
 ([evidence](evidence.md#stream-only-servers-at---max-model-len-144)). Core stops a file request at 144 tokens, so send files to a server whose `--max-model-len` holds the
 longest file. Change only the last flag of the serve command:
 
@@ -300,6 +296,54 @@ vllm serve nvidia/nemotron-3.5-asr-streaming-0.6b \
     --max-num-seqs 64 \
     --max-model-len 144
 ```
+
+### Chunked prefill and the token budget
+
+Chunked prefill is on by default for this model. The model declares
+`persistent_state_chunked_prefill`: every input it accepts holds one token to prefill, so an
+input has one split into prefill chunks, the unsplit input, and the model fails a request that
+holds more than one token to prefill. With chunked prefill on, an unset `--max-num-batched-tokens` keeps the budget
+core's `EngineArgs` resolves for the entry point, device and performance mode, capped at
+`max_num_seqs × max_model_len`, instead of rising to `--max-model-len`
+(`vllm/engine/arg_utils.py:3178-3251` at `9503e3b878`). For `vllm serve` on an A40 that budget is
+2048 tokens.
+
+With chunked prefill on, a `--max-num-seqs` above the token budget needs an explicit
+`--max-num-batched-tokens` of at least `--max-num-seqs`: core refuses a budget below
+`max_num_seqs` (`vllm/config/scheduler.py:416-421` at `9503e3b878`). A step of this model
+schedules one token per request, so a budget of `--max-num-seqs` tokens holds every step.
+
+Turning chunked prefill off (`--no-enable-chunked-prefill`) applies core's rules for a model without
+chunked prefill. Core raises an unset `--max-num-batched-tokens` to at least `--max-model-len`,
+and rejects an explicit budget below it (`vllm/engine/arg_utils.py:3217-3226` and
+`vllm/config/scheduler.py:402-414` at `9503e3b878`). Core sizes its per-token buffers from the
+budget with chunked prefill on or off: the `inputs_embeds` buffer
+(`vllm/v1/worker/gpu/mm/encoder_runner.py:60-62`) and the encoder cache budget
+(`vllm/config/scheduler.py:390-392`, both at `9503e3b878`). With chunked prefill off, those
+buffers therefore grow with `--max-model-len`.
+
+Core logs a warning when chunked prefill is turned off for a model that supports it: disabling it
+may crash the engine or produce incorrect outputs (`vllm/engine/arg_utils.py:3081-3090` at
+`9503e3b878`). The warning does not apply to this model. Every input of this model holds one token,
+which core schedules whole with chunked prefill on or off.
+
+With chunked prefill off, the budget follows `--max-model-len`, so core's per-token buffers grow
+with a whole-file server's context length. At 320 ms on one A40 at FP32, core `9503e3b878` with chunked prefill off
+and a 77,000-token budget reported 13.67 GiB less available KV cache memory under
+`--enforce-eager`, and 14.19 GiB less with no runner flag, than core `cbf13fed4a` with chunked
+prefill on and a 2048-token budget ([evidence](evidence.md#stream-only-servers-at---max-model-len-144)).
+These figures are available memory, not the memory of the allocated KV blocks. About 5.0 GiB of that
+difference is core's `inputs_embeds` buffer, which takes 5.14 GiB at 77,000 tokens with chunked
+prefill off and 0.14 GiB at 2048 tokens with chunked prefill on: core sizes it as the token budget
+times the model's hidden size, and this model's hidden size is the carrier width 17,927 (a 7-value
+header plus the 17,920 samples of the largest chunk, 1120 ms), whatever chunk size the server runs.
+The plugin keeps the carrier width and does not size it per chunk size.
+
+Every measurement on core `9503e3b878` in this manual was taken with chunked prefill off, because
+the plugin revisions measured did not declare `persistent_state_chunked_prefill`. The measurements
+on the state-pool build and on core `cbf13fed4a` were taken with chunked prefill on, which those
+cores turned on for the model by default. The comparison of the serve command with chunked prefill
+on and off on core `9503e3b878` is owed ([evidence](evidence.md#owed)).
 
 ### `--max-num-seqs` and graph memory
 
@@ -315,25 +359,29 @@ The table gives two memory figures. Retained memory is what the captured graphs 
 of the server. The capture peak is the device memory in use during capture, weights included.
 Capture fails when the peak does not fit, even when the retained memory would.
 
-Figures at 320 ms on one A40, measured with release `v0.1.0b2` on the earlier state-pool build
+Figures at 320 ms on one A40. The hook configuration row was measured with release `v0.1.0b2` on
+the earlier state-pool build, whose core ran the model with chunked prefill on. The
+`--enforce-eager` rows come from an unpublished measurement that recorded neither its build nor
+its chunked-prefill setting
 ([evidence](evidence.md#tier-2-on-the-state-pool-build)):
 
 | Runner configuration | `--max-num-seqs` | Retained | Capture peak (device memory in use) | Startup | Status |
 | --- | --- | --- | --- | --- | --- |
-| Hook configuration | 64 | 1,544 MiB (profiling capture), 716 MiB (serving capture) | 16,445 MiB (`nvidia-smi`, on the memory-profiling step) | ready 130.6 s after launch | tier 2 serving run, state-pool build |
-| `--enforce-eager` | 32 | about 1.1 GiB | 7.0 GiB | about 41 s | unpublished measurement |
-| `--enforce-eager` | 64 | about 2.3 GiB | 18.3 GiB | about 78 s | unpublished measurement |
-| `--enforce-eager` | 128 | about 17.4 GiB | 44.4 GiB of 45 GiB | about 182 s | unpublished measurement |
+| Hook configuration | 64 | 1,544 MiB (profiling capture), 716 MiB (serving capture) | 16,445 MiB (`nvidia-smi`, on the memory-profiling step) | ready 130.6 s after launch | tier 2 serving run, state-pool build, chunked prefill on |
+| `--enforce-eager` | 32 | about 1.1 GiB | 7.0 GiB | about 41 s | unpublished measurement, chunked prefill not recorded |
+| `--enforce-eager` | 64 | about 2.3 GiB | 18.3 GiB | about 78 s | unpublished measurement, chunked prefill not recorded |
+| `--enforce-eager` | 128 | about 17.4 GiB | 44.4 GiB of 45 GiB | about 182 s | unpublished measurement, chunked prefill not recorded |
 
-In the hook configuration run on the persistent state pool, 35.74 GiB was available for KV memory,
-and the KV budget admitted 65 requests. That figure is not a current result: the persistent state
-pool reserves `max_num_seqs + 1` state pages by default, so 65 is its fixed page count at
-`--max-num-seqs 64`, not a stream capacity of the target core. The largest sampled step held 38
-rows; no 64-row step was observed. Under `--enforce-eager` at 64 rows, 160 ms retained 1.8 GiB and
-80 ms retained 1.6 GiB (unpublished measurement). On the target core, tier 2 recorded the retained
-segment-graph memory at every
-lookahead in both configurations ([evidence](evidence.md#tier-2-on-the-target-core)): under `--enforce-eager` it grows from 1,636 MiB
-at 80 ms to 5,882 MiB at 1120 ms.
+In the hook configuration run on the persistent state pool, with chunked prefill on, 35.74 GiB was
+available for KV memory, and the KV budget admitted 65 requests. That figure is not a current
+result: the persistent state pool reserves `max_num_seqs + 1` state pages by default, so 65 is its
+fixed page count at `--max-num-seqs 64`, not a stream capacity of the target core. The largest
+sampled step held 38 rows; no 64-row step was observed. Under `--enforce-eager` at 64 rows, 160 ms
+retained 1.8 GiB and 80 ms retained 1.6 GiB (unpublished measurement; chunked prefill not
+recorded).
+On the target core, tier 2 recorded the retained segment-graph memory at every lookahead in both
+configurations with chunked prefill off ([evidence](evidence.md#tier-2-on-the-target-core)): under
+`--enforce-eager` it grows from 1,636 MiB at 80 ms to 5,882 MiB at 1120 ms.
 
 If a segment-graph capture cannot allocate, startup fails and reports the capture's figures. The
 remedies are a smaller `--max-num-seqs`, or the eager arms with `--enforce-eager`.
@@ -484,9 +532,9 @@ up 100 % at 80 ms and 99.84 % at 160 ms. The
 [evidence document](evidence.md#the-k-e-histogram-and-the-choice-of-n) gives the `(K, E)`
 histogram.
 
-The same rule below 63 carries no tier 5 claim. On the same build it gave a deployment `N` of 44
-at 80 ms (99.10 %; serving capture 832 MiB call total, 268 MiB transaction total) and of 36 at
-160 ms (99.07 %; 794 and 180 MiB).
+The same rule below 63 carries no tier 5 claim. On the same build, with chunked prefill on, it gave
+a deployment `N` of 44 at 80 ms (99.10 %; serving capture 832 MiB call total, 268 MiB transaction
+total) and of 36 at 160 ms (99.07 %; 794 and 180 MiB).
 
 #### Memory and the startup log
 

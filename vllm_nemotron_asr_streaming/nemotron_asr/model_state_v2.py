@@ -937,8 +937,11 @@ class NemotronASRModelState(ModelState):
             token_rows.append((token,))
             if record.fault is not None:
                 # A request not shaped as the model's processor builds it, as
-                # its latest add_request delivered it (REG-STATE-015): it
-                # fails before any check of the row's window could raise.
+                # its latest add_request delivered it (REG-STATE-015): after
+                # the window checks, it fails before envelope resolution, so
+                # no envelope fault of the row raises. A longer input fails
+                # on the first step that schedules any chunk of it
+                # (REG-STATE-023).
                 failed.add(req_id)
                 continue
             try:

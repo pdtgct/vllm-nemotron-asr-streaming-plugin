@@ -8,7 +8,7 @@ changing the tests that use it.
 
 | Module | Public names |
 | --- | --- |
-| `__init__` | `register` (entry point `vllm_nemotron_asr_streaming:register`), `ARCHITECTURE` |
+| `__init__` | `register` (entry point `vllm_nemotron_asr_streaming:register`), `ARCHITECTURE`; `Nemotron3_5AsrStreamingForRNNT`, the registry's reference, resolved from `model` on first access by a module `__getattr__` (REG-003, REG-019) |
 | `plugin` | `register()` |
 | `identity` | `ARCHITECTURE`, `OFFLINE_ARCHITECTURE`, `LAZY_MODEL` |
 | `card_parser` | Translation records `card_default_num_lookahead_tokens` from the card's `default_num_lookahead_tokens` and the default arms `encoder_execution_arm` `eager-graphed`, `decode_dispatch_arm` `dense-graphed`. `NemotronAsrStreamingConfigParser` (a `ConfigParserBase`, registered as `nemotron_asr_streaming`); `translate_card(config, processor) -> dict`; `schema_errors(config, processor) -> list[str]` |

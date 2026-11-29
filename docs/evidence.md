@@ -39,17 +39,26 @@ figures, and the [user manual](manual.md) explains the settings they depend on.
 ## Builds
 
 - Stage 1 (target core): `pdtgct/vllm` `pstate-impl-20261122` @ `9503e3b878`, the persistent-state
-  layer with the #67583 model-state hooks. No tier has been met on it yet (Owed). The served
+  layer with the #67583 model-state hooks. Tier 2 is met on it with chunked prefill off
+  ([Tier 2 on the target core](#tier-2-on-the-target-core)); with chunked prefill on, the README
+  command's default now, no tier is met yet (Owed). The served
   accuracy round below ran on its ancestor `cbf13fed4a`; the light round below ran on `de0b0bccdb`,
-  the parent of `cbf13fed4a`, which differs only in core's persistent-state detokenizer. The core
-  at `9503e3b878` keeps chunked prefill off for the model, which does not declare
-  `persistent_state_chunked_prefill`, and refuses an explicit `enable_chunked_prefill`.
+  the parent of `cbf13fed4a`, which differs only in core's persistent-state detokenizer. Every
+  round on `9503e3b878` below was measured with chunked prefill off: the plugin revisions those
+  rounds ran did not declare `persistent_state_chunked_prefill`, so core kept chunked prefill off for the
+  model, raised the unset token budget to at least `--max-model-len` and refused an explicit
+  `enable_chunked_prefill`. The plugin now declares the setting (REG-TASK-006), and core then turns
+  chunked prefill on by default; no round has measured that configuration on `9503e3b878` (Owed).
+  Cores `cbf13fed4a` and `de0b0bccdb` predate that refusal and ran the model with chunked prefill
+  on.
 - State-pool build (historical; the baseline for retiring the state pool, with plugin `v0.1.0b2`):
   `pdtgct/vllm` `hook-build-20261114b` @ `9c40a6ffd66ce4019ebcc6a0efac126bdbb4f6ee`
   (with #67583), precompiled wheel `191e5d5df2` (cu132), one NVIDIA A40 at FP32, card revision
   `ea30d66d`, frontend v0.4.0b3. Evidence: `pdtgct/nemotron-omni-port`
   `experiments/2026-11-15-plugin-tier2-hook-build/`, `experiments/2026-11-15-plugin-h1-txg-tier5-a/`
-  and `experiments/2026-11-15-plugin-h1-txg-tier5-b/`.
+  and `experiments/2026-11-15-plugin-h1-txg-tier5-b/`. Its core predates the chunked-prefill refusal
+  of `9503e3b878` and ran the model with chunked prefill on: the tier 5 calibration record
+  (`experiments/2026-11-15-plugin-h1-txg-tier5-a/RESULT.md`) reports `max_num_batched_tokens` 2048.
 - Stage 2 has not been measured with this release; frontend v0.4.0b3 passed CI on CPU only.
 
 ## Tier 2 on the state-pool build
@@ -179,7 +188,8 @@ sit on block 0, under each KV-cache sizing core offers, on stage 1.
 ## Stream-only servers at `--max-model-len 144`
 
 No tier is met by this round. A server that serves only streams runs at `--max-model-len 144`, the
-smallest context that holds one stream unit, and so keeps core's default token budget of 2048.
+smallest context that holds one stream unit, and so keeps core's default token budget of 2048. Every
+server of this round ran on `9503e3b878` with chunked prefill off (Builds).
 
 - Build: as [Block-0 capture under every KV-cache sizing](#block-0-capture-under-every-kv-cache-sizing),
   at plugin `21b5981`. Evidence: `experiments/2026-11-27-plugin-followup-b-a40/`.
@@ -192,17 +202,20 @@ smallest context that holds one stream unit, and so keeps core's default token b
   with `stop`, none length-capped. At 320 ms with no runner flag, all 200 transcripts equal those
   under `--enforce-eager`.
 - The startup memory figures match the baseline's: the same available KV cache memory, block count,
-  encoder cache and graph memory. Initialization times differ. At `--max-model-len 77000` core raises
-  the token budget to the context length, which takes about 14 GiB of available KV cache memory on
-  the A40 (`experiments/2026-11-26-plugin-budget-9503e3b878/`).
+  encoder cache and graph memory. Initialization times differ. With chunked prefill off, at
+  `--max-model-len 77000` core raises the token budget to the context length, which takes about
+  14 GiB of available KV cache memory on the A40 (`experiments/2026-11-26-plugin-budget-9503e3b878/`).
+  With chunked prefill on, the default now that the plugin declares it, the budget does not follow
+  `--max-model-len`; the comparison of the two settings (REG-ENG-035) is owed.
 - One unprofiled run per setting with no repeats: no latency claim rests on this round.
 
 ## Runner-mode matrix on the target core
 
 This round meets tier 2 on stage 1 for the batch-invariant configuration below
 (`VLLM_BATCH_INVARIANT=1`, `--async-scheduling`, no runner flag, transaction graphs off), at all
-five chunk sizes. It also measures REG-ENG-013, REG-ENG-014 and REG-ENG-015 at every chunk size,
-and transaction graphs on against off at core's default KV-cache sizing.
+five chunk sizes, with chunked prefill off (Builds). It also measures REG-ENG-013, REG-ENG-014 and
+REG-ENG-015 at every chunk size, and transaction graphs on against off at core's default KV-cache
+sizing.
 
 - Build: `pdtgct/vllm` `pstate-impl-20261122` @ `9503e3b878`, with precompiled wheel `842f74fa8d`
   (cu132); plugin `feat/core-graphs-20261123` @ `f64c83a`; card revision `ea30d66d`; one NVIDIA
@@ -239,7 +252,11 @@ and transaction graphs on against off at core's default KV-cache sizing.
 Achieved, tier 2 (installed-engine cycle), on stage 1 (core `9503e3b878`, plugin `f64c83a`) at 80,
 160, 320, 560 and 1120 ms, in the
 README's configuration (`--enforce-eager --no-async-scheduling`) and in the hook configuration
-(`-cc.cudagraph_mode none -cc.mode none --no-async-scheduling`), with transaction graphs off.
+(`-cc.cudagraph_mode none -cc.mode none --no-async-scheduling`), with transaction graphs off and
+chunked prefill off: plugin `f64c83a` did not declare `persistent_state_chunked_prefill`, so core
+kept chunked prefill off and raised the token budget to the manual's `--max-model-len` (Builds).
+The serve command is unchanged since, but core now resolves chunked prefill on for it; the A40
+comparison of chunked prefill on and off (REG-ENG-035) is owed.
 
 - Build: `pdtgct/vllm` `pstate-impl-20261122` @ `9503e3b878`, with precompiled wheel `842f74fa8d`
   (cu132); plugin `feat/core-graphs-20261123` @ `f64c83a`; card revision `ea30d66d`; one NVIDIA
@@ -409,9 +426,15 @@ and `E ≤ N` make up at least 99 % of served steps. At `N` = 63 they make up 10
 
 ## Owed
 
+- REG-ENG-035 on the target core: the README's serve command with chunked prefill unset (on, now
+  that the plugin declares `persistent_state_chunked_prefill`) against `--no-enable-chunked-prefill`,
+  on one A40 at 320 ms, for streams and two whole files, with each server's resolved token budget
+  and available KV cache memory. Every target-core record above was measured with chunked prefill
+  off.
 - Tiers 1, 3 and 4 on the target core at the current plugin. Tier 2 is met for the README's
-  configuration and the hook configuration ([Tier 2 on the target core](#tier-2-on-the-target-core));
-  with asynchronous scheduling outside the batch-invariant configuration it is owed. Served transcript
+  configuration and the hook configuration with chunked prefill off
+  ([Tier 2 on the target core](#tier-2-on-the-target-core)); with chunked prefill on, the README
+  command's default now, it is owed (REG-ENG-035 above). With asynchronous scheduling outside the batch-invariant configuration it is owed. Served transcript
   equality across runner modes, scheduling and batch invariance is measured
   ([Runner-mode matrix on the target core](#runner-mode-matrix-on-the-target-core)).
 - Served latency on the target core, with repeats (Served accuracy on the target core gives one

@@ -98,21 +98,27 @@ vllm serve nvidia/nemotron-3.5-asr-streaming-0.6b \
 
 - Tier 2 verified `--max-num-seqs 64` on one A40 at FP32 at every chunk size, under
   `--enforce-eager` and in the hook configuration
-  ([evidence](docs/evidence.md#tier-2-on-the-target-core)).
+  ([evidence](docs/evidence.md#tier-2-on-the-target-core)). Those runs were measured with chunked
+  prefill off, before the plugin declared chunked-prefill support. The command now runs with
+  chunked prefill on, and that configuration is pending the A40 comparison of chunked prefill on
+  and off (REG-ENG-035).
 - The hook configuration replaces `--enforce-eager` with `-cc.cudagraph_mode none -cc.mode none`;
   core then captures the model's graphs through vllm#67583's capture hook. On the earlier
   state-pool build, `--max-num-seqs 64` fit one A40 at 320 ms in that configuration.
 - Asynchronous scheduling is accepted with transaction graphs off. On one A40 at FP32 on the target
   core, asynchronous scheduling with `--enforce-eager` or with no runner flag matched the
   synchronous `--enforce-eager` server on 200 utterances at each of 80, 160, 320, 560 and 1120 ms,
-  at the manual's context lengths ([evidence](docs/evidence.md#runner-mode-matrix-on-the-target-core)).
+  at the manual's context lengths, measured with chunked prefill off
+  ([evidence](docs/evidence.md#runner-mode-matrix-on-the-target-core)).
   No latency tier has been met with it, so the command sets `--no-async-scheduling`. On the target core an unset option means asynchronous
   scheduling.
 - The server fixes one lookahead at startup. The default is the checkpoint's: 3 (320 ms) on the
-  published card. At that lookahead, `--max-model-len 77000` holds a 600 s file. It also raises
-  core's token budget to 77,000; at 320 ms on one A40 that left 13.67 GiB less available KV cache
-  memory under `--enforce-eager` than a 2048-token budget (14.19 GiB less with no runner flag). A server
-  that serves only streams can run `--max-model-len 144` instead
+  published card. At that lookahead, `--max-model-len 77000` holds a 600 s file. Chunked prefill is
+  on by default for this model, so core resolves the token budget for the entry point and device
+  (2048 tokens for `vllm serve` on an A40); the
+  [user manual's Serving configurations](docs/manual.md#serving-configurations) gives the token
+  budget with chunked prefill on and off and the memory cost of each. A server that serves only
+  streams can run `--max-model-len 144` instead
   ([user manual, Serving streams only](docs/manual.md#serving-streams-only)).
 - The [user manual's Serving configurations](docs/manual.md#serving-configurations) explains each
   flag, other lookaheads, `--max-model-len` sizing, the memory cost of `--max-num-seqs`, the eager
@@ -124,10 +130,14 @@ vllm serve nvidia/nemotron-3.5-asr-streaming-0.6b \
 ## Expected performance
 
 On the target core, tier 2 is met for the serve command above and the hook configuration at every
-chunk size ([evidence](docs/evidence.md#tier-2-on-the-target-core)); no latency tier is met there.
+chunk size, measured with chunked prefill off
+([evidence](docs/evidence.md#tier-2-on-the-target-core)); with chunked prefill on, the command's
+default now, it is pending the A40 comparison of chunked prefill on and off (REG-ENG-035). No
+latency tier is met there.
 All figures below come from one serving run of the last release, `v0.1.0b2`, on the earlier state-pool build (`hook-build-20261114b`, which carried
 the state pool and stream admission of vllm#67374 and #67375), on one NVIDIA A40 at FP32, at
-320 ms, in the hook configuration with `--max-num-seqs 64` and the default segment arms
+320 ms, in the hook configuration with `--max-num-seqs 64` and the default segment arms, with
+chunked prefill on, which that build's core turned on for the model
 ([evidence](docs/evidence.md#tier-2-on-the-state-pool-build)). They are a historical record for this
 plugin until tier 4 is met on the target core. Other GPUs, other lookaheads and stage 2 are
 unmeasured.

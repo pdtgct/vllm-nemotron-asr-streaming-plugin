@@ -591,12 +591,18 @@ def unset_budget_statements(text: str) -> list[str]:
 
 
 MEMORY_FIGURE = re.compile(r"\d[\d,.]*\s*(GiB|MiB|GB|MB)\b")
+#: A measurement that did not record its chunked-prefill setting, said so.
+CHUNKED_UNRECORDED = (
+    r"chunked prefill (setting )?(was )?not recorded"
+    r"|did not record (its|the) chunked-prefill setting"
+)
 
 
 def memory_attribution_faults(text: str) -> list[str]:
     """Sentences that report a memory figure without stating the
     chunked-prefill setting it was measured with (on or off, in the sentence
-    itself, a leading condition such as "With chunked prefill off," included),
+    itself, a leading condition such as "With chunked prefill off," included)
+    or that the measurement did not record it,
     and sentences reporting the historical measurement (a 77,000-token budget
     on core ``9503e3b878``, measured with chunked prefill off) that do not
     attribute it to chunked prefill off. An explicit budget, 77,000 tokens
@@ -608,7 +614,8 @@ def memory_attribution_faults(text: str) -> list[str]:
                 continue
             on = re.search(CHUNKED_ON, s, re.I)
             off = re.search(CHUNKED_OFF, s, re.I)
-            if not (on or off):
+            unrecorded = re.search(CHUNKED_UNRECORDED, s, re.I)
+            if not (on or off or unrecorded):
                 faults.append(s)
             elif (
                 "9503e3b878" in s
@@ -751,7 +758,8 @@ def test_manual_says_a_larger_max_num_seqs_needs_an_explicit_budget(manual):
 # @spec REG-DOC-007
 def test_manual_names_the_chunked_prefill_setting_of_each_memory_cost(manual):
     """Each passage of the section that reports a measured memory cost says
-    whether chunked prefill was on or off, and each measurement with a
+    whether chunked prefill was on or off (or that the measurement did not
+    record it), and each measurement with a
     77,000-token budget (chunked prefill off) says chunked prefill was off in
     its own sentence. No particular measurement need be reported."""
     faults = memory_attribution_faults(serving(manual))
@@ -856,6 +864,12 @@ _MEMORY_WORDING = {
     # the historical measurement, attributed off
     "With chunked prefill off, core `9503e3b878` with a 77,000-token budget "
     "reported 13.67 GiB less available KV cache memory.": True,
+    # a measurement that did not record its setting, said so
+    "Under `--enforce-eager` at 64 rows, 160 ms retained 1.8 GiB (unpublished "
+    "measurement; chunked prefill not recorded).": True,
+    # the historical measurement may not be called unrecorded
+    "Core `9503e3b878` with a 77,000-token budget reported 13.67 GiB less "
+    "available KV cache memory (chunked prefill not recorded).": False,
     # neither setting named
     "Core `9503e3b878` with a 77,000-token budget reported 13.67 GiB less "
     "available KV cache memory than core `cbf13fed4a` with chunked prefill and a "

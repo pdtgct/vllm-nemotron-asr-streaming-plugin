@@ -425,13 +425,23 @@ def request_shape_fault(
       exactly one feature, every feature sits on one, and each carries a
       stream unit's item.
 
-    Every item must pass :func:`encoder_item_fault`. The rule refuses no
-    other token of a stream: a later position may hold a control token,
-    which the transaction's protocol checks judge (a forced EOU,
-    TXG-COV-012). It reads the prompt, the placements and the items'
-    metadata, never an item's values. A feature without position metadata
-    raises ``ValueError``: core's msgpack decoder refuses one, so only core
-    can deliver it."""
+    Every item must pass :func:`encoder_item_fault`. Every request, stream
+    or file, holds exactly one token from its ``num_computed_tokens`` on
+    (core refuses an empty prompt, so the rule refuses more than one): a
+    fresh request is one token long, and a continuing turn is the frontier
+    token and one new token. The model declares chunked prefill
+    (``persistent_state_chunked_prefill``), so core may schedule a prefix
+    of a longer input as a row of its own; a valid first chunk would then
+    commit state, and whether the request fails would depend on the split.
+    The verdict recorded at ``add_request`` instead fails the request on the
+    first step that schedules any chunk of it, so every split ends as the unsplit input does
+    (REG-STATE-023). The rule refuses no other token of a stream: the one
+    new token of a continuing turn may be a label or a control token, which
+    the transaction's protocol checks judge (a forced EOU, TXG-COV-012). It
+    reads the prompt, the placements and the items' metadata, never an
+    item's values. A feature without position metadata raises
+    ``ValueError``: core's msgpack decoder refuses one, so only core can
+    deliver it."""
     for index, feature in enumerate(mm_features):
         if getattr(feature, "mm_position", None) is None:
             raise ValueError(f"multimodal feature {index} has no position metadata")
@@ -474,6 +484,12 @@ def request_shape_fault(
         )
         if fault is not None:
             return f"multimodal feature {index}: {fault}"
+    # The one-token clause; a file prompt's length is judged above.
+    if len(rest) > 1:
+        return (
+            f"request holds {len(rest)} tokens to prefill from position "
+            f"{start}, not one"
+        )
     return None
 
 
