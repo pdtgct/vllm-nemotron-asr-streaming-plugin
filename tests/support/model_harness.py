@@ -104,6 +104,7 @@ def build_vllm_config(
     sizing: str | None = None,
     blocks: int | None = None,
     budget: int | None = None,
+    enable_chunked_prefill: bool | None = False,
 ) -> Any:
     """The engine configuration of a server at lookahead ``right_context``.
 
@@ -124,7 +125,13 @@ def build_vllm_config(
     a test names a sizing only where its spec names one. Core resolves the
     extensible KV cache off on the CPU platform and refuses it requested
     there, so a CPU test sets that sizing on the built configuration
-    (``txgcap_harness.set_cache``)."""
+    (``txgcap_harness.set_cache``).
+
+    ``enable_chunked_prefill`` is ``False`` by default, with the token budget
+    raised to at least ``max_model_len`` as core raises an unset one with
+    chunked prefill off; ``True`` keeps ``max_num_batched_tokens`` (at least
+    ``max_num_seqs``); ``None`` leaves both to ``SchedulerConfig``'s
+    defaults (REG-ENG-033)."""
     from vllm.config import (
         CacheConfig,
         CompilationConfig,
@@ -168,12 +175,38 @@ def build_vllm_config(
             async_scheduling=False,
             max_num_seqs=max_num_seqs,
             max_model_len=model_config.max_model_len,
-            max_num_batched_tokens=max(
-                max_num_batched_tokens, max_num_seqs, model_config.max_model_len
+            **_chunked_prefill_arguments(
+                enable_chunked_prefill,
+                max_num_batched_tokens=max_num_batched_tokens,
+                max_num_seqs=max_num_seqs,
+                max_model_len=model_config.max_model_len,
             ),
-            enable_chunked_prefill=False,
         ),
     )
+
+
+def _chunked_prefill_arguments(
+    enable_chunked_prefill: bool | None,
+    *,
+    max_num_batched_tokens: int,
+    max_num_seqs: int,
+    max_model_len: int,
+) -> dict[str, Any]:
+    """The scheduler's chunked-prefill and token-budget arguments for
+    :func:`build_vllm_config`."""
+    if enable_chunked_prefill is None:
+        return {}
+    if enable_chunked_prefill:
+        return {
+            "enable_chunked_prefill": True,
+            "max_num_batched_tokens": max(max_num_batched_tokens, max_num_seqs),
+        }
+    return {
+        "enable_chunked_prefill": False,
+        "max_num_batched_tokens": max(
+            max_num_batched_tokens, max_num_seqs, max_model_len
+        ),
+    }
 
 
 def build_model(vllm_config: Any) -> Any:

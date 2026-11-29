@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Document statements the registration specs require (REG-DOC-001 to
-REG-DOC-006, REG-ENG-007, REG-ENG-010). Text checks only: each looks for one
+REG-DOC-008, REG-ENG-007, REG-ENG-010). Text checks only: each looks for one
 passage (a paragraph or a list item) that carries every element of the
 required statement in the document that owns it, or reads the README's serve
 command. The README owns the overview, the build definitions, the serve
@@ -396,6 +396,19 @@ def test_readme_serve_command_turns_on_no_refused_setting(readme):
 
 
 # @spec REG-ENG-007
+def test_readme_serve_command_leaves_chunked_prefill_and_the_budget_to_core(readme):
+    """The command sets neither chunked-prefill flag nor a token budget: core
+    resolves both (REG-ENG-034)."""
+    command = serve_command(readme)
+    for flag in (
+        "--enable-chunked-prefill",
+        "--no-enable-chunked-prefill",
+        "--max-num-batched-tokens",
+    ):
+        assert flag not in command, f"{flag} in: {command}"
+
+
+# @spec REG-ENG-007
 def test_readme_marks_an_unverified_max_num_seqs_as_interim(readme):
     """The ``--max-num-seqs`` value is either one tier 2 verified (a passage
     naming tier 2 and the value) or the interim value of the unpublished A40
@@ -488,3 +501,413 @@ def test_manual_says_a_fixed_kv_cache_budget_must_leave_room_for_graphs(manual):
         "no passage says a fixed --kv-cache-memory-bytes must leave room for the "
         "segment graphs"
     )
+
+
+# --------------------------------------------------------------------------
+# Chunked prefill and the token budget (REG-DOC-007, REG-DOC-008)
+#
+# Each statement is judged by a matcher function; the wording fixtures after
+# the document tests run the same matchers on passages that must and must not
+# count as the statement.
+# --------------------------------------------------------------------------
+
+#: A passage naming chunked prefill, by name or by its flags.
+CHUNKED = r"chunked prefill|--(no-)?enable-chunked-prefill"
+#: Chunked prefill turned on, in a passage's words. ``--no-enable-...`` does
+#: not contain ``--enable-...``.
+CHUNKED_ON = r"chunked prefill (is |stays |left |turned )?on\b|--enable-chunked-prefill"
+#: Chunked prefill turned off, in a passage's words.
+CHUNKED_OFF = (
+    r"chunked prefill (is |was |stays |left |turned )?off\b|without chunked prefill"
+    r"|turn(s|ing|ed)? (chunked prefill off|off chunked prefill)"
+    r"|disabl\w+ chunked prefill|--no-enable-chunked-prefill"
+)
+#: ``max_num_seqs × max_model_len`` in code or flag spelling.
+SEQS_TIMES_LEN = r"max[_-]num[_-]seqs`?\s*(×|x|\*)\s*`?(--)?max[_-]model[_-]len"
+#: Words that deny or withdraw what follows them in a sentence.
+_DENIAL = r"\b(?:not|never|no|off|ignor\w*|regardless|\w+n't)\b"
+
+
+def _within(pattern: str) -> str:
+    """``pattern`` reached within one sentence with no denial on the way."""
+    return rf"(?:(?!{_DENIAL})[^.])*{pattern}"
+
+
+#: Chunked prefill on by default, with no denial between the two.
+ON_BY_DEFAULT = r"chunked prefill" + _within(r"\bon by default")
+#: Rising to ``--max-model-len``.
+RISE = r"\b(?:ris|rais)\w*\b[^.]*--max-model-len"
+#: The unset budget's rise to ``--max-model-len`` named as what does not
+#: happen.
+INSTEAD_OF_RISING = r"\b(instead of|rather than)\b[^.]*" + RISE
+#: The budget core's ``EngineArgs`` resolves for the entry point, device and
+#: performance mode, with none of the three denied.
+CORE_DEFAULT = (
+    r"EngineArgs"
+    + _within(r"entry point")
+    + _within(r"\bdevice")
+    + _within(r"performance mode")
+)
+
+
+def sentences(passage: str) -> list[str]:
+    """A passage's sentences (a period, then a space and a capital, a code
+    span or a bracket, ends one)."""
+    return re.split(r"(?<=[.!?])\s+(?=[A-Z`(\[])", passage)
+
+
+def serving(manual: str) -> str:
+    return section(manual, "Serving configurations")
+
+
+def unset_budget_statements(text: str) -> list[str]:
+    """Passages stating that with chunked prefill on an unset
+    ``--max-num-batched-tokens`` keeps core's ``EngineArgs`` budget for the
+    entry point, device and performance mode, capped at ``max_num_seqs ×
+    max_model_len``, instead of rising to ``--max-model-len``. A passage in
+    which a sentence says the budget rises to ``--max-model-len`` neither as
+    what does not happen nor with chunked prefill off does not count."""
+
+    def rises(sentence: str) -> bool:
+        return bool(
+            re.search(RISE, sentence, re.I)
+            and not re.search(INSTEAD_OF_RISING, sentence, re.I)
+            and not re.search(CHUNKED_OFF, sentence, re.I)
+        )
+
+    return [
+        p
+        for p in find_re(
+            text,
+            r"\bunset\b",
+            CHUNKED_ON,
+            r"--max-num-batched-tokens",
+            CORE_DEFAULT,
+            SEQS_TIMES_LEN,
+            INSTEAD_OF_RISING,
+        )
+        if not any(rises(s) for s in sentences(p))
+    ]
+
+
+MEMORY_FIGURE = re.compile(r"\d[\d,.]*\s*(GiB|MiB|GB|MB)\b")
+
+
+def memory_attribution_faults(text: str) -> list[str]:
+    """Sentences that report a memory figure without stating the
+    chunked-prefill setting it was measured with (on or off, in the sentence
+    itself, a leading condition such as "With chunked prefill off," included),
+    and sentences reporting the historical measurement (a 77,000-token budget
+    on core ``9503e3b878``, measured with chunked prefill off) that do not
+    attribute it to chunked prefill off. An explicit budget, 77,000 tokens
+    included, may be measured with chunked prefill on."""
+    faults = []
+    for p in passages(text):
+        for s in sentences(p):
+            if not MEMORY_FIGURE.search(s):
+                continue
+            on = re.search(CHUNKED_ON, s, re.I)
+            off = re.search(CHUNKED_OFF, s, re.I)
+            if not (on or off):
+                faults.append(s)
+            elif (
+                "9503e3b878" in s
+                and "77,000-token budget" in s
+                and (not off or re.search(r"9503e3b878[^.,;]*" + CHUNKED_ON, s, re.I))
+            ):
+                faults.append(s)
+    return faults
+
+
+#: Names of the token budget.
+_BUDGET = r"(token budget|--max-num-batched-tokens|max_num_batched_tokens)"
+#: A verb relating ``--max-model-len`` and the budget, in either order.
+_RELATION = re.compile(
+    r"\b(sets?|setting|raise[sd]?|raising|rises?|rising|rose|determine[sd]?"
+    r"|determining|equals?|equal to)\b",
+    re.I,
+)
+#: The budget *is* ``--max-model-len`` or a number (not denied).
+_COPULA = re.compile(
+    _BUDGET + r"`?\s+(is|are|becomes)\s+(?!not\b|never\b)"
+    r"(set to |raised to |at least )?(`?--max-model-len|\d)",
+    re.I,
+)
+#: A denial directly before a relation (``never raises``, ``does not set``).
+_NEGATED = re.compile(r"\b(not|never|no longer|\w+n't)\s+(\w+\s+)?$", re.I)
+#: ``It`` or ``this`` standing for ``--max-model-len`` in a passage that names
+#: it.
+_PRONOUN_CLAIM = re.compile(
+    r"\b(it|this) (also )?(sets?|raises?|determines?)\b[^.]*" + _BUDGET, re.I
+)
+#: Chunked prefill off as the claim's own condition: leading the sentence
+#: (``With chunked prefill off,``, ``With --no-enable-chunked-prefill``,
+#: ``Turning chunked prefill off``) or closing it (``... only when chunked
+#: prefill is off``). ``unless ... off`` and a mention of off elsewhere in the
+#: sentence are not conditions of the claim.
+_OFF = r"(chunked prefill (is |turned )?off|`?--no-enable-chunked-prefill`?)(?![\w-])"
+_OFF_CONDITION = re.compile(
+    rf"^(only\s+)?((with|when|if|once)\s+{_OFF}|turning chunked prefill off\b)"
+    rf"|\b(only\s+)?(with|when|if|once)\s+{_OFF}\W*$",
+    re.I,
+)
+
+
+def _relates_budget(sentence: str) -> bool:
+    """``sentence`` names ``--max-model-len`` and the token budget and
+    relates them by a relation that is not denied."""
+    if "--max-model-len" not in sentence or not re.search(_BUDGET, sentence, re.I):
+        return False
+    if _COPULA.search(sentence):
+        return True
+    return any(
+        not _NEGATED.search(sentence[: m.start()]) for m in _RELATION.finditer(sentence)
+    )
+
+
+def budget_claims(text: str) -> list[str]:
+    """Sentences that say ``--max-model-len`` sets, raises, determines or is
+    the token budget (in either order, or through ``it`` in a passage naming
+    it), not denied, other than under chunked prefill off as the claim's own
+    condition."""
+    return [
+        s
+        for p in passages(text)
+        if "--max-model-len" in p
+        for s in sentences(p)
+        if (_relates_budget(s) or _PRONOUN_CLAIM.search(s))
+        and not _OFF_CONDITION.search(s.strip())
+    ]
+
+
+# @spec REG-DOC-007
+def test_manual_says_chunked_prefill_is_on_by_default(manual):
+    assert find_re(serving(manual), ON_BY_DEFAULT), (
+        "the Serving configurations section does not say that chunked prefill "
+        "is on by default"
+    )
+
+
+# @spec REG-DOC-007
+def test_manual_says_an_unset_budget_keeps_cores_default(manual):
+    """With chunked prefill on, an unset ``--max-num-batched-tokens`` keeps
+    the budget core's ``EngineArgs`` resolves for the entry point, device and
+    performance mode, capped at ``max_num_seqs × max_model_len``, instead of
+    rising to ``--max-model-len``."""
+    assert unset_budget_statements(serving(manual)), (
+        "no passage says that with chunked prefill on an unset "
+        "--max-num-batched-tokens keeps core's EngineArgs budget for the entry "
+        "point, device and performance mode, capped at max_num_seqs × "
+        "max_model_len, instead of rising to --max-model-len"
+    )
+
+
+# @spec REG-DOC-007
+def test_manual_says_what_turning_chunked_prefill_off_does(manual):
+    """Off: an unset budget rises to at least ``--max-model-len``, an explicit
+    one below it is rejected, and core sizes its per-token buffers from it."""
+    assert find_re(
+        serving(manual),
+        CHUNKED_OFF,
+        r"at least `?--max-model-len",
+        r"reject",
+        r"per-token buffer",
+    ), (
+        "no passage says that turning chunked prefill off raises an unset budget "
+        "to at least --max-model-len, rejects an explicit budget below it and "
+        "sizes core's per-token buffers from it"
+    )
+
+
+# @spec REG-DOC-007
+def test_manual_says_cores_incorrect_output_warning_does_not_apply(manual):
+    assert find_re(
+        serving(manual),
+        r"warning",
+        r"incorrect output",
+        r"does not apply|do(es)? not affect|not apply",
+        CHUNKED,
+    ), (
+        "no passage says that core's warning that disabling chunked prefill may "
+        "give incorrect outputs does not apply to this model"
+    )
+
+
+# @spec REG-DOC-007
+def test_manual_says_a_larger_max_num_seqs_needs_an_explicit_budget(manual):
+    assert find_re(
+        serving(manual),
+        CHUNKED_ON,
+        r"--max-num-seqs",
+        r"--max-num-batched-tokens",
+        r"at least `?--max-num-seqs",
+    ), (
+        "no passage says that with chunked prefill on a --max-num-seqs above the "
+        "token budget needs an explicit --max-num-batched-tokens of at least "
+        "--max-num-seqs"
+    )
+
+
+# @spec REG-DOC-007
+def test_manual_names_the_chunked_prefill_setting_of_each_memory_cost(manual):
+    """Each passage of the section that reports a measured memory cost says
+    whether chunked prefill was on or off, and each measurement with a
+    77,000-token budget (chunked prefill off) says chunked prefill was off in
+    its own sentence. No particular measurement need be reported."""
+    faults = memory_attribution_faults(serving(manual))
+    assert not faults, (
+        "memory costs without their chunked-prefill setting:\n" + "\n".join(faults)
+    )
+
+
+# @spec REG-DOC-008
+def test_readme_does_not_say_max_model_len_raises_the_budget(readme):
+    """Only turning chunked prefill off makes ``--max-model-len`` raise the
+    token budget; a sentence that ties the two says chunked prefill is off."""
+    bad = budget_claims(readme)
+    assert not bad, (
+        "the README says --max-model-len sets or raises the token budget:\n"
+        + "\n".join(bad)
+    )
+
+
+# @spec REG-DOC-008
+def test_readme_links_the_manual_for_the_token_budget(readme):
+    assert find(readme, "token budget", "docs/manual.md#serving-configurations"), (
+        "no README passage links the manual's Serving configurations section "
+        "for the token budget"
+    )
+
+
+# --------------------------------------------------------------------------
+# Wording fixtures for the matchers above
+# --------------------------------------------------------------------------
+
+_ON_BY_DEFAULT_WORDING = {
+    "Chunked prefill is on by default for this model.": True,
+    "For this model, chunked prefill is on by default; turn it off with "
+    "`--no-enable-chunked-prefill`.": True,
+    "Chunked prefill is not on by default.": False,
+    "Chunked prefill is off by default, and prefix caching is on by default.": False,
+    "Core turns chunked prefill on for this model.": False,
+}
+
+
+@pytest.mark.parametrize("text", list(_ON_BY_DEFAULT_WORDING))
+# @spec REG-DOC-007
+def test_on_by_default_wording(text):
+    assert bool(find_re(text, ON_BY_DEFAULT)) is _ON_BY_DEFAULT_WORDING[text]
+
+
+_UNSET_BUDGET_WORDING = {
+    "With chunked prefill on, an unset `--max-num-batched-tokens` keeps the budget "
+    "core's `EngineArgs` resolves for the entry point, device and performance "
+    "mode, capped at `max_num_seqs × max_model_len`, instead of rising to "
+    "`--max-model-len`.": True,
+    "With chunked prefill on, an unset `--max-num-batched-tokens` keeps the budget "
+    "core's `EngineArgs` resolves for the entry point, device and performance "
+    "mode, capped at `max_num_seqs × max_model_len`, rather than raising it to "
+    "`--max-model-len`. Turning chunked prefill off raises an unset budget to at "
+    "least `--max-model-len`.": True,
+    # the budget rises, and the alternative is what does not happen
+    "With chunked prefill on, an unset `--max-num-batched-tokens` rises to "
+    "`--max-model-len` rather than keeping the budget core's `EngineArgs` "
+    "resolves for the entry point, device and performance mode, capped at "
+    "`max_num_seqs × max_model_len`.": False,
+    # the device and performance mode are ignored
+    "With chunked prefill on, an unset `--max-num-batched-tokens` keeps core's "
+    "`EngineArgs` budget for the entry point, ignoring the device and "
+    "performance mode, capped at `max_num_seqs × max_model_len`, instead of "
+    "rising to `--max-model-len`.": False,
+    # a second sentence says the budget rises anyway
+    "With chunked prefill on, an unset `--max-num-batched-tokens` keeps the budget "
+    "core's `EngineArgs` resolves for the entry point, device and performance "
+    "mode, capped at `max_num_seqs × max_model_len`, instead of rising to "
+    "`--max-model-len`. In practice it rises to `--max-model-len`.": False,
+    # not about an unset budget
+    "With chunked prefill on, `--max-num-batched-tokens` keeps the budget core's "
+    "`EngineArgs` resolves for the entry point, device and performance mode, "
+    "capped at `max_num_seqs × max_model_len`, instead of rising to "
+    "`--max-model-len`.": False,
+    # chunked prefill off
+    "With chunked prefill off, an unset `--max-num-batched-tokens` keeps the "
+    "budget core's `EngineArgs` resolves for the entry point, device and "
+    "performance mode, capped at `max_num_seqs × max_model_len`, instead of "
+    "rising to `--max-model-len`.": False,
+}
+
+
+@pytest.mark.parametrize("text", list(_UNSET_BUDGET_WORDING))
+# @spec REG-DOC-007
+def test_unset_budget_wording(text):
+    assert bool(unset_budget_statements(text)) is _UNSET_BUDGET_WORDING[text]
+
+
+_MEMORY_WORDING = {
+    "With chunked prefill off and a 77,000-token budget, the server reported "
+    "13.67 GiB less available KV cache memory than with chunked prefill on and a "
+    "2048-token budget.": True,
+    "With chunked prefill on, the server reported 31.2 GiB of available KV cache "
+    "memory.": True,
+    "The plugin keeps the carrier width whatever the chunk size.": True,
+    # an explicit 77,000-token budget measured with chunked prefill on
+    "With chunked prefill on and a 77,000-token budget, we measured 20 GiB of "
+    "memory.": True,
+    # the historical measurement, attributed off
+    "With chunked prefill off, core `9503e3b878` with a 77,000-token budget "
+    "reported 13.67 GiB less available KV cache memory.": True,
+    # neither setting named
+    "Core `9503e3b878` with a 77,000-token budget reported 13.67 GiB less "
+    "available KV cache memory than core `cbf13fed4a` with chunked prefill and a "
+    "2048-token budget.": False,
+    # a mention of chunked prefill in another sentence of the passage
+    "Without chunked prefill, which this model does not use, core raises the "
+    "budget. At 320 ms a server with a 77,000-token budget reported 13.67 GiB "
+    "less available KV cache memory.": False,
+    # the historical measurement attributed on
+    "With chunked prefill on, core `9503e3b878` with a 77,000-token budget left "
+    "13.67 GiB less available KV cache memory.": False,
+    # one attributed and one unattributed figure sentence in a passage
+    "With chunked prefill on, the server reported 31.2 GiB of available KV cache "
+    "memory. The eager arm adds 0.4 GiB.": False,
+}
+
+
+@pytest.mark.parametrize("text", list(_MEMORY_WORDING))
+# @spec REG-DOC-007
+def test_memory_attribution_wording(text):
+    assert (not memory_attribution_faults(text)) is _MEMORY_WORDING[text]
+
+
+_BUDGET_CLAIM_WORDING = {
+    "`--max-model-len` never raises the token budget with chunked prefill on.": True,
+    "`--max-model-len` does not set the token budget.": True,
+    "With `--no-enable-chunked-prefill`, `--max-model-len` raises an unset token "
+    "budget to at least its value.": True,
+    "Turning chunked prefill off makes `--max-model-len` raise the token budget.": True,
+    "At that lookahead, `--max-model-len 77000` holds a 600 s file. The token "
+    "budget is core's ([manual](docs/manual.md#serving-configurations)).": True,
+    "With chunked prefill off, an unset token budget rises to at least "
+    "`--max-model-len`.": True,
+    "`--max-model-len` raises the token budget with chunked prefill on.": False,
+    # the off flag elsewhere in the passage does not condition the claim
+    "`--max-model-len 77000` holds a 600 s file. It also raises core's token "
+    "budget to 77,000. Pass `--no-enable-chunked-prefill` to turn chunked "
+    "prefill off.": False,
+    "`--max-model-len` also sets `--max-num-batched-tokens`.": False,
+    # the off flag elsewhere in the sentence does not condition the claim
+    "With chunked prefill on, `--max-model-len` raises the token budget; "
+    "`--no-enable-chunked-prefill` is optional.": False,
+    "Core sets the token budget to `--max-model-len`.": False,
+    "The token budget is raised to `--max-model-len 77000`.": False,
+    "With `--max-model-len 77000` the token budget is 77,000.": False,
+    "`--max-model-len` determines the token budget.": False,
+    # an exception is not the claim's condition
+    "`--max-model-len` raises the token budget unless chunked prefill is off.": False,
+}
+
+
+@pytest.mark.parametrize("text", list(_BUDGET_CLAIM_WORDING))
+# @spec REG-DOC-008
+def test_budget_claim_wording(text):
+    assert (not budget_claims(text)) is _BUDGET_CLAIM_WORDING[text]

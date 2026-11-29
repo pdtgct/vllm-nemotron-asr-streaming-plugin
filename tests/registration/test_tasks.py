@@ -46,10 +46,11 @@ def _set_on_the_class(cls, name: str):
         ("persistent_state_reads_positions", False),
         ("persistent_state_accepts_synthetic_warmup", False),
         ("persistent_state_resumable_stops", frozenset({"eos"})),
+        ("persistent_state_chunked_prefill", True),
     ],
-    ids=["REG-TASK-003", "REG-TASK-004", "REG-TASK-005"],
+    ids=["REG-TASK-003", "REG-TASK-004", "REG-TASK-005", "REG-TASK-006"],
 )
-# @spec REG-TASK-001, REG-TASK-003, REG-TASK-004, REG-TASK-005
+# @spec REG-TASK-001, REG-TASK-003, REG-TASK-004, REG-TASK-005, REG-TASK-006
 def test_persistent_state_settings_are_set_on_the_model_class(
     registered, name, expected
 ):

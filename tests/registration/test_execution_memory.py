@@ -1264,6 +1264,142 @@ def test_a_failed_fresh_row_beside_a_clean_one_keeps_its_initialized_page(build)
     assert statuses.get("s1") == 0
 
 
+@pytest.mark.parametrize("chunked_prefill", [True, None], ids=["on", "unset"])
+# @spec REG-ENG-033
+def test_the_model_runs_with_chunked_prefill_on(
+    build, fresh_model_info, chunked_prefill
+):
+    """With chunked prefill on (the README's serve command leaves it unset,
+    and core resolves it on for the model), the token budget no longer rises
+    to ``max_model_len``: the model and its model state construct, core's
+    profiling run sizes its dummy step from that budget, and a real step of a
+    stream and a file commits. The other tests here keep chunked prefill off
+    (``support.model_harness.build_vllm_config``'s default) as the control;
+    none of their subjects depends on the setting but this budget."""
+    env = build(enable_chunked_prefill=chunked_prefill)
+    scheduler = env.vllm_config.scheduler_config
+    assert scheduler.enable_chunked_prefill is True
+    assert env.state.max_num_tokens == scheduler.max_num_batched_tokens
+    env.runner.profile_run(core_embeds=False)
+    pool(env)
+    output = rows_of(env, "mixed")
+    error = h.call_with(env.runner.real_step, output)
+    assert error is None, repr(error)
+    assert env.runner.failed_log == [None]
+    assert_commits_clean(env, steps=1)
+
+
+def _units(env, req_id: str, count: int, *, first_sequence: int = 0):
+    """A stream input of ``count`` units, as a direct engine client can send
+    it: ``count`` stream-carrier tokens, each with its own unit's feature
+    (its own identifier and chunk sequence) on it; every other part is shaped
+    as the processor builds a unit. It holds ``count`` tokens to prefill
+    (REG-STATE-015, REG-STATE-023)."""
+    from vllm.multimodal.inputs import PlaceholderRange
+
+    units = [
+        stream(env, req_id, sequence=first_sequence + index) for index in range(count)
+    ]
+    features = [
+        dataclasses.replace(
+            unit.mm_features[0],
+            identifier=f"uuid-{req_id}-unit-{first_sequence + index}",
+            mm_position=PlaceholderRange(offset=index, length=1),
+        )
+        for index, unit in enumerate(units)
+    ]
+    prompt = [int(env.config.audio_chunk_token_id)] * count
+    return dataclasses.replace(
+        units[0],
+        prompt_token_ids=prompt,
+        prefill_token_ids=prompt,
+        mm_features=features,
+    )
+
+
+def _assert_bound_as_planning_failed(env, req_id: str) -> None:
+    """The step's row plan (the row transaction's last call) keeps
+    ``req_id``'s row, bound as a non-CHUNK row with its planned-rejection bit
+    set (TXG-COV-010)."""
+    plan = env.advance.calls[-1]
+    row = list(plan.request_ids).index(req_id)
+    assert not bool(plan.is_chunk[row]), "the failed row was bound as a CHUNK"
+    rejection = plan.planned_rejection
+    assert rejection.numel() and bool(rejection[row]), (
+        "the failed row's planned-rejection bit is not set"
+    )
+
+
+@pytest.mark.parametrize("units", [2, 3])
+# @spec REG-STATE-023, REG-STATE-015, REG-STATE-010, TXG-COV-010, TXG-FAIL-008
+def test_a_fresh_longer_input_fails_on_its_first_one_token_chunk(build, units):
+    """Core schedules the first token of a fresh input of ``units`` units, a
+    clean CHUNK row by its window and envelope. The model state fails it at
+    planning on that first step: the row is bound as a planning-failed row,
+    its fresh page is left as initialization leaves it (no earlier request's
+    state shows), the request ends through ``take_failed_requests``, and the
+    step's other row commits. The unsplit input, a multi-token row, fails at
+    planning the same way (``test_state_layer``)."""
+    env = build()
+    env.runner.profile_run(core_embeds=False)
+    pool(env)
+    env.model._persistent_state_layer.pages[3].fill_(-1)
+    output = h.scheduler_output(
+        new=(_units(env, "bad", units), stream(env, "s1")),
+        handles={"bad": 3, "s1": 1},
+    )
+    error = h.call_with(env.runner.real_step, output)
+    assert error is None, repr(error)
+    _assert_initialized(env, 3)
+    assert env.runner.failed_log == [{"bad"}]
+    statuses, _ = env.runner.commit_log[-1]
+    assert statuses.get("s1") == 0
+    _assert_bound_as_planning_failed(env, "bad")
+
+
+@pytest.mark.parametrize("first_chunk", [1, 2], ids=["one-token-chunk", "whole"])
+# @spec REG-STATE-023, REG-STATE-015, TXG-COV-010, TXG-FAIL-008
+def test_a_longer_continuing_turn_fails_and_keeps_the_committed_state(
+    build, first_chunk
+):
+    """A stream's first unit commits and the stream parks; its next turn
+    carries two units, which core folds into the stream as the frontier and
+    the two units at ``num_computed_tokens`` 1. Core schedules a one-token
+    first chunk of the turn, or the whole turn as one two-token row
+    (``support.txg_steps.token_step``). Either way the model state fails the
+    turn at planning on that step: the row is bound as a planning-failed row
+    with its planned-rejection bit set, the stream's page holds the bytes its
+    first turn committed, the request ends through ``take_failed_requests``,
+    and the step's other row commits."""
+    from support import txg_steps as steps
+
+    env = build()
+    env.runner.profile_run(core_embeds=False)
+    pool(env)
+    env.runner.real_step(
+        h.scheduler_output(new=(stream(env, "s1"),), handles={"s1": 1})
+    )
+    drain_to_park(env, ["s1"], {"s1": 1}, watch="s1")
+    committed = env.model._persistent_state_layer.pages[1].clone()
+    before = len(env.runner.failed_log)
+    error = h.call_with(
+        steps.token_step,
+        env.runner,
+        _units(env, "s1", 2, first_sequence=1),
+        stream(env, "s2"),
+        counts={"s1": first_chunk},
+        handles={"s1": 1, "s2": 2},
+    )
+    assert error is None, repr(error)
+    assert env.runner.failed_log[before:] == [{"s1"}]
+    statuses, _ = env.runner.commit_log[-1]
+    assert statuses.get("s2") == 0
+    _assert_bound_as_planning_failed(env, "s1")
+    assert torch.equal(env.model._persistent_state_layer.pages[1], committed), (
+        "the failed turn changed the state the stream's first turn committed"
+    )
+
+
 #: A label token: neither a carrier nor a control token.
 LABEL = 7
 
@@ -1422,13 +1558,23 @@ _REQUEST_FAULTS = {
 
 
 def _step_with_a_clean_row(env, bad, encoder_inputs):
-    """``bad`` (slot 3) and a clean stream unit ``s1`` (slot 1) in one real
-    step; returns the error it raised, or ``None``."""
-    output = h.scheduler_output(
-        new=(bad, stream(env, "s1")),
-        handles={bad.req_id: 3, "s1": 1},
-        encoder_inputs={**encoder_inputs, "s1": [0]},
-    )
+    """``bad`` (slot 3; a new request, or a ``_CachedRow``) and a clean
+    stream unit ``s1`` (slot 1) in one real step; returns the error it
+    raised, or ``None``."""
+    if isinstance(bad, _CachedRow):
+        output = h.scheduler_output(
+            new=(stream(env, "s1"),),
+            cached=(bad.req_id,),
+            computed={bad.req_id: bad.position},
+            handles={bad.req_id: 3, "s1": 1},
+            encoder_inputs={**encoder_inputs, "s1": [0]},
+        )
+    else:
+        output = h.scheduler_output(
+            new=(bad, stream(env, "s1")),
+            handles={bad.req_id: 3, "s1": 1},
+            encoder_inputs={**encoder_inputs, "s1": [0]},
+        )
     return h.call_with(env.runner.real_step, output)
 
 
@@ -1503,8 +1649,11 @@ _PLUGIN_CONTRACT_ERRORS = {
     "CHUNK row with more than one scheduled encoder input": (
         r"(?i)(more than one|at most one)[^.]*encoder input"
     ),
+    # the input names a feature other than the row's, which may be one the
+    # request does not have (an index out of range)
     "scheduled encoder input naming another feature": (
-        r"(?i)encoder input[^.]*(same overlapping|other) feature"
+        r"(?i)encoder input[^.]*((same overlapping|other) feature|out[ -]of[ -]range)"
+        r"|out[ -]of[ -]range[^.]*encoder input"
     ),
     "envelope payload not host-resident": r"(?i)host",
 }
@@ -1529,22 +1678,25 @@ _CORE_CONTRACT_ERRORS = {
 }
 
 
-def _far_feature(env, req_id: str):
-    """A feature that does not overlap the row's token (position 5)."""
-    return _envelope_feature(env, req_id, offset=5, identifier=f"uuid-{req_id}-far")
+@dataclasses.dataclass(frozen=True)
+class _CachedRow:
+    """The next row of the stream ``req_id``, whose first unit (a one-token
+    prompt) a step before has run: a cached row at ``num_computed_tokens``
+    ``position``, past the prompt, so a sampled non-CHUNK token."""
+
+    req_id: str
+    position: int = 1
 
 
-def _later_input(env, request):
-    """``request`` as the next input of the stream ``bad``, whose first unit
-    a step before has run: the runner folds it into the stream as core does
-    (the frontier token, then the input, ``num_computed_tokens`` 1). A
-    non-CHUNK row of a request shaped as the processor builds it is a
-    continuing stream's row: a fresh stream starts with a CHUNK row
-    (REG-STATE-015)."""
+def _after_its_first_unit(env, req_id: str = "bad") -> _CachedRow:
+    """Run ``req_id``'s first unit, shaped as the processor builds it, on
+    slot 3; return its next row. A shape-valid request holds one token to
+    prefill (REG-STATE-015), so its only non-CHUNK rows with a feature in the
+    request lie past its prompt."""
     env.runner.real_step(
-        h.scheduler_output(new=(stream(env, "bad"),), handles={"bad": 3})
+        h.scheduler_output(new=(stream(env, req_id),), handles={req_id: 3})
     )
-    return request
+    return _CachedRow(req_id)
 
 
 #: Faults of a stream row's envelope header that core's scheduling or
@@ -1562,14 +1714,9 @@ _CONTRACT_FAULTS = {
         [0],
     ),
     "non-CHUNK row with a scheduled encoder input": (
-        # a label row, then a unit whose feature does not overlap the row
-        lambda env: _later_input(
-            env,
-            _prompted(
-                _carrier_request(env, "bad", features=[_unit_at(env, "bad", 1)]),
-                [LABEL, int(env.config.audio_chunk_token_id)],
-            ),
-        ),
+        # the row past a unit's one-token prompt, with the unit's own
+        # feature, which does not overlap the row, scheduled again
+        _after_its_first_unit,
         [0],
     ),
     "CHUNK row with more than one scheduled encoder input": (
@@ -1579,15 +1726,11 @@ _CONTRACT_FAULTS = {
         [0, 0],
     ),
     "scheduled encoder input naming another feature": (
-        # two units, at the prompt's first and last positions
-        lambda env: _prompted(
-            _carrier_request(
-                env,
-                "bad",
-                features=[_envelope_feature(env, "bad"), _far_feature(env, "bad")],
-            ),
-            [int(env.config.audio_chunk_token_id), *[LABEL] * 4]
-            + [int(env.config.audio_chunk_token_id)],
+        # a unit, whose one feature overlaps its CHUNK row, with an input
+        # naming another feature scheduled: a shape-valid request carries
+        # one feature (REG-STATE-015)
+        lambda env: _carrier_request(
+            env, "bad", features=[_envelope_feature(env, "bad")]
         ),
         [1],
     ),
@@ -2330,6 +2473,14 @@ _UNSHAPED_REQUESTS = {
     "file prompt longer than its carrier": lambda env: _prompted(
         file(env, "bad"), [int(env.config.file_carrier_token_id), LABEL]
     ),
+    # The one-token clause: more than one token to prefill, each request
+    # otherwise shaped as the processor builds a stream; core schedules its
+    # first token, a clean CHUNK row by its own window and envelope.
+    "two units": lambda env: _units(env, "bad", 2),
+    "a unit then an EOU token": lambda env: _prompted(
+        stream(env, "bad"),
+        [int(env.config.audio_chunk_token_id), int(env.config.eou_token_id)],
+    ),
 }
 
 
@@ -2477,6 +2628,67 @@ def _received(request, *, resumable: bool = False):
     return Request.from_engine_core_request(received, None)
 
 
+def _folding_scheduler(env):
+    """Core's scheduler with the attributes its fold
+    (``Scheduler._update_request_as_session``), its stop handling
+    (``_handle_stopped_request``), its queueing of a live stream's next
+    input (``add_request``) and its encoder-input scheduling read, as core's
+    scheduler sets them for this model: a non-recomputable state group whose
+    history core compacts, positions not read, a stop-free EOS the only
+    resumable stop."""
+    from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
+    from vllm.v1.core.sched.scheduler import Scheduler
+
+    scheduler = object.__new__(Scheduler)
+    scheduler.has_unrecomputable_state = True
+    scheduler.compacts_state_history = True
+    scheduler.state_reads_positions = False
+    scheduler.state_resumable_stops = frozenset({"eos"})
+    scheduler.max_model_len = int(env.vllm_config.model_config.max_model_len)
+    scheduler.num_sampled_tokens_per_step = 1
+    scheduler.hash_block_size = 16
+    scheduler.num_waiting_for_streaming_input = 0
+    scheduler.resumed_streaming_sessions = set()
+    scheduler.dropped_streaming_updates = []
+    scheduler.log_stats = False
+    scheduler.is_encoder_decoder = False
+    scheduler.scheduler_config = SimpleNamespace(disable_chunked_mm_input=False)
+    scheduler.encoder_cache_manager = EncoderCacheManager(1 << 20)
+    scheduler.ec_connector = None
+    scheduler.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(multimodal_config=None)
+    )
+    scheduler.requests = {}
+    return scheduler
+
+
+def _record_turn_output(env, session, turn_start: int) -> None:
+    """Append to core's ``session`` the tokens its current turn produced, as
+    core's scheduler holds them once the turn parks: the tokens the harness
+    fed the stream from ``turn_start`` on past its first one, then the park
+    token it sampled last. The turn's tokens are all computed but the park."""
+    fed = env.runner._fed[session.request_id]
+    park = env.runner._sampled[session.request_id]
+    assert park == int(env.config.eos_token_id), "the stream has not parked"
+    session.append_output_token_ids([*fed[turn_start + 1 :], park])
+    session.num_computed_tokens = session.num_tokens - 1
+
+
+def _delivered_turn(scheduler, session, block_ids):
+    """The encoder inputs core schedules for ``session``'s next token and the
+    ``NewRequestData`` core delivers for it."""
+    from vllm.v1.core.sched.output import NewRequestData
+
+    scheduled, num_new_tokens, *_ = scheduler._try_schedule_encoder_inputs(
+        session, session.num_computed_tokens, 1, 1 << 20
+    )
+    assert num_new_tokens == 1, "core's scheduler does not schedule the row"
+    delivered = NewRequestData.from_request(
+        session, block_ids, list(session.prefill_token_ids)
+    )
+    return delivered, list(scheduled)
+
+
 def _core_folded_turn(env, first, second):
     """``second``, the next input of the parked stream whose first input was
     ``first``, as core's scheduler folds it into the stream
@@ -2488,50 +2700,17 @@ def _core_folded_turn(env, first, second):
     harness fed it, then the park token it sampled last."""
     from collections import deque
 
-    from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
-    from vllm.v1.core.sched.output import NewRequestData
-    from vllm.v1.core.sched.scheduler import Scheduler
     from vllm.v1.request import RequestStatus, StreamingUpdate
 
     session = _received(first, resumable=True)
-    fed = env.runner._fed[first.req_id]
-    park = env.runner._sampled[first.req_id]
-    assert park == int(env.config.eos_token_id), "the stream has not parked"
-    session.append_output_token_ids([*fed[1:], park])
-    session.num_computed_tokens = session.num_tokens - 1
+    _record_turn_output(env, session, 0)
     session.status = RequestStatus.WAITING_FOR_STREAMING_REQ
     session.streaming_queue = deque()
-    # the attributes the fold and the scheduling routine read, as core's
-    # scheduler sets them for this model (a non-recomputable state group
-    # whose history core compacts, positions not read)
-    scheduler = object.__new__(Scheduler)
-    scheduler.has_unrecomputable_state = True
-    scheduler.compacts_state_history = True
-    scheduler.state_reads_positions = False
-    scheduler.max_model_len = int(env.vllm_config.model_config.max_model_len)
-    scheduler.num_sampled_tokens_per_step = 1
-    scheduler.hash_block_size = 16
+    scheduler = _folding_scheduler(env)
     scheduler.num_waiting_for_streaming_input = 1
-    scheduler.resumed_streaming_sessions = set()
-    scheduler.dropped_streaming_updates = []
-    scheduler.log_stats = False
-    scheduler.is_encoder_decoder = False
-    scheduler.scheduler_config = SimpleNamespace(disable_chunked_mm_input=False)
-    scheduler.encoder_cache_manager = EncoderCacheManager(1 << 20)
-    scheduler.ec_connector = None
-    scheduler.vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(multimodal_config=None)
-    )
     update = StreamingUpdate.from_request(_received(second, resumable=True))
     assert scheduler._update_request_as_session(session, update)
-    scheduled, num_new_tokens, *_ = scheduler._try_schedule_encoder_inputs(
-        session, session.num_computed_tokens, 1, 1 << 20
-    )
-    assert num_new_tokens == 1, "core's scheduler does not schedule the row"
-    delivered = NewRequestData.from_request(
-        session, second.block_ids, list(session.prefill_token_ids)
-    )
-    return delivered, list(scheduled)
+    return _delivered_turn(scheduler, session, second.block_ids)
 
 
 def _shape_fault(env, request) -> str | None:
@@ -2626,6 +2805,66 @@ def test_requests_the_processor_and_core_build_pass_the_shape_rule_and_commit(
         assert list(request.prefill_token_ids)[1:] == [chunk]
         assert [f.mm_position.offset for f in request.mm_features] == [1]
     run(folded, "folded turns")
+
+
+# @spec REG-STATE-015, REG-STATE-008, REG-STATE-023
+def test_core_delivers_two_queued_inputs_as_two_one_token_turns(build):
+    """Two inputs a client sends while the stream's first turn still runs
+    are queued by core's scheduler (``add_request``). When the turn parks,
+    core's stop handling (``_handle_stopped_request``) folds the first queued
+    input alone into the stream, and the second only when that turn parks:
+    core delivers two turns, each the frontier token and one carrier with
+    its own feature at ``num_computed_tokens`` 1, never one turn of both
+    units. Each passes the request-shape rule and commits."""
+    from collections import deque
+
+    from vllm.v1.request import RequestStatus
+
+    env = build()
+    env.runner.profile_run(core_embeds=False)
+    pool(env)
+    handles = {"s1": 1}
+    first = stream(env, "s1")
+    env.runner.real_step(h.scheduler_output(new=(first,), handles=handles))
+    session = _received(first, resumable=True)
+    session.status = RequestStatus.RUNNING
+    session.streaming_queue = deque()
+    scheduler = _folding_scheduler(env)
+    scheduler.requests[session.request_id] = session
+    queued = [stream(env, "s1", sequence=index) for index in (1, 2)]
+    for request in queued:
+        scheduler.add_request(_received(request, resumable=True))
+    assert len(session.streaming_queue) == 2, "core did not queue both inputs"
+
+    chunk = int(env.config.audio_chunk_token_id)
+    drain_to_park(env, ["s1"], handles, watch="s1")
+    turn_start = 0
+    for index, request in enumerate(queued):
+        _record_turn_output(env, session, turn_start)
+        session.status = RequestStatus.FINISHED_STOPPED
+        session.stop_reason = None
+        assert scheduler._handle_stopped_request(session) is False
+        assert len(session.streaming_queue) == len(queued) - index - 1, (
+            "core folded more than one queued input into the turn"
+        )
+        turn, inputs = _delivered_turn(scheduler, session, request.block_ids)
+        assert int(turn.num_computed_tokens) == 1
+        assert list(turn.prefill_token_ids)[1:] == [chunk], turn.prefill_token_ids
+        (feature,) = turn.mm_features
+        assert feature.identifier == request.mm_features[0].identifier
+        assert int(feature.mm_position.offset) == 1
+        assert _shape_fault(env, turn) is None
+        output = h.scheduler_output(
+            new=(turn,), handles=handles, encoder_inputs={"s1": inputs}
+        )
+        error = h.call_with(env.runner.real_step, output)
+        assert error is None, repr(error)
+        assert env.runner.failed_log[-1] is None, env.runner.failed_log
+        statuses, _ = env.runner.commit_log[-1]
+        assert statuses.get("s1") == 0, statuses
+        # the folded turn's row is at position 1; its drains follow it
+        drain_to_park(env, ["s1"], handles, watch="s1", start=2)
+        turn_start = 1
 
 
 #: A request ID core accepts that a truth test would mistake for no ID.

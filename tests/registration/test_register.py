@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""``register()``, the entry point and import-time behaviour (REG-001 to REG-013;
-REG-011 is deferred).
+"""``register()``, the entry point and import-time behaviour (REG-001 to REG-013,
+REG-019 and REG-020; REG-011 is deferred).
 
 Tests that need an unregistered process or a clean ``sys.modules`` run a fresh
 interpreter (``run_fresh``).
@@ -16,7 +16,9 @@ import pytest
 
 ARCH = "Nemotron3_5AsrStreamingForRNNT"
 OFFLINE = "Nemotron3_5AsrForRNNT"
-LAZY = "vllm_nemotron_asr_streaming.model:Nemotron3_5AsrStreamingForRNNT"
+LAZY = "vllm_nemotron_asr_streaming:Nemotron3_5AsrStreamingForRNNT"
+#: The reference earlier versions registered: the re-exporting ``model.py``.
+EARLIER = ("vllm_nemotron_asr_streaming.model", ARCH)
 
 #: Registry snapshot used by the fresh-process snippets.
 _SNAPSHOT = """
@@ -238,6 +240,176 @@ emit(imported=[n for n in names if n in sys.modules])
 """
     )
     assert out["imported"] == []
+
+
+@pytest.mark.engine
+# @spec REG-019
+def test_the_package_resolves_the_model_class_on_first_access(run_fresh):
+    """Importing the package imports neither model class module; reading
+    its ``Nemotron3_5AsrStreamingForRNNT`` imports
+    ``vllm_nemotron_asr_streaming.model`` and returns that module's class;
+    reading any other missing attribute raises ``AttributeError``."""
+    out = run_fresh(
+        """
+import vllm_nemotron_asr_streaming as package
+names = (
+    "vllm_nemotron_asr_streaming.model",
+    "vllm_nemotron_asr_streaming.nemotron_asr.nemotron_asr",
+)
+on_import = [n for n in names if n in sys.modules]
+raised = same = None
+try:
+    cls = package.Nemotron3_5AsrStreamingForRNNT
+except Exception as exc:
+    raised = f"{type(exc).__name__}: {exc}"
+else:
+    model = sys.modules.get("vllm_nemotron_asr_streaming.model")
+    same = model is not None and cls is model.Nemotron3_5AsrStreamingForRNNT
+try:
+    package.NoSuchName
+except AttributeError:
+    other = "AttributeError"
+except Exception as exc:
+    other = f"{type(exc).__name__}: {exc}"
+else:
+    other = None
+emit(
+    on_import=on_import,
+    raised=raised,
+    same=same,
+    on_access=[n for n in names if n in sys.modules],
+    other=other,
+)
+"""
+    )
+    assert out["on_import"] == [], "importing the package imported a model module"
+    assert out["raised"] is None, out["raised"]
+    assert out["same"], "the attribute is not vllm_nemotron_asr_streaming.model's class"
+    assert "vllm_nemotron_asr_streaming.model" in out["on_access"]
+    assert out["other"] == "AttributeError", (
+        f"reading a missing attribute gave {out['other']!r}"
+    )
+
+
+# --------------------------------------------------------------------------
+# Core's model-info cache across plugin versions (REG-020)
+# --------------------------------------------------------------------------
+
+
+def _plain(info) -> dict:
+    """A ``_ModelInfo`` as its JSON cache entry holds it."""
+    import dataclasses
+
+    return json.loads(json.dumps(dataclasses.asdict(info)))
+
+
+def _installed_info():
+    """What core reads of the installed model class when it inspects it."""
+    from vllm.model_executor.models import ModelRegistry
+    from vllm.model_executor.models.registry import _ModelInfo
+
+    return _ModelInfo.from_model_cls(ModelRegistry.models[ARCH].load_model_cls())
+
+
+def _write_earlier_entry(reference, module_hash: str) -> dict:
+    """Write core's model-info cache entry for ``reference`` under
+    ``module_hash`` as an earlier version of the plugin left it, and return
+    its model information. The entry is the installed class's information
+    with two settings an earlier version declared differently: chunked
+    prefill undeclared (``False``), and ``max_tokens`` among the resumable
+    stops. The second marks the entry, so a configuration built from it is
+    told apart from one built from the installed class however the class
+    declares chunked prefill."""
+    earlier = _plain(_installed_info())
+    earlier["persistent_state_chunked_prefill"] = False
+    earlier["persistent_state_resumable_stops"] = ["eos", "max_tokens"]
+    path = reference._get_cache_dir() / reference._get_cache_filename()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"hash": module_hash, "modelinfo": earlier}))
+    # Control: core reads the entry back under that key, so a configuration
+    # that does not carry it was not built from it.
+    loaded = reference._load_modelinfo_from_cache(module_hash)
+    assert loaded is not None and _plain(loaded) == earlier
+    return earlier
+
+
+def _assert_configured_from_the_installed_class(config, earlier: dict) -> None:
+    served = _plain(config._model_info)
+    assert served != earlier, (
+        "core configured the model from an earlier version's model-info cache entry"
+    )
+    assert served == _plain(_installed_info())
+    # REG-TASK-006: the installed class declares chunked prefill, so core
+    # supports it for the model.
+    assert config.persistent_state_chunked_prefill is True
+    assert config.is_chunked_prefill_supported is True
+
+
+@pytest.mark.engine
+# @spec REG-020, REG-003
+def test_an_entry_under_the_earlier_reference_does_not_configure_the_model(
+    make_model_config, card_dir, fresh_model_info
+):
+    """Earlier versions registered ``vllm_nemotron_asr_streaming.model``, which
+    only re-exports the class, so core keyed its model-info cache entry on
+    that file alone: the entry's file name names that reference, and its hash
+    is ``model.py``'s, which a later version's change to the class's own
+    module leaves equal. Such an entry, written with core's own file name and
+    hash for that reference (``_get_cache_filename``, ``_get_module_hash``),
+    must not configure the model.
+
+    Fails today for two reasons. The registered reference is still the
+    earlier one, so core serves the entry: the configuration carries the
+    entry's marked resumable stops (the first assertion; REG-003, REG-020).
+    The class also does not yet declare ``persistent_state_chunked_prefill``
+    (REG-TASK-006), so once the entry is no longer served, the chunked-prefill
+    assertions fail until it does."""
+    from vllm.model_executor.models.registry import _LazyRegisteredModel
+
+    reference = _LazyRegisteredModel(*EARLIER)
+    module_hash = reference._get_module_hash()
+    assert module_hash is not None
+    earlier = _write_earlier_entry(reference, module_hash)
+    _assert_configured_from_the_installed_class(make_model_config(card_dir), earlier)
+
+
+@pytest.mark.engine
+# @spec REG-020
+def test_an_entry_from_an_earlier_package_does_not_configure_the_model(
+    make_model_config, card_dir, fresh_model_info, tmp_path
+):
+    """The upgrade case under the registered reference: an entry whose file
+    name is core's for the registered reference and whose hash is core's
+    hash (``_get_modelinfo_module_hash``) of the registered module in a copy
+    of the package with one submodule, the class's own module, changed: an
+    earlier version of the package. It must not configure the model. A copy
+    left unchanged hashes as core hashes the installed package, so the copy
+    stands for the package.
+
+    Fails today for two reasons. The registered reference is
+    ``vllm_nemotron_asr_streaming.model``, whose hash covers ``model.py``
+    alone, so the changed submodule leaves the hash equal and core serves the
+    entry: the configuration carries the entry's marked resumable stops (the
+    first assertion). The class also does not yet declare
+    ``persistent_state_chunked_prefill`` (REG-TASK-006), so once the entry is
+    no longer served, the chunked-prefill assertions fail until it does."""
+    import importlib.util
+    import shutil
+    from pathlib import Path
+
+    from vllm.model_executor.models import ModelRegistry
+
+    entry = ModelRegistry.models[ARCH]
+    root = Path(importlib.util.find_spec("vllm_nemotron_asr_streaming").origin).parent
+    registered = Path(importlib.util.find_spec(entry.module_name).origin)
+    copy = tmp_path / "earlier" / root.name
+    shutil.copytree(root, copy, ignore=shutil.ignore_patterns("__pycache__"))
+    in_copy = copy / registered.relative_to(root)
+    assert entry._get_modelinfo_module_hash(in_copy) == entry._get_module_hash()
+    changed = copy / "nemotron_asr" / "nemotron_asr.py"
+    changed.write_text(changed.read_text() + "\n# an earlier version\n")
+    earlier = _write_earlier_entry(entry, entry._get_modelinfo_module_hash(in_copy))
+    _assert_configured_from_the_installed_class(make_model_config(card_dir), earlier)
 
 
 @pytest.mark.engine

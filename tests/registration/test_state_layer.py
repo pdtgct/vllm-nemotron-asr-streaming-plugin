@@ -83,10 +83,12 @@ def stream_unit(state, req_id: str, slot: int):
 
 
 def stream_units(state, req_id: str, slot: int, count: int):
-    """A fresh stream request shaped as the processor builds one (REG-STATE-015)
-    but carrying ``count`` units: ``count`` stream-carrier tokens, each with
-    its own unit's feature (its own identifier) on it, so that only the
-    scheduled window decides whether a row of it fails."""
+    """A fresh stream request carrying ``count`` units: ``count``
+    stream-carrier tokens, each with its own unit's feature (its own
+    identifier) on it. Every other part of the request is shaped as the
+    processor builds it, so for ``count`` above 1 only the request-shape
+    rule's one-token clause refuses it (REG-STATE-015): it holds ``count``
+    tokens to prefill, which a direct engine client can send."""
     from vllm.multimodal.inputs import PlaceholderRange
 
     units = [stream_unit(state, req_id, slot) for _ in range(count)]
@@ -104,6 +106,33 @@ def stream_units(state, req_id: str, slot: int, count: int):
         prompt_token_ids=prompt,
         prefill_token_ids=prompt,
         mm_features=features,
+    )
+
+
+def stream_turn(state, req_id: str, slot: int, new_tokens: tuple[int, ...]):
+    """A continuing turn of the stream ``req_id`` as the target core delivers
+    it: the frontier token (a stream token that is neither a carrier nor a
+    control token) followed by ``new_tokens``, ``num_computed_tokens`` 1,
+    with one stream unit's feature (its own identifier) on each
+    stream-carrier token of ``new_tokens`` (REG-STATE-008). The processor
+    and the session packer send one new token, so a turn of more than one is
+    a direct engine client's (REG-STATE-015)."""
+    from vllm.multimodal.inputs import PlaceholderRange
+
+    chunk = int(state.model.config.audio_chunk_token_id)
+    template = stream_unit(state, req_id, slot).mm_features[0]
+    prompt = [sl.STREAM_TOKEN, *new_tokens]
+    features = [
+        dataclasses.replace(
+            template,
+            identifier=f"uuid-{req_id}-turn-{position}",
+            mm_position=PlaceholderRange(offset=position, length=1),
+        )
+        for position, token in enumerate(prompt)
+        if position >= 1 and int(token) == chunk
+    ]
+    return sl.request(
+        req_id, slot, computed=1, tokens=tuple(prompt), mm_features=features
     )
 
 
@@ -573,7 +602,9 @@ def test_the_projection_takes_the_views_and_the_layout_only(state, layout):
 
 def _compacted(req_id: str, slot: int, *new_input: int):
     """A continuing turn as the target core delivers it: one frontier token
-    then the turn's input, ``num_computed_tokens`` 1 (REG-STATE-008)."""
+    then the turn's input, ``num_computed_tokens`` 1 (REG-STATE-008). The
+    turns the processor builds have one new token (REG-STATE-015), so the
+    lifetime tests give one."""
     return sl.request(req_id, slot, computed=1, tokens=(sl.STREAM_TOKEN, *new_input))
 
 
@@ -582,11 +613,11 @@ def test_a_continuing_turn_keeps_the_generation_and_replaces_the_prompt(state):
     state.add_request(0, sl.request("a", 3))
     generation = state._requests["a"].handle.generation
     state.remove_request("a")
-    turn = _compacted("a", 3, 9, 11)
+    turn = _compacted("a", 3, 9)
     state.add_request(0, turn)
     record = state._requests["a"]
     assert record.handle.slot == 3 and record.handle.generation == generation
-    assert record.prompt == (sl.STREAM_TOKEN, 9, 11)
+    assert record.prompt == (sl.STREAM_TOKEN, 9)
     assert record.metadata is turn
     assert state._pending_removal is None
     assert state.model._registry.prunes == []
@@ -753,16 +784,20 @@ def test_a_new_generation_on_a_slot_drops_an_earlier_generations_buffer(state):
 
 # @spec REG-STATE-008
 def test_a_row_reads_its_token_from_the_compacted_prompt(state):
+    """The turn's one new token, at ``num_computed_tokens`` 1, is read from
+    the compacted prompt; the next position is past it, a sampled token."""
+    from vllm_nemotron_asr_streaming.nemotron_asr.model_state_v2 import SAMPLED_TOKEN
+
     state.add_request(0, sl.request("a", 3))
     sl.attn(state)
     sl.inputs(state, ("a",), (0,))
     state.remove_request("a")
-    state.add_request(0, _compacted("a", 3, 9, 11))
+    state.add_request(0, _compacted("a", 3, 9))
     sl.attn(state)
     snapshot = sl.inputs(state, ("a",), (1,))
     assert snapshot.token_ids == (9,)
     sl.attn(state)
-    assert sl.inputs(state, ("a",), (2,)).token_ids == (11,)
+    assert sl.inputs(state, ("a",), (2,)).token_ids == (SAMPLED_TOKEN,)
 
 
 # @spec REG-STATE-008
@@ -778,42 +813,241 @@ def test_a_position_past_the_prompt_is_a_sampled_non_chunk_token(state):
 
 # @spec REG-STATE-008, REG-STATE-014, REG-STATE-015
 def test_a_window_crossing_the_end_of_the_prompt_fails_the_row_at_planning(state):
-    """``a`` is shaped as the processor builds a stream (two carriers, each
-    with its unit's feature), so only its window fails it: two tokens from
-    position 1 of a two-token prompt. Its first token alone, at position 1,
-    is a clean CHUNK row."""
-    a = stream_units(state, "a", 3, 2)
+    """``a`` is a stream's first unit shaped as the processor builds it, a
+    one-token prompt, so only its window fails it: two tokens from position
+    0 of a one-token prompt. The row's tokens are left unclassified (a
+    sampled token), and the step's other row is unaffected. The same unit
+    with a one-token window is a clean CHUNK row."""
+    from vllm_nemotron_asr_streaming.nemotron_asr.model_state_v2 import SAMPLED_TOKEN
+
+    a = stream_unit(state, "a", 3)
     assert _shape_fault(state, a) is None
     state.add_request(0, a)
     # a stream's first unit: a fresh stream starts with a CHUNK row
     # (REG-STATE-015)
     state.add_request(1, stream_unit(state, "b", 4))
     sl.attn(state)
-    snapshot = sl.inputs(state, ("a", "b"), (1, 0), scheduled=(2, 1))
+    snapshot = sl.inputs(state, ("a", "b"), (0, 0), scheduled=(2, 1))
     assert snapshot.planning_failed == {"a"}
     assert [b.request_id for b in snapshot.bindings] == ["a", "b"]
+    assert snapshot.token_ids[0] == SAMPLED_TOKEN, "the window was classified"
     sl.attn(state)
-    assert not sl.inputs(state, ("a", "b"), (1, 0)).planning_failed
+    assert not sl.inputs(state, ("a", "b"), (0, 0)).planning_failed
 
 
 # @spec REG-STATE-014, REG-STATE-015
 def test_a_multi_token_row_fails_alone_at_planning(state):
-    """``a`` is shaped as the processor builds a stream (four carriers, each
-    with its unit's feature), so only the row's three scheduled tokens fail
-    it; its first token alone is a clean CHUNK row."""
-    a = stream_units(state, "a", 3, 4)
+    """``a`` is shaped as the processor builds a stream, and its first unit
+    runs as a clean CHUNK row at position 0. Its next row, past the prompt,
+    schedules three sampled positions, so only the row's token count fails
+    it, classifying none of its tokens. The step's other row is unaffected,
+    and a one-token row of ``a`` at the same position is clean."""
+    from vllm_nemotron_asr_streaming.nemotron_asr.model_state_v2 import SAMPLED_TOKEN
+
+    a = stream_unit(state, "a", 3)
     assert _shape_fault(state, a) is None
     state.add_request(0, a)
+    sl.attn(state)
+    first = sl.inputs(state, ("a",), (0,))
+    assert not first.planning_failed
+    assert first.token_ids == (_carrier(state),)
     # a stream's first unit: a fresh stream starts with a CHUNK row
     # (REG-STATE-015)
     state.add_request(1, stream_unit(state, "b", 4))
     sl.attn(state)
-    snapshot = sl.inputs(state, ("a", "b"), (0, 0), scheduled=(3, 1))
+    snapshot = sl.inputs(state, ("a", "b"), (1, 0), scheduled=(3, 1))
     assert not snapshot.dummy_run
     assert snapshot.planning_failed == {"a"}
     assert "b" not in snapshot.planning_failed
+    assert snapshot.token_ids[0] == SAMPLED_TOKEN
     sl.attn(state)
-    assert not sl.inputs(state, ("a", "b"), (0, 0)).planning_failed
+    assert not sl.inputs(state, ("a", "b"), (1, 0)).planning_failed
+
+
+#: Requests as core delivers them, by what the request-shape rule's one-token
+#: clause decides (REG-STATE-015): name -> (request builder, holds one token
+#: to prefill). ``C`` is the stream carrier and ``E`` the EOU token; a
+#: continuing turn's first token is its frontier.
+_ONE_TOKEN_CASES = {
+    "fresh unit": (lambda st: stream_unit(st, "a", 3), True),
+    "fresh two units": (lambda st: stream_units(st, "a", 3, 2), False),
+    "fresh three units": (lambda st: stream_units(st, "a", 3, 3), False),
+    "fresh unit then EOU": (
+        lambda st: dataclasses.replace(
+            stream_unit(st, "a", 3),
+            prompt_token_ids=[_carrier(st), _eou(st)],
+            prefill_token_ids=[_carrier(st), _eou(st)],
+        ),
+        False,
+    ),
+    "turn: frontier, unit": (lambda st: stream_turn(st, "a", 3, (_carrier(st),)), True),
+    "turn: frontier, EOU": (lambda st: stream_turn(st, "a", 3, (_eou(st),)), True),
+    "turn: frontier, label": (lambda st: stream_turn(st, "a", 3, (9,)), True),
+    "turn: frontier, two units": (
+        lambda st: stream_turn(st, "a", 3, (_carrier(st), _carrier(st))),
+        False,
+    ),
+    "turn: frontier, unit, EOU": (
+        lambda st: stream_turn(st, "a", 3, (_carrier(st), _eou(st))),
+        False,
+    ),
+    "turn: frontier, label, unit": (
+        lambda st: stream_turn(st, "a", 3, (9, _carrier(st))),
+        False,
+    ),
+}
+
+
+def _carrier(state) -> int:
+    return int(state.model.config.audio_chunk_token_id)
+
+
+def _eou(state) -> int:
+    return int(state.model.config.eou_token_id)
+
+
+@pytest.mark.parametrize("case", list(_ONE_TOKEN_CASES))
+# @spec REG-STATE-015
+def test_the_shape_rule_refuses_more_than_one_token_to_prefill(state, case):
+    """The one-token clause: a request whose delivered prompt holds more than
+    one token from its delivered ``num_computed_tokens`` on is not shaped as
+    the processor and core's session turns build it. A fresh request is one
+    token long, and a continuing turn is the frontier and one new token,
+    which may be a control token (a direct engine client's forced EOU, which
+    the transaction judges) or a label. Every other part of each request is
+    shaped as the processor builds it."""
+    make, one_token = _ONE_TOKEN_CASES[case]
+    request = make(state)
+    fault = _shape_fault(state, request)
+    if one_token:
+        assert fault is None, fault
+    else:
+        assert fault is not None, "a request of more than one token to prefill passed"
+
+
+def _live_stream(state, req_id: str, slot: int) -> None:
+    """``req_id``'s first unit ran a step and core removed it to fold its
+    next turn (REG-STATE-011)."""
+    state.add_request(0, stream_unit(state, req_id, slot))
+    sl.attn(state)
+    sl.inputs(state, (req_id,), (0,))
+    state.remove_request(req_id)
+
+
+#: Inputs that hold more than one token to prefill, as core delivers them
+#: (REG-STATE-023): name -> (request builder, tokens to prefill, whether the
+#: request continues a live stream).
+_LONGER_INPUTS = {
+    "fresh two units": (lambda st: stream_units(st, "a", 3, 2), 2, False),
+    "fresh three units": (lambda st: stream_units(st, "a", 3, 3), 3, False),
+    "turn of two units": (
+        lambda st: stream_turn(st, "a", 3, (_carrier(st), _carrier(st))),
+        2,
+        True,
+    ),
+}
+
+
+def _splits(total: int) -> list[tuple[int, ...]]:
+    """Every split of ``total`` tokens into prefill chunks, in order."""
+    if total == 0:
+        return [()]
+    return [
+        (first, *rest)
+        for first in range(1, total + 1)
+        for rest in _splits(total - first)
+    ]
+
+
+_SPLIT_CASES = [
+    pytest.param(name, split, id=f"{name}-{'+'.join(map(str, split))}")
+    for name, (_, total, _) in _LONGER_INPUTS.items()
+    for split in _splits(total)
+]
+
+
+@pytest.mark.parametrize("name, split", _SPLIT_CASES)
+# @spec REG-STATE-023, REG-STATE-015, TXG-COV-010
+def test_a_longer_input_fails_on_its_first_scheduled_chunk_for_every_split(
+    state, name, split
+):
+    """Under chunked prefill core may schedule any prefix of a longer input
+    as a row of its own. Whatever the split, the first step that schedules
+    any of the request's tokens fails it at planning: the row stays in the
+    step's plan at its scheduled position, in the planning-failed set, and
+    the step's other row is unaffected. A one-token first chunk is a clean
+    CHUNK row by its own window and envelope, so only the verdict recorded
+    at ``add_request`` fails it."""
+    make, _, continues = _LONGER_INPUTS[name]
+    if continues:
+        _live_stream(state, "a", 3)
+    request = make(state)
+    start = int(request.num_computed_tokens)
+    state.add_request(0, request)
+    state.add_request(1, stream_unit(state, "b", 4))
+    sl.attn(state)
+    snapshot = sl.inputs(state, ("a", "b"), (start, 0), scheduled=(split[0], 1))
+    assert not snapshot.dummy_run
+    assert snapshot.planning_failed == {"a"}, (split, snapshot.planning_failed)
+    assert [b.request_id for b in snapshot.bindings] == ["a", "b"]
+
+
+# @spec REG-STATE-015, REG-STATE-008, REG-STATE-014
+def test_the_window_checks_judge_a_row_before_its_recorded_verdict(state):
+    """A request with a recorded shape fault (two units) still has each
+    row's window judged first: a window crossing the end of its prompt, or
+    of more than one token, leaves the row's tokens unclassified (a sampled
+    token). A row with a one-token window is then failed by the recorded
+    verdict."""
+    from vllm_nemotron_asr_streaming.nemotron_asr.model_state_v2 import SAMPLED_TOKEN
+
+    a = stream_units(state, "a", 3, 2)
+    state.add_request(0, a)
+    state.add_request(1, stream_unit(state, "b", 4))
+    sl.attn(state)
+    crossing = sl.inputs(state, ("a", "b"), (1, 0), scheduled=(2, 1))
+    assert crossing.planning_failed == {"a"}
+    assert crossing.token_ids[0] == SAMPLED_TOKEN
+    sl.attn(state)
+    one = sl.inputs(state, ("a", "b"), (0, 0))
+    assert one.planning_failed == {"a"}, "the recorded verdict did not fail the row"
+
+
+def _device_envelope(state, req_id: str, slot: int):
+    """A two-unit stream request whose first unit's envelope is not
+    host-resident (a meta tensor stands for a device payload): envelope
+    resolution would raise for it, a fault only core's plumbing can
+    produce (REG-STATE-015)."""
+    from vllm.multimodal.inputs import MultiModalFieldElem, MultiModalKwargsItem
+
+    request = stream_units(state, req_id, slot, 2)
+    first, second = request.mm_features
+    elem = first.data["audio"]
+    moved = MultiModalKwargsItem(
+        {
+            "audio": MultiModalFieldElem(
+                torch.empty_like(elem.data, device="meta"), elem.field
+            )
+        }
+    )
+    return dataclasses.replace(
+        request, mm_features=[dataclasses.replace(first, data=moved), second]
+    )
+
+
+# @spec REG-STATE-015
+def test_a_recorded_verdict_fails_the_row_before_envelope_resolution(state):
+    """A row of a request whose latest ``add_request`` recorded a shape
+    fault fails before envelope resolution, so an envelope fault of that row
+    that would otherwise raise does not: the step plans, the row fails at
+    planning and the step's other row is unaffected."""
+    bad = _device_envelope(state, "a", 3)
+    assert _shape_fault(state, bad) is not None, "the request has no shape fault"
+    state.add_request(0, bad)
+    state.add_request(1, stream_unit(state, "b", 4))
+    sl.attn(state)
+    snapshot = sl.inputs(state, ("a", "b"), (0, 0))
+    assert snapshot.planning_failed == {"a"}
 
 
 # ---------------------------------------------------------------------------

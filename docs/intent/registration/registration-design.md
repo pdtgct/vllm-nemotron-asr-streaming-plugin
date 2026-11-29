@@ -47,7 +47,20 @@ mode below do not exist and core rejects `--config-format nemotron_asr_streaming
    session factory checks its own calls (the `session` design). `register()` initializes no device
    and loads no model; the imports it needs may pull in engine modules transitively.
 2. **Architecture.** `ModelRegistry.register_model("Nemotron3_5AsrStreamingForRNNT",
-   "vllm_nemotron_asr_streaming.model:Nemotron3_5AsrStreamingForRNNT")`, a lazy reference.
+   "vllm_nemotron_asr_streaming:Nemotron3_5AsrStreamingForRNNT")`, a lazy reference to the
+   package. The package resolves that name on first access through a module `__getattr__`,
+   which imports `vllm_nemotron_asr_streaming.model` and returns its class, so importing the
+   package still imports no model module. The reference names the package because of core's
+   model-info cache. Core records what it reads of a registered class (its interfaces and its
+   persistent-state settings, such as `persistent_state_chunked_prefill`) under
+   `$VLLM_CACHE_ROOT/modelinfos`, keyed on a hash of the referenced module's file. When that file
+   is a package's `__init__.py`, the hash covers every `.py` file under the package
+   (`_LazyRegisteredModel._get_modelinfo_module_hash`). The class is defined in
+   `nemotron_asr/nemotron_asr.py`, and `model.py` only re-exports it. A reference to
+   `vllm_nemotron_asr_streaming.model` would therefore key the cache on `model.py` alone. A class
+   setting changed in a later version of the plugin would then be read from the earlier
+   version's entry, and core would configure the engine from the stale value (REG-003, REG-019,
+   REG-020).
 3. **Configuration hook.** `MODELS_CONFIG_MAP["Nemotron3_5AsrStreamingForRNNT"]` set to the
    plugin's verify-and-update class (post-override validation, below).
 4. **Config parser.** `register_config_parser("nemotron_asr_streaming")` installs the card parser.
@@ -1242,6 +1255,7 @@ adding it here and to the import-time check.
 | Decision | Chosen | Alternatives Considered | Rationale |
 |----------|--------|------------------------|-----------|
 | Where a request carries its endpoint policy | `SamplingParams.extra_args["endpoint_policy"]` | A request field core does not carry to the model state (`additional_information`); a plugin-owned side channel | Core's `NewRequestData` carries the sampling parameters to the model state, and `extra_args` is the sampling parameters' generic channel for model-specific options; a field core does not populate cannot reach the model |
+| Registry reference of the model class | The package, `vllm_nemotron_asr_streaming:Nemotron3_5AsrStreamingForRNNT`, resolved by a module `__getattr__` | `vllm_nemotron_asr_streaming.model:…` (core's model-info cache is then keyed on that re-exporting file alone, so a changed class setting is read stale from an earlier version's entry); a revision constant in `model.py` (it invalidates the cache only when someone remembers to change it); deleting core's cache entry in `register()` (depends on core's private cache layout) | For a package `__init__.py` core hashes every module of the package, so any change to the plugin's code invalidates the entry with no step to remember. The cache file's name also changes with the reference, so entries written under the earlier reference are never read |
 | How the card becomes a served config | A registered config parser selected by `--config-format nemotron_asr_streaming` | `AutoConfig` registration for `nemotron3_5_asr`; `--hf-overrides` alone | Registering the card's `model_type` would claim the offline plugin's configuration; overrides apply after the configuration is built, too late for translation |
 | Where launch options are resolved | Post-override validation of the final configuration; the parser reads only the checkpoint | Reading `hf_overrides` inside the parser; a plugin-specific environment variable | Core gives the parser only flat overrides, applies dictionary overrides after it, and also calls it with none when deriving a generation configuration |
 | Control tokens in the tokenizer | A registered tokenizer mode that appends them as special tokens, with park as the tokenizer's EOS | Publishing a modified tokenizer; leaving them unknown | Core detokenizes every token; unknown IDs break detokenization and unmarked ones appear in text; the card must stay usable unmodified |

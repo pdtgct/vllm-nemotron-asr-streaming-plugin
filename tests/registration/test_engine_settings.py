@@ -404,6 +404,285 @@ def test_model_state_lists_every_failed_setting_in_one_error(
 
 
 # --------------------------------------------------------------------------
+# Chunked prefill and the scheduler's limits (REG-ENG-033)
+# --------------------------------------------------------------------------
+
+#: The scheduler settings the plugin neither sets nor changes (REG-ENG-033).
+SCHEDULER_LIMITS = ("enable_chunked_prefill", "max_num_batched_tokens", "max_num_seqs")
+#: A setting the configuration does not have.
+ABSENT = object()
+
+#: Scheduler settings as given: name -> settings. Each budget and sequence
+#: limit is one no default produces, so a hook or constructor that sets
+#: either (to 2048, say) changes it. ``enable_chunked_prefill`` is on, off,
+#: explicitly ``None`` (unset, as core's engine arguments leave it before
+#: they resolve it) or absent (the attribute missing).
+CHUNKED_SETTINGS = {
+    "on-3000-37": {
+        "enable_chunked_prefill": True,
+        "max_num_batched_tokens": 3000,
+        "max_num_seqs": 37,
+    },
+    "off-90000-37": {
+        "enable_chunked_prefill": False,
+        "max_num_batched_tokens": 90000,
+        "max_num_seqs": 37,
+    },
+    "None-5000-41": {
+        "enable_chunked_prefill": None,
+        "max_num_batched_tokens": 5000,
+        "max_num_seqs": 41,
+    },
+    "absent-4096-41": {"max_num_batched_tokens": 4096, "max_num_seqs": 41},
+}
+
+
+def _limits(scheduler_config) -> tuple:
+    return tuple(getattr(scheduler_config, name, ABSENT) for name in SCHEDULER_LIMITS)
+
+
+def _given(settings: dict) -> tuple:
+    return tuple(settings.get(name, ABSENT) for name in SCHEDULER_LIMITS)
+
+
+@pytest.fixture
+def hook_calls(monkeypatch):
+    """Record the scheduler's limits before and after each call core makes
+    to the plugin's configuration hook, which still runs."""
+    cls = _hook()
+    original = cls.verify_and_update_config
+    calls: list[tuple[tuple, tuple]] = []
+
+    def recording(vllm_config):
+        before = _limits(vllm_config.scheduler_config)
+        original(vllm_config)
+        calls.append((before, _limits(vllm_config.scheduler_config)))
+
+    monkeypatch.setattr(cls, "verify_and_update_config", staticmethod(recording))
+    return calls
+
+
+def _keeps_given_limits(limits: tuple, given: tuple) -> bool:
+    """``limits`` hold each budget and sequence limit ``given`` names (an
+    absent one is core's to resolve)."""
+    return all(
+        want is ABSENT or have == want
+        for have, want in zip(limits[1:], given[1:], strict=True)
+    )
+
+
+def _assert_hook_changed_nothing(hook_calls, given: tuple) -> None:
+    """Core ran the hook, the hook saw ``given``'s budget and sequence limit,
+    and it left all three settings as it found them."""
+    assert hook_calls, "core did not run the plugin's configuration hook"
+    for before, after in hook_calls:
+        assert _keeps_given_limits(before, given), ("the hook saw", before, given)
+        assert after == before, ("the hook changed", before, "to", after)
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("case", list(CHUNKED_SETTINGS))
+@pytest.mark.parametrize("runner", ["eager", "hook"])
+# @spec REG-ENG-033, REG-ENG-001
+def test_the_hook_accepts_every_chunked_prefill_setting_and_changes_no_limit(
+    engine_config, platform, runner, case, async_scheduling
+):
+    """``verify_and_update_config`` refuses no ``enable_chunked_prefill``
+    setting (on, off, explicitly ``None`` or absent), in either runner
+    configuration and with asynchronous scheduling on or off, and leaves the
+    chunked-prefill setting, the token budget and the sequence limit as it
+    found them."""
+    from vllm.config import CUDAGraphMode
+    from vllm.config.compilation import CompilationMode
+
+    settings = {}
+    if runner == "hook":
+        platform(True)
+        settings = {
+            "enforce_eager": False,
+            "compilation_config": SimpleNamespace(
+                mode=CompilationMode.NONE,
+                cudagraph_mode=CUDAGraphMode.NONE,
+                use_breakable_cudagraph=None,
+            ),
+        }
+    config = engine_config(async_scheduling=async_scheduling, **settings)
+    for name, value in CHUNKED_SETTINGS[case].items():
+        setattr(config.scheduler_config, name, value)
+    assert _limits(config.scheduler_config) == _given(CHUNKED_SETTINGS[case])
+    before = dict(vars(config.scheduler_config))
+    _hook().verify_and_update_config(config)
+    assert vars(config.scheduler_config) == before
+
+
+#: The settings a ``SchedulerConfig`` takes (it refuses an explicit ``None``).
+_SCHEDULER_CONFIG_CASES = ["on-3000-37", "off-90000-37", "absent-4096-41"]
+
+
+@pytest.mark.parametrize(
+    "case, async_scheduling",
+    [(case, False) for case in _SCHEDULER_CONFIG_CASES] + [("on-3000-37", True)],
+    ids=[*_SCHEDULER_CONFIG_CASES, "on-3000-37-async"],
+)
+# @spec REG-ENG-033, REG-ENG-001
+def test_real_vllm_config_with_any_chunked_prefill_setting_constructs(
+    make_model_config,
+    make_vllm_config,
+    card_dir,
+    build_model_state,
+    hook_calls,
+    fresh_model_info,
+    case,
+    async_scheduling,
+):
+    """A real configuration at the README's ``--max-model-len 77000`` with
+    chunked prefill on (a 3000-token budget and 37 sequences, with
+    asynchronous scheduling requested or not), off (a 90,000-token budget) or
+    absent (``SchedulerConfig``'s default) and the
+    given budget and sequence limit constructs, with the plugin's hook run:
+    core keeps the given settings, and the hook sees them and changes none.
+    The model state's construction, observed on its own, then accepts the
+    configuration (with ``async_scheduling`` set to ``True`` where it was
+    requested, since the CPU platform's own hook turns it off) and changes
+    none of the three. Without the model's
+    ``persistent_state_chunked_prefill`` declaration (REG-TASK-006), core
+    refuses chunked prefill on for this model."""
+    settings = CHUNKED_SETTINGS[case]
+    given = _given(settings)
+    config = make_vllm_config(
+        make_model_config(card_dir, max_model_len=77000),
+        async_scheduling=async_scheduling,
+        chunked_prefill=settings.get("enable_chunked_prefill"),
+        max_num_batched_tokens=settings["max_num_batched_tokens"],
+        max_num_seqs=settings["max_num_seqs"],
+    )
+    _assert_hook_changed_nothing(hook_calls, given)
+    resolved = _limits(config.scheduler_config)
+    assert _keeps_given_limits(resolved, given), resolved
+    if given[0] is not ABSENT:
+        assert resolved[0] is given[0], resolved
+    if async_scheduling:
+        config.scheduler_config.async_scheduling = True
+    build_model_state(config)
+    assert _limits(config.scheduler_config) == resolved
+
+
+@pytest.mark.parametrize("case", ["on-3000-37", "None-5000-41"])
+# @spec REG-ENG-033
+def test_core_engine_arguments_with_chunked_prefill_on_or_unset_construct(
+    repo_root, card_dir, hook_calls, fresh_model_info, monkeypatch, case
+):
+    """Core's engine arguments on CPU (``EngineArgs.create_engine_config``,
+    which loads no weights) with ``enable_chunked_prefill`` on or explicitly
+    ``None`` (core resolves it from the model, REG-ENG-034) and an explicit
+    budget and sequence limit construct: core resolves chunked prefill on,
+    keeps the budget and the sequence limit, and the hook sees them and
+    changes none of the three. Without the model's
+    ``persistent_state_chunked_prefill`` declaration (REG-TASK-006), core
+    resolves an unset setting off and refuses it on."""
+    import os
+
+    from vllm.engine.arg_utils import EngineArgs
+
+    from vllm_nemotron_asr_streaming import register
+
+    paths = [str(repo_root), *filter(None, [os.environ.get("PYTHONPATH")])]
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(paths))
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    register()
+    settings = CHUNKED_SETTINGS[case]
+    config = EngineArgs(
+        model=str(card_dir),
+        config_format="nemotron_asr_streaming",
+        tokenizer_mode="nemotron_asr_streaming",
+        hf_overrides={"num_lookahead_tokens": 3},
+        enforce_eager=True,
+        dtype="float32",
+        max_model_len=77000,
+        async_scheduling=False,
+        **settings,
+    ).create_engine_config()
+    _assert_hook_changed_nothing(hook_calls, _given(settings))
+    scheduler = config.scheduler_config
+    assert scheduler.enable_chunked_prefill is True
+    assert _keeps_given_limits(_limits(scheduler), _given(settings))
+
+
+# @spec REG-ENG-033
+def test_core_refuses_an_explicit_budget_below_max_num_seqs(
+    make_model_config, make_vllm_config, card_dir, hook_calls
+):
+    """With chunked prefill on, an explicit token budget below
+    ``max_num_seqs`` (36 for 37 sequences), passed to core as given, is
+    refused by core's ``SchedulerConfig``; nothing raises the budget to the
+    sequence limit, and the configuration hook never sees the settings."""
+    model_config = make_model_config(card_dir)
+    with pytest.raises(
+        ValueError,
+        match=r"max_num_batched_tokens \(36\) must be greater than or equal to "
+        r"max_num_seqs \(37\)",
+    ):
+        make_vllm_config(
+            model_config,
+            chunked_prefill=True,
+            max_num_batched_tokens=36,
+            max_num_seqs=37,
+        )
+    assert hook_calls == []
+
+
+#: Model-construction settings. The token budget sizes the model state's
+#: per-token buffers, so the budget with chunked prefill off is an unusual
+#: one above the harness's ``max_model_len`` (2048), not 90,000. With the
+#: setting absent the harness leaves the budget to core's default
+#: (``support.model_harness.build_vllm_config``), so only the sequence limit
+#: is given.
+_MODEL_CASES = {
+    "on-3000-37": CHUNKED_SETTINGS["on-3000-37"],
+    "off-4100-37": {
+        "enable_chunked_prefill": False,
+        "max_num_batched_tokens": 4100,
+        "max_num_seqs": 37,
+    },
+    "absent-41": {"max_num_seqs": 41},
+}
+
+
+@pytest.mark.parametrize("case", list(_MODEL_CASES))
+# @spec REG-ENG-033
+def test_model_construction_accepts_every_chunked_prefill_setting(
+    tmp_path, hook_calls, fresh_model_info, case
+):
+    """The model itself (with its state layer, on CPU) and its model state
+    construct under each chunked-prefill setting with the given budget and
+    sequence limit, and each, observed on its own, leaves the three settings
+    unchanged, as the configuration hook did."""
+    from support import model_harness as h
+
+    settings = _MODEL_CASES[case]
+    given = _given(settings)
+    card = h.write_runnable_card(tmp_path / "card")
+    config = h.build_vllm_config(
+        card,
+        overrides={
+            "encoder_execution_arm": "eager",
+            "decode_dispatch_arm": "dense-eager",
+        },
+        enable_chunked_prefill=settings.get("enable_chunked_prefill"),
+        **{k: v for k, v in settings.items() if k != "enable_chunked_prefill"},
+    )
+    _assert_hook_changed_nothing(hook_calls, given)
+    resolved = _limits(config.scheduler_config)
+    assert _keeps_given_limits(resolved, given), resolved
+    model = h.build_model(config)
+    assert _limits(config.scheduler_config) == resolved, "the model changed a limit"
+    h.build_model_state(config, model)
+    assert _limits(config.scheduler_config) == resolved, (
+        "the model state changed a limit"
+    )
+
+
+# --------------------------------------------------------------------------
 # Native burst's configuration check
 #
 # REG-ENG-008 describes cores that support native burst; this build's core
@@ -1226,3 +1505,89 @@ def test_model_state_reruns_the_transaction_graph_checks(
     assert "transaction_graph_populations" in message
     assert "--enforce-eager" in message, message
     _no_state_layer_refusal(message)
+
+
+# --------------------------------------------------------------------------
+# Core's resolution of the README's serve command on CUDA (REG-ENG-034)
+# --------------------------------------------------------------------------
+
+
+def _readme_serve_arguments(repo_root, model) -> list[str]:
+    """The README's serve command (its first fenced ``vllm serve`` block,
+    continuation lines joined) as ``vllm serve``'s arguments, with ``model``
+    in place of the Hub model ID. Every flag is the README's."""
+    import shlex
+
+    readme = (repo_root / "README.md").read_text()
+    blocks = re.findall(r"```[a-z]*\n(.*?)```", readme, flags=re.S)
+    commands = [b for b in blocks if "vllm serve" in b]
+    assert commands, "README has no `vllm serve` command"
+    argv = shlex.split(re.sub(r"\\\s*\n\s*", " ", commands[0]))
+    assert argv[:2] == ["vllm", "serve"], argv
+    return ["--model", str(model), *argv[3:]]
+
+
+def _engine_config_for(arguments: list[str]):
+    """Core's engine configuration for ``arguments`` as the API server
+    builds it (``EngineArgs.create_engine_config``, which loads no weights),
+    and the parsed arguments."""
+    from vllm.engine.arg_utils import AsyncEngineArgs
+    from vllm.usage.usage_lib import UsageContext
+    from vllm.utils.argparse_utils import FlexibleArgumentParser
+
+    from vllm_nemotron_asr_streaming import register
+
+    register()
+    parser = AsyncEngineArgs.add_cli_args(FlexibleArgumentParser())
+    args = AsyncEngineArgs.from_cli_args(parser.parse_args(arguments))
+    return args.create_engine_config(UsageContext.OPENAI_API_SERVER), args
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(
+    "added",
+    [(), ("--enable-chunked-prefill",), ("--no-enable-chunked-prefill",)],
+    ids=["unchanged", "on", "off"],
+)
+# @spec REG-ENG-034
+def test_core_resolves_the_readme_serve_command_on_cuda(
+    repo_root, card_dir, added, monkeypatch, fresh_model_info
+):
+    """Core builds the engine configuration for the README's serve command
+    (the synthetic card in place of the Hub model ID), unchanged or with a
+    chunked-prefill flag added, and accepts all three. It resolves chunked
+    prefill on for the unchanged command and with ``--enable-chunked-prefill``,
+    and for the unchanged command a token budget equal to the API server's
+    default from ``EngineArgs.get_batch_defaults`` for this device, doubled
+    only in the throughput performance mode and capped at
+    ``max_num_seqs × max_model_len``: below ``--max-model-len 77000``."""
+    from vllm.engine.arg_utils import EngineArgs
+    from vllm.usage.usage_lib import UsageContext
+
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    arguments = _readme_serve_arguments(repo_root, card_dir) + list(added)
+    config, args = _engine_config_for(arguments)
+    scheduler = config.scheduler_config
+    if added != ("--no-enable-chunked-prefill",):
+        assert scheduler.enable_chunked_prefill is True, added
+    else:
+        assert scheduler.enable_chunked_prefill is False
+    if added:
+        return
+    # The oracle leaves out two branches of core's budget resolution
+    # (``vllm/engine/arg_utils.py:3192-3198`` and ``:3222-3246`` at
+    # ``9503e3b878``): the batched data-parallel MoE default and the floor for
+    # multimodal prefix-LM models. Neither applies to this model at world
+    # size 1: it is not a prefix-LM model and runs no data parallelism.
+    defaults, _ = EngineArgs.get_batch_defaults(world_size=1)
+    expected = defaults[UsageContext.OPENAI_API_SERVER]
+    if args.performance_mode == "throughput":
+        expected *= 2
+    max_model_len = config.model_config.max_model_len
+    expected = min(expected, scheduler.max_num_seqs * max_model_len)
+    assert max_model_len == 77000
+    assert scheduler.max_num_batched_tokens == expected, (
+        scheduler.max_num_batched_tokens,
+        expected,
+    )
+    assert scheduler.max_num_batched_tokens < 77000
