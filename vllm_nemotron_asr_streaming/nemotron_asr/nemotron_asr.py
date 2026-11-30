@@ -1472,7 +1472,7 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
         graph_pool: Any,
     ) -> tuple[int | None, int | None, float]:
         """Capture every segment graph for the server's geometry: the encoder
-        at each CHUNK count, then the decoder at each tier, then the
+        at each encoder capture size, then the decoder at each tier, then the
         CHUNK-bucket cells, on ``stream`` into ``graph_pool`` (core's capture
         hook) or core's own (``None``). Logs the capture line and returns the
         free-memory readings around the capture and its time.
@@ -1565,8 +1565,11 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
             ", ".join(arms),
         )
 
+    # @spec REG-MEM-015
     def _capture_identity(self, capture: str) -> str:
-        """The runner configuration, the capture, the arms, the server's
+        """The runner configuration, the capture, the arms, the encoder
+        capture sizes of a graphed encoder arm (the served
+        ``encoder_capture_sizes``, their number and the largest), the server's
         geometry and ``max_num_seqs``, as the capture line and the failure
         messages name them."""
         from vllm_nemotron_asr_streaming.lookahead import (
@@ -1576,12 +1579,21 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
 
         lookahead = served_lookahead(self.config)
         runner = "hook configuration" if self._graphs_by_core else "--enforce-eager"
-        encoder = getattr(self._encoder_execution, "arm", None) or "eager"
+        execution = self._encoder_execution
+        encoder = getattr(execution, "arm", None) or "eager"
         decoder = getattr(self.config, "decode_dispatch_arm", None) or "compact-eager"
+        sizes = ""
+        if encoder in ("dense-graphed", "eager-graphed"):
+            captured = tuple(execution.warmup_populations)
+            sizes = (
+                f"; encoder_capture_sizes {execution.capture_sizes_mode} "
+                f"({len(captured)} sizes, largest {captured[-1]})"
+            )
         return (
             f"{runner} runner, {capture}; encoder_execution_arm {encoder}, "
-            f"decode_dispatch_arm {decoder}; geometry {cadence_label(lookahead)} "
-            f"(lookahead {lookahead}); max_num_seqs {self._max_num_seqs}"
+            f"decode_dispatch_arm {decoder}{sizes}; geometry "
+            f"{cadence_label(lookahead)} (lookahead {lookahead}); "
+            f"max_num_seqs {self._max_num_seqs}"
         )
 
     def _failing_segment_graph(self) -> str:
@@ -1605,9 +1617,9 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
             return f"the decoder graph at tier {tier} ({labels[geometry]})"
         cell = self._encoder_execution.capture_in_progress
         if cell is not None:
-            geometry, count = cell
-            return f"the encoder graph at CHUNK count {count} ({labels[geometry]})"
-        return "a segment graph (before its first CHUNK count or tier)"
+            geometry, size = cell
+            return f"the encoder graph at capture size {size} ({labels[geometry]})"
+        return "a segment graph (before its first encoder capture size or tier)"
 
     # @spec REG-MEM-017
     def _capture_remedies(self, *, serving: bool) -> str:

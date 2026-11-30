@@ -143,8 +143,9 @@ def manifest_page_bytes(config: Any) -> int:
 
 def memory_contributors(config: Any) -> tuple[str, ...]:
     """The configured options that enlarge the model's execution memory or
-    graphs (diagnostic only; core reads none of them): ``max_num_seqs`` and
-    the two segment arms when graphed execution is configured,
+    graphs (diagnostic only; core reads none of them): ``max_num_seqs``, the
+    two segment arms and ``encoder_capture_sizes`` when graphed execution is
+    configured,
     ``chunk_bucket_graph_populations`` when it is non-empty, and
     ``transaction_graph_populations`` while transaction graphs are on."""
     from vllm_nemotron_asr_streaming.engine_flags import (
@@ -159,7 +160,12 @@ def memory_contributors(config: Any) -> tuple[str, ...]:
 
     names: list[str] = []
     if graphed_execution_configured(config):
-        names += ["max_num_seqs", "encoder_execution_arm", "decode_dispatch_arm"]
+        names += [
+            "max_num_seqs",
+            "encoder_execution_arm",
+            "encoder_capture_sizes",
+            "decode_dispatch_arm",
+        ]
     if getattr(config, "chunk_bucket_graph_populations", ()):
         names.append("chunk_bucket_graph_populations")
     if transaction_graphs_on(config):

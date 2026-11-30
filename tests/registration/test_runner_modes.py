@@ -287,6 +287,14 @@ def _sized(config, sizing):
     return config
 
 
+#: Transaction graphs on, with the encoder capture sizes they need
+#: (REG-VAL-009).
+TRANSACTION_GRAPHS_ON = {
+    "transaction_graph_populations": [2],
+    "encoder_capture_sizes": "exact",
+}
+
+
 @pytest.mark.parametrize("sizing", list(_SIZINGS))
 @pytest.mark.parametrize("stage", ["model", "model-state"])
 # @spec REG-ENG-006, REG-VAL-008, REG-018, TXG-CFG-016, TXG-CFG-003, TXG-CFG-011
@@ -297,7 +305,7 @@ def test_construction_accepts_transaction_graphs_under_the_restricted_startup(
     synchronous scheduling, explicit ``cudagraph_mode`` and compilation mode
     NONE and a population within the admission limit, construction accepts
     transaction graphs under every KV-cache sizing core offers."""
-    settings = {"hf": {"transaction_graph_populations": [2]}}
+    settings = {"hf": TRANSACTION_GRAPHS_ON}
     if stage == "model":
         config = _sized(stages.config(right_context=0, **settings), sizing)
         stages.model(config)
@@ -320,7 +328,7 @@ def test_construction_refuses_transaction_graphs_outside_the_restricted_startup(
     from support import txg_conditions as c
 
     settings = {
-        "hf": {"transaction_graph_populations": [2]},
+        "hf": TRANSACTION_GRAPHS_ON,
         "async_scheduling": True,
     }
     if stage == "model":

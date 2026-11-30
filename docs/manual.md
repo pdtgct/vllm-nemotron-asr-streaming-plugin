@@ -368,7 +368,9 @@ streams and actively scheduled files; `--max-num-active-seqs`, when set, lowers 
 admits. Each running request holds one state page, and core refuses to start when the KV cache
 holds fewer pages than requests that can be active. `--max-num-seqs` also sets the size of the
 segment graphs. The default `eager-graphed` encoder is
-captured at every CHUNK count from 1 to `max_num_seqs`. Under `--enforce-eager`, segment-graph memory
+captured at its capture sizes up to `max_num_seqs` ([Encoder capture sizes](#encoder-capture-sizes)).
+The figures in this section were measured with one encoder graph per CHUNK count, the behaviour of
+`encoder_capture_sizes` `"exact"`. Under `--enforce-eager`, segment-graph memory
 grows faster than linearly with `--max-num-seqs`, because core's split limit applies in the profiling
 step where the model captures
 ([evidence](evidence.md#second-round-split-limit-and-plain-default)). Under the serve command,
@@ -406,12 +408,34 @@ configurations with chunked prefill off ([evidence](evidence.md#tier-2-on-the-ta
 If a segment-graph capture cannot allocate, startup fails and reports the capture's figures. The
 remedies are a smaller `--max-num-seqs`, or the eager arms with `--enforce-eager`.
 
+### Encoder capture sizes
+
+The graphed encoder captures one graph per size of a list that `encoder_capture_sizes` in
+`--hf-overrides` selects:
+
+- `"vllm"`, the default: 1, 2, 4, the multiples of 8 below 256 and the multiples of 16 from 256,
+  each below `--max-num-seqs`, then `--max-num-seqs` itself, the pattern of core's default CUDA
+  graph capture sizes. At `--max-num-seqs` 64, 128, 256 and 512 the list has 11, 19, 35 and 51
+  sizes. A step's CHUNK rows replay the graph of the smallest size that holds them; the idle rows
+  are masked and reach no state page or output. Transcripts equal the eager arm's; the encoder's
+  outputs equal the eager arm's bit for bit only under `VLLM_BATCH_INVARIANT=1`.
+- `"exact"`: one graph at every count from 1 to `--max-num-seqs`, bitwise equal to the eager arm at
+  each step's own count. Startup takes longer, about quadratically in `--max-num-seqs`.
+
+```bash
+--hf-overrides '{"encoder_capture_sizes": "exact"}'
+```
+
+`chunk_bucket_graph_populations` and transaction graphs (`transaction_graph_populations`) need
+`"exact"`; the plugin refuses either with `"vllm"` or with the key absent. Any other value, and
+the retired key `encoder_population_bucketing`, are refused.
+
 ### The eager arms
 
 A segment arm is one execution variant of the encoder (`encoder_execution_arm`) or the RNN-T
-decoder (`decode_dispatch_arm`). The default arms are the `eager-graphed` encoder, captured at every
-CHUNK count from 1 to `max_num_seqs`, and the `dense-graphed` decoder, captured at padded population
-tiers. Card translation declares both. Their graphs, the segment graphs, are captured for the
+decoder (`decode_dispatch_arm`). The default arms are the `eager-graphed` encoder, captured at its
+capture sizes ([Encoder capture sizes](#encoder-capture-sizes)), and the `dense-graphed` decoder,
+captured at padded population tiers. Card translation declares both. Their graphs, the segment graphs, are captured for the
 server's one lookahead only. The eager arms capture nothing. The tests use them as the reference for the graphed arms:
 
 ```bash
@@ -491,11 +515,13 @@ vllm serve nvidia/nemotron-3.5-asr-streaming-0.6b \
     --max-num-seqs 64 \
     --num-gpu-blocks-override 65 \
     --max-model-len 82513 \
-    --hf-overrides '{"num_lookahead_tokens": 0, "transaction_graph_populations": [63]}'
+    --hf-overrides '{"num_lookahead_tokens": 0, "encoder_capture_sizes": "exact", "transaction_graph_populations": [63]}'
 ```
 
 The command runs the hook configuration (no `--enforce-eager`) at 80 ms (lookahead 0), with the
-default segment arms and native burst off. `--max-model-len 82513` holds a 600 s file at 80 ms. For
+default segment arms, the encoder captured at every CHUNK count (`encoder_capture_sizes`
+`"exact"`, which transaction graphs need, because each chunk cell nests the encoder graph at its
+own count) and native burst off. `--max-model-len 82513` holds a 600 s file at 80 ms. For
 160 ms, set `num_lookahead_tokens` to 1 and `--max-model-len` to at least 78,773.
 
 On the target core the option starts only under a restricted startup, which the command sets:
@@ -782,7 +808,7 @@ The plugin logs these lines at startup, among core's own lines:
 | Level | Message begins | When |
 | --- | --- | --- |
 | INFO | `Starting Nemotron persistent-state profile execution with <n> rows` | the model's profile execution on core's memory-profiling step |
-| INFO | `Nemotron segment graphs: <runner> runner, <capture>; encoder_execution_arm ..., decode_dispatch_arm ...; geometry ... (lookahead ...); max_num_seqs ...; retained ..., capture time ... s` | each segment-graph capture |
+| INFO | `Nemotron segment graphs: <runner> runner, <capture>; encoder_execution_arm ..., decode_dispatch_arm ...; encoder_capture_sizes ... (<n> sizes, largest <m>); geometry ... (lookahead ...); max_num_seqs ...; retained ..., capture time ... s` | each segment-graph capture |
 | INFO | `Nemotron graphed arms run eagerly on <device>, a platform or device without static graphs` | graphed arms requested on a device that cannot capture graphs |
 | WARNING | `Serving lookahead <r> (<ms>), a geometry the checkpoint does not declare` | lookahead 1 on the published card |
 | WARNING | `Nemotron segment graphs were not charged to the budget` | the hook configuration with the extensible KV cache off and either a fixed budget or core's estimate disabled; under the extensible KV cache an INFO line reports the same figures as measured, because core sizes the KV cache from the memory left after the capture |
@@ -847,6 +873,8 @@ failed start names every problem. The message begins with one of these prefixes:
 | `enforce_eager is off, so the hook configuration is required; unmet: ...` | no `--enforce-eager`, and the hook configuration is incomplete; the message lists each unmet condition | add `--enforce-eager`, or the missing `-cc.cudagraph_mode none` / `-cc.mode none` |
 | `no graph core's capture hook captures is selected` | the hook configuration with only eager arms | add `--enforce-eager` |
 | `encoder_execution_arm dense-graphed (compiled) is not captured through core's capture hook`, or the same for `chunk_bucket_graph_populations` | these need `--enforce-eager` | add `--enforce-eager` |
+| `encoder_capture_sizes ... is not supported for this model` | an unknown value, or `"vllm"` (or no value) with CHUNK-bucket graphs or transaction graphs | set `encoder_capture_sizes` `"vllm"` or `"exact"`; `"exact"` for CHUNK-bucket graphs and transaction graphs |
+| `encoder_population_bucketing is not supported for this model` | the retired key | remove it; `encoder_capture_sizes` selects the sizes |
 | `prefix caching must be False` | set explicitly on | remove the setting |
 | `experimental_native_burst` ... not supported on the state layer | native burst set | remove `experimental_native_burst` |
 | `The KV cache holds <n> requests of state that can't be recomputed, fewer than the <m> that can be active` (core's message) | the KV cache holds fewer state pages than requests that can be active | lower `--max-num-seqs` or `--max-num-active-seqs`, or raise `--num-gpu-blocks-override` or the budget |
@@ -965,6 +993,10 @@ Each item names a limit this manual states, the trigger that lifts it and what c
 - **Frontend streaming on the target core.** The session factory is not available there. Trigger:
   the session factory runs on core's automatic admission. Change: Builds and compatibility records
   a stage 2 commit, and Clients gains the frontend's streaming examples.
+- **Transaction graphs with the default encoder capture sizes.** Transaction graphs need
+  `encoder_capture_sizes` `"exact"`. Trigger: chunk cells that nest the padded encoder
+  (`registration` design, Future roadmap 19). Change: the transaction-graph serve command drops
+  the key, and Encoder capture sizes drops the condition.
 - **Transaction graphs beyond the restricted startup.** Trigger: the qualification covers the
   reduced modes and asynchronous scheduling. Change: the restricted startup's rows leave the
   Transaction graphs section.

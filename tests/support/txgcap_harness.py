@@ -65,6 +65,9 @@ LOOKAHEADS = (0, 1, 3, 6, 13)
 DEFAULT_ARMS = {
     "encoder_execution_arm": "eager-graphed",
     "decode_dispatch_arm": "dense-graphed",
+    # Transaction graphs need one encoder graph per CHUNK count
+    # (REG-VAL-009); the option-off arm keeps the same sizes.
+    "encoder_capture_sizes": "exact",
 }
 FRESH_ENGINE = re.compile(r"fresh engine", re.IGNORECASE)
 #: The page count of every serving state pool a CPU environment's
@@ -905,6 +908,8 @@ def _hook_configuration(vllm_config: Any, populations: Any) -> None:
     from vllm.config import CompilationMode, CUDAGraphMode
 
     setattr(vllm_config.model_config.hf_config, OPTION, populations)
+    # The encoder capture sizes the option needs (REG-VAL-009).
+    vllm_config.model_config.hf_config.encoder_capture_sizes = "exact"
     vllm_config.model_config.enforce_eager = False
     compilation = vllm_config.compilation_config
     compilation.cudagraph_mode = CUDAGraphMode.NONE

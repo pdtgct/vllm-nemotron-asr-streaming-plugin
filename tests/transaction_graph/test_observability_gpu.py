@@ -243,6 +243,7 @@ def _multiprocess_reader_run() -> dict:
             "num_lookahead_tokens": 0,
             "encoder_execution_arm": "eager-graphed",
             "decode_dispatch_arm": "dense-graphed",
+            "encoder_capture_sizes": "exact",
             api.KEY: [N],
         },
         gpu_memory_utilization=0.3,

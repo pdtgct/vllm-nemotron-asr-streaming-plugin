@@ -53,6 +53,7 @@ ARMS = {
         max_num_seqs=4,
         hf_overrides={
             "num_lookahead_tokens": SERVER_RIGHT_CONTEXT,
+            "encoder_capture_sizes": "exact",
             "transaction_graph_populations": [4],
         },
     ),

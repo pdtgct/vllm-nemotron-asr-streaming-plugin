@@ -17,6 +17,7 @@ from typing import Any
 
 from vllm.model_executor.models.config import VerifyAndUpdateConfig
 
+from .capture_sizes import capture_size_errors
 from .card_parser import SCHEMA_FIELDS, schema_errors
 from .engine_flags import check_engine_config
 from .identity import ARCHITECTURE
@@ -117,7 +118,7 @@ class Nemotron3_5AsrStreamingConfig(VerifyAndUpdateConfig):
     @staticmethod
     # @spec REG-LA-002, REG-LA-003, REG-LA-004, REG-LA-006, REG-LA-008
     # @spec REG-VAL-001, REG-VAL-002, REG-VAL-003, REG-VAL-004, REG-VAL-005
-    # @spec REG-VAL-006, REG-VAL-007
+    # @spec REG-VAL-006, REG-VAL-007, REG-VAL-009
     def verify_and_update_model_config(model_config: Any) -> None:
         from .nemotron_asr.manifests import REALTIME_MAX_TOKENS
 
@@ -137,6 +138,9 @@ class Nemotron3_5AsrStreamingConfig(VerifyAndUpdateConfig):
                 f"input token and {REALTIME_MAX_TOKENS} emitted tokens)"
             )
         errors += _locale_errors(hf_config)
+        # Encoder capture sizes and the retired bucketing key; validation
+        # reads the value and never writes it (REG-VAL-007).
+        errors += capture_size_errors(hf_config)
         blank = view.get("blank_token_id")
         park = (
             blank + 1

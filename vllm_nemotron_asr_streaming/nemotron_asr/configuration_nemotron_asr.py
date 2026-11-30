@@ -108,6 +108,7 @@ class NemotronASRConfig(PreTrainedConfig):
         card_num_lookahead_tokens: list[int] | None = None,
         endpoint_history_capacity_frames: int = 12,
         encoder_execution_arm: str | None = None,
+        encoder_capture_sizes: str = "vllm",
         decode_dispatch_arm: str | None = None,
         decode_dispatch_table: str | None = None,
         performance_gated: bool = False,
@@ -181,6 +182,10 @@ class NemotronASRConfig(PreTrainedConfig):
         # Absence retains the compatibility eager baseline; an experiment
         # stamps the resolved value into its evidence fingerprint.
         self.encoder_execution_arm = encoder_execution_arm
+        # The row counts a graphed encoder arm captures: "vllm" (core's
+        # default capture grid up to max_num_seqs) or "exact" (every count);
+        # validated by capture_sizes.capture_size_errors (REG-VAL-009).
+        self.encoder_capture_sizes = encoder_capture_sizes
         # Startup decode policy is part of the served artifact, not a
         # process-local default. Preserve all three fields through HF
         # serialization so build_decode_resolver sees the declaration

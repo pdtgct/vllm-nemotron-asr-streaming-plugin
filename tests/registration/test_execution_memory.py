@@ -49,6 +49,7 @@ REG-MS-006) are ``test_state_layer.py``; the ones here need the forward.
 from __future__ import annotations
 
 import ast
+import copy
 import dataclasses
 import gc
 import inspect
@@ -60,6 +61,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
+from support import encoder_padding as ep
 from support import model_harness as h
 from support.core_order import PROFILING_POOL, SERVING_POOL, CoreOrder
 from support.fake_cuda import MARGIN_BYTES, FakeCuda
@@ -111,6 +113,8 @@ ARMS = {
             "decode_dispatch_arm": "dense-graphed",
             "encoder_execution_arm": "eager-graphed",
             "chunk_bucket_graph_populations": [1],
+            # CHUNK-bucket graphs reserve exact cells (REG-VAL-009).
+            "encoder_capture_sizes": "exact",
         },
         1,
         2,
@@ -136,6 +140,16 @@ def batch_tiers(maximum: int) -> list[int]:
     return [*tiers, maximum]
 
 
+def capture_sizes_of(maximum: int, mode: str = "vllm") -> list[int]:
+    """The encoder capture sizes the configuration selects (REG-MEM-029),
+    written out from core's default grid (1, 2, 4; multiples of 8 below 256;
+    multiples of 16 from 256) independently of the implementation."""
+    if mode == "exact":
+        return list(range(1, maximum + 1))
+    grid = [1, 2, 4, *range(8, 256, 8), *range(256, maximum, 16)]
+    return [size for size in grid if size < maximum] + [maximum]
+
+
 def expected_entries(env) -> int:
     """Graph entries the configuration requires, all at the server's one
     geometry: each batch tier of a graphed decoder; each CHUNK count of a
@@ -148,14 +162,15 @@ def expected_entries(env) -> int:
     if decoder == "dense-graphed":
         count += len(env.served_geometries) * len(batch_tiers(env.max_num_seqs))
     if encoder in ("dense-graphed", "eager-graphed"):
-        # One entry per CHUNK count 1..max_num_seqs. On the CHUNK arm
-        # (max_num_seqs=2) those counts coincide with the decoder's batch
+        # One entry per encoder capture size (REG-MEM-030). On the CHUNK
+        # arm (max_num_seqs=2) those sizes coincide with the decoder's batch
         # tiers (1, 2) only because max_num_seqs is 2; the two terms are
         # counted separately.
+        mode = overrides.get("encoder_capture_sizes", "vllm")
         cells = {
             (g, n)
             for g in env.served_geometries
-            for n in range(1, env.max_num_seqs + 1)
+            for n in capture_sizes_of(env.max_num_seqs, mode)
         }
         count += len(cells - set(env.chunk_cells))
     return count + len(env.chunk_cells)
@@ -3977,6 +3992,13 @@ def _assert_capture_line(line: str, env, *, runner: str, capture: str) -> None:
     assert re.search(r"\d(\.\d+)?\s*(ms|s|sec|seconds?)\b", line), (
         f"no capture time: {line}"
     )
+    if encoder in ("dense-graphed", "eager-graphed"):
+        # REG-MEM-015: the served capture sizes, their number and the largest.
+        mode = env.overrides.get("encoder_capture_sizes", "vllm")
+        sizes = capture_sizes_of(env.max_num_seqs, mode)
+        assert "encoder_capture_sizes" in line and mode in line, line
+        assert re.search(rf"\b{len(sizes)} sizes?\b", line), line
+        assert re.search(rf"largest\D{{0,10}}{sizes[-1]}\b", line), line
 
 
 @pytest.mark.parametrize("arm", GRAPHED)
@@ -4086,7 +4108,7 @@ def _assert_failure_message(error, env, *, extra=()) -> None:
         rf"lookahead\D{{0,10}}{rc}\b", message
     ), message
     assert re.search(rf"max_num_seqs\D{{0,10}}{env.max_num_seqs}\b", message), message
-    assert re.search(r"(chunk|tier|count|bucket)", message, re.I), (
+    assert re.search(r"(chunk|tier|count|bucket|capture size)", message, re.I), (
         f"the failing graph is not named: {message}"
     )
     for word in (*REMEDY_WORDS, *extra):
@@ -4299,3 +4321,559 @@ def test_hook_lifecycle_on_cuda(monkeypatch, tmp_path, single_process_dist):
     serving_free = free()
     core.shutdown()
     assert free() > serving_free, "shutdown released no graph memory"
+
+
+# ---------------------------------------------------------------------------
+# Encoder capture sizes (REG-MEM-028, REG-MEM-030 to REG-MEM-032, REG-ENG-012)
+#
+# The card's default arms under ``--enforce-eager`` with ``FakeGraphRuntime``,
+# whose wrapper runs each entry's runnable eagerly over the entry's storage,
+# as REG-MEM-028's stand-in does: a replay at size ``s`` is the eager
+# transition at ``s`` rows over the staged storage.
+# ---------------------------------------------------------------------------
+
+
+def _ready_encoder(build, *, max_num_seqs, **overrides):
+    env = build(arm="default", overrides=overrides, max_num_seqs=max_num_seqs)
+    env.runner.profile_run(core_embeds=False)
+    execution = env.model._encoder_execution
+    assert execution.ready
+    return env, execution
+
+
+#: The inventory's ``max_num_seqs``: 26, where core's list (1, 2, 4, 8, 16,
+#: 24, 26) differs from powers of two and the maximum (1, 2, 4, 8, 16, 26).
+INVENTORY_MAX = 26
+
+
+@pytest.mark.parametrize(
+    "mode, sizes",
+    [(None, [1, 2, 4, 8, 16, 24, 26]), ("exact", list(range(1, INVENTORY_MAX + 1)))],
+)
+# @spec REG-MEM-030, REG-ENG-012, REG-MEM-015
+def test_inventory_is_the_size_list(build, captured_logs, mode, sizes):
+    """Warm-up, staging and capture run at exactly the configured sizes, the
+    receipt lists them, every entry borrows the geometry's bank, which has
+    ``max_num_seqs`` rows, and the capture line names the sizes' mode, number
+    and largest."""
+    overrides = {} if mode is None else {"encoder_capture_sizes": mode}
+    env, execution = _ready_encoder(build, max_num_seqs=INVENTORY_MAX, **overrides)
+    geometry = execution.warmup_geometries[0]
+    assert list(execution.warmup_populations) == sizes
+    assert sizes == capture_sizes_of(INVENTORY_MAX, mode or "vllm")
+    (line,) = _capture_lines(captured_logs, env)
+    _assert_capture_line(
+        line, env, runner="enforce-eager", capture="profiling dummy step"
+    )
+    receipt = execution.ready_receipt()
+    assert receipt["warmup_cells"] == [[geometry, n] for n in sizes]
+    assert receipt["capture_sizes"] == sizes
+    assert receipt["encoder_capture_sizes"] == (mode or "vllm")
+    assert set(execution._graph_entries) == {
+        execution.graph_key("cuda", (geometry, n)) for n in sizes
+    }
+    assert len(env.graphs.captured()) == expected_entries(env)
+    bank = ep.encoder_entry(execution, INVENTORY_MAX)
+    assert bank.mel.shape[0] == INVENTORY_MAX
+    for n in sizes:
+        entry = ep.encoder_entry(execution, n)
+        assert entry.mel.shape[0] == n
+        assert entry.mel.data_ptr() == bank.mel.data_ptr(), n
+        for mine, banks in zip(
+            ep.float_caches(entry.cache_storage()),
+            ep.float_caches(bank.cache_storage()),
+            strict=True,
+        ):
+            assert mine.data_ptr() == banks.data_ptr(), n
+
+
+#: REG-VAL-009 conditions set on a configuration that bypassed the
+#: model-configuration hook → the names its refusal must carry.
+CONSTRUCTION_REFUSALS = {
+    "unknown value": ({"encoder_capture_sizes": "pow2"}, ["encoder_capture_sizes"]),
+    "retired key": (
+        {"encoder_population_bucketing": False},
+        ["encoder_population_bucketing"],
+    ),
+    "chunk-bucket graphs at vllm": (
+        {"encoder_capture_sizes": "vllm", "chunk_bucket_graph_populations": [1]},
+        ["chunk_bucket_graph_populations"],
+    ),
+    "transaction graphs at vllm": (
+        {"encoder_capture_sizes": "vllm", "transaction_graph_populations": [2]},
+        ["transaction_graph_populations"],
+    ),
+    "unknown value with transaction graphs": (
+        {"encoder_capture_sizes": "pow2", "transaction_graph_populations": [2]},
+        ["'pow2' is not supported", "transaction_graph_populations"],
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    "arm", ["eager", "eager-graphed", "dense-graphed", "compiled-static"]
+)
+@pytest.mark.parametrize("case", list(CONSTRUCTION_REFUSALS))
+# @spec REG-VAL-009
+def test_construction_refuses_what_the_hook_refuses(build, arm, case):
+    """The encoder binding's construction, on a configuration that bypassed
+    the model-configuration hook, refuses each REG-VAL-009 condition on every
+    arm, before it builds anything."""
+    from vllm_nemotron_asr_streaming.nemotron_asr.encoder_execution import (
+        build_encoder_execution,
+    )
+
+    fields, needles = CONSTRUCTION_REFUSALS[case]
+    env = build(arm="eager")
+    hf_config = copy.copy(env.vllm_config.model_config.hf_config)
+    hf_config.encoder_execution_arm = arm
+    for name, value in fields.items():
+        setattr(hf_config, name, value)
+
+    def construct(config):
+        return build_encoder_execution(
+            env.model.core,
+            config,
+            maximum_population=env.max_num_seqs,
+            warmup_geometries=(env.max_geometry,),
+            vllm_config=env.vllm_config,
+        )
+
+    with pytest.raises(ValueError) as excinfo:
+        construct(hf_config)
+    message = str(excinfo.value)
+    assert "not supported for this model" in message, message
+    for needle in needles:
+        assert needle in message, message
+    if arm == "eager":
+        # The control: the same configuration without the conditions builds.
+        control = copy.copy(env.vllm_config.model_config.hf_config)
+        control.encoder_execution_arm = arm
+        assert construct(control).arm == "eager"
+
+
+# @spec REG-MEM-031, REG-MEM-028
+def test_padded_replay_stages_masked_rows(build, monkeypatch):
+    """A 5-row bucket replays the size-8 entry: at the replay, rows 5 to 7
+    hold the masked values; the caller's caches take the replay's rows 0-4;
+    the outputs have 5 rows; a raising replay propagates and keeps the
+    domain, and the next bucket replays."""
+    env, execution = _ready_encoder(build, max_num_seqs=9)
+    n, size = 5, 8
+    seen = []
+    original = execution._call_graph_entry
+    fail = {"next": False}
+
+    def call(entry, *, mode):
+        storage = entry.cache_storage()
+        seen.append(
+            {
+                "size": entry.key[1],
+                "mel": entry.mel[n:].clone(),
+                "caches": [t[n:].clone() for t in ep.float_caches(storage)],
+                "valid": [t[n:].clone() for t in storage.valid],
+                "out_offsets": entry.out_offsets[n:].clone(),
+                "out_lengths": entry.out_lengths[n:].clone(),
+                "prompt_index": entry.prompt_index[n:].clone(),
+                "mel_lengths": None
+                if entry.mel_lengths is None
+                else entry.mel_lengths[n:].clone(),
+                "width": int(entry.mel.shape[-1]),
+            }
+        )
+        if fail["next"]:
+            fail["next"] = False
+            raise RuntimeError("replay failed")
+        result = original(entry, mode=mode)
+        seen[-1]["after"] = ep.cache_rows(entry.caches)
+        return result
+
+    monkeypatch.setattr(execution, "_call_graph_entry", call)
+    with torch.inference_mode():
+        bucket = ep.make_bucket(execution, n, partial=True)
+        raw, conditioned = execution.transition(**bucket)
+    (record,) = seen
+    assert record["size"] == size
+    assert torch.count_nonzero(record["mel"]) == 0
+    assert all(torch.count_nonzero(t) == 0 for t in record["caches"])
+    assert all(torch.count_nonzero(t) == 0 for t in record["valid"])
+    assert torch.count_nonzero(record["out_offsets"]) == 0
+    assert torch.count_nonzero(record["out_lengths"]) == 0
+    assert torch.count_nonzero(record["prompt_index"]) == 0
+    # Serving always passes mel_lengths.
+    assert record["mel_lengths"] is not None
+    assert bool((record["mel_lengths"] == record["width"]).all())
+    assert raw.shape[0] == n and conditioned.shape[0] == n
+    for caller, replayed in zip(
+        ep.cache_rows(bucket["caches"]), record["after"], strict=True
+    ):
+        assert caller.shape[0] == n
+        assert torch.equal(caller, replayed[:n])
+    # A raising replay propagates and keeps the encoder domain.
+    fail["next"] = True
+    with torch.inference_mode(), pytest.raises(RuntimeError, match="replay failed"):
+        execution.transition(**ep.make_bucket(execution, n, seed=1))
+    assert execution.ready and not execution._failed
+    with torch.inference_mode():
+        raw, _ = execution.transition(**ep.make_bucket(execution, 3, seed=2))
+    assert raw.shape[0] == 3 and seen[-1]["size"] == 4
+    # A bucket at a captured size stages no pad.
+    with torch.inference_mode():
+        execution.transition(**ep.make_bucket(execution, 8, seed=3))
+    assert seen[-1]["size"] == 8
+
+
+# @spec REG-MEM-031
+def test_padded_replay_names_an_entry_size_mismatch(build, monkeypatch):
+    """A padded call whose matched entry carries another capture size is
+    refused, naming both sizes, before stage-in."""
+    env, execution = _ready_encoder(build, max_num_seqs=9)
+    geometry = execution.warmup_geometries[0]
+    dict_key = execution.graph_key("cuda", (geometry, 8))
+    entry = execution._graph_entries[dict_key]
+    before = entry.mel.clone()
+    monkeypatch.setitem(
+        execution._graph_entries,
+        dict_key,
+        dataclasses.replace(entry, key=(geometry, 9)),
+    )
+    with (
+        torch.inference_mode(),
+        pytest.raises(
+            ValueError, match=r"capture size 9, expected 8 for a bucket of 5 rows"
+        ),
+    ):
+        execution.transition(**ep.make_bucket(execution, 5))
+    assert torch.equal(entry.mel, before)
+
+
+# @spec REG-MEM-030, REG-MEM-031
+def test_compiled_graphed_encoder_pads_off_grid_buckets(build, monkeypatch):
+    """The compiled ``dense-graphed`` encoder warms and captures the same
+    size list, and an off-grid bucket replays the smallest size holding it
+    with live rows equal, bit for bit, to that entry's compiled transition at
+    the padded size on the bucket's rows and masked rows."""
+    env, execution = _ready_encoder(
+        build, max_num_seqs=INVENTORY_MAX, encoder_execution_arm="dense-graphed"
+    )
+    assert execution.arm == "dense-graphed"
+    assert list(execution.warmup_populations) == capture_sizes_of(INVENTORY_MAX)
+    record: dict = {"kind": None, "replayed": []}
+    monkeypatch.setattr(
+        execution, "_call_graph_entry", ep.poisoning_call(execution, record)
+    )
+    for n, size in ((5, 8), (17, 24), (25, 26)):
+        with torch.inference_mode():
+            bucket = ep.make_bucket(execution, n, seed=200 + n, partial=bool(n % 2))
+            # The reference runs the captured size-``size`` cell through the
+            # served path: the bucket's rows followed by masked rows.
+            reference = ep.served(
+                execution, ep.padded_bucket(ep.clone_bucket(bucket), size)
+            )
+            record["replayed"] = []
+            served = ep.served(execution, bucket)
+            assert record["replayed"] == [size], (n, record["replayed"])
+            ep.assert_equal(served, tuple(t[:n] for t in reference), (n, size))
+
+
+#: (bucket rows, replay size) at ``max_num_seqs`` 104. 17 and 33 replay 24
+#: and 40, where powers of two would replay 32 and 64; 100 replays the
+#: maximum.
+PADDED_PAIRS = ((3, 4), (5, 8), (9, 16), (17, 24), (33, 40), (57, 64), (100, 104))
+
+
+# @spec REG-MEM-032
+def test_pad_rows_are_row_local(build, monkeypatch):
+    """NaN, +Inf, -Inf or random bits written into the pad rows' mel and
+    float caches after stage-in, before the replay, with the controls left
+    masked, leave the live rows' outputs and caches bitwise unchanged."""
+    env, execution = _ready_encoder(build, max_num_seqs=104)
+    assert list(execution.warmup_populations) == capture_sizes_of(104)
+    poison: dict = {"kind": None, "n": 0, "replayed": []}
+    monkeypatch.setattr(
+        execution, "_call_graph_entry", ep.poisoning_call(execution, poison)
+    )
+    for n, size in PADDED_PAIRS:
+        with torch.inference_mode():
+            bucket = ep.make_bucket(execution, n, seed=n, partial=True)
+            poison.update(kind=None, n=n, replayed=[])
+            clean = ep.served(execution, ep.clone_bucket(bucket))
+            assert poison["replayed"] == [size], (n, poison["replayed"])
+            for kind in ep.POISONS:
+                poison["kind"] = kind
+                dirty = ep.served(execution, ep.clone_bucket(bucket))
+                poison["kind"] = None
+                ep.assert_equal(clean, dirty, (n, size, kind))
+
+
+# @spec REG-MEM-031, REG-MEM-028
+def test_padded_equals_eager_at_padded_shape(build, monkeypatch):
+    """The live rows of a padded replay equal, bit for bit, the eager
+    transition at the padded size on the same rows followed by masked rows;
+    a bucket at a captured size equals the eager transition at its own size.
+    Each bucket replays exactly the entry of its size."""
+    env, execution = _ready_encoder(build, max_num_seqs=104)
+    assert list(execution.warmup_populations) == capture_sizes_of(104)
+    record: dict = {"kind": None, "replayed": []}
+    monkeypatch.setattr(
+        execution, "_call_graph_entry", ep.poisoning_call(execution, record)
+    )
+    core = env.model.core
+    for n, size in (*PADDED_PAIRS, (8, 8), (24, 24)):
+        with torch.inference_mode():
+            bucket = ep.make_bucket(execution, n, seed=100 + n, partial=bool(n % 2))
+            reference = ep.padded_reference(core, bucket, size)
+            record["replayed"] = []
+            ep.assert_equal(ep.served(execution, bucket), reference, (n, size))
+            assert record["replayed"] == [size], (n, record["replayed"])
+
+
+def _pad_eager_transition(core, sizes):
+    """Wrap the eager arm's transition so a bucket of ``n`` rows runs at
+    ``capture_size_for(n)`` rows with masked rows and is sliced back: the
+    reference for the padded graphed path (REG-MEM-031), built from the
+    spec."""
+    from vllm_nemotron_asr_streaming.nemotron_asr.advance import _GatheredCaches
+    from vllm_nemotron_asr_streaming.nemotron_asr.encoder_execution import (
+        execute_encoder_transition,
+    )
+
+    def padded(
+        mel, caches, out_offsets, out_lengths, out_width, prompt_index, mel_lengths=None
+    ):
+        n = int(mel.shape[0])
+        size = min(s for s in sizes if s >= n)
+        storage = caches.graph_storage()
+
+        def pad(tensor, fill=0):
+            out = torch.full(
+                (size, *tensor.shape[1:]),
+                fill,
+                dtype=tensor.dtype,
+                device=tensor.device,
+            )
+            out[:n].copy_(tensor)
+            return out
+
+        wide = _GatheredCaches._from_tensors(
+            channel=tuple(pad(t) for t in storage.channel),
+            time=tuple(pad(t) for t in storage.time),
+            valid=tuple(pad(t) for t in storage.valid),
+            left_context=caches.left_context,
+        )
+        raw, conditioned = execute_encoder_transition(
+            core,
+            pad(mel),
+            wide,
+            pad(out_offsets),
+            pad(out_lengths),
+            out_width,
+            pad(prompt_index),
+            None if mel_lengths is None else pad(mel_lengths, int(mel.shape[-1])),
+        )
+        for destination, source in zip(
+            (t for family in storage for t in family),
+            (t for family in wide.graph_storage() for t in family),
+            strict=True,
+        ):
+            destination.copy_(source[:n])
+        return raw[:n].clone(), conditioned[:n].clone()
+
+    return padded
+
+
+def _bucket_case_steps(env):
+    """The step plan of REG-MEM-031's bucket cases: CHUNK counts 9, 5, 17
+    and 3 on consecutive bucket steps, a mixed CHUNK/echo step, a partial and
+    an empty final, a file row, fresh rows throughout, and an echo-only step.
+    At ``BUCKET_MAX`` 26 the 17-row bucket replays 24, where powers of two
+    would replay 26. Each entry is ``(new requests, cached ids, finished
+    ids)``."""
+    a = [f"a{i}" for i in range(9)]
+    b = ["b0", "b1", "b2", "b3"]
+    c = [f"c{i}" for i in range(17)]
+    d = ["d0", "d1", "d2"]
+    return [
+        ([stream(env, r) for r in a], [], []),
+        (
+            [
+                stream(env, "b0", final=True),
+                stream(env, "b1", final=True, valid_samples=0),
+                stream(env, "b2"),
+                stream(env, "b3"),
+                file(env, "f0"),
+            ],
+            a,
+            [],
+        ),
+        ([], [*a, *b, "f0"], []),
+        ([stream(env, r) for r in c], [], [*a, *b, "f0"]),
+        ([stream(env, r) for r in d], [], c),
+        ([], d, []),
+    ]
+
+
+#: ``max_num_seqs`` of the bucket cases.
+BUCKET_MAX = 26
+
+
+def _run_bucket_cases(env, monkeypatch):
+    """Drive the plan; record per step the commit statuses, the sampled
+    tokens, the pool bytes, the decoder's live rows, the batch statistics and
+    the encoder entries replayed (their capture sizes)."""
+    from vllm_nemotron_asr_streaming.nemotron_asr import advance
+
+    spy = pool(env, capacity=40)
+    replayed: list = []
+    execution = env.model._encoder_execution
+    if execution.arm in ("dense-graphed", "eager-graphed"):
+        monkeypatch.setattr(
+            execution,
+            "_call_graph_entry",
+            ep.poisoning_call(execution, {"kind": None, "replayed": replayed}),
+        )
+    stats: list = []
+    real_stats = advance._stage_batch_stats
+    monkeypatch.setattr(
+        advance,
+        "_stage_batch_stats",
+        lambda s: (stats.append(list(s)), real_stats(s))[1],
+    )
+    tiers: list = []
+    decoder = env.model._decode_graph_binding
+    real_tier = decoder.execution_tier
+    monkeypatch.setattr(
+        decoder,
+        "execution_tier",
+        lambda live: (tiers.append(int(live)), real_tier(live))[1],
+    )
+    handles: dict[str, int] = {}
+    positions: dict[str, int] = {}
+    records = []
+    for new, cached, finished in _bucket_case_steps(env):
+        for request in new:
+            handles[request.req_id] = len(handles) + 1
+        for req_id in finished:
+            positions.pop(req_id, None)
+        live = {r: handles[r] for r in [*(q.req_id for q in new), *cached]}
+        before_stats, before_tiers = len(stats), len(tiers)
+        before_replayed = len(replayed)
+        env.runner.real_step(
+            h.scheduler_output(
+                new=tuple(new),
+                cached=tuple(cached),
+                finished=tuple(finished),
+                handles=live,
+                computed={r: positions[r] for r in cached},
+            )
+        )
+        for request in new:
+            positions[request.req_id] = 1
+        for req_id in cached:
+            positions[req_id] += 1
+        records.append(
+            {
+                "commit": env.runner.commit_log[-1],
+                "sampled": {r: env.runner._sampled.get(r) for r in live},
+                "pool": h.pool_tensor(spy).clone(),
+                "stats": stats[before_stats:],
+                "tiers": tiers[before_tiers:],
+                "replayed": replayed[before_replayed:],
+            }
+        )
+    return records
+
+
+def assert_replayed_sizes(records, chunk_counts, sizes) -> bool:
+    """Each step with a CHUNK bucket of ``n`` rows replayed exactly the
+    encoder entry of the smallest of ``sizes`` holding ``n``; a step without
+    one replayed none."""
+    replayed = [record["replayed"] for record in records]
+    expected = [[min(s for s in sizes if s >= n)] if n else [] for n in chunk_counts]
+    assert replayed == expected, (chunk_counts, replayed)
+    return True
+
+
+# @spec REG-MEM-031
+def test_exact_graphed_pages_equal_the_eager_arm(build, monkeypatch):
+    """With one set of weights, the bucket cases on the graphed encoder at
+    ``"exact"`` equal the eager encoder arm in statuses, sampled tokens and
+    every state page, bit for bit, at every step; the graphed run replays
+    each bucket at its own count."""
+    exact_sizes = {"encoder_capture_sizes": "exact"}
+    graphed = build(arm="default", max_num_seqs=BUCKET_MAX, overrides=exact_sizes)
+    eager = build(
+        arm="default",
+        max_num_seqs=BUCKET_MAX,
+        overrides={**exact_sizes, "encoder_execution_arm": "eager"},
+    )
+    assert eager.model._encoder_execution.arm == "eager"
+    # Each build writes its own card; serve one set of weights in both.
+    eager.model.load_state_dict(graphed.model.state_dict(), strict=True)
+    for env in (graphed, eager):
+        env.runner.profile_run(core_embeds=False)
+    ran = [_run_bucket_cases(env, monkeypatch) for env in (graphed, eager)]
+    for step, (mine, theirs) in enumerate(zip(*ran, strict=True)):
+        assert mine["commit"] == theirs["commit"], step
+        assert mine["sampled"] == theirs["sampled"], step
+        assert torch.equal(mine["pool"], theirs["pool"]), f"pages differ at step {step}"
+    chunk_counts = [
+        sum(rows for _, rows in record["stats"][0]) if record["stats"] else 0
+        for record in ran[0]
+    ]
+    assert assert_replayed_sizes(
+        ran[0], chunk_counts, capture_sizes_of(BUCKET_MAX, "exact")
+    )
+
+
+# @spec REG-MEM-031
+def test_padded_bucket_cases(build, monkeypatch):
+    """Consecutive padded steps (CHUNK counts 9, 5, 17, 3; a mixed CHUNK/echo
+    step; a partial and an empty final; a file row; fresh rows) on the
+    default sizes equal, in statuses and bit for bit in every state page, the
+    same model at exact sizes whose encoder call is replaced by the eager
+    transition padded to the same sizes with masked rows (the spec's oracle,
+    so only the encoder call differs); against exact sizes, outside
+    batch-invariant mode, statuses and transcripts are equal. The decoder
+    resolves its tier from the bucket's own rows, and the batch statistics
+    count them."""
+    sizes = capture_sizes_of(BUCKET_MAX)
+    exact_sizes = {"encoder_capture_sizes": "exact"}
+    padded = build(arm="default", max_num_seqs=BUCKET_MAX)
+    reference = build(arm="default", max_num_seqs=BUCKET_MAX, overrides=exact_sizes)
+    exact = build(arm="default", max_num_seqs=BUCKET_MAX, overrides=exact_sizes)
+    # Each build writes its own card; serve one set of weights in all three.
+    weights_of = padded.model.state_dict()
+    for env in (reference, exact):
+        env.model.load_state_dict(weights_of, strict=True)
+    for env in (padded, reference, exact):
+        env.runner.profile_run(core_embeds=False)
+    reference_execution = reference.model._encoder_execution
+    monkeypatch.setattr(
+        reference_execution,
+        "transition",
+        _pad_eager_transition(reference.model.core, sizes),
+    )
+    weights = [
+        next(iter(env.model.core.encoder.parameters())).detach().clone()
+        for env in (padded, reference, exact)
+    ]
+    assert all(torch.equal(weights[0], w) for w in weights[1:]), "cards differ"
+    ran = [_run_bucket_cases(env, monkeypatch) for env in (padded, reference, exact)]
+    for step, (mine, theirs, exacts) in enumerate(zip(*ran, strict=True)):
+        assert mine["commit"] == theirs["commit"], step
+        assert mine["sampled"] == theirs["sampled"], step
+        assert torch.equal(mine["pool"], theirs["pool"]), f"pages differ at step {step}"
+        assert mine["commit"] == exacts["commit"], step
+        assert mine["sampled"] == exacts["sampled"], step
+    chunk_counts = [
+        sum(rows for _, rows in record["stats"][0]) if record["stats"] else 0
+        for record in ran[0]
+    ]
+    assert chunk_counts[0] == 9 and chunk_counts[3] == 17 and chunk_counts[4] == 3
+    # each CHUNK step replays the encoder entry of its bucket's capture size
+    assert assert_replayed_sizes(ran[0], chunk_counts, sizes)
+    # the decoder resolves its tier from the bucket's rows, not the padded size
+    assert 9 in ran[0][0]["tiers"] and 16 not in ran[0][0]["tiers"], ran[0][0]["tiers"]
+    assert 17 in ran[0][3]["tiers"] and 24 not in ran[0][3]["tiers"], ran[0][3]["tiers"]
+    assert 3 in ran[0][4]["tiers"] and 4 not in ran[0][4]["tiers"], ran[0][4]["tiers"]

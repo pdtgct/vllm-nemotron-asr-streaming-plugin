@@ -172,8 +172,10 @@ unmeasured.
   command, retained segment-graph memory grows about linearly, 1,544 MiB at 64 rows and 2,924 MiB
   at 128 at 320 ms, on one A40 on the target core
   ([evidence](docs/evidence.md#second-round-split-limit-and-plain-default)); capture time still
-  grows faster than linearly (36.9 s at 64 rows, 114.1 s at 128). The startup log reports each
-  capture's retained memory and capture time.
+  grows faster than linearly (36.9 s at 64 rows, 114.1 s at 128). These figures were measured with
+  one encoder graph per CHUNK count, now `encoder_capture_sizes` `"exact"`; the default captures
+  the encoder at fewer sizes ([manual](docs/manual.md#encoder-capture-sizes)). The startup log
+  reports each capture's retained memory and capture time.
 - Mixed load: whole files slow concurrent streams on the same server. On the target core at
   320 ms, with chunked prefill off, one 304.5 s file in flight changed the p95 final latency of 32
   paced streams by a factor of 1.02 to 1.11 per block; tier 4 (mixed load) is not met

@@ -9,7 +9,9 @@ one bounded dynamic population frame plus a singleton frame per geometry.
 The dense-graphed arm then
 captures that compiled transition with explicit, stable graph-owned scratch.
 The experimental eager-graphed arm captures native eager arithmetic with the
-same scratch ownership, exact population domain, and fail-closed lifecycle.
+same scratch ownership and fail-closed lifecycle. Both graphed arms capture at
+the encoder capture sizes (``capture_sizes``); a served bucket replays the
+smallest captured size that holds it, with masked pad rows.
 """
 
 from __future__ import annotations
@@ -24,6 +26,12 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, TypeVar, cast
 
 import torch
 
+from vllm_nemotron_asr_streaming.capture_sizes import (
+    capture_size_errors,
+    capture_size_for,
+    encoder_capture_sizes,
+    served_mode,
+)
 from vllm_nemotron_asr_streaming.nemotron_asr.batch_invariance import (
     MODE_OFF,
     BatchInvariantExecution,
@@ -475,28 +483,6 @@ def _bank_rows(bank: torch.Tensor, like: torch.Tensor) -> torch.Tensor:
     return rows
 
 
-def _population_capture_tiers(maximum: int) -> tuple[int, ...]:
-    """Return the bounded dense-graph capture domain for an opt-in bucketed arm."""
-    if isinstance(maximum, bool) or not isinstance(maximum, int) or maximum <= 0:
-        raise ValueError("maximum encoder population must be positive")
-    tiers: list[int] = []
-    tier = 1
-    while tier < maximum:
-        tiers.append(tier)
-        tier *= 2
-    tiers.append(maximum)
-    return tuple(tiers)
-
-
-def _capture_tier(*, live: int, tiers: tuple[int, ...]) -> int:
-    if isinstance(live, bool) or not isinstance(live, int) or live <= 0:
-        raise ValueError("encoder live population must be positive")
-    for tier in tiers:
-        if live <= tier:
-            return tier
-    raise ValueError("encoder live population exceeds the declared capture domain")
-
-
 def _row_major_bucket_signature(
     signature: TensorSignature,
     *,
@@ -504,7 +490,7 @@ def _row_major_bucket_signature(
     tier: int,
     name: str,
 ) -> TensorSignature:
-    """Normalize one validated row-major tensor to its captured tier shape."""
+    """Normalize one validated row-major tensor to its captured size's shape."""
     if (
         not signature.shape
         or signature.shape[0] != live
@@ -512,7 +498,7 @@ def _row_major_bucket_signature(
         or signature.storage_offset != 0
     ):
         raise ValueError(
-            f"bucketed encoder {name} is not zero-offset row-major storage"
+            f"padded encoder {name} is not zero-offset row-major storage"
         )
     expected_stride: list[int] = []
     stride = 1
@@ -520,7 +506,7 @@ def _row_major_bucket_signature(
         expected_stride.append(stride)
         stride *= dimension
     if tuple(reversed(expected_stride)) != signature.stride:
-        raise ValueError(f"bucketed encoder {name} is not contiguous row-major storage")
+        raise ValueError(f"padded encoder {name} is not contiguous row-major storage")
     return signature._replace(shape=(tier, *signature.shape[1:]))
 
 
@@ -533,7 +519,7 @@ def _bucketed_encoder_signature(
     """Map an admitted live row prefix to one declared static graph contract."""
     if signature.cache_type != _GATHERED_CACHE_TYPE:
         raise TypeError(
-            "bucketed encoder requires the row-major gathered-cache adapter"
+            "padded encoder replay requires the row-major gathered-cache adapter"
         )
 
     def row(item: TensorSignature, name: str) -> TensorSignature:
@@ -677,9 +663,12 @@ class ResolvedEncoderExecution:
     arm: str
     transition: EncoderTransition
     warmup_geometries: tuple[int, ...] = ()
+    #: The encoder capture sizes of a graphed arm (REG-MEM-030); every count
+    #: from 1 to ``max_num_seqs`` for ``compiled-static``.
     warmup_populations: tuple[int, ...] = ()
+    #: The served ``encoder_capture_sizes`` of a graphed arm.
+    capture_sizes_mode: str = "exact"
     _batch_invariant_mode: BatchInvariantExecution = MODE_OFF
-    _population_bucketing: bool = False
     t_cap: int = 0
     _history_frames: int = 0
     _geometry_shapes: dict[int, EncoderGeometryShape] = field(
@@ -1766,7 +1755,8 @@ class ResolvedEncoderExecution:
             _copy_cache_storage_(caller_storage, entry.cache_storage())
             return entry.raw.clone(), entry.conditioned.clone()
 
-    def _replay_bucketed_graph_entry(
+    # @spec REG-MEM-031, REG-MEM-032, REG-MEM-034
+    def _replay_padded_graph_entry(
         self,
         *,
         signature: EncoderSignature,
@@ -1779,7 +1769,10 @@ class ResolvedEncoderExecution:
         prompt_index: torch.Tensor,
         mel_lengths: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Replay one captured tier from a validated live row prefix."""
+        """Replay the entry of capture size ``tier`` for a validated bucket of
+        ``live`` rows: the bucket's rows in rows ``0..live-1``, masked rows
+        after them; only the bucket's rows leave the entry. A replay failure
+        propagates and keeps the domain, as the exact path's does."""
         normalized = _bucketed_encoder_signature(signature, live=live, tier=tier)
         matches = [
             entry
@@ -1787,11 +1780,16 @@ class ResolvedEncoderExecution:
             if entry.signature == normalized
         ]
         if len(matches) != 1:
-            raise ValueError("bucketed encoder signature has no unique captured graph")
+            raise ValueError("padded encoder signature has no unique captured graph")
         entry = matches[0]
-        if entry.key[1] != tier or type(caches) is not type(entry.caches):
+        if entry.key[1] != tier:
+            raise ValueError(
+                f"padded encoder graph has capture size {entry.key[1]}, "
+                f"expected {tier} for a bucket of {live} rows"
+            )
+        if type(caches) is not type(entry.caches):
             raise TypeError(
-                "bucketed encoder cache adapter differs from its captured graph"
+                "padded encoder cache adapter differs from its captured graph"
             )
         caller_storage = _cache_storage(caches)
         if (
@@ -1799,7 +1797,7 @@ class ResolvedEncoderExecution:
             != entry.storage_signature
         ):
             raise ValueError(
-                "bucketed encoder cache storage differs from its captured graph"
+                "padded encoder cache storage differs from its captured graph"
             )
         graph_storage = entry.cache_storage()
         copies = tuple(
@@ -1820,18 +1818,21 @@ class ResolvedEncoderExecution:
             (entry.out_lengths, out_lengths),
             (entry.prompt_index, prompt_index),
         ]
-        if entry.mel_lengths is not None and mel_lengths is not None:
-            controls.append((entry.mel_lengths, mel_lengths))
         with phase("port.encode.stage_in"):
+            # Masked rows: zero mel, caches (valid 0), output offsets and
+            # lengths and prompt index, written on every replay so no row
+            # depends on an earlier step; any finite value would do, since
+            # the graph has no value-dependent control flow and every encoder
+            # operation is row-local.
             for destination, source in (*controls, *copies):
                 destination[live:].zero_()
                 destination[:live].copy_(source)
-        try:
-            with phase("port.encode.replay"):
-                self._call_graph_entry(entry, mode=runtime.graph_mode)
-        except Exception:
-            self._discard()
-            raise
+            if entry.mel_lengths is not None and mel_lengths is not None:
+                # A masked row reads the full mel width, as the full seed does.
+                entry.mel_lengths[live:].fill_(int(entry.mel.shape[-1]))
+                entry.mel_lengths[:live].copy_(mel_lengths)
+        with phase("port.encode.replay"):
+            self._call_graph_entry(entry, mode=runtime.graph_mode)
         with phase("port.encode.stage_out"):
             for source, destination in copies:
                 destination[:live].copy_(source[:live])
@@ -1860,8 +1861,9 @@ class ResolvedEncoderExecution:
             receipt["reserved_chunk_graph_keys"] = [
                 list(cell) for cell in sorted(self._chunk_graph_cells)
             ]
-        if self._population_bucketing:
-            receipt["population_bucketing"] = "powers_of_two_plus_exact_cap"
+        if self.arm in _GRAPHED_ARMS:
+            receipt["encoder_capture_sizes"] = self.capture_sizes_mode
+            receipt["capture_sizes"] = list(self.warmup_populations)
         if self._memory_diagnostics:
             receipt["memory_diagnostics"] = list(self._memory_diagnostics)
         if (
@@ -1933,9 +1935,13 @@ def build_encoder_execution(
     permits one singleton and one bounded dynamic frame per geometry.
     The profiling warmup must cover the measured shapes.
     ``dense-graphed`` retains that compiler domain and then explicitly captures
-    every exact geometry/population transition through the platform graph seam.
+    each geometry/size transition through the platform graph seam.
     ``eager-graphed`` captures the uncompiled transition, including its native
-    learned position projections, for every exact population without padding.
+    learned position projections. Both graphed arms capture at the encoder
+    capture sizes ``encoder_capture_sizes`` selects (``"vllm"``, the default,
+    or ``"exact"``), and a served bucket of ``n`` rows replays the smallest
+    size that holds it with masked pad rows; ``compiled-static`` warms every
+    count from 1 to ``maximum_population``.
     """
     if (
         isinstance(maximum_population, bool)
@@ -1956,6 +1962,11 @@ def build_encoder_execution(
             f"unknown encoder_execution_arm {arm!r} "
             "(known: ['compiled-static', 'dense-graphed', 'eager', 'eager-graphed'])"
         )
+    # @spec REG-VAL-009: every arm refuses what the configuration hook
+    # refuses, so a configuration built without the hook fails here.
+    capture_errors = capture_size_errors(hf_config)
+    if capture_errors:
+        raise ValueError("; ".join(capture_errors))
 
     def transition(
         mel: torch.Tensor,
@@ -2015,18 +2026,10 @@ def build_encoder_execution(
     )
     geometry_shape_by_id = dict(zip(geometries, geometry_shapes, strict=True))
     t_cap = max(shape.out_width + history_frames for shape in geometry_shapes)
-    population_bucketing = getattr(hf_config, "encoder_population_bucketing", False)
-    if not isinstance(population_bucketing, bool):
-        raise ValueError("encoder_population_bucketing must be boolean")
-    if population_bucketing and arm != "dense-graphed":
-        raise ValueError(
-            "encoder_population_bucketing requires dense-graphed execution"
-        )
-    populations = (
-        _population_capture_tiers(maximum_population)
-        if population_bucketing
-        else tuple(range(1, maximum_population + 1))
-    )
+    # @spec REG-MEM-030: the graphed arms warm, stage and capture at the
+    # encoder capture sizes.
+    capture_sizes_mode = served_mode(hf_config) if arm in _GRAPHED_ARMS else "exact"
+    populations = encoder_capture_sizes(maximum_population, capture_sizes_mode)
     specialization_budget = len(geometries) * len(populations)
     run_transition = transition
     if arm in _COMPILED_ARMS:
@@ -2163,7 +2166,7 @@ def build_encoder_execution(
         _batch_invariant_mode=execution_mode(core),
         warmup_geometries=geometries,
         warmup_populations=populations,
-        _population_bucketing=population_bucketing,
+        capture_sizes_mode=capture_sizes_mode,
         t_cap=t_cap,
         _history_frames=history_frames,
         _geometry_shapes=geometry_shape_by_id,
@@ -2207,25 +2210,24 @@ def build_encoder_execution(
             raise ValueError(
                 "encoder graph staging cell differs from active transition cell"
             )
-        bucketed_replay = (
+        served_graph_call = (
             execution._sealed
-            and execution._population_bucketing
+            and execution.arm in _GRAPHED_ARMS
             and active_cell is None
             and staging_cell is None
         )
         replay_tier = population
         replay_signature = signature
-        if bucketed_replay:
-            # A served underfilled bucket is a live prefix of one declared
-            # capture tier. Normalize before the exact-population and
-            # signature gates, which remain strict for every startup,
-            # profile, capture, and non-bucketed invocation.
-            replay_tier = _capture_tier(
-                live=population, tiers=execution.warmup_populations
-            )
-            replay_signature = _bucketed_encoder_signature(
-                signature, live=population, tier=replay_tier
-            )
+        if served_graph_call:
+            # A served bucket replays the smallest capture size that holds it
+            # (REG-MEM-031). A bucket below that size is a live prefix of it:
+            # normalize before the signature gate, which stays strict for
+            # every startup, profile, capture and exact-size invocation.
+            replay_tier = capture_size_for(population, execution.warmup_populations)
+            if replay_tier != population:
+                replay_signature = _bucketed_encoder_signature(
+                    signature, live=population, tier=replay_tier
+                )
         elif population not in execution.warmup_populations:
             raise ValueError(f"{arm} encoder population {population} was not declared")
         required = int(out_width) + execution._history_frames
@@ -2291,8 +2293,8 @@ def build_encoder_execution(
                         mel_lengths,
                     )
                 else:
-                    if bucketed_replay:
-                        result = execution._replay_bucketed_graph_entry(
+                    if replay_tier != population:
+                        result = execution._replay_padded_graph_entry(
                             signature=signature,
                             live=population,
                             tier=replay_tier,

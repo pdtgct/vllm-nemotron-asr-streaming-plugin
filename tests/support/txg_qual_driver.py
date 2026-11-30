@@ -1596,7 +1596,10 @@ def engine_settings(spec: dict[str, Any]) -> dict[str, Any]:
         max_model_len=int(spec["max_model_len"]),
         max_num_seqs=max_num_seqs,
         enforce_eager=bool(spec.get("enforce_eager", False)),
-        hf_overrides=dict(spec["hf_overrides"]),
+        # Transaction graphs need one encoder graph per CHUNK count
+        # (REG-VAL-009); B_hook keeps the same sizes, so the two runs differ
+        # only in the option.
+        hf_overrides={"encoder_capture_sizes": "exact", **spec["hf_overrides"]},
         **q.restricted_startup(),
         **q.kv_cache_sizing(sizing, blocks=blocks, budget=budget),
     )

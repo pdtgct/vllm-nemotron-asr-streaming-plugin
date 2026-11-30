@@ -243,8 +243,10 @@ Default sampling limits come from `model_config.get_diff_sampling_param()`, whic
 Both raise `ValueError` listing every violated condition, so a misconfiguration fails in the API
 server before any worker starts.
 
-Validation never changes `encoder_execution_arm` or `decode_dispatch_arm`: a value given in
-`--hf-overrides` is the served value.
+Validation never changes `encoder_execution_arm`, `decode_dispatch_arm` or
+`encoder_capture_sizes`: a value given in `--hf-overrides` is the served value.
+`verify_and_update_model_config` also checks `encoder_capture_sizes` and the retired
+`encoder_population_bucketing` (Segment arms, Encoder capture sizes).
 
 ## Engine settings
 
@@ -461,7 +463,7 @@ The CPU tier shows, for every accepted combination of `cudagraph_mode`, compilat
 breakable setting, that core's own resolution, run on the normalized configuration with the
 model's reported support and with piecewise capture available exactly when breakable graphs are
 on (the model has no compiled submodule), yields NONE, and
-that the model's graph inventory (its segment-graph entry keys: encoder CHUNK counts and decoder
+that the model's graph inventory (its segment-graph entry keys: encoder capture sizes and decoder
 tiers) does not depend on either mode: the model decides what it captures from the served
 configuration alone.
 
@@ -538,8 +540,8 @@ split limit and plain default), so the serve command carries no interim value.
 The encoder and the RNN-T decoder each have execution arms, selected by `encoder_execution_arm`
 and `decode_dispatch_arm` in the served configuration:
 - encoder: `eager`, `compiled-static` (compiled, warmed, not graphed), `dense-graphed` (compiled
-  and graphed) and `eager-graphed` (the uncompiled transition captured at every exact CHUNK count
-  from 1 to `max_num_seqs`); every arm runs the first pointwise convolution with batch and frames
+  and graphed) and `eager-graphed` (the uncompiled transition, captured at the encoder capture
+  sizes); every arm runs the first pointwise convolution with batch and frames
   folded into one axis;
 - decoder: `dense-eager` and `dense-graphed` (captured at padded population tiers), and the
   `compact-eager` dispatch.
@@ -551,11 +553,73 @@ parser, so an override of either key selects another arm, and validation keeps i
 nothing and so need `--enforce-eager` (Engine settings). An already-translated configuration is
 used as it stands: an absent `encoder_execution_arm` is the configuration class's `eager`.
 
-**Segment graphs** are the graphs of the graphed arms: the encoder at every CHUNK count from 1 to
-`max_num_seqs` and the decoder at each tier, both for the server's one geometry, and under
-`--enforce-eager` any configured CHUNK-bucket graphs. Graphed execution is configured exactly when
+**Segment graphs** are the graphs of the graphed arms: the encoder at each encoder capture size and
+the decoder at each tier, both for the server's one geometry, and under `--enforce-eager` any
+configured CHUNK-bucket graphs. Graphed execution is configured exactly when
 `decode_dispatch_arm` is `dense-graphed`, `encoder_execution_arm` is `dense-graphed` or
 `eager-graphed`, or `chunk_bucket_graph_populations` is non-empty.
+
+### Encoder capture sizes
+
+The hf-config key `encoder_capture_sizes` selects the row counts at which a graphed encoder arm
+warms, stages and captures:
+- `"vllm"`, the default when the key is absent: every value of core's default capture grid (1, 2,
+  4; 8 to 248 in steps of 8; 256 upward in steps of 16) below `max_num_seqs`, then `max_num_seqs`.
+  Core's `_set_cudagraph_sizes` (`vllm/config/vllm.py`) builds the same grid, appends
+  `max_num_seqs`, and bounds it by the platform's ceiling (512, or 1024 on capability family
+  100), the token budget and the performance mode; for `max_num_seqs` up to 512 at the default
+  budget and mode its list truncated at `max_num_seqs` equals this one. Core clears its list under
+  `--enforce-eager` and with `cudagraph_mode` NONE, so the plugin cannot read it. At
+  `max_num_seqs` 64, 128, 256 and 512 the list has 11, 19, 35 and 51 sizes.
+- `"exact"`: every count from 1 to `max_num_seqs`.
+
+One function, `encoder_capture_sizes(max_num_seqs, mode)`, computes the list, and one,
+`capture_size_for(n, sizes)`, the smallest size at least `n`; both are pure and import no vLLM.
+Warm-up, staging and capture run only at the listed sizes, and the bank is allocated at
+`max_num_seqs` rows. A served CHUNK bucket of `n` rows replays the graph of size
+`s = capture_size_for(n)`. The guarded transition stages the `n` rows into rows `0..n-1` of the
+entry and writes rows `n..s-1` as *masked rows*: zero mel, caches, output offsets and prompt index,
+`valid` 0, `out_lengths` 0 and `mel_lengths` the full mel width. It replays, copies back rows
+`0..n-1` of the caches and returns rows `0..n-1` of `raw` and `conditioned`. When `s = n` it stages
+no pad. A replay failure raises with the domain intact, as the exact path does; the padded path
+never discards the domain.
+
+A CUDA graph has no value-dependent control flow, so the startup bitwise check at `s` rows covers
+a replay with any finite pad values. Pad rows hold fixed values for determinism (a pad row's
+compute never depends on an earlier step) and finiteness: every query of a masked row is dead, so
+the masked softmax gives 0. Every encoder operation is row-local: the subsampling convolution
+runs per image with a per-row mask (`encoder.py:172-225`); the folded first pointwise convolution
+runs along the folded B·F axis with kernel width 1 (`:902-959`); the relative shift stays inside
+each (head, batch) block (`:734-773`); the convolution module's norm is LayerNorm (`:436`);
+attention and its mask are per row; the language conditioning is per row (`lid.py:57-110`). A pad
+row's values therefore cannot enter a live row (REG-MEM-032 tests it); the batch dimension changes
+only kernel choice and reduction order. State pages are gathered and scattered at `n` rows outside
+the encoder, the decoder receives `n` rows and resolves its tier from `n`, and batch statistics
+count the bucket's positions, so a pad row reaches no page, decode or statistic.
+
+The list does not depend on the geometry, the runner configuration or modes, batch invariance,
+chunked prefill or `max_num_batched_tokens`; every CHUNK bucket has at most `max_num_seqs` rows,
+because core schedules at most `max_num_seqs` requests. The encoder size and the decoder tier are
+each a function of the bucket's count alone. The `dense-graphed` encoder uses the same list; the
+`compiled-static` arm, which captures no graph, warms every count from 1 to `max_num_seqs`
+whatever the key. Where REG-MEM-028's stand-in wrapper serves the entries, the same staging
+applies and the stand-in runs the transition eagerly at `s` rows. CHUNK-bucket graphs reserve
+exact cells (1, 31 and 63 at 160 ms) and need `"exact"`. A transaction-graph chunk cell at count
+`K` nests the encoder entry captured at exactly `K` (the `transaction-graph` design, TXG-CAP-003),
+so while transaction graphs are on the encoder needs `"exact"` too (Future roadmap 19).
+`encoder_population_bucketing` is retired: a configuration that carries it is refused, naming
+`encoder_capture_sizes`. Validation never changes `encoder_capture_sizes`, and any value other
+than the two strings is refused. Each refusal is a condition of REG-VAL-009, which the
+model-configuration hook raises with the others.
+
+**`--enforce-eager`.** The reference path is unchanged: the eager arms capture nothing and run
+every bucket at its own count. The graphed arms under `--enforce-eager` capture the same list on
+the profiling dummy step. Fewer captures run under core's split limit there, but a listed size
+whose intermediate falls in the limit's band still adds one band (216 rows at 320 ms is in the
+band the FFN tensor predicts, 214-223); removing the band is a separate change.
+
+**Batch invariance.** Graph keys keep their mode tag. 1 row is captured at 1, so no bucket pads
+into or out of the singleton; REG-MEM-034 checks padded against unpadded rows bit for bit.
 
 ## Execution memory
 
@@ -583,7 +647,8 @@ The model prepares in three places, by runner configuration:
 | `capture_cudagraphs()` | Not called. | Captures the segment graphs (below). |
 
 The profile transaction's maximum shape is `max_num_seqs` rows at the server's geometry and each
-configured CHUNK-bucket graph population; transaction graphs add no shape to it. It sizes the option-off transaction's transient use and its use of core's
+configured CHUNK-bucket graph population; transaction graphs add no shape to it, and
+`max_num_seqs` is always an encoder capture size. It sizes the option-off transaction's transient use and its use of core's
 workspace, which core locks after the serving capture.
 
 - **Step classification.** Core gives the model state no record of why it runs a step, so the
@@ -746,8 +811,9 @@ capture line's retained figure is the span of the call's segment-graph part.
   graph is captured, naming the configuration that should have run the estimate.
 - **Capture line.** Each capture of the segment graphs logs one INFO line naming the runner
   configuration and capture (profiling dummy step under `--enforce-eager`; profiling or serving
-  capture under the hook configuration), the arms, the geometry, `max_num_seqs`, the retained
-  bytes and the capture time. The line's place in startup has four mutually exclusive cases,
+  capture under the hook configuration), the arms, `encoder_capture_sizes` with the number of
+  encoder capture sizes and the largest, the geometry, `max_num_seqs`, the retained bytes and the
+  capture time. The line's place in startup has four mutually exclusive cases,
   checked in this order: under `--enforce-eager`, the profiling dummy step's line precedes core's
   capacity planning; under the hook configuration with the extensible KV cache on, whatever the
   budget or estimate setting, the serving capture's line precedes core's sizing of the KV cache;
@@ -767,7 +833,7 @@ capture line's retained figure is the span of the call's segment-graph part.
   the aggregate comparison), not with this message. Entry-check refusals keep their own messages
   (Ordering, A second serving capture). The message of a segment-graph capture failure names the
   arms, the geometry, `max_num_seqs`, the graph whose capture
-  failed (encoder CHUNK count, decoder tier, or CHUNK-bucket geometry and count), the bytes
+  failed (encoder capture size, decoder tier, or CHUNK-bucket geometry and count), the bytes
   retained so far, the capture time so far, the budget setting, named by the one sizing
   function that REG-MEM-023 and TXG-MEM-019 share, and a complete remedy: a smaller
   `--max-num-seqs`; or `--hf-overrides` selecting `encoder_execution_arm` `eager` and
@@ -1285,6 +1351,11 @@ adding it here and to the import-time check.
 | Request shape | Accept only the request the processor builds, by one rule (`request_shape_fault`) checked at each `add_request`: its prompt (one token from `num_computed_tokens` on, a stream's first row a CHUNK, one feature on each stream carrier and none elsewhere, no file carrier in a stream, a file prompt of its carrier alone), its features' placement (one carrier position, no embedding mask, in offset order) and its items (fields, field class, dtype, rank, a file's host placement), the placement and item rules shared by file intake, encoder-input screening and envelope resolution (Model-state interface, Request shape) | Refuse each fault as it is found; check only placements and items; register a stream at a fresh non-CHUNK row and let the transaction judge it; refuse every control token in a stream | Core's decoder lets a client choose the prompt, each placeholder range, each field's class and each tensor's dtype, so a list of found faults leaves every shape not yet found free to end the server; five review rounds each found one more. Core's gather reads the placement as well as the item, and core stacks a batch into its first tensor's dtype before the model's own cast, so a lower-precision envelope rounds or fails its neighbours. A stream registered at a non-CHUNK row would have no admitted geometry or prompt from its first unit. A control token in a continuing turn is a direct client's forced EOU, which the transaction already judges (TXG-COV-012) |
 | Retirement of a finished request | A file request within `remove_request`; a stream request at the next model-state call | Every request at the next model-state call; every request within `remove_request` | A file is one request that core never continues, so nothing after its removal reads its buffer, and a deferred retirement would keep the last file's buffer (64,000 bytes per second of audio) on an idle engine. A stream's `remove_request` may precede its next turn's `add_request`, which keeps the admission generation, so retiring it at once would lose the generation a continuing turn needs; the deferred stream record holds no host buffer |
 | Settings core refuses before the configuration hook | Core's message, which names one setting (Engine settings, Core's checks first); the plugin keeps its own rules for them | Ask core to defer its check to the hook; drop the plugin's rules for those settings | Core's check runs while it builds the engine configuration, before the hook, and its message names the setting to remove, which is the remedy. The plugin's rules still list every failed check when the hook is called directly, and keep the plugin's refusals independent of core's list |
+| Encoder capture sizes | Core's default grid pattern truncated at `max_num_seqs`; `"exact"` selectable | Exact counts only; powers of two (`encoder_population_bucketing`); a capture cap | Summed captured rows fall 12.5 times at 512 rows; at most 7 idle rows up to 256 and 15 above, against 255 for powers of two; operators know vLLM's grid. Exact stays as the bitwise control and for CHUNK-bucket cells. A cap adds a serving path and leaves cells without storage (HLD roadmap) |
+| Pad-row contents | Masked rows (zeros, `valid` 0, `out_lengths` 0, full `mel_lengths`) | Stale rows left from earlier steps; zero `mel_lengths` | Any finite values are correct, since the graph has no value-dependent control flow and the encoder is row-local; fixed values make pad compute independent of history and keep it finite |
+| Top size | `max_num_seqs`, appended when off the grid | The first grid size at or above `max_num_seqs` | Core's list contains `max_num_seqs` itself; appending keeps the bank and the profile shape at `max_num_seqs` |
+| Padded replay failure | Raise with the domain intact | Discard the domain, as the bucketed path did | A replay failure is the step's, and a discarded domain fails every later step on the worker (recover, don't latch) |
+| Encoder capture sizes while transaction graphs are on | `"exact"` required; any other value refused | Cells that nest the padded encoder at `capture_size_for(K)`; the `"vllm"` list with cells only at listed counts | A chunk cell at count `K` nests the encoder entry captured at exactly `K` (TXG-CAP-003), and the `"vllm"` list captures no entry at most counts. Nesting the padded encoder is a change to the `transaction-graph` design's cells and their equivalence proof (Future roadmap 19) |
 | `generate` task | Not advertised (model-state override) | Advertise for compatibility | The model emits transcript labels, not text generation |
 
 ## References
@@ -1321,9 +1392,9 @@ Each item names what is deferred, the trigger that reopens it and the shape of t
    ships in a release. Shape: `register()` checks the release version; until then the core check
    is the gate.
 2. **Projected capture failure.** Projecting the segment graphs' total from the first captured
-   encoder counts and failing before capturing the rest, to save startup time on a
-   `max_num_seqs` that cannot fit. Trigger: A40 measurements that validate a projection rule.
-   Shape: a check after the first count's capture.
+   encoder sizes, now a short list, and failing before capturing the rest, to save startup time
+   on a `max_num_seqs` that cannot fit. Trigger: A40 measurements that validate a projection
+   rule. Shape: a check after the first size's capture.
 3. **Hook-configuration fit.** The README's serve command already runs the hook configuration
    (tier 2's serving checks met at every chunk size), and the evidence records its retained
    segment-graph memory, capture time and available KV cache. The harness records the whole-device startup
@@ -1386,8 +1457,8 @@ Each item names what is deferred, the trigger that reopens it and the shape of t
     pages.
 12. **Memory contributors in core's failures.** The target core reads no list of the options that
     enlarge the model's memory (Execution memory, Memory diagnostics). Trigger: core accepts such
-    a list from a model. Shape: the model passes `max_num_seqs` and the two segment arms when
-    graphed execution is configured, `chunk_bucket_graph_populations` when it is non-empty and
+    a list from a model. Shape: the model passes `max_num_seqs`, the two segment arms and
+    `encoder_capture_sizes` when graphed execution is configured, `chunk_bucket_graph_populations` when it is non-empty and
     `transaction_graph_populations` while transaction graphs are on; core names them in a failure
     of profiling, capture or capacity planning.
 13. **Session factory on the target core.** The session factory is not available on the target
@@ -1444,3 +1515,15 @@ Each item names what is deferred, the trigger that reopens it and the shape of t
     core derive the property instead of a model declaring it. Shape: core treats a state request
     whose input from `num_computed_tokens` on is one token as split-invariant without the
     declaration; the plugin then drops the declaration and keeps its one-token clause.
+19. **Transaction-graph cells over the padded encoder.** While transaction graphs are on, the
+    encoder needs `encoder_capture_sizes` `"exact"` (REG-VAL-009), so the option keeps the exact
+    encoder's startup cost. Trigger: the change to the `transaction-graph` design that lets a
+    chunk cell at count `K` nest the encoder at `capture_size_for(K)` is approved. Shape: the cell
+    keeps its key and exact count and nests the entry at `capture_size_for(K)` with the masked pad
+    rows the option-off transaction stages, one uncaptured callable per `K`; a test shows that the
+    size each cell runs equals the size the option-off transaction selects; REG-VAL-009 drops its
+    transaction-graph condition.
+20. **Capture sizes bounded by the token budget.** Sizes above `max_num_batched_tokens` are
+    captured and never replayed, because no step holds more CHUNK rows than the budget. Trigger: a
+    served configuration whose budget is below `max_num_seqs`. Shape: the list ends at the smaller
+    of the two, as the `transaction-graph` design's `P_max` does.

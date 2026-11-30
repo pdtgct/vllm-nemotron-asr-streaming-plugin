@@ -1,0 +1,218 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Padded encoder replay on CUDA (REG-MEM-031, REG-MEM-032, REG-MEM-034).
+
+The model and model state are the real classes on CUDA with the runnable
+card (``support.model_harness``), under ``--enforce-eager`` so the first
+profiling step captures the segment graphs through core's graph runtime and
+static graph wrapper. Buckets and the oracle are ``support.encoder_padding``'s.
+
+* (a) At 320 ms and ``max_num_seqs`` 64 with the default
+  ``encoder_capture_sizes``, a served bucket of 5, 9, 17, 33 or 57 rows
+  replays its padded CUDA graph with live rows equal, bit for bit, to the
+  eager transition at the padded size on the same rows and masked rows; NaN,
+  +Inf, -Inf or random bits in the pad rows' floating-point inputs and caches
+  leave them unchanged. The replay time of each bucket is recorded
+  (``record_property``), not asserted, against the same bucket's replay at
+  its own count on a server with ``encoder_capture_sizes`` ``"exact"``: the
+  difference is the padding overhead.
+* (b) Under ``VLLM_BATCH_INVARIANT=1``, in a fresh interpreter (core's
+  batch-invariant mode patches operators process-wide), at every geometry,
+  the eager transition at the padded size with masked rows gives each
+  bucket's rows bitwise what the eager transition at the bucket's own size
+  gives, for ``n`` in 3, 5, 9, 17, 33, 57, 100 and 257 on the sizes of
+  ``max_num_seqs`` 512.
+* (c) The same comparison outside batch-invariant mode: the largest absolute
+  difference is recorded, not asserted.
+
+``gpu`` tier: they collect and skip without CUDA.
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+import pytest
+import torch
+from support import encoder_padding as ep
+from support import model_harness as h
+
+from vllm_nemotron_asr_streaming.capture_sizes import (
+    capture_size_for,
+    encoder_capture_sizes,
+)
+
+pytestmark = [pytest.mark.gpu, pytest.mark.engine]
+
+#: (right context, cadence) of the five geometries.
+GEOMETRIES = ((0, "80ms"), (1, "160ms"), (3, "320ms"), (6, "560ms"), (13, "1120ms"))
+#: REG-MEM-034's bucket sizes, on the sizes of ``max_num_seqs`` 512.
+INVARIANCE_ROWS = (3, 5, 9, 17, 33, 57, 100, 257)
+
+
+def _ready(tmp_path, *, right_context, max_num_seqs, overrides=None):
+    mode = (overrides or {}).get("encoder_capture_sizes", "vllm")
+    card = h.write_runnable_card(
+        tmp_path / f"card-{right_context}-{max_num_seqs}-{mode}"
+    )
+    vllm_config = h.build_vllm_config(
+        card,
+        right_context=right_context,
+        max_num_seqs=max_num_seqs,
+        device="cuda",
+        overrides=overrides,
+    )
+    model = h.build_model(vllm_config)
+    state = h.build_model_state(vllm_config, model)
+    runner = h.Runner(vllm_config, model, state)
+    runner.profile_run(core_embeds=False)
+    execution = model._encoder_execution
+    assert execution.ready and execution.graphs_present
+    return model, execution
+
+
+def _replay_ms(execution, bucket, repeats=20):
+    """Median CUDA-event time of the served transition on ``bucket``."""
+    times = []
+    for _ in range(repeats):
+        start = torch.cuda.Event(enable_timing=True)
+        end = torch.cuda.Event(enable_timing=True)
+        trial = ep.clone_bucket(bucket)
+        start.record()
+        execution.transition(**trial)
+        end.record()
+        torch.cuda.synchronize()
+        times.append(start.elapsed_time(end))
+    return sorted(times)[len(times) // 2]
+
+
+# @spec REG-MEM-031, REG-MEM-032
+def test_padded_cuda_replay_equals_eager_at_the_padded_size(
+    tmp_path, single_process_dist, monkeypatch, record_property
+):
+    model, execution = _ready(tmp_path, right_context=3, max_num_seqs=64)
+    sizes = tuple(execution.warmup_populations)
+    assert sizes == encoder_capture_sizes(64, "vllm")
+    poison: dict = {"kind": None, "n": 0}
+    monkeypatch.setattr(
+        execution, "_call_graph_entry", ep.poisoning_call(execution, poison)
+    )
+    padded_ms = {}
+    for n in (5, 9, 17, 33, 57):
+        size = capture_size_for(n, sizes)
+        assert size > n
+        with torch.inference_mode():
+            bucket = ep.make_bucket(execution, n, seed=n, partial=bool(n % 2))
+            reference = ep.padded_reference(model.core, bucket, size)
+            poison.update(kind=None, n=n)
+            clean = ep.served(execution, ep.clone_bucket(bucket))
+            ep.assert_equal(clean, reference, (n, size))
+            for kind in ep.POISONS:
+                poison["kind"] = kind
+                dirty = ep.served(execution, ep.clone_bucket(bucket))
+                poison["kind"] = None
+                ep.assert_equal(clean, dirty, (n, size, kind))
+            padded_ms[n] = _replay_ms(execution, bucket)
+    # The control: each bucket at its own count on an "exact" server, with
+    # the same call wrapper, so the difference is the padding overhead.
+    _, exact = _ready(
+        tmp_path,
+        right_context=3,
+        max_num_seqs=64,
+        overrides={"encoder_capture_sizes": "exact"},
+    )
+    assert tuple(exact.warmup_populations) == encoder_capture_sizes(64, "exact")
+    monkeypatch.setattr(
+        exact, "_call_graph_entry", ep.poisoning_call(exact, {"kind": None})
+    )
+    timings = {}
+    for n, padded in padded_ms.items():
+        with torch.inference_mode():
+            exact_ms = _replay_ms(exact, ep.make_bucket(exact, n, seed=n))
+        timings[n] = (padded, exact_ms)
+        record_property(f"replay_ms_vllm_n{n}_size{capture_size_for(n, sizes)}", padded)
+        record_property(f"replay_ms_exact_n{n}", exact_ms)
+    print("replay ms (n: padded under vllm, at n under exact):", timings)
+
+
+_INVARIANCE_CHILD = """
+import os
+os.environ["VLLM_BATCH_INVARIANT"] = {setting!r}
+import tempfile
+from pathlib import Path
+
+import torch
+from support import encoder_padding as ep
+from support import model_harness as h
+from support.distributed import single_process_distributed
+
+from vllm_nemotron_asr_streaming.capture_sizes import (
+    capture_size_for,
+    encoder_capture_sizes,
+)
+
+sizes = encoder_capture_sizes(512, "vllm")
+equal, worst = {{}}, {{}}
+with tempfile.TemporaryDirectory() as tmp, single_process_distributed(
+    Path(tmp) / "dist_init", "nccl"
+):
+    card = h.write_runnable_card(Path(tmp) / "card")
+    for right_context, label in {geometries!r}:
+        config = h.build_vllm_config(
+            card, right_context=right_context, max_num_seqs=1, device="cuda"
+        )
+        model = h.build_model(config)
+        state = h.build_model_state(config, model)
+        h.Runner(config, model, state).profile_run(core_embeds=False)
+        execution = model._encoder_execution
+        for n in {rows!r}:
+            size = capture_size_for(n, sizes)
+            with torch.inference_mode():
+                bucket = ep.make_bucket(execution, n, seed=n, partial=bool(n % 2))
+                unpadded = ep.eager(model.core, ep.clone_bucket(bucket))
+                padded = ep.padded_reference(model.core, bucket, size)
+            key = f"{{label}}:{{n}}->{{size}}"
+            equal[key] = all(torch.equal(a, b) for a, b in zip(unpadded, padded))
+            worst[key] = ep.max_abs_difference(unpadded, padded)
+emit(equal=equal, worst=worst)
+"""
+
+
+def _invariance(run_fresh, repo_root, setting):
+    env = {
+        "PYTHONPATH": os.pathsep.join(
+            [
+                str(Path(repo_root) / "tests"),
+                str(repo_root),
+                os.environ.get("PYTHONPATH", ""),
+            ]
+        )
+    }
+    return run_fresh(
+        _INVARIANCE_CHILD.format(
+            setting=setting, geometries=GEOMETRIES, rows=INVARIANCE_ROWS
+        ),
+        env=env,
+        timeout=1800,
+    )
+
+
+# @spec REG-MEM-034
+def test_padding_is_bitwise_invariant_under_batch_invariance(run_fresh, repo_root):
+    out = _invariance(run_fresh, repo_root, "1")
+    unequal = sorted(key for key, same in out["equal"].items() if not same)
+    assert unequal == [], {key: out["worst"][key] for key in unequal}
+
+
+# @spec REG-MEM-031
+def test_padding_difference_outside_batch_invariance_is_recorded(
+    run_fresh, repo_root, record_property
+):
+    """Not asserted: outside batch-invariant mode padded and unpadded rows may
+    differ (the batch dimension changes kernel choice and reduction order);
+    the largest absolute difference per geometry and size is recorded for
+    ``docs/evidence.md``."""
+    out = _invariance(run_fresh, repo_root, "0")
+    for key, value in out["worst"].items():
+        record_property(f"max_abs_diff_{key}", value)
+    print("padded vs unpadded max |diff| outside batch invariance:", out["worst"])
