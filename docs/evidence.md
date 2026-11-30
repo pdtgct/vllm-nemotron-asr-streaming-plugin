@@ -502,7 +502,9 @@ which confirms it, and it measured the plain default (no runner flag, `--async-s
 With `encoder_capture_sizes` absent (`"vllm"`), the README's serve command gave the same final
 transcripts as the encoder captured at every count at all five chunk sizes with 64 rows, and at
 320 ms with 128, 256 and 512 rows. Across those comparisons the every-count server took 1.75 to
-10.57 times as long to become ready. This section claims no tier.
+10.57 times as long to become ready. A second round ran both servers of the seven remaining
+pairs on one pod with this build and met REG-ENG-036
+([One-build comparison](#one-build-comparison)). This section claims no tier.
 
 - Build: `pdtgct/vllm` `pstate-impl-20261122` @ `9503e3b878`, precompiled wheel `842f74fa8d`
   (cu132); plugin `feat/core-graphs-20261123` @ `3998510`; card revision `ea30d66d`; one NVIDIA A40
@@ -559,9 +561,43 @@ transcripts as the encoder captured at every count at all five chunk sizes with 
   KV cache holds 6,513 and 6,427 blocks, against 210 and 439. Besides the shared encoder bank under
   the variable (REG-MEM-030) and the default capture sizes, resolved chunked prefill changed from off
   to on between the rounds; this round does not isolate their contributions.
-- Limits: one A40, one execution of each pass, no latency comparison. REG-ENG-036 names one build;
-  with transaction graphs off, this build ran `"exact"` only at 320 ms and 64 rows, and the other `"exact"` servers ran plugin
-  `4dbbc2c` on the same core.
+- Limits: one A40, one execution of each pass, no latency comparison. In this first round, with
+  transaction graphs off, this build ran `"exact"` only at 320 ms and 64 rows, and the other
+  `"exact"` servers ran plugin `4dbbc2c` on the same core; the second round below closes that gap.
+
+### One-build comparison
+
+REG-ENG-036 is met: on one A40 and one build, every `"exact"` server gave the same final
+transcripts as the default-size server of the same chunk size and row count, 200 of 200, at 80,
+160, 560 and 1120 ms with 64 rows and at 320 ms with 128, 256 and 512 rows. The 320 ms pair at
+64 rows is in the first round above, on one pod with this build. For that first-round pair,
+default / exact: startup 35.5 / 73.0 s; segment capture 6.2 / 36.0 s; retained segment graphs
+962 / 1,544 MiB; available KV cache 40.70 / 40.73 GiB.
+
+- Build: as above (plugin `3998510`, core `9503e3b878`), one NVIDIA A40 at FP32, 2026-11-30.
+  Evidence: `pdtgct/nemotron-omni-port` `experiments/2026-11-30-plugin-exact-one-build-9503e3b878/`
+  (prepared and inputs frozen `6552105`, results `cfe968a`).
+- Servers: the README's serve command, one pass of 32 paced `/v1/realtime` sessions over the first
+  200 LibriSpeech test-clean utterances, both servers of each pair on one pod.
+
+| Chunk (ms), rows | Ready (s), default / exact | Segment capture (s) | Segment graphs retained (MiB) | Available KV cache (GiB) | KV blocks |
+| --- | --- | --- | --- | --- | --- |
+| 80, 64 | 52.7 / 66.9 | 5.4 / 31.3 | 738 / 1,358 | 40.82 / 40.84 | 6,590 / 6,491 |
+| 160, 64 | 32.4 / 68.9 | 5.3 / 32.0 | 810 / 1,408 | 40.80 / 40.81 | 6,574 / 6,477 |
+| 560, 64 | 36.5 / 79.1 | 7.4 / 42.0 | 1,248 / 1,820 | 40.61 / 40.60 | 6,469 / 6,374 |
+| 1120, 64 | 37.5 / 95.2 | 10.1 / 54.0 | 1,780 / 2,344 | 40.36 / 40.36 | 6,320 / 6,225 |
+| 320, 128 | 50.7 / 172.2 | 17.1 / 116.0 | 1,756 / 2,924 | 39.75 / 39.74 | 6,141 / 5,946 |
+| 320, 256 | 93.2 / 546.8 | 52.5 / 407.5 | 3,346 / 5,690 | 37.81 / 37.82 | 5,297 / 4,911 |
+| 320, 512 | 189.4 / 1,998.7 | 122.4 / 1,536.4 | 6,232 / 11,170 | 33.91 / 33.90 | 3,659 / 2,837 |
+
+- Every server passed tier 2's serving checks: 200 of 200 finalized `ok`,
+  `vllm:kv_cache_usage_perc` 0 before and after the pass, every request finishing `stop`. WER equals
+  the matrix round's at every chunk size.
+- Each default-size server equals the first round's server of the same chunk size and rows, and
+  each `"exact"` server equals the [second round](#second-round-split-limit-and-plain-default)'s
+  server of the same chunk size and rows (200 of 200 each).
+- The 80 ms default-size server, the round's first, became ready in 52.7 s against 33.4 s in the
+  first round; the round does not attribute the difference.
 
 ## Transaction graphs over the padded encoder
 
@@ -766,10 +802,6 @@ and `E ≤ N` make up at least 99 % of served steps. At `N` = 63 they make up 10
   32 sessions at `N` = 63 under core's default KV-cache sizing gave transcripts equal to `B_hook`'s
   ([Runner-mode matrix on the target core](#runner-mode-matrix-on-the-target-core)); the fallback
   counts of that run were not logged.
-- REG-ENG-036 on one build: `"exact"` servers on plugin `3998510` at 80, 160, 560 and 1120 ms and
-  at 128, 256 and 512 rows. On 2026-11-30, with transaction graphs off, only 320 ms at 64 rows ran
-  `"exact"` on that build
-  ([Encoder capture sizes on the target core](#encoder-capture-sizes-on-the-target-core)).
 
 ## Historical entries
 
