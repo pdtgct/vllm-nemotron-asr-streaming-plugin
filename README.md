@@ -184,8 +184,9 @@ unmeasured.
   ([evidence](docs/evidence.md#historical-entries)). Until tier 4 is met, serve file traffic from a
   separate server, or keep files short.
 - Transaction graphs, at 80 or 160 ms, are opt-in. They did not meet tier 5 on the state-pool
-  build and have not been run on the target core
-  ([evidence](docs/evidence.md#transaction-graphs-tier-5)).
+  build. On the target core, 32 served sessions with the option on gave transcripts equal to the
+  option off at 80 and at 160 ms; tier 5 has not been run there
+  ([evidence](docs/evidence.md#runner-mode-matrix-on-the-target-core)).
 
 ## Documentation
 

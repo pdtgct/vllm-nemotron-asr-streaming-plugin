@@ -132,6 +132,86 @@ def test_without_core_rebinding_the_final_count_is_the_bound_views_page_count(
 
 
 # @spec TXG-OBS-003
+@pytest.mark.parametrize("value, expected", [(None, "vllm"), ("exact", "exact")])
+def test_the_capture_record_names_the_encoder_capture_sizes(on_cpu, value, expected):
+    """The capture record's configuration identity names the resolved
+    ``encoder_capture_sizes``: ``"vllm"`` with the key absent, the value when
+    it is set."""
+    from support import txgcap_harness as t
+
+    overrides = {} if value is None else {"encoder_capture_sizes": value}
+    run = on_cpu(n=2, overrides=overrides)
+    identity = t.record(run.env)[api.Record.IDENTITY]
+    assert identity["encoder_capture_sizes"] == expected, identity
+
+
+# @spec TXG-OBS-001, TXG-OBS-002
+def test_the_served_reader_returns_json_safe_counters(on_cpu, monkeypatch, off_model):
+    """After two covered steps and three declined ones, the served counters
+    reader (the worker method ``served_counters`` of the qualification
+    driver's ``UApiReader``) returns a reply that ``json.dumps`` accepts and
+    that equals, exactly, the replays per chunk count, the fallbacks summed
+    per reason (two ``uncaptured`` keys of different counts and one
+    ``memory-profile`` key), the ``(K, E)`` histogram and the captured cell
+    count; reading changes no counter; with transaction graphs off the reply
+    is empty; a reading that names two geometries raises."""
+    import copy
+    import json
+
+    from support import txg_eager as eager
+    from support import txg_transaction as tx
+    from support.txg_qual_driver import UApiReader
+
+    run = on_cpu(n=2)
+    steps = eager.build_covered(monkeypatch, run)
+    geometry = run.env.geometry
+    binding = api.binding_of(run.env.model)
+    chunk_steps = {
+        count: tx.replay_set(steps.env, "chunk", count, seed=count)[1][1]
+        for count in (1, 2)
+    }
+    for count, step in chunk_steps.items():
+        assert steps.compare(step) == [], count
+    # Declined steps: each chunk count with its cell's graph withheld, then a
+    # memory-profile step of one row.
+    with monkeypatch.context() as patch:
+        for count in chunk_steps:
+            patch.setattr(binding.cells[(geometry, "chunk", count)], "graph", None)
+        for count, step in chunk_steps.items():
+            assert steps.run(step) is None, count
+    assert steps.run(chunk_steps[1], memory_profile=True) is None
+    runner = run.env.runner
+    counters = api.counters(runner)["counters"]
+    assert dict(counters["fallbacks"]) == {
+        ("uncaptured", "chunk", 1): 1,
+        ("uncaptured", "chunk", 2): 1,
+        ("memory-profile", None, None): 1,
+    }, counters["fallbacks"]
+    before = copy.deepcopy(dict(counters))
+    reply = UApiReader.served_counters(runner)
+    assert json.loads(json.dumps(reply)) == reply
+    assert reply == {
+        "replays": {"chunk:1": 1, "chunk:2": 1},
+        "fallbacks": {"uncaptured": 2, "memory-profile": 1},
+        "histogram": {"1,0": 3, "2,0": 2},
+        "captured_cells": 4,
+    }, reply
+    # Reading resets nothing: a second reply and the counters are unchanged.
+    assert UApiReader.served_counters(runner) == reply
+    assert dict(api.counters(runner)["counters"]) == before
+    assert UApiReader.served_counters(holders(off_model)["runner"]) == {}
+    two_geometries = {
+        "counters": {
+            **before,
+            "replays": {(0, "chunk", 1): 1, (1, "chunk", 1): 1},
+        }
+    }
+    monkeypatch.setattr(api, "counters", lambda worker: two_geometries)
+    with pytest.raises(AssertionError, match="more than one geometry"):
+        UApiReader.served_counters(runner)
+
+
+# @spec TXG-OBS-003
 def test_the_capture_record_crosses_core_s_message_serializer(on_cpu):
     """The capture record holds plain values only, so a worker can return it
     through core's ``collective_rpc``: core's msgpack encoder, which refuses

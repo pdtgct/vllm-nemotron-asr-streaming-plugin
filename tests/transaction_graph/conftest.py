@@ -48,11 +48,6 @@ REPO = Path(__file__).resolve().parents[2]
 def pytest_configure(config: pytest.Config) -> None:
     config.addinivalue_line(
         "markers",
-        "slow: an exhaustive case the tier record requires but a developer loop "
-        'may deselect (-m "not slow")',
-    )
-    config.addinivalue_line(
-        "markers",
         "installed_engine(name, ...): the test reads the named engine runs of its "
         "module's ENGINE_RUNS, started in child processes before any test runs "
         "(support.engine_child)",

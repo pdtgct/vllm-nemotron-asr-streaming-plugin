@@ -62,8 +62,9 @@ that the saving exists on homogeneous steps; they do not predict its size on spl
 **Exact counts before coverage.** A cell replays only rows whose kind, count and signature match
 it exactly; any other step runs as the option-off transaction and is counted. Coverage gaps close
 by capturing cells, never by loosening the match or padding rows into a larger cell. The decoder
-already pads its rows to a tier, but identically in the cell and in the option-off transaction,
-because the tier is a function of the CHUNK count. *Opposite:* pad rows to population buckets and
+and the encoder already pad a bucket's rows, the decoder to a tier and the encoder to a capture
+size, but identically in the cell and in the option-off transaction, because each is a function
+of the CHUNK count. *Opposite:* pad rows to population buckets and
 accept a broader exactness proof, which buys coverage at the cost of an oracle that the option-off
 transaction cannot check row for row.
 
@@ -172,16 +173,16 @@ the compilation mode after the configuration hook.
 ### Option-off baseline
 
 Every comparison in this design ("the option-off transaction", "option-off run") is against
-**baseline `B_hook`**: the same engine configuration with `transaction_graph_populations` absent.
-That is the hook configuration with `-cc.cudagraph_mode none`, `-cc.mode none` and
-`--no-async-scheduling` (no `--enforce-eager`), with
-the default segment arms captured through the hook (`eager-graphed` encoder at every CHUNK count
-from 1 to `max_num_seqs`, `dense-graphed` decoder at its tiers), no CHUNK-bucket graphs, native
-burst off, and the same geometry, batching limits, dtype, device and KV-cache sizing (core's
-extensible KV cache, a profiled budget with it off, the same `--num-gpu-blocks-override`, or the
-same `--kv-cache-memory-bytes`), so the option
-changes exactly one setting. `B_hook` is defined by these runner flags, not by the README's default
-serve command, which sets no runner flag and no scheduling flag.
+**baseline `B_hook`**: the same engine configuration with `transaction_graph_populations`
+absent. That is the hook configuration with `-cc.cudagraph_mode none`, `-cc.mode none` and
+`--no-async-scheduling` (no `--enforce-eager`), with the default segment arms captured through
+the hook (`eager-graphed` encoder at the encoder capture sizes, `dense-graphed` decoder at its
+tiers), no CHUNK-bucket graphs, native burst off, and the same `encoder_capture_sizes`,
+geometry, batching limits, dtype, device and KV-cache sizing (core's extensible KV cache, a
+profiled budget with it off, the same `--num-gpu-blocks-override`, or the same
+`--kv-cache-memory-bytes`), so the option changes exactly one setting. `B_hook` is defined by
+these runner flags, not by the README's default serve command, which sets no runner flag and no
+scheduling flag.
 
 ## Transaction structure
 
@@ -349,6 +350,13 @@ the first launch.
   alone (the smallest captured tier at least `K`). A chunk cell is keyed by `K`, so it bakes in the
   tier the option-off transaction uses for any step with `K` CHUNK rows, with the same zero padding
   of rows `K` to the tier.
+- **Encoder capture size.** The option-off transaction runs a bucket of `K` CHUNK rows through
+  the encoder graph of capture size `S(K)`, the smallest encoder capture size at least `K`
+  (`registration`, REG-MEM-031), with rows `K` to `S(K) − 1` masked. A chunk cell is keyed by
+  `K`, so it nests the same entry's uncaptured transition with the same masked rows (Flat
+  capture). Several counts can share one entry: under the default sizes at `max_num_seqs` 64,
+  the counts 57 to 64 all run the 64-row entry. Each count keeps its own uncaptured transition
+  (Signature), which refuses a bucket of any other count.
 - **Composite reservation.** One reservation covers all `P` rows: the plan's bindings in row
   order, the views `progress_step[:P]` and `remaining_step[:P]`, and no capture records. It is
   made before the first launch and staged once after the last, with `status_step[:P]`; the sink's
@@ -383,11 +391,12 @@ row's slot. `R|S` is the sub-plan of the rows `S` in ascending order, over the s
    transaction stores to (Null page); an elementwise operation along the row axis; or a reduction
    along a non-row axis (the queue slots). Restricting the rows therefore commutes with the
    prologue.
-3. `T(R)` forms one CHUNK bucket, the rows `C` in ascending order at count `K`, and resolves its
-   decoder from `(geometry, K)`, one ready bucket and the tier for `K`. `T(R|C)` forms the same
-   bucket with the same resolver inputs. The frontend, encoder and decoder therefore receive
-   identical tensors of identical shape and run the same kernels; no bucket output depends on a
-   row outside the bucket. `T(R|O)` forms no bucket.
+3. `T(R)` forms one CHUNK bucket, the rows `C` in ascending order at count `K`, resolves its
+   decoder from `(geometry, K)`, one ready bucket and the tier for `K`, and runs the encoder at
+   `S(K)` with rows `K` to `S(K) − 1` masked. `T(R|C)` forms the same bucket with the same
+   resolver inputs and the same encoder size. The frontend, encoder and decoder therefore receive
+   identical tensors of identical shape, masked rows included, and run the same kernels; no
+   bucket output depends on a row outside the bucket. `T(R|O)` forms no bucket.
 4. Projection, the projection-invariant check, endpoint observation and forced EOU are row-local,
    given the bucket outputs indexed by each CHUNK row's position.
 5. Each predicated scatter writes a row's own page under its own status. Pages are unique across
@@ -397,8 +406,12 @@ row's slot. `R|S` is the sub-plan of the rows `S` in ascending order, over the s
 
 A cell's replay equals `T` of its sub-plan (Capture procedure and Qualification), so a split
 step equals `T(R)`. The argument fails if the body gains a cross-row operation (a reduction over
-rows or a host branch on the step's composition), if the decoder tier is keyed by anything but
-`K`, or if two rows could share a page; the tests below detect each.
+rows or a host branch on the step's composition), if the decoder tier or the encoder capture size
+is keyed by anything but `K`, or if two rows could share a page; the tests below detect each. The
+claim does not compare the encoder at `S(K)` rows with the encoder at `K` rows, because both
+sides of it pad identically, and it does not compare two values of `encoder_capture_sizes`. The
+cross-size comparison belongs to the encoder segment (`registration`: REG-MEM-034 under
+batch-invariant mode; HLD Tenets).
 
 **Tests.**
 - *Sub-plan identity, eager.* `T(R)` equals the merge of `T(R|C)` and `T(R|O)` in every output
@@ -421,6 +434,10 @@ rows or a host branch on the step's composition), if the decoder tier is keyed b
   staged status, progress and counts compared in row order.
 - *Decoder tier.* For `K` at each tier boundary and one past it, the chunk cell's decoder tier
   equals the tier `T` selects for `K` CHUNK rows.
+- *Encoder entry.* For every `K` from 1 to `N`, under `encoder_capture_sizes` `"vllm"` and
+  `"exact"`, the chunk cell at `K` stages into the encoder entry that the option-off transaction
+  replays for `K` CHUNK rows, observed at each leg's staging call rather than read from the
+  cell's label.
 - *Fresh rows.* With the recycled pages of fresh rows filled with sentinel patterns (NaN, ±Inf,
   random bits) as the transaction starts, every output and status equals the run with zeroed
   pages. Written pages are compared across the two runs for accepted rows only; a rejected row's
@@ -562,8 +579,10 @@ A chunk cell is captured with the nested encoder and decoder bindings running ea
 outer capture, so the graph records their kernels directly, not nested graph launches. While the
 outer capture is active, every nested launch site sees the eager mode through a context variable,
 and host-to-device staging inside that scope raises, because a captured copy would replay a frozen
-pinned source. The eager paths use the nested bindings' storage and padding, so the flat capture
-computes what the nested graph replays compute.
+pinned source. The eager paths use the nested bindings' storage and padding: the decoder's tier
+padding, and the encoder's entry at `S(K)` with rows `K` to `S(K) − 1` written as masked rows by
+the staging code a served padded replay runs, so the flat capture computes what the nested graph
+replays compute.
 
 ### Signature
 
@@ -583,7 +602,8 @@ address or other strides does not. The host computes it before the upload.
 
 Callables compare by `(id(__self__), id(__func__))` for a bound method and `id` otherwise. The
 dense decode binding caches one callable per graph key and the encoder binding one transition per
-count for their lifetime, so an ID is stable and never reused; a resolver that rebuilt closures
+CHUNK count, also where several counts share one entry, for their lifetime, so an ID is stable and
+never reused; a resolver that rebuilt closures
 per call would need another identity mechanism.
 
 ### Host control flow inside the body
@@ -776,8 +796,8 @@ these warmed domains:
   an obligation (Deferred 10).
 - **Bodies at every count.** Each cell's eager reference and warm-ups run its kind's body at its
   count, so both kinds are warmed at every count from 1 to `N`.
-- **Segment graphs.** The encoder at every CHUNK count to `max_num_seqs` and the decoder at its
-  tiers (`registration`).
+- **Segment graphs.** The encoder at each encoder capture size up to `max_num_seqs` and the
+  decoder at its tiers (`registration`).
 
 The claim excludes first-use costs the monitors do not observe, such as lazy CUDA module loading.
 A test runs each reachable fallback class (`chunk-uncovered`, `echo-uncovered`, and `signature`
@@ -1070,8 +1090,11 @@ runs with synchronous scheduling, Configuration checks). A request abort
 is not ticket cancellation: a launched step completes its stage and collection, and core
 suppresses the aborted output, frees the request's page only after the step, and reuses a page
 only after its request's terminal finish (the `registration` design, State-slot access). Cells may share graph-pool memory for
-intermediates, and nested segment-binding scratch is shared with the option-off transaction; no
-intermediate is live across a replay, and each call writes the scratch fully before reading it.
+intermediates, and nested segment-binding scratch is shared with the option-off transaction and
+among the chunk cells: every chunk cell's nested encoder stages into its geometry's one bank, and
+the cells whose counts share an encoder capture size share that entry; no intermediate is live
+across a replay, and each call writes the scratch fully before reading it, the encoder's masked
+rows included (TXG-FAIL-007).
 
 ## Observability
 
@@ -1102,6 +1125,9 @@ Startup memory under the option has two constraints: the retained memory, which 
 budget, and each capture's transient peak, which must fit beside everything resident at that
 capture. The measured reference is `B_hook`'s segment graphs, on an A40 (45 GiB usable) under
 `--enforce-eager`, where the model captures them once, itself (unpublished project measurement).
+It was measured with one encoder graph per CHUNK count, the behaviour of `encoder_capture_sizes`
+`"exact"`; the default sizes capture the encoder at 11 sizes at 64 rows (`registration`, Encoder
+capture sizes).
 The hook configuration captures them twice, profiling and serving, when core's estimate runs,
 and once otherwise; it is unmeasured. The peak column is the sampled whole-device `memory.used` maximum during startup, weights included, not
 the incremental transient peak of Measurement:
@@ -1125,7 +1151,7 @@ The option adds, beside those graphs:
 
 | Part | Size | Status |
 | --- | --- | --- |
-| Chunk cells, counts 1 to `N` | each repeats its count's frontend and encoder intermediates beside the segment graphs kept for fallback; the encoder share above (about 1.4 GiB at 80 ms and 1.6 GiB at 160 ms, 64 rows) is a reference scale | unmeasured; cross-cell reuse under largest-first capture unknown |
+| Chunk cells, counts 1 to `N` | each repeats its count's frontend intermediates and the encoder's intermediates at its capture size `S(K)`, beside the segment graphs kept for fallback; at `N` = 63 and `max_num_seqs` 64 the chunk cells run 2,219 encoder rows in all, against 2,016 at exact counts (10.1 % more, at most 7 rows more in one cell); the encoder share above (about 1.4 GiB at 80 ms and 1.6 GiB at 160 ms, 64 rows) is a reference scale | unmeasured; cross-cell reuse under largest-first capture unknown |
 | Echo cells, counts 1 to `N` | integer and boolean work over the queue and book rows; expected small | unmeasured |
 | Charged margin `m` (profiling capture only) | 64 MiB starting value | design value |
 | Binding-owned buffers | step arena (two sections of `N` rows of int64 and bool vectors), two pinned host arenas, static inputs and step outputs of `P_max` rows of width `H` | allocated in each capture, inside its call total, and released with the profiling capture |
@@ -1175,8 +1201,9 @@ a stream count belongs to its consumer (Open Questions).
 - **Output.** One record: the configuration identity, U(1) on and off, the ladder, the served
   replay fraction, the device and the date. The identity covers the checkpoint revision, plugin
   version, core build, device model, dtype, the process constants (Process constants), geometry,
-  segment arms, scheduling mode, the KV-cache sizing, `max_num_seqs`, `max_num_batched_tokens`
-  and the option's value.
+  segment arms, the resolved `encoder_capture_sizes` (`"vllm"` when the key is absent),
+  scheduling mode, the KV-cache sizing, `max_num_seqs`, `max_num_batched_tokens` and the option's
+  value.
   A consumer applies the option-on figures only to an engine with the same identity and only when
   the served replay fraction measured at that identity is 1; a fraction from another scheduling
   or precision configuration does not qualify. Otherwise it uses the option-off figures.
@@ -1188,7 +1215,8 @@ build, under the restricted startup and core's default KV-cache sizing (the exte
 Every option-on/off comparison is against `B_hook`. Runs that need core's graph-memory estimate
 (the step rule, the fit choice of `N`, the estimate check below) use a fixed
 `--num-gpu-blocks-override` with the estimate enabled. The record of every run, option on and
-`B_hook`, holds the KV-cache sizing, each capture layout's page count and, under the extensible
+`B_hook`, holds the resolved `encoder_capture_sizes` (`"vllm"` when the key is absent), the
+KV-cache sizing, each capture layout's page count and, under the extensible
 KV cache, the final bound count read after the extension; that the option changes exactly one
 setting (Option-off baseline) refers to the runner flags, and the engines' final counts are
 reported, not equated. The qualification driver assigns slots only below the final committed
@@ -1327,7 +1355,8 @@ population, on test-clean audio. The process captures the deployed inventory, th
 declared `N`, through the hook under a fixed block count with core's estimate enabled, on the
 A40; a tier-5 pass at a population
 requires that inventory to start. A run with a reduced inventory is diagnostic only, ineligible for
-tier 5, and compares against a `B_hook` process of the same `max_num_seqs` and segment arms.
+tier 5, and compares against a `B_hook` process of the same `max_num_seqs`, segment arms and
+`encoder_capture_sizes`.
 
 - **Constructed plans.** For each population and composition the driver runs a preregistered
   prefix that steps `P` streams individually, freezing each at its target state: a CHUNK-row
@@ -1339,7 +1368,8 @@ tier 5, and compares against a `B_hook` process of the same `max_num_seqs` and s
   memory (the cells bake in its addresses), on the runner stream, touching only the slots of that
   step's rows, which the adapter of `Q` assigned; the lifecycle calls, the restore and
   the sink's collection run outside the timer. Every row is accepted in both arms; a
-  rejected row voids the leg.
+  rejected row voids the leg. Both legs run the encoder at the same capture size for each
+  composition's `K`, so padding adds the same encoder work to ON and OFF.
 - **One-kind group:** continuing CHUNK steps (`E` = 0) at populations 1, 31 and 63. One-kind echo
   steps are measured and reported, not gated.
 - **Split group:** at population 31, compositions `(K, E)` = (27, 4) and (16, 15); at population
@@ -1494,7 +1524,7 @@ through `take_failed_requests` is outside both models.
 This component owns the option's sections of the user manual (`docs/manual.md`) and of
 `docs/evidence.md`. The manual's section gives a serve command that runs the hook configuration
 (no `--enforce-eager`) under the restricted startup (`-cc.cudagraph_mode none -cc.mode none
---no-async-scheduling`) with core's default KV-cache sizing, the default segment arms, `num_lookahead_tokens` 0 or 1 and `transaction_graph_populations` in
+--no-async-scheduling`) with core's default KV-cache sizing, the default segment arms at the default encoder capture sizes (no `encoder_capture_sizes` key), `num_lookahead_tokens` 0 or 1 and `transaction_graph_populations` in
 `--hf-overrides`, a `--max-model-len` that covers the geometry (`registration`, REG-ENG-010), at
 the `--max-num-seqs` and `N` that the tier 5 run verified to fit the A40. It states that a fixed
 budget must leave room for the graphs, which the startup log reports, and that under core's
@@ -1551,8 +1581,12 @@ Each sibling owner applies its own; this list does not change their documents.
   startup's exceptions to the accepted scheduling and runner modes (REG-ENG-001, REG-ENG-011,
   REG-ENG-026) and remedies (REG-ENG-005); the state layer's report of every binding after the
   serving capture, which the binding accepts when the views fit (TXG-LIFE-009); the state layer's view lifetime, by reference to the bound
-  storage and dropped in `clear_cudagraphs` (REG-STATE-018); and the failure at planning of a
-  multi-token row, with every other row at its own token positions (REG-STATE-014).
+  storage and dropped in `clear_cudagraphs` (REG-STATE-018); the failure at planning of a
+  multi-token row, with every other row at its own token positions (REG-STATE-014); REG-VAL-009
+  with no transaction-graph condition; REG-MEM-031 scoped to calls outside a chunk cell, whose
+  nested encoder TXG-CAP-003 specifies; REG-MEM-030's bank shared by every entry of a geometry in
+  either batch-invariance mode; and the encoder binding's uncaptured transition per CHUNK count
+  over the entry at its capture size, with REG-MEM-031's staging (TXG-CAP-003).
 - **`session`:** SESS-FAC-004, SESS-OPEN-001/002, SESS-MODEL-002 and SESS-RT-001: the factory's
   `open` takes only a locale, every session runs at the server's one startup geometry, and a
   frontend neither passes nor discovers a cadence; with a seam-conformance test. SESS-MODEL-001
@@ -1598,8 +1632,11 @@ not set; and a frontend release that opens streams by locale only.
   that take the same arguments in total, so existing callers keep one entry point. The body has no
   branch on `has_file`, no variable-length fresh index or initialization and no per-call staging
   of fresh positions.
-- **Nested eager paths.** The `eager-graphed` encoder binding exposes, at each count, an uncaptured
-  transition over its own storage, as the dense decoder's `uncaptured_decode_fn` does.
+- **Nested eager paths.** The `eager-graphed` encoder binding exposes, for each CHUNK count `K`,
+  one uncaptured transition over the storage of the entry at `S(K)`; it stages rows `K` to
+  `S(K) − 1` as masked rows with the code a served padded replay runs (`registration`,
+  REG-MEM-031), and the cell records `S(K)` as `Cell.encoder_size`. The dense decoder's
+  `uncaptured_decode_fn` is its decoder counterpart.
 - **Counters across engines.** Module-level state (batch statistics) is reset when a binding is
   built, so a second engine in one process starts clean.
 
@@ -1637,6 +1674,7 @@ not set; and a frontend release that opens streams by locale only.
 | Exactness copy extent | The detached copy holds block 0 and one page for each request the run can hold, the only pages the adapter's lowest-free assignment gives its requests: pages 0 to the admission limit for `Q` and `M` (TXG-QUAL-003), 0 to `N + 4` for the uncovered steps (TXG-QUAL-007), from one function of the mode's most requests; every other committed page is digested in place before the run and after it, and a changed digest fails the run; a final committed count below the extent fails the run before its first step; the headroom is the extent's pages plus a stated margin (TXG-QUAL-029) | Copy every committed page, up to the final committed count, under a headroom of the whole committed cache | Under the extensible KV cache the committed count is sized from the memory the headroom leaves, so a whole-cache copy needs a headroom near half the device: the KV cache under test would shrink far below serving's, and the copy's figure would depend on the count it shrinks. The written pages are only the extent's pages, a figure known before the run; a run whose final count falls below the extent fails, because a whole-cache copy in its place would bring back the shrunken cache. A digest still catches a write to an unassigned committed page, which a narrower copy alone would miss |
 | Qualification adapter's call order | Core's runner order: finished requests removed first, then each request delivered as `NewRequestData` in `scheduled_new_reqs` (a new request or a stream's next turn) removed and at once added; a cached request gets neither call (TXG-QUAL-026) | All removals, then all additions; a removal and an addition for every scheduled request | With all removals first, the next request's removal retires a continuing request's pending removal (REG-STATE-011), and the model state then refuses that request's continuing turn (REG-STATE-012), so the adapter would not drive the model state as core does. Core makes no model-state call for a cached request; a removal there would retire a running file at once (REG-STATE-016), and the addition after it would raise (REG-STATE-012), failing every file at its second step |
 | Option-off baseline | `B_hook`: the default segment arms under the hook configuration, no CHUNK-bucket graphs | The eager encoder; the `--enforce-eager` graphed configuration | `B_hook` runs the same segment arms and geometry, so the option is the only difference; the eager encoder would credit the option with the encoder graphs' gain |
+| Encoder size inside a chunk cell | The cell at `K` nests the encoder entry at `S(K)`, the entry the option-off transaction replays for `K` CHUNK rows, with the same masked rows; one uncaptured transition per `K` | Require `encoder_capture_sizes` `"exact"` while the option is on; one transition per capture size that takes the live count from its input; cells only at capture sizes (cell bucketing); an exact-count encoder entry captured for each cell beside the capture sizes | The option-off transaction pads the bucket to `S(K)`, so a cell that nests the same entry with the same staging runs the same kernels on the same tensors, and TXG-EQ-001 holds at either value. Requiring `"exact"` keeps the encoder's quadratic startup with the option on and is a configuration only the opt-in option needs, which the HLD's default-on goal excludes. A transition per size would accept a bucket of any count up to that size and pad it silently; a transition per `K` refuses any other count and keeps one identity per count (TXG-CELL-005). Cell bucketing changes which rows a cell replays and the Lean (Future roadmap). Exact entries beside the capture sizes would give the cell an encoder that differs from the option-off transaction's outside batch-invariant mode, breaking TXG-EQ-001 |
 | CHUNK-bucket graphs | Refused under the option | Accept the binding inside or beside the cells | The binding graphs an already-gathered bucket, which a chunk cell captures in full; it is experimental, covers three counts at 160 ms, and would only change fallback steps |
 | Endpoint arguments | The forward passes the endpoint pools and EOU token on every step, option on or off; cells run with `endpoint_enabled` true and the policy-free endpoint bookkeeping; a step with an endpoint-policy row or a forced-EOU candidate, marked conservatively on the host, falls back by `signature` | Cells with `endpoint_enabled` false and the endpoint arguments passed only for a step with a policy row; forcing EOU only for a row that carries a policy; cells that also cover policy rows and forced EOU | Passing the arguments only for policy steps makes the option change the transaction: policy-free rows' endpoint pages would differ from `B_hook`'s, and a policy-free row that schedules the EOU token would be rejected instead of forced, against TXG-EQ-001. Forcing EOU only for policy rows changes `B_hook` itself, a session-protocol decision outside this component. Policy evaluation and forced EOU arise only from a direct engine client and have no qualification evidence, so they wait for cells of their own (Deferred 6) |
 | File rows | Rows of stream roles in the same cells, chosen by a per-row file mask | Separate file cells; leave file rows uncovered | Separate cells cost memory for work the streams already do; uncovered file rows would make every step a file shares run option-off |
@@ -1723,6 +1761,20 @@ not set; and a frontend release that opens streams by locale only.
 - **More geometries, encoder arms, endpoint policies.** Deferred items 4 to 6 above. Trigger: each
   item's exactness and latency evidence at the geometry or arm. Shape: new cells with their own
   warm-up domains and qualification rows.
+- **Cell bucketing.** Cells at the encoder capture sizes instead of every count from 1 to `N`,
+  which would cut the option's own `2N` cells and the startup that grows with them. Trigger: the
+  option moves toward default-on, or a deployment needs `N` above 64. Shape: revisit Exact counts
+  before coverage (Lean); a bucketed cell replays a step with fewer rows than its count, whose
+  pad rows must commit nothing, and its nested encoder and decoder must still run the entry and
+  tier the option-off transaction uses for the step's `K`. Every count that shares an encoder
+  capture size also shares a decoder tier, so only the cell-level pad rows are new. Proof: every
+  decoder tier is an encoder capture size, since the tiers are the powers of two below
+  `max_num_seqs` and `max_num_seqs` itself (`decode_graph.py:23-33`), and the `"vllm"` list holds
+  1, 2 and 4, every power of two from 8 to 128 (multiples of 8 below 256), every power of two from
+  256 up (multiples of 16) and `max_num_seqs` (REG-MEM-029), while `"exact"` holds every count.
+  If counts `K < K'` shared a capture size but not a tier, some tier `t` would satisfy
+  `K ≤ t < K'`; `t` is a capture size at least `K`, so `S(K) ≤ t < K' ≤ S(K')`, contradicting
+  `S(K) = S(K')`. The HLD's Future roadmap holds the same item.
 - **Runner-captured graphs.** Cells replayed inside core's breakable graphs. Trigger and shape:
   the `registration` design, Future roadmap items 5 and 6.
 - **An offline arm of `U_api`.** At `9503e3b878`, `LLM.generate` takes complete prompts only, with

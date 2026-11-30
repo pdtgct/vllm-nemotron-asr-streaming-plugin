@@ -154,6 +154,8 @@ def test_serve_command_runs_the_hook_configuration(section):
     ):
         assert overrides.get(key, default) == default, key
     assert not overrides.get("chunk_bucket_graph_populations")
+    # The default encoder capture sizes: no encoder_capture_sizes key.
+    assert "encoder_capture_sizes" not in overrides, overrides
     assert flag(argv, "--max-model-len") is not None
     max_num_seqs = flag(argv, "--max-num-seqs")
     assert max_num_seqs is not None

@@ -287,12 +287,8 @@ def _sized(config, sizing):
     return config
 
 
-#: Transaction graphs on, with the encoder capture sizes they need
-#: (REG-VAL-009).
-TRANSACTION_GRAPHS_ON = {
-    "transaction_graph_populations": [2],
-    "encoder_capture_sizes": "exact",
-}
+#: Transaction graphs on, at the default encoder capture sizes.
+TRANSACTION_GRAPHS_ON = {"transaction_graph_populations": [2]}
 
 
 @pytest.mark.parametrize("sizing", list(_SIZINGS))

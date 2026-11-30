@@ -24,6 +24,7 @@ from support.txg_api import Sizing
 def complete_record(sizing=Sizing.EXTENSIBLE):
     identity = {k: "x" for k in q.CALIBRATION_IDENTITY}
     identity["kv_cache_sizing"] = sizing
+    identity["encoder_capture_sizes"] = "vllm"
     return {
         "audio": {"utterance_id": "1089-134686-0000", "chunk_index": 3},
         "snapshot_rule": "after the prefix",
@@ -78,6 +79,26 @@ def test_the_configuration_identity_holds_the_kv_cache_sizing():
     record = complete_record()
     del record["identity"]["kv_cache_sizing"]
     assert q.missing_calibration_fields(record) == ["identity.kv_cache_sizing"]
+
+
+# @spec TXG-CAL-003
+def test_the_configuration_identity_holds_the_encoder_capture_sizes():
+    """The identity names the resolved ``encoder_capture_sizes``, one of
+    ``"vllm"`` and ``"exact"``: a record without it, or with any other
+    value, is incomplete."""
+    for value in ("vllm", "exact"):
+        record = complete_record()
+        record["identity"]["encoder_capture_sizes"] = value
+        assert q.missing_calibration_fields(record) == [], value
+    for value in (None, "pow2"):
+        record = complete_record()
+        record["identity"]["encoder_capture_sizes"] = value
+        assert q.missing_calibration_fields(record) == [
+            "identity.encoder_capture_sizes"
+        ], value
+    record = complete_record()
+    del record["identity"]["encoder_capture_sizes"]
+    assert q.missing_calibration_fields(record) == ["identity.encoder_capture_sizes"]
 
 
 # @spec TXG-CAL-001, TXG-CAL-002

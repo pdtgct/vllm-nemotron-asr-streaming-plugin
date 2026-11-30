@@ -380,6 +380,22 @@ def test_the_driver_runs_b_hook_with_the_same_settings_and_the_estimate():
             assert not set(KV_SETTINGS) & set(a), a
         else:
             assert a["num_gpu_blocks_override"] == 65
+    # Both arms take the spec's encoder capture sizes: none with the key
+    # absent, the same value when the spec names one.
+    for mode in ("qm", "steprule"):
+        on = _spec(mode=mode)
+        off = on | {"hf_overrides": {"num_lookahead_tokens": 0}}
+        for spec in (on, off):
+            assert (
+                "encoder_capture_sizes" not in d.engine_settings(spec)["hf_overrides"]
+            ), (mode, spec)
+        exact = {"encoder_capture_sizes": "exact"}
+        on = _spec(mode=mode)
+        on["hf_overrides"] = on["hf_overrides"] | exact
+        off = on | {"hf_overrides": {"num_lookahead_tokens": 0, **exact}}
+        for spec in (on, off):
+            overrides = d.engine_settings(spec)["hf_overrides"]
+            assert overrides["encoder_capture_sizes"] == "exact", (mode, spec)
     named = d.engine_settings(_spec(mode="qm", num_gpu_blocks_override=80))
     assert named["num_gpu_blocks_override"] == 80
     assert d.run_sizing(_spec(kv_cache_sizing=Sizing.PROFILED)) == Sizing.PROFILED
@@ -394,6 +410,7 @@ def test_the_record_of_every_run_holds_its_sizing_page_counts_and_final_count():
         "kv_cache_sizing": Sizing.EXTENSIBLE,
         "capture_page_counts": {"serving": 4096},
         "final_bound_count": 1800,
+        "encoder_capture_sizes": "vllm",
     }
     assert q.missing_run_record_fields(extensible) == []
     assert q.missing_run_record_fields(extensible | {"final_bound_count": None}) == [
@@ -403,6 +420,7 @@ def test_the_record_of_every_run_holds_its_sizing_page_counts_and_final_count():
         "kv_cache_sizing": Sizing.BLOCK_COUNT,
         "capture_page_counts": {"profiling": 65, "serving": 65},
         "final_bound_count": None,
+        "encoder_capture_sizes": "vllm",
     }
     assert q.missing_run_record_fields(fixed) == []
     assert "kv_cache_sizing" in q.missing_run_record_fields(
@@ -411,6 +429,72 @@ def test_the_record_of_every_run_holds_its_sizing_page_counts_and_final_count():
     assert "capture_page_counts.serving" in q.missing_run_record_fields(
         fixed | {"capture_page_counts": {"profiling": 65}}
     )
+
+
+# @spec TXG-QUAL-001
+@pytest.mark.parametrize("sizing", Sizing.ALL)
+def test_the_record_of_every_run_holds_the_encoder_capture_sizes(sizing):
+    """Under each KV-cache sizing, a run record holds the resolved
+    ``encoder_capture_sizes``: ``"vllm"`` or ``"exact"``; a record that lacks
+    it, holds ``None`` or holds another value is reported."""
+    record = {
+        "kv_cache_sizing": sizing,
+        "capture_page_counts": {"serving": 65},
+        "final_bound_count": 65 if sizing == Sizing.EXTENSIBLE else None,
+    }
+    for value in ("vllm", "exact"):
+        assert (
+            q.missing_run_record_fields(record | {"encoder_capture_sizes": value}) == []
+        ), value
+    assert q.missing_run_record_fields(record) == ["encoder_capture_sizes"]
+    for value in (None, "pow2"):
+        assert q.missing_run_record_fields(
+            record | {"encoder_capture_sizes": value}
+        ) == ["encoder_capture_sizes"], value
+
+
+class _StubModel:
+    """A model whose transaction-graph binding is off: the reader returns
+    an empty mapping, as for ``B_hook``."""
+
+    _transaction_graph_binding = None
+
+
+def _stub_context(hf_config, spec):
+    from types import SimpleNamespace
+
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=hf_config),
+        cache_config=SimpleNamespace(
+            num_gpu_blocks_override=None,
+            kv_cache_memory_bytes=None,
+            enable_extensible_kv_cache=True,
+        ),
+    )
+    adapter = SimpleNamespace(
+        vllm_config=vllm_config, capacity=65, final_committed_blocks=65
+    )
+    return SimpleNamespace(adapter=adapter, model=_StubModel(), probes=None)
+
+
+# @spec TXG-QUAL-001
+@pytest.mark.parametrize("value", [None, "exact"])
+def test_the_run_record_resolves_the_encoder_capture_sizes(value):
+    """The driver's run record names the resolved ``encoder_capture_sizes``
+    of the engine's final configuration: ``"vllm"`` when the key is absent,
+    the value otherwise, for an option-on spec and its ``B_hook`` spec
+    alike."""
+    from types import SimpleNamespace
+
+    from support import txg_qual_driver as d
+
+    on = _spec(mode="qm")
+    off = on | {"hf_overrides": {"num_lookahead_tokens": 0}}
+    fields = {} if value is None else {"encoder_capture_sizes": value}
+    for spec in (on, off):
+        hf_config = SimpleNamespace(**spec["hf_overrides"], **fields)
+        record = d.run_record(_stub_context(hf_config, spec), spec)
+        assert record["encoder_capture_sizes"] == (value or "vllm"), spec
 
 
 # ---------------------------------------------------------------------------

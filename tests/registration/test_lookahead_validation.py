@@ -621,10 +621,7 @@ def test_transaction_graph_conditions_are_included_at_startup(
         make_vllm_config,
         card_dir,
         lookahead=None,
-        overrides={
-            "transaction_graph_populations": [2],
-            "encoder_capture_sizes": "exact",
-        },
+        overrides={"transaction_graph_populations": [2]},
     )
     assert "transaction_graph_populations" in message
     assert "--enforce-eager" in message
@@ -645,7 +642,6 @@ def test_native_burst_is_refused_while_transaction_graphs_are_on(
         lookahead=1,
         overrides={
             "transaction_graph_populations": [2],
-            "encoder_capture_sizes": "exact",
             "experimental_native_burst": True,
         },
     )
@@ -684,10 +680,7 @@ def test_the_engine_hook_includes_every_condition_the_check_returns(
     model_config = make_model_config(
         card_dir,
         lookahead=0,
-        overrides={
-            "transaction_graph_populations": [2],
-            "encoder_capture_sizes": "exact",
-        },
+        overrides={"transaction_graph_populations": [2]},
     )
     owner = _transaction_graph_check_owner(repo_root)
     assert owner is not None, "no module defines transaction_graph_config_errors"

@@ -1204,18 +1204,27 @@ class ResolvedEncoderExecution:
 
     # @spec TXG-CAP-003
     def uncaptured_transition(self, *, geometry: int, count: int) -> EncoderTransition:
-        """The transition at one captured CHUNK count, run eagerly over that
-        entry's own storage (no graph replay), for a capture that encloses it.
-        The same callable is returned for a count until the graphs are
-        released."""
-        key = self.graph_key("cuda", (int(geometry), int(count)))
+        """The transition for one CHUNK count, run eagerly (no graph replay)
+        over the storage of the entry a served bucket of ``count`` rows
+        replays, for a capture that encloses it: the entry of capture size
+        ``capture_size_for(count)``, with the bucket's rows first and masked
+        rows after them, staged by the code a served padded replay runs
+        (REG-MEM-031). The callable carries that size as ``capture_size``,
+        refuses a bucket of any other count or signature, or any call once the
+        domain is discarded, before staging, and is returned
+        for the count until the graphs are released; counts that share a
+        size share the entry, not the callable."""
+        count = int(count)
+        key = self.graph_key("cuda", (int(geometry), count))
         transition = self._uncaptured_transitions.get(key)
         if transition is not None:
             return transition
-        entry = self._graph_entries.get(key)
+        size = capture_size_for(count, self.warmup_populations)
+        entry = self._graph_entries.get(self.graph_key("cuda", (int(geometry), size)))
         if entry is None:
             raise ValueError(
-                f"no captured encoder entry at geometry={geometry} count={count}"
+                f"no captured encoder entry at geometry={geometry} size={size} "
+                f"for count={count}"
             )
 
         def transition(
@@ -1227,6 +1236,9 @@ class ResolvedEncoderExecution:
             prompt_index: torch.Tensor,
             mel_lengths: torch.Tensor | None = None,
         ) -> tuple[torch.Tensor, torch.Tensor]:
+            # As the served path does: a discarded domain stages nothing, even
+            # through a callable handed out before the discard.
+            self._raise_if_failed()
             signature = _encoder_signature(
                 mel,
                 caches,
@@ -1236,14 +1248,36 @@ class ResolvedEncoderExecution:
                 prompt_index,
                 mel_lengths,
             )
+            rows = signature.mel.shape[0] if signature.mel.shape else None
+            if rows != count:
+                raise ValueError(
+                    f"uncaptured encoder transition at count {count} received a "
+                    f"bucket of {rows} rows"
+                )
+            if size != count:
+                signature = _bucketed_encoder_signature(
+                    signature, live=count, tier=size
+                )
             if signature != entry.signature:
                 raise ValueError(
                     "uncaptured encoder transition differs from its captured entry"
                 )
             runtime = self._graph_runtime
             assert runtime is not None
-            return self._stage_and_call(
+            if size == count:
+                return self._stage_and_call(
+                    entry,
+                    mel=mel,
+                    caches=caches,
+                    out_offsets=out_offsets,
+                    out_lengths=out_lengths,
+                    prompt_index=prompt_index,
+                    mel_lengths=mel_lengths,
+                    mode=runtime.eager_mode,
+                )
+            return self._stage_padded_and_call(
                 entry,
+                live=count,
                 mel=mel,
                 caches=caches,
                 out_offsets=out_offsets,
@@ -1253,6 +1287,7 @@ class ResolvedEncoderExecution:
                 mode=runtime.eager_mode,
             )
 
+        transition.capture_size = size  # type: ignore[attr-defined]
         self._uncaptured_transitions[key] = transition
         return transition
 
@@ -1457,13 +1492,17 @@ class ResolvedEncoderExecution:
             entry.wrapper.graph_pool = self._capture_graph_pool
         return entry
 
+    # @spec REG-MEM-030
     def _graph_bank(self, cell: tuple[int, int]) -> _EncoderGraphEntry | None:
-        """Return the staged largest-population entry of this cell's geometry."""
+        """Return the staged largest-population entry of this cell's geometry.
+        Entries are matched by their own ``(geometry, count)`` key, not the
+        dictionary key, which ``graph_key`` wraps in the batch-invariant mode
+        tag, so the bank is shared with the mode on or off."""
         bank = max(
             (
                 entry
-                for key, entry in self._pending_graph_entries.items()
-                if key[0] == cell[0]
+                for entry in self._pending_graph_entries.values()
+                if entry.key[0] == cell[0]
             ),
             key=lambda entry: entry.key[1],
             default=None,
@@ -1755,7 +1794,7 @@ class ResolvedEncoderExecution:
             _copy_cache_storage_(caller_storage, entry.cache_storage())
             return entry.raw.clone(), entry.conditioned.clone()
 
-    # @spec REG-MEM-031, REG-MEM-032, REG-MEM-034
+    # @spec REG-MEM-032, REG-MEM-034
     def _replay_padded_graph_entry(
         self,
         *,
@@ -1787,6 +1826,43 @@ class ResolvedEncoderExecution:
                 f"padded encoder graph has capture size {entry.key[1]}, "
                 f"expected {tier} for a bucket of {live} rows"
             )
+        runtime = self._graph_runtime
+        if runtime is None:
+            raise ValueError("graphed encoder runtime authority is unavailable")
+        return self._stage_padded_and_call(
+            entry,
+            live=live,
+            mel=mel,
+            caches=caches,
+            out_offsets=out_offsets,
+            out_lengths=out_lengths,
+            prompt_index=prompt_index,
+            mel_lengths=mel_lengths,
+            mode=runtime.graph_mode,
+        )
+
+    # @spec REG-MEM-031
+    def _stage_padded_and_call(
+        self,
+        entry: _EncoderGraphEntry,
+        *,
+        live: int,
+        mel: torch.Tensor,
+        caches: EncoderCaches,
+        out_offsets: torch.Tensor,
+        out_lengths: torch.Tensor,
+        prompt_index: torch.Tensor,
+        mel_lengths: torch.Tensor | None,
+        mode: Any,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Stage a validated bucket of ``live`` rows into ``entry``'s storage,
+        rows ``0..live-1``, with masked rows after them; run the entry's
+        wrapper in ``mode`` (the graph mode replays, the served padded path;
+        the eager mode runs the uncaptured transition over the same storage, a
+        transaction-graph chunk cell's nested encoder); and copy back and
+        return only the bucket's rows. A failure propagates and keeps the
+        domain, as the exact path's does."""
+        tier = entry.key[1]
         if type(caches) is not type(entry.caches):
             raise TypeError(
                 "padded encoder cache adapter differs from its captured graph"
@@ -1809,9 +1885,6 @@ class ResolvedEncoderExecution:
                 destination_family, source_family, strict=True
             )
         )
-        runtime = self._graph_runtime
-        if runtime is None:
-            raise ValueError("graphed encoder runtime authority is unavailable")
         controls = [
             (entry.mel, mel),
             (entry.out_offsets, out_offsets),
@@ -1832,7 +1905,7 @@ class ResolvedEncoderExecution:
                 entry.mel_lengths[live:].fill_(int(entry.mel.shape[-1]))
                 entry.mel_lengths[:live].copy_(mel_lengths)
         with phase("port.encode.replay"):
-            self._call_graph_entry(entry, mode=runtime.graph_mode)
+            self._call_graph_entry(entry, mode=mode)
         with phase("port.encode.stage_out"):
             for source, destination in copies:
                 destination[:live].copy_(source[:live])

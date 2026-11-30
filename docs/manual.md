@@ -426,9 +426,9 @@ The graphed encoder captures one graph per size of a list that `encoder_capture_
 --hf-overrides '{"encoder_capture_sizes": "exact"}'
 ```
 
-`chunk_bucket_graph_populations` and transaction graphs (`transaction_graph_populations`) need
-`"exact"`; the plugin refuses either with `"vllm"` or with the key absent. Any other value, and
-the retired key `encoder_population_bucketing`, are refused.
+`chunk_bucket_graph_populations` needs `"exact"`; the plugin refuses it with `"vllm"` or with the
+key absent. Transaction graphs run with either value. Any other value, and the retired key
+`encoder_population_bucketing`, are refused.
 
 ### The eager arms
 
@@ -491,7 +491,9 @@ through #67583's capture hook into its own graph pool. A step's CHUNK rows repla
 captured at exactly their count `K`. Its other rows (REPLAY, park echo, FLUSH) replay an echo cell
 captured at exactly their count `E`. A step that no cell covers runs wholly without transaction
 graphs, as the option-off transaction, and is counted. Every covered step's outputs and resident
-state must equal the option-off transaction's bit for bit.
+state must equal the option-off transaction's bit for bit. A chunk cell runs the encoder at the
+capture size, and the decoder at the tier, that the option-off transaction uses for `K` CHUNK
+rows, so the equality holds with either `encoder_capture_sizes` value.
 
 The option is opt-in and has met no tier. Release `v0.1.0b2` did not meet tier 5, the
 transaction-graph acceptance tier, on the state-pool build: the step rule and `U_api` failed at
@@ -515,14 +517,14 @@ vllm serve nvidia/nemotron-3.5-asr-streaming-0.6b \
     --max-num-seqs 64 \
     --num-gpu-blocks-override 65 \
     --max-model-len 82513 \
-    --hf-overrides '{"num_lookahead_tokens": 0, "encoder_capture_sizes": "exact", "transaction_graph_populations": [63]}'
+    --hf-overrides '{"num_lookahead_tokens": 0, "transaction_graph_populations": [63]}'
 ```
 
 The command runs the hook configuration (no `--enforce-eager`) at 80 ms (lookahead 0), with the
-default segment arms, the encoder captured at every CHUNK count (`encoder_capture_sizes`
-`"exact"`, which transaction graphs need, because each chunk cell nests the encoder graph at its
-own count) and native burst off. `--max-model-len 82513` holds a 600 s file at 80 ms. For
-160 ms, set `num_lookahead_tokens` to 1 and `--max-model-len` to at least 78,773.
+default segment arms at the default encoder capture sizes
+([Encoder capture sizes](#encoder-capture-sizes)) and native burst off. `--max-model-len 82513`
+holds a 600 s file at 80 ms. For 160 ms, set `num_lookahead_tokens` to 1 and `--max-model-len` to
+at least 78,773.
 
 On the target core the option starts only under a restricted startup, which the command sets:
 
@@ -873,7 +875,7 @@ failed start names every problem. The message begins with one of these prefixes:
 | `enforce_eager is off, so the hook configuration is required; unmet: ...` | no `--enforce-eager`, and the hook configuration is incomplete; the message lists each unmet condition | add `--enforce-eager`, or the missing `-cc.cudagraph_mode none` / `-cc.mode none` |
 | `no graph core's capture hook captures is selected` | the hook configuration with only eager arms | add `--enforce-eager` |
 | `encoder_execution_arm dense-graphed (compiled) is not captured through core's capture hook`, or the same for `chunk_bucket_graph_populations` | these need `--enforce-eager` | add `--enforce-eager` |
-| `encoder_capture_sizes ... is not supported for this model` | an unknown value, or `"vllm"` (or no value) with CHUNK-bucket graphs or transaction graphs | set `encoder_capture_sizes` `"vllm"` or `"exact"`; `"exact"` for CHUNK-bucket graphs and transaction graphs |
+| `encoder_capture_sizes ... is not supported for this model` | an unknown value, or `"vllm"` (or no value) with CHUNK-bucket graphs | set `encoder_capture_sizes` `"vllm"` or `"exact"`; `"exact"` for CHUNK-bucket graphs |
 | `encoder_population_bucketing is not supported for this model` | the retired key | remove it; `encoder_capture_sizes` selects the sizes |
 | `prefix caching must be False` | set explicitly on | remove the setting |
 | `experimental_native_burst` ... not supported on the state layer | native burst set | remove `experimental_native_burst` |
@@ -993,10 +995,6 @@ Each item names a limit this manual states, the trigger that lifts it and what c
 - **Frontend streaming on the target core.** The session factory is not available there. Trigger:
   the session factory runs on core's automatic admission. Change: Builds and compatibility records
   a stage 2 commit, and Clients gains the frontend's streaming examples.
-- **Transaction graphs with the default encoder capture sizes.** Transaction graphs need
-  `encoder_capture_sizes` `"exact"`. Trigger: chunk cells that nest the padded encoder
-  (`registration` design, Future roadmap 19). Change: the transaction-graph serve command drops
-  the key, and Encoder capture sizes drops the condition.
 - **Transaction graphs beyond the restricted startup.** Trigger: the qualification covers the
   reduced modes and asynchronous scheduling. Change: the restricted startup's rows leave the
   Transaction graphs section.

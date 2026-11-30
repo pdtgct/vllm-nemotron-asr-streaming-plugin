@@ -1,13 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 """Covered steps equal the option-off transaction, on CUDA (TXG-EQ-001,
 TXG-EQ-003 to TXG-EQ-005, TXG-MASK-002, TXG-MASK-005, TXG-COV-008,
-TXG-CELL-005, TXG-CELL-006).
+TXG-CELL-005 to TXG-CELL-007).
 
 Each test builds the runnable synthetic card's model with transaction graphs
 on (``on_cuda``, ``support.txg_gpu``), drives scheduled steps, and
 compares every covered step with the option-off transaction of the same row
 plan on a copy of the pools (``GpuEnv.compare``). ``N = P_max`` unless a test
-says otherwise, so every step is covered. The environments run core's
+says otherwise, so every step is covered. The environments run the default
+encoder capture sizes (no ``encoder_capture_sizes`` key) unless a test names
+``"exact"``: at ``max_num_seqs`` 8 the sizes are 1, 2, 4 and 8, so the chunk
+cells at 3 and at 5 to 7 nest a padded encoder entry. The environments run core's
 default KV-cache sizing, the extensible KV cache, whose startup extends the
 cache after post-warmup verification and before the first step.
 
@@ -259,11 +262,24 @@ def covered_cuda(env, monkeypatch) -> eager.CoveredSteps:
     return eager.CoveredSteps(tenv, SimpleNamespace(binding=binding))
 
 
+#: TXG-EQ-003's CUDA configurations: ``(lookahead, N, max_num_seqs,
+#: hf-overrides)``. ``80ms-n25`` runs ``N`` 25 at ``max_num_seqs`` 26, whose
+#: sizes 1, 2, 4, 8, 16, 24 and 26 run the counts 17 to 24 at 24 (a size no
+#: power of two gives) and 25 at 26 (``S(K) > N``); ``80ms-exact`` is the
+#: regression control of ``encoder_capture_sizes`` ``"exact"``.
+EQ003_CUDA = {
+    "80ms": (0, N, None, {}),
+    "160ms": (1, N, None, {}),
+    "80ms-n25": (0, 25, 26, {}),
+    "80ms-exact": (0, N, None, {"encoder_capture_sizes": "exact"}),
+}
+
+
 @pytest.mark.parametrize("kind", [api.CHUNK, api.ECHO])
-@pytest.mark.parametrize("lookahead", [0, 1], ids=["80ms", "160ms"])
+@pytest.mark.parametrize("config", list(EQ003_CUDA))
 # @spec TXG-EQ-003, TXG-MASK-001, TXG-CAP-005
 def test_each_captured_cell_equals_its_fresh_continuing_and_mixed_sub_plans(
-    on_cuda, monkeypatch, lookahead, kind
+    on_cuda, monkeypatch, config, kind
 ):
     """For the same captured cell at every count from 1 to ``N``: one
     sub-plan of fresh rows whose recycled pages hold sentinel patterns (NaN,
@@ -274,11 +290,18 @@ def test_each_captured_cell_equals_its_fresh_continuing_and_mixed_sub_plans(
     capture rows all name block 0, so the self-check cannot separate the
     initial-state index's arms or see a baked page address; these replays
     do."""
-    env = on_cuda(startup=True, lookahead=lookahead, n=N)
+    lookahead, n, max_num_seqs, overrides = EQ003_CUDA[config]
+    env = on_cuda(
+        startup=True,
+        lookahead=lookahead,
+        n=n,
+        max_num_seqs=max_num_seqs,
+        overrides=overrides,
+    )
     cells = {key: cell for key, cell in env.binding.cells.items()}
     steps = covered_cuda(env, monkeypatch)
     failures = []
-    for count in range(1, N + 1):
+    for count in range(1, n + 1):
         key = (env.geometry, kind, count)
         before = dict(env.counters().get("replays", {}))
         sub_plans = tx.replay_set(steps.env, kind, count, seed=count)
@@ -314,13 +337,102 @@ def test_fresh_and_continuing_chunk_rows_replay_one_chunk_cell(on_cuda):
     assert_all_equal(records)
 
 
+def cell_and_option_off_runs(on_cuda, monkeypatch, **kwargs):
+    """Start an option-on environment with a :class:`txg_eager.StagingSpy`
+    installed before startup; then, for every count from 1 to ``N``, run one
+    step of that many continuing CHUNK rows as the option-off transaction.
+    Returns the environment, the spy and, per count, the encoder and decoder
+    records of the chunk cell's warm-ups and capture and of the option-off
+    step."""
+    env = on_cuda(startup=False, lookahead=0, **kwargs)
+    spy = eager.StagingSpy(env.model).install(monkeypatch)
+    env.core.startup()
+    graphs = api.graph_module()
+    phases = (graphs.PHASE_WARMUPS, graphs.PHASE_CAPTURE)
+    steps = covered_cuda(env, monkeypatch)
+    runs = {}
+    for count in range(1, env.n + 1):
+        key = (env.geometry, api.CHUNK, count)
+        cell = SimpleNamespace(
+            encoder=[
+                r for r in spy.encoder if r["cell"] == key and r["phase"] in phases
+            ],
+            decoder=[
+                d for d in spy.decoder if d["cell"] == key and d["phase"] in phases
+            ],
+            requests=[t for c, t in spy.decoder_requests if c == key],
+        )
+        encoder_mark, decoder_mark = len(spy.encoder), len(spy.decoder)
+        label, step = tx.replay_set(steps.env, api.CHUNK, count, seed=count)[1]
+        assert label.endswith("continuing"), label
+        steps.env.run(step)
+        off = SimpleNamespace(
+            encoder=spy.encoder[encoder_mark:], decoder=spy.decoder[decoder_mark:]
+        )
+        runs[count] = (cell, off)
+    return env, spy, runs
+
+
 # @spec TXG-CELL-006
-def test_a_chunk_cell_replays_the_option_off_decoder_tier(on_cuda):
-    env = on_cuda(startup=True, lookahead=0, n=N)
-    graphs = env.model._decode_graph_binding
-    for count in range(1, N + 1):
-        cell = env.binding.cells[(env.geometry, api.CHUNK, count)]
-        assert cell.decoder_tier == graphs.execution_tier(count), count
+def test_a_chunk_cell_replays_the_option_off_decoder_tier(on_cuda, monkeypatch):
+    """Each chunk cell's program requests the uncaptured decoder at the tier
+    the option-off transaction replays for a step of the same CHUNK count,
+    and the decoder entry the cell's warm-ups and capture run is that tier:
+    observed at the decoder's entry calls, not read from the cell's label."""
+    env, spy, runs = cell_and_option_off_runs(on_cuda, monkeypatch, n=N)
+    for count, (cell, off) in runs.items():
+        assert [d["mode"] for d in off.decoder] == [spy.graph_mode], (count, off)
+        (tier,) = {d["tier"] for d in off.decoder}
+        assert cell.requests == [tier], (count, cell.requests, tier)
+        # Three warm-ups and the capture, one decoder call each.
+        assert [d["tier"] for d in cell.decoder] == [tier] * 4, (count, cell.decoder)
+        assert all(d["mode"] == spy.eager_mode for d in cell.decoder), count
+
+
+@pytest.mark.parametrize(
+    "n, max_num_seqs, overrides",
+    [
+        (N, None, {}),
+        (N, None, {"encoder_capture_sizes": "exact"}),
+        (25, 26, {}),
+    ],
+    ids=["default-sizes", "exact", "n25"],
+)
+# @spec TXG-CELL-007
+def test_a_chunk_cell_runs_the_option_off_encoder_entry(
+    on_cuda, monkeypatch, n, max_num_seqs, overrides
+):
+    """Each chunk cell's warm-ups and capture stage its ``K`` rows into the
+    encoder entry the option-off transaction replays for a step of ``K``
+    CHUNK rows: the same capture size and entry, with the same masked rows
+    at each eager warm-up; observed at each leg's staging call, not read from
+    the cell's label. Under the default sizes at ``max_num_seqs`` 8 the
+    counts 3 and 5 to 7 pad; at 26 the counts 17 to 24 run 24 and 25 runs
+    26."""
+    env, spy, runs = cell_and_option_off_runs(
+        on_cuda, monkeypatch, n=n, max_num_seqs=max_num_seqs, overrides=overrides
+    )
+    padded = 0
+    for count, (cell, off) in runs.items():
+        assert [r["mode"] for r in off.encoder] == [spy.graph_mode], (count, off)
+        (replayed,) = off.encoder
+        assert replayed["live"] == count, (count, replayed)
+        if overrides:
+            assert replayed["size"] == count, (count, replayed)
+        padded += replayed["size"] > count
+        assert len(cell.encoder) == 4, (count, cell.encoder)
+        for record in cell.encoder:
+            assert record["mode"] == spy.eager_mode, count
+            assert (record["live"], record["size"]) == (count, replayed["size"])
+            assert record["entry"] == replayed["entry"], count
+            assert record["key"] == replayed["key"], count
+        warm = [r for r in cell.encoder if r["masked"] is not None]
+        assert len(warm) == 3, (count, len(warm))
+        for record in (replayed, *warm):
+            assert spy.masked_rows_hold_the_mask(record), (count, record["mode"])
+    # The counts off the size list: 3 and 5 to 7 at 8; at 26, every count
+    # from 1 to 25 but 1, 2, 4, 8, 16 and 24.
+    assert padded == (0 if overrides else {8: 4, 26: 19}[env.max_num_seqs]), padded
 
 
 # @spec TXG-CELL-005

@@ -575,9 +575,10 @@ warms, stages and captures:
 
 One function, `encoder_capture_sizes(max_num_seqs, mode)`, computes the list, and one,
 `capture_size_for(n, sizes)`, the smallest size at least `n`; both are pure and import no vLLM.
-Warm-up, staging and capture run only at the listed sizes, and the bank is allocated at
-`max_num_seqs` rows. A served CHUNK bucket of `n` rows replays the graph of size
-`s = capture_size_for(n)`. The guarded transition stages the `n` rows into rows `0..n-1` of the
+Warm-up, staging and capture run only at the listed sizes. Each geometry has one *bank*, staging
+storage of `max_num_seqs` rows, and every entry of the geometry stages into the bank's leading
+rows, with batch-invariant mode on or off. A served CHUNK bucket of `n` rows replays the graph of
+size `s = capture_size_for(n)`. The guarded transition stages the `n` rows into rows `0..n-1` of the
 entry and writes rows `n..s-1` as *masked rows*: zero mel, caches, output offsets and prompt index,
 `valid` 0, `out_lengths` 0 and `mel_lengths` the full mel width. It replays, copies back rows
 `0..n-1` of the caches and returns rows `0..n-1` of `raw` and `conditioned`. When `s = n` it stages
@@ -603,10 +604,11 @@ because core schedules at most `max_num_seqs` requests. The encoder size and the
 each a function of the bucket's count alone. The `dense-graphed` encoder uses the same list; the
 `compiled-static` arm, which captures no graph, warms every count from 1 to `max_num_seqs`
 whatever the key. Where REG-MEM-028's stand-in wrapper serves the entries, the same staging
-applies and the stand-in runs the transition eagerly at `s` rows. CHUNK-bucket graphs reserve
-exact cells (1, 31 and 63 at 160 ms) and need `"exact"`. A transaction-graph chunk cell at count
-`K` nests the encoder entry captured at exactly `K` (the `transaction-graph` design, TXG-CAP-003),
-so while transaction graphs are on the encoder needs `"exact"` too (Future roadmap 19).
+applies and the stand-in runs the transition eagerly at `s` rows. CHUNK-bucket graphs replace
+the encoder's own graph at exact declared cells (1, 31 and 63 at 160 ms), which the `"vllm"` list
+does not hold, so they need `"exact"` (Future roadmap 4). A transaction-graph chunk cell at count
+`K` nests the entry at `K`'s replay size with the masked rows a served replay stages (the
+`transaction-graph` design, TXG-CAP-003), so transaction graphs run with either value.
 `encoder_population_bucketing` is retired: a configuration that carries it is refused, naming
 `encoder_capture_sizes`. Validation never changes `encoder_capture_sizes`, and any value other
 than the two strings is refused. Each refusal is a condition of REG-VAL-009, which the
@@ -1355,7 +1357,6 @@ adding it here and to the import-time check.
 | Pad-row contents | Masked rows (zeros, `valid` 0, `out_lengths` 0, full `mel_lengths`) | Stale rows left from earlier steps; zero `mel_lengths` | Any finite values are correct, since the graph has no value-dependent control flow and the encoder is row-local; fixed values make pad compute independent of history and keep it finite |
 | Top size | `max_num_seqs`, appended when off the grid | The first grid size at or above `max_num_seqs` | Core's list contains `max_num_seqs` itself; appending keeps the bank and the profile shape at `max_num_seqs` |
 | Padded replay failure | Raise with the domain intact | Discard the domain, as the bucketed path did | A replay failure is the step's, and a discarded domain fails every later step on the worker (recover, don't latch) |
-| Encoder capture sizes while transaction graphs are on | `"exact"` required; any other value refused | Cells that nest the padded encoder at `capture_size_for(K)`; the `"vllm"` list with cells only at listed counts | A chunk cell at count `K` nests the encoder entry captured at exactly `K` (TXG-CAP-003), and the `"vllm"` list captures no entry at most counts. Nesting the padded encoder is a change to the `transaction-graph` design's cells and their equivalence proof (Future roadmap 19) |
 | `generate` task | Not advertised (model-state override) | Advertise for compatibility | The model emits transcript labels, not text generation |
 
 ## References
@@ -1407,7 +1408,10 @@ Each item names what is deferred, the trigger that reopens it and the shape of t
    compilation and warm-up in `prepare_execution_memory`, profiling capture over core's minimal
    profiling KV cache, release in `clear_cudagraphs`, serving capture into core's graph pool, the
    same memory accounting and serving-over-profiling check; the hook-configuration refusal and the arm table
-   change, and their capture specs join REG-MEM-016 to REG-MEM-022.
+   change, and their capture specs join REG-MEM-016 to REG-MEM-022. CHUNK-bucket graphs then
+   reserve encoder capture sizes instead of the exact cells 1, 31 and 63 and pad their gathered
+   bucket as REG-MEM-031 stages a replay, with their own exactness evidence, and REG-VAL-009 drops
+   its CHUNK-bucket condition.
 5. **Runner piecewise graphs through breakable CUDA graphs.** Core capturing the dense work
    between the model's stateful operations, with the model's graphs replayed inside core's eager
    breaks. Trigger: a bounded prototype shows a step-time gain over the model's own graphs at a
@@ -1515,15 +1519,7 @@ Each item names what is deferred, the trigger that reopens it and the shape of t
     core derive the property instead of a model declaring it. Shape: core treats a state request
     whose input from `num_computed_tokens` on is one token as split-invariant without the
     declaration; the plugin then drops the declaration and keeps its one-token clause.
-19. **Transaction-graph cells over the padded encoder.** While transaction graphs are on, the
-    encoder needs `encoder_capture_sizes` `"exact"` (REG-VAL-009), so the option keeps the exact
-    encoder's startup cost. Trigger: the change to the `transaction-graph` design that lets a
-    chunk cell at count `K` nest the encoder at `capture_size_for(K)` is approved. Shape: the cell
-    keeps its key and exact count and nests the entry at `capture_size_for(K)` with the masked pad
-    rows the option-off transaction stages, one uncaptured callable per `K`; a test shows that the
-    size each cell runs equals the size the option-off transaction selects; REG-VAL-009 drops its
-    transaction-graph condition.
-20. **Capture sizes bounded by the token budget.** Sizes above `max_num_batched_tokens` are
+19. **Capture sizes bounded by the token budget.** Sizes above `max_num_batched_tokens` are
     captured and never replayed, because no step holds more CHUNK rows than the budget. Trigger: a
     served configuration whose budget is below `max_num_seqs`. Shape: the list ends at the smaller
     of the two, as the `transaction-graph` design's `P_max` does.

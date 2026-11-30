@@ -22,6 +22,7 @@ import re
 
 import pytest
 import torch
+from support import encoder_padding as ep
 from support import model_harness as h
 from support import txg_eager as eager
 from support import txgcap_harness as t
@@ -131,6 +132,172 @@ def test_segment_bindings_expose_their_uncaptured_paths(on_cpu):
     )
     for count in range(1, env.max_num_seqs + 1):
         assert callable(transition(geometry=env.geometry, count=count))
+
+
+#: ``S(K)`` at ``max_num_seqs`` 9 under the default sizes (1, 2, 4, 8, 9),
+#: written out independently of the implementation.
+SIZES_AT_9 = {1: 1, 2: 2, 3: 4, 4: 4, 5: 8, 6: 8, 7: 8, 8: 8, 9: 9}
+#: The ``--hf-overrides`` of the two encoder capture size values.
+CAPTURE_SIZE_VALUES = {"absent": {}, "exact": {"encoder_capture_sizes": "exact"}}
+
+
+@pytest.mark.parametrize("value", list(CAPTURE_SIZE_VALUES))
+# @spec TXG-CAP-003
+def test_chunk_cells_nest_the_encoder_at_its_capture_size(on_cpu, monkeypatch, value):
+    """Each chunk cell at ``K`` records ``S(K)`` and, during its warm-ups and
+    capture, stages its ``K`` rows into the entry of size ``S(K)`` in the
+    eager mode, with rows ``K`` to ``S(K) - 1`` holding the masked values;
+    under ``"exact"`` ``S(K) = K``."""
+    run = on_cpu(n=9, max_num_seqs=9, capacity=10, overrides=CAPTURE_SIZE_VALUES[value])
+    env = run.env
+    expected = {k: (k if value == "exact" else s) for k, s in SIZES_AT_9.items()}
+    ready_to_capture(run)
+    spy = eager.StagingSpy(env.model).install(monkeypatch)
+    run.core.serving_capture()
+    graphs = eager.api.graph_module()
+    binding = eager.api.binding_of(env.model)
+    for count, size in expected.items():
+        cell = binding.cells[(env.geometry, "chunk", count)]
+        assert cell.encoder_size == size, (count, cell.encoder_size)
+        staged = [
+            r
+            for r in spy.encoder
+            if r["cell"] == (env.geometry, "chunk", count)
+            and r["phase"] in (graphs.PHASE_WARMUPS, graphs.PHASE_CAPTURE)
+        ]
+        # Three warm-ups and the capture, each one nested encoder call.
+        assert len(staged) == 4, (count, staged)
+        for record in staged:
+            assert record["mode"] == spy.eager_mode, (count, record["mode"])
+            assert (record["live"], record["size"]) == (count, size), record
+            assert spy.masked_rows_hold_the_mask(record), (count, record["masked"])
+    assert all(
+        cell.encoder_size is None
+        for key, cell in binding.cells.items()
+        if key[1] == "echo"
+    )
+
+
+# @spec TXG-CELL-005, TXG-CAP-003
+def test_counts_that_share_a_capture_size_share_its_entry_and_keep_their_own_transition(
+    on_cpu, monkeypatch
+):
+    """At ``max_num_seqs`` 9 the counts 5, 6 and 7 all stage into the 8-row
+    entry (one entry object) through three distinct transitions; a
+    repeated lookup returns the same object; after ``clear_cudagraphs``
+    releases the graphs, the next capture hands out new ones."""
+    run = on_cpu(n=2, max_num_seqs=9, capacity=10, sizing=Sizing.BLOCK_COUNT)
+    env, core = run.env, run.core
+    encoder = env.model._encoder_execution
+    core.prepare()
+    core.bind_profiling()
+    core.profiling_capture()
+
+    def transitions():
+        return {
+            count: encoder.uncaptured_transition(geometry=env.geometry, count=count)
+            for count in (5, 6, 7)
+        }
+
+    profiling = transitions()
+    assert len({id(t) for t in profiling.values()}) == 3
+    for count, transition in profiling.items():
+        again = encoder.uncaptured_transition(geometry=env.geometry, count=count)
+        assert again is transition, count
+    spy = eager.StagingSpy(env.model).install(monkeypatch)
+    with torch.inference_mode():
+        for count, transition in profiling.items():
+            transition(**ep.make_bucket(encoder, count, seed=count))
+    assert [(r["live"], r["size"]) for r in spy.encoder] == [(5, 8), (6, 8), (7, 8)]
+    assert len({r["entry"] for r in spy.encoder}) == 1
+    assert {r["key"] for r in spy.encoder} == {(env.geometry, 8)}
+    assert all(spy.masked_rows_hold_the_mask(r) for r in spy.encoder)
+    core.clear()
+    assert encoder._uncaptured_transitions == {}
+    core.bind_serving()
+    core.serving_capture()
+    serving = transitions()
+    for count in profiling:
+        assert serving[count] is not profiling[count], count
+
+
+def _entry_tensors(entry):
+    """Every tensor a staging call writes in ``entry``: its controls and its
+    cache storage."""
+    storage = entry.cache_storage()
+    return (
+        entry.mel,
+        entry.out_offsets,
+        entry.out_lengths,
+        entry.prompt_index,
+        *(() if entry.mel_lengths is None else (entry.mel_lengths,)),
+        *storage.channel,
+        *storage.time,
+        *storage.valid,
+    )
+
+
+def _another_count(encoder):
+    return ep.make_bucket(encoder, 6, seed=6)
+
+
+def _another_signature(encoder):
+    bucket = ep.make_bucket(encoder, 5, seed=5)
+    bucket["out_width"] += 1
+    return bucket
+
+
+@pytest.mark.parametrize(
+    "refused",
+    [_another_count, _another_signature],
+    ids=["another-count", "another-signature"],
+)
+# @spec TXG-CAP-003
+def test_the_nested_transition_refuses_another_count_or_signature(on_cpu, refused):
+    """The transition for 5 rows raises ``ValueError`` before it stages
+    anything when given 6 rows, or 5 rows whose signature differs from a
+    served bucket of 5 rows (an output width one wider): the 8-row entry's
+    storage is unchanged. A served bucket of 5 rows then runs (the control:
+    the refusal comes from the difference)."""
+    run = on_cpu(n=2, max_num_seqs=9, capacity=10)
+    env = run.env
+    ready_to_capture(run)
+    run.core.serving_capture()
+    encoder = env.model._encoder_execution
+    transition = encoder.uncaptured_transition(geometry=env.geometry, count=5)
+    entry = ep.encoder_entry(encoder, 8)
+    before = [t.clone() for t in _entry_tensors(entry)]
+    with torch.inference_mode():
+        bucket = refused(encoder)
+        with pytest.raises(ValueError):
+            transition(**bucket)
+    for old, new in zip(before, _entry_tensors(entry), strict=True):
+        assert torch.equal(old, new), "the refused call staged into the entry"
+    with torch.inference_mode():
+        raw, _conditioned = transition(**ep.make_bucket(encoder, 5, seed=5))
+    assert raw.shape[0] == 5
+
+
+# @spec TXG-CAP-003
+def test_the_nested_transition_refuses_after_a_discard(on_cpu):
+    """A transition handed out before the encoder domain is discarded raises
+    ``ValueError`` on its next call, as the served transition does, and
+    stages nothing: the 8-row entry's storage is unchanged."""
+    run = on_cpu(n=2, max_num_seqs=9, capacity=10)
+    env = run.env
+    ready_to_capture(run)
+    run.core.serving_capture()
+    encoder = env.model._encoder_execution
+    transition = encoder.uncaptured_transition(geometry=env.geometry, count=5)
+    entry = ep.encoder_entry(encoder, 8)
+    with torch.inference_mode():
+        bucket = ep.make_bucket(encoder, 5, seed=5)
+    encoder._discard()
+    before = [t.clone() for t in _entry_tensors(entry)]
+    with torch.inference_mode(), pytest.raises(ValueError, match="discarded"):
+        transition(**bucket)
+    for old, new in zip(before, _entry_tensors(entry), strict=True):
+        assert torch.equal(old, new), "the discarded transition staged into the entry"
 
 
 # ---------------------------------------------------------------------------

@@ -62,7 +62,9 @@ Model module
   step positions the chunk section and the echo section list, in that
   order.
 * A chunk cell has ``decoder_tier``, the dense decoder tier it replays
-  (TXG-CELL-006).
+  (TXG-CELL-006), and ``encoder_size``, the encoder capture size its nested
+  encoder runs (TXG-CELL-007); a test that checks which entry or tier a
+  cell runs reads the staging calls (``txg_eager.StagingSpy``), not these.
 * ``transaction_graph_counters(obj) -> Mapping`` (TXG-OBS-002): ``{}`` while
   transaction graphs are off (TXG-OBS-009); otherwise a mapping with keys
   ``"counters"`` (see :data:`COUNTER_KEYS` and :data:`FALLBACK_KEY_FIELDS`)

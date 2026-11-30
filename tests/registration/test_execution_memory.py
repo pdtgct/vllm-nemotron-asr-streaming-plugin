@@ -4347,17 +4347,42 @@ INVENTORY_MAX = 26
 
 
 @pytest.mark.parametrize(
+    "batch_invariant", [False, True], ids=["batch-invariant-off", "batch-invariant-on"]
+)
+@pytest.mark.parametrize(
     "mode, sizes",
-    [(None, [1, 2, 4, 8, 16, 24, 26]), ("exact", list(range(1, INVENTORY_MAX + 1)))],
+    [
+        (None, [1, 2, 4, 8, 16, 24, 26]),
+        # About a minute each: one warm-up and capture per count up to 26.
+        pytest.param(
+            "exact", list(range(1, INVENTORY_MAX + 1)), marks=pytest.mark.slow
+        ),
+    ],
 )
 # @spec REG-MEM-030, REG-ENG-012, REG-MEM-015
-def test_inventory_is_the_size_list(build, captured_logs, mode, sizes):
+def test_inventory_is_the_size_list(
+    build, captured_logs, monkeypatch, mode, sizes, batch_invariant
+):
     """Warm-up, staging and capture run at exactly the configured sizes, the
     receipt lists them, every entry borrows the geometry's bank, which has
     ``max_num_seqs`` rows, and the capture line names the sizes' mode, number
-    and largest."""
+    and largest. The bank is shared with batch-invariant mode on as well: the
+    mode is patched in (its graph keys carry the mode tag; no batch-invariant
+    kernel runs on CPU)."""
+    if batch_invariant:
+        from vllm_nemotron_asr_streaming.nemotron_asr import encoder_execution
+        from vllm_nemotron_asr_streaming.nemotron_asr.batch_invariance import (
+            BatchInvariantExecution,
+        )
+
+        monkeypatch.setattr(
+            encoder_execution,
+            "execution_mode",
+            lambda core: BatchInvariantExecution(True),
+        )
     overrides = {} if mode is None else {"encoder_capture_sizes": mode}
     env, execution = _ready_encoder(build, max_num_seqs=INVENTORY_MAX, **overrides)
+    assert execution._batch_invariant_mode.enabled is batch_invariant
     geometry = execution.warmup_geometries[0]
     assert list(execution.warmup_populations) == sizes
     assert sizes == capture_sizes_of(INVENTORY_MAX, mode or "vllm")
@@ -4399,13 +4424,9 @@ CONSTRUCTION_REFUSALS = {
         {"encoder_capture_sizes": "vllm", "chunk_bucket_graph_populations": [1]},
         ["chunk_bucket_graph_populations"],
     ),
-    "transaction graphs at vllm": (
-        {"encoder_capture_sizes": "vllm", "transaction_graph_populations": [2]},
-        ["transaction_graph_populations"],
-    ),
     "unknown value with transaction graphs": (
         {"encoder_capture_sizes": "pow2", "transaction_graph_populations": [2]},
-        ["'pow2' is not supported", "transaction_graph_populations"],
+        ["'pow2' is not supported"],
     ),
 }
 
@@ -4442,7 +4463,8 @@ def test_construction_refuses_what_the_hook_refuses(build, arm, case):
     with pytest.raises(ValueError) as excinfo:
         construct(hf_config)
     message = str(excinfo.value)
-    assert "not supported for this model" in message, message
+    # Each case holds one condition, so the refusal names exactly one.
+    assert message.count("not supported for this model") == 1, message
     for needle in needles:
         assert needle in message, message
     if arm == "eager":
@@ -4450,6 +4472,38 @@ def test_construction_refuses_what_the_hook_refuses(build, arm, case):
         control = copy.copy(env.vllm_config.model_config.hf_config)
         control.encoder_execution_arm = arm
         assert construct(control).arm == "eager"
+
+
+@pytest.mark.parametrize("arm", ["eager-graphed", "dense-graphed"])
+@pytest.mark.parametrize("value", [None, "vllm"])
+# @spec REG-VAL-009
+def test_construction_accepts_transaction_graphs_at_either_value(build, arm, value):
+    """Transaction graphs add no REG-VAL-009 condition: every graphed arm
+    builds with them on at the default encoder capture sizes, the key absent
+    or ``"vllm"``."""
+    from vllm_nemotron_asr_streaming.nemotron_asr.encoder_execution import (
+        build_encoder_execution,
+    )
+
+    env = build(arm="eager")
+    hf_config = copy.copy(env.vllm_config.model_config.hf_config)
+    hf_config.encoder_execution_arm = arm
+    hf_config.transaction_graph_populations = [2]
+    if value is None:
+        # The key absent from the configuration, as served_mode reads it.
+        vars(hf_config).pop("encoder_capture_sizes", None)
+        assert not hasattr(hf_config, "encoder_capture_sizes")
+    else:
+        hf_config.encoder_capture_sizes = value
+    execution = build_encoder_execution(
+        env.model.core,
+        hf_config,
+        maximum_population=env.max_num_seqs,
+        warmup_geometries=(env.max_geometry,),
+        vllm_config=env.vllm_config,
+    )
+    assert execution.arm == arm
+    assert execution.capture_sizes_mode == "vllm"
 
 
 # @spec REG-MEM-031, REG-MEM-028
@@ -4521,6 +4575,71 @@ def test_padded_replay_stages_masked_rows(build, monkeypatch):
     with torch.inference_mode():
         execution.transition(**ep.make_bucket(execution, 8, seed=3))
     assert seen[-1]["size"] == 8
+
+
+def _staged_tensors(entry):
+    """Every tensor a padded staging call writes in ``entry``."""
+    storage = entry.cache_storage()
+    return (
+        entry.mel,
+        *ep.float_caches(storage),
+        *storage.valid,
+        entry.out_offsets,
+        entry.out_lengths,
+        entry.prompt_index,
+        *(() if entry.mel_lengths is None else (entry.mel_lengths,)),
+    )
+
+
+# @spec TXG-CAP-003, REG-MEM-031
+def test_nested_padded_transition_equals_the_served_padded_replay(build, monkeypatch):
+    """On one bucket of 5 rows at capture size 8, the served transition and the
+    uncaptured transition at count 5 (inside a flat capture, as a chunk cell
+    runs it) stage the same entry with identical masked rows and give
+    bitwise-equal outputs and caller caches. Rows 5 to 7 of the entry are
+    poisoned between the two calls, so the nested call must write the masked
+    rows itself. On CPU both run the transition eagerly, so this checks the
+    staging; the GPU leg checks the kernels."""
+    from vllm_nemotron_asr_streaming.nemotron_asr import advance
+
+    env, execution = _ready_encoder(build, max_num_seqs=9)
+    n, size = 5, 8
+    geometry = execution.warmup_geometries[0]
+    runtime = execution._graph_runtime
+    seen = []
+    original = execution._call_graph_entry
+
+    def call(entry, *, mode):
+        seen.append(
+            {
+                "size": entry.key[1],
+                "mode": mode,
+                "rows": [t[n:].clone() for t in _staged_tensors(entry)],
+            }
+        )
+        return original(entry, mode=mode)
+
+    monkeypatch.setattr(execution, "_call_graph_entry", call)
+    bucket = ep.make_bucket(execution, n, seed=11, partial=True)
+    with torch.inference_mode():
+        served = ep.served(execution, ep.clone_bucket(bucket))
+        # Undo the served call's masked rows: NaN in the floating-point rows,
+        # 1 in the integer ones (a mel length of 1 is not the mask's).
+        entry = ep.encoder_entry(execution, size)
+        for tensor in _staged_tensors(entry):
+            tensor[n:].fill_(float("nan") if tensor.is_floating_point() else 1)
+        transition = execution.uncaptured_transition(geometry=geometry, count=n)
+        nested_bucket = ep.clone_bucket(bucket)
+        with advance.flat_capture():
+            raw, conditioned = transition(**nested_bucket)
+        nested = (raw, conditioned, *ep.cache_rows(nested_bucket["caches"]))
+    ep.assert_equal(served, nested, (n, size))
+    served_call, nested_call = seen
+    assert served_call["size"] == nested_call["size"] == size
+    assert served_call["mode"] == runtime.graph_mode
+    assert nested_call["mode"] == runtime.eager_mode
+    for mine, theirs in zip(nested_call["rows"], served_call["rows"], strict=True):
+        assert torch.equal(mine, theirs)
 
 
 # @spec REG-MEM-031

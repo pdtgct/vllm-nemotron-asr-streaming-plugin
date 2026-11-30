@@ -40,6 +40,7 @@ from typing import Any
 import torch
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
+from vllm_nemotron_asr_streaming.capture_sizes import served_mode
 from vllm_nemotron_asr_streaming.lookahead import (
     cadence_label,
     geometry_index,
@@ -270,12 +271,14 @@ def arena_rows(plan: Any) -> tuple[list[int], list[int]]:
 class Cell:
     """One captured cell: its key, its graph (``None`` when it holds none),
     its signature and, for a chunk cell, the dense decoder tier it replays
-    (TXG-CELL-006)."""
+    (TXG-CELL-006) and the encoder capture size its nested encoder runs
+    (TXG-CELL-007)."""
 
     key: tuple[int, str, int]
     graph: Any
     signature: tuple[tuple[str, Any], ...]
     decoder_tier: int | None = None
+    encoder_size: int | None = None
 
     @property
     def kind(self) -> str:
@@ -505,12 +508,13 @@ class _CellProgram:
     """What one cell's body runs: the prepare phase's output for the cell's
     capture row plan (its nested launch sites bound), the encoder transition
     the body receives, the cell's signature and, for a chunk cell, its dense
-    decoder tier."""
+    decoder tier and the encoder capture size its nested encoder runs."""
 
     prepared: Any
     encoder_transition: Any
     signature: tuple[tuple[str, Any], ...]
     tier: int | None
+    encoder_size: int | None = None
 
 
 class _CaptureWork:
@@ -661,6 +665,8 @@ class TransactionGraphBinding:
             "lookahead": self.lookahead,
             "encoder_execution_arm": getattr(config, "encoder_execution_arm", None),
             "decode_dispatch_arm": getattr(config, "decode_dispatch_arm", None),
+            # The resolved sizes: "vllm" when the key is absent (TXG-OBS-003).
+            "encoder_capture_sizes": served_mode(config),
             "max_num_seqs": getattr(scheduler, "max_num_seqs", None),
             "max_num_batched_tokens": getattr(
                 scheduler, "max_num_batched_tokens", None
@@ -1369,6 +1375,7 @@ class TransactionGraphBinding:
         work.last_reading = graph_memory.free_memory(call.device, call.stream)
         return work.last_reading
 
+    # @spec TXG-CELL-007
     def _cell_program(
         self,
         kind: str,
@@ -1422,7 +1429,7 @@ class TransactionGraphBinding:
             bucket=bucket,
             encoder_transition=served_transition,
         )
-        tier = None
+        tier = encoder_size = None
         encoder_transition = served_transition
         if bucket is not None:
             tier = int(plan.execution_tier)
@@ -1436,12 +1443,14 @@ class TransactionGraphBinding:
                     geometry=self.geometry, tier=tier
                 ),
             )
-            encoder_transition = _nested_launch(
-                served_transition,
-                model._encoder_execution.uncaptured_transition(
-                    geometry=self.geometry, count=count
-                ),
+            # The encoder's nested transition runs the entry the option-off
+            # transaction replays for ``count`` CHUNK rows, at its capture size
+            # with the same masked rows (TXG-CAP-003).
+            uncaptured = model._encoder_execution.uncaptured_transition(
+                geometry=self.geometry, count=count
             )
+            encoder_size = int(uncaptured.capture_size)
+            encoder_transition = _nested_launch(served_transition, uncaptured)
             prepared = dataclasses.replace(
                 prepared,
                 buckets=(
@@ -1451,7 +1460,7 @@ class TransactionGraphBinding:
                     ),
                 ),
             )
-        return _CellProgram(prepared, encoder_transition, signature, tier)
+        return _CellProgram(prepared, encoder_transition, signature, tier, encoder_size)
 
     # @spec TXG-CAP-001, TXG-CAP-004, TXG-CAP-005, TXG-CAP-009, TXG-CAP-018
     # @spec TXG-CELL-001
@@ -1538,7 +1547,13 @@ class TransactionGraphBinding:
                     f"the validation replay's {name} differ from the eager "
                     "reference of the same capture rows"
                 )
-        self.cells[key] = Cell(key, self._graphs[-1], program.signature, program.tier)
+        self.cells[key] = Cell(
+            key,
+            self._graphs[-1],
+            program.signature,
+            program.tier,
+            program.encoder_size,
+        )
 
     # @spec TXG-LIFE-004, TXG-LIFE-006, TXG-CAP-007, TXG-CAP-010, TXG-CAP-011
     # @spec TXG-MEM-001, TXG-MEM-002, TXG-MEM-004, TXG-MEM-005, TXG-MEM-006

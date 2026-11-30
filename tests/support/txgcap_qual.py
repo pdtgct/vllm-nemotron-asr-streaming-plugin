@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from support.txg_api import NOT_APPLICABLE, Sizing, sizing_arguments
+from vllm_nemotron_asr_streaming.capture_sizes import MODES as CAPTURE_SIZE_MODES
 
 #: Step-rule legs: 2 warm-up and 21 counted steps (TXG-QUAL-013).
 WARMUP, COUNTED = 2, 21
@@ -431,6 +432,7 @@ CALIBRATION_IDENTITY = (
     "process_constants",
     "geometry",
     "segment_arms",
+    "encoder_capture_sizes",
     "scheduling_mode",
     "kv_cache_sizing",
     "max_num_seqs",
@@ -521,6 +523,12 @@ def missing_calibration_fields(record: Mapping[str, Any]) -> list[str]:
     missing += [f"audio.{k}" for k in ("utterance_id", "chunk_index") if k not in audio]
     identity = record.get("identity") or {}
     missing += [f"identity.{k}" for k in CALIBRATION_IDENTITY if k not in identity]
+    if (
+        "encoder_capture_sizes" in identity
+        and identity["encoder_capture_sizes"] not in CAPTURE_SIZE_MODES
+    ):
+        # The resolved value is "vllm" or "exact"; any other is no identity.
+        missing.append("identity.encoder_capture_sizes")
     return missing
 
 
@@ -552,17 +560,22 @@ def missing_calibration_records(records: Iterable[Mapping[str, Any]]) -> list[st
 # The record of every run (TXG-QUAL-001)
 
 #: What the record of every qualification run, option on and ``B_hook``
-#: alike, holds: its KV-cache sizing and each capture layout's page count;
+#: alike, holds: its KV-cache sizing, each capture layout's page count and
+#: the resolved ``encoder_capture_sizes`` (``"vllm"`` when the key is absent);
 #: under the extensible KV cache also the state group's final bound count,
 #: read by the driver's instrumentation after core's extension.
-RUN_RECORD_FIELDS = ("kv_cache_sizing", "capture_page_counts")
+RUN_RECORD_FIELDS = ("kv_cache_sizing", "capture_page_counts", "encoder_capture_sizes")
 
 
 def missing_run_record_fields(identity: Mapping[str, Any]) -> list[str]:
     """TXG-QUAL-001: the fields a run's record (the driver's ``identity``)
-    lacks. The final bound count is a number under the extensible KV cache
-    and is not required otherwise."""
+    lacks, or holds with an unaccepted value. The final bound count is a
+    number under the extensible KV cache and is not required otherwise;
+    ``encoder_capture_sizes`` is ``"vllm"`` or ``"exact"``."""
     missing = [k for k in RUN_RECORD_FIELDS if identity.get(k) is None]
+    sizes = identity.get("encoder_capture_sizes")
+    if sizes is not None and sizes not in CAPTURE_SIZE_MODES:
+        missing.append("encoder_capture_sizes")
     counts = identity.get("capture_page_counts") or {}
     if "serving" not in counts:
         missing.append("capture_page_counts.serving")

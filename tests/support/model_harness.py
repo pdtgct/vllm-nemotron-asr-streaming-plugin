@@ -125,9 +125,7 @@ def build_vllm_config(
     a test names a sizing only where its spec names one. Core resolves the
     extensible KV cache off on the CPU platform and refuses it requested
     there, so a CPU test sets that sizing on the built configuration
-    (``txgcap_harness.set_cache``). While ``overrides`` turn transaction
-    graphs on, ``encoder_capture_sizes`` defaults to ``"exact"``, which they
-    need (REG-VAL-009).
+    (``txgcap_harness.set_cache``).
 
     ``enable_chunked_prefill`` is ``False`` by default, with the token budget
     raised to at least ``max_model_len`` as core raises an unset one with
@@ -146,9 +144,6 @@ def build_vllm_config(
 
     from support.txg_api import sizing_arguments
     from vllm_nemotron_asr_streaming import register
-    from vllm_nemotron_asr_streaming.transaction_graph_config import (
-        transaction_graphs_on,
-    )
 
     register()
     cache: dict[str, Any] = {}
@@ -158,10 +153,6 @@ def build_vllm_config(
         raise ValueError("blocks and budget take a named sizing")
     hf_overrides: dict[str, Any] = {"num_lookahead_tokens": right_context}
     hf_overrides.update(overrides or {})
-    if transaction_graphs_on(SimpleNamespace(**hf_overrides)):
-        # Transaction graphs need one encoder graph per CHUNK count
-        # (REG-VAL-009); a test that checks that refusal sets the key itself.
-        hf_overrides.setdefault("encoder_capture_sizes", "exact")
     model_config = ModelConfig(
         model=str(card_dir),
         config_format="nemotron_asr_streaming",

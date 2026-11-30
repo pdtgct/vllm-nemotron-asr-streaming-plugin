@@ -1384,6 +1384,42 @@ def _u_api_reading(worker: Any) -> dict[str, Any]:
     }
 
 
+def _served_counters(worker: Any) -> dict[str, Any]:
+    """The worker's transaction-graph counters with string keys, as core's
+    development route ``POST /collective_rpc`` returns a result as JSON:
+    replays per ``"<kind>:<count>"`` (a server serves one geometry,
+    REG-LA-001, so the key names none, and a reading that names two raises
+    rather than merge their counts), fallbacks summed per reason, the
+    ``(K, E)`` histogram per ``"K,E"`` and the captured cell count
+    (TXG-OBS-001). An empty mapping while transaction graphs are off."""
+    from support import txg_api
+
+    reading = txg_api.counters(worker)
+    if not reading:
+        return {}
+    counters = reading["counters"]
+    geometries = {geometry for geometry, _kind, _count in counters["replays"]}
+    if len(geometries) > 1:
+        raise AssertionError(
+            f"served counters name more than one geometry: {sorted(geometries)}"
+        )
+    fallbacks: dict[str, int] = {}
+    for (reason, _kind, _count), value in dict(counters["fallbacks"]).items():
+        fallbacks[str(reason)] = fallbacks.get(str(reason), 0) + int(value)
+    return {
+        "replays": {
+            f"{kind}:{count}": int(value)
+            for (_geometry, kind, count), value in dict(counters["replays"]).items()
+        },
+        "fallbacks": fallbacks,
+        "histogram": {
+            f"{chunk},{echo}": int(value)
+            for (chunk, echo), value in dict(counters["histogram"]).items()
+        },
+        "captured_cells": int(counters["captured_cells"]),
+    }
+
+
 class UApiReader:
     """The worker extension of a ``U_api`` leg (core's
     ``--worker-extension-cls``, :data:`U_API_READER`): it gives the worker the
@@ -1391,10 +1427,19 @@ class UApiReader:
     ``AsyncLLM.collective_rpc``. Core's message serializer sends a method name
     but refuses a function unless insecure serialization is on, which the leg
     does not set. The worker process imports this module, so its
-    ``PYTHONPATH`` names ``tests``."""
+    ``PYTHONPATH`` names ``tests``.
+
+    A served round reads the same counters with ``served_counters``: the
+    server starts with ``VLLM_SERVER_DEV_MODE=1``, which attaches core's
+    ``POST /collective_rpc``, and this class as its worker extension, and the
+    harness posts ``{"method": "served_counters"}`` before SIGTERM. The reply
+    is JSON-safe (:func:`_served_counters`)."""
 
     def u_api_reading(self) -> dict[str, Any]:
         return _u_api_reading(self)
+
+    def served_counters(self) -> dict[str, Any]:
+        return _served_counters(self)
 
 
 #: The qualified name core resolves in the worker process (spelled out: the
@@ -1596,10 +1641,9 @@ def engine_settings(spec: dict[str, Any]) -> dict[str, Any]:
         max_model_len=int(spec["max_model_len"]),
         max_num_seqs=max_num_seqs,
         enforce_eager=bool(spec.get("enforce_eager", False)),
-        # Transaction graphs need one encoder graph per CHUNK count
-        # (REG-VAL-009); B_hook keeps the same sizes, so the two runs differ
-        # only in the option.
-        hf_overrides={"encoder_capture_sizes": "exact", **spec["hf_overrides"]},
+        # Both runs take the spec's encoder capture sizes, so B_hook differs
+        # from the option-on run only in the option.
+        hf_overrides=dict(spec["hf_overrides"]),
         **q.restricted_startup(),
         **q.kv_cache_sizing(sizing, blocks=blocks, budget=budget),
     )
@@ -1926,13 +1970,15 @@ def identity(ctx: Any, spec: dict[str, Any]) -> dict[str, Any]:
 
 def run_record(ctx: Any, spec: dict[str, Any]) -> dict[str, Any]:
     """TXG-QUAL-001's fields of the run's record, read after core's
-    extension: the KV-cache sizing, the effective cache values, each capture
+    extension: the KV-cache sizing, the resolved ``encoder_capture_sizes``,
+    the effective cache values, each capture
     layout's page count (the capture record's), and the state group's final
     bound count, the first dimension of the state layer's bound views, which
     is a field separate from the page counts (``None`` unless the extensible
     KV cache is on)."""
     from support import txg_api
     from support.txg_api import Record, Sizing
+    from vllm_nemotron_asr_streaming.capture_sizes import served_mode
 
     cache = ctx.adapter.vllm_config.cache_config
     sizing = run_sizing(spec)
@@ -1950,6 +1996,11 @@ def run_record(ctx: Any, spec: dict[str, Any]) -> dict[str, Any]:
         counts.update(probes.page_counts())
     return {
         "kv_cache_sizing": sizing,
+        # The resolved sizes of the engine's final configuration, for the
+        # option-on run and B_hook alike ("vllm" when the key is absent).
+        "encoder_capture_sizes": served_mode(
+            ctx.adapter.vllm_config.model_config.hf_config
+        ),
         "effective_cache": {
             "num_gpu_blocks_override": getattr(cache, "num_gpu_blocks_override", None),
             "kv_cache_memory_bytes": getattr(cache, "kv_cache_memory_bytes", None),

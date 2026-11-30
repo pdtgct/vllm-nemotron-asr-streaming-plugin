@@ -175,7 +175,8 @@ core's persistent-state detokenizer, and records measurements that the owed tier
 ## Block-0 capture under every KV-cache sizing
 
 No tier is met by this round. It records the GPU checks of transaction graphs whose capture rows
-sit on block 0, under each KV-cache sizing core offers, on stage 1.
+sit on block 0, with the encoder captured at every CHUNK count, the behaviour of
+`encoder_capture_sizes` `"exact"`, under each KV-cache sizing core offers, on stage 1.
 
 - Build: `pdtgct/vllm` `pstate-impl-20261122` @ `9503e3b878`, with precompiled wheel `842f74fa8d`
   (cu132); plugin `feat/core-graphs-20261123` @ `21b5981`, with the test-support fixes and the
@@ -245,10 +246,11 @@ sizing.
   chunk size, 8 sessions give the same 200 transcripts as 32 sessions, and 1 session the same first
   20. These servers' segment graphs retain 15,986 to 17,692 MiB, against 1,358 to 2,344 MiB
   without the variable, and their KV cache holds 210 to 439 blocks.
-- Transaction graphs (`transaction_graph_populations=[63]`) under the restricted startup and core's
-  default KV-cache sizing, against the same flags without them (`B_hook`): 200 of 200 transcripts
-  equal at 80 and at 160 ms. Each serving capture took 126 cells and passed its post-warm-up check.
-  The fallback counts were not logged. `B_hook` equals `--enforce-eager` at both chunk sizes.
+- Transaction graphs (`transaction_graph_populations=[63]`), with the encoder captured at every
+  CHUNK count, the behaviour of `encoder_capture_sizes` `"exact"`, under the restricted startup and
+  core's default KV-cache sizing, against the same flags without them (`B_hook`): 200 of 200
+  transcripts equal at 80 and at 160 ms. Each serving capture took 126 cells and passed its
+  post-warm-up check. The fallback counts were not logged. `B_hook` equals `--enforce-eager` at both chunk sizes.
 - Word-error rate: 3.15 % at 80 ms, 2.63 % at 160 ms, 2.55 % at 320 ms, 2.70 % at 560 ms and 2.44 %
   at 1120 ms in every server without `VLLM_BATCH_INVARIANT=1`.
 - Tier 2's checks pass at 32 sessions in every server: each request finished with `stop`, none
@@ -661,6 +663,8 @@ and `E ≤ N` make up at least 99 % of served steps. At `N` = 63 they make up 10
   32 sessions at `N` = 63 under core's default KV-cache sizing gave transcripts equal to `B_hook`'s
   ([Runner-mode matrix on the target core](#runner-mode-matrix-on-the-target-core)); the fallback
   counts of that run were not logged.
+- Transaction graphs at the default encoder capture sizes: TXG-EQ-002 to TXG-EQ-006 and
+  TXG-CELL-007 on CUDA, and served transcripts against `B_hook` at 80 and 160 ms.
 
 ## Historical entries
 

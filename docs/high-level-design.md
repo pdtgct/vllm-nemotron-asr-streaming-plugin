@@ -104,6 +104,12 @@ row that per-row validation rejects is a status bit with a masked scatter, as in
 transaction. The masks select
 among values the graph computes for every row: no value from a fresh row's recycled state page
 reaches its outputs or its new state, as in the option-off transaction.
+The `transaction-graph` design, whose specifications carry the prefix `TXG`, specifies the
+cells and requires every covered step's outputs and resident state to equal the option-off
+transaction's bit for bit; the Tenets call this requirement TXG's mandatory bitwise equivalence.
+Inside a chunk cell the encoder and the decoder pad the CHUNK rows as their own segment graphs
+do in the option-off transaction for the same count: the encoder to its capture size and the
+decoder to its tier (section 5).
 
 The model captures these graphs through #67583's model-state capture hook, into core's graph pool
 and on core's capture stream: when core runs its graph-memory estimate, first over core's
@@ -157,8 +163,9 @@ meet (equal decisions, not bitwise equal state). Under batch-invariant mode the 
 padded against unpadded rows bit for bit there. `encoder_capture_sizes` `"exact"` in
 `--hf-overrides` selects one graph at every CHUNK count from 1 to `max_num_seqs`, bitwise equal to
 the eager arm at each step's own count, at a startup cost quadratic in `max_num_seqs` with a
-larger coefficient. While transaction graphs are on, the encoder needs `"exact"`, because each
-transaction-graph cell nests the encoder graph at its own exact CHUNK count (Future roadmap). In a light A40 check of
+larger coefficient. Transaction graphs run with either list: a chunk cell at `K` CHUNK rows runs
+the encoder at the size the option-off transaction replays for `K` rows, with the same masked
+rows, so a covered step still equals the option-off transaction bit for bit (section 4; Tenets). In a light A40 check of
 this plugin under `--enforce-eager` at 320 ms and 64 rows, the graphed arms' transcripts equalled the eager arms' on 200
 utterances, and median final latency fell from about 416 to 163 ms; the acceptance tiers qualify
 the arms. The figures in
@@ -255,8 +262,13 @@ the first captured sizes and fail before capturing the rest. The eager arms (`ea
 
 ## Tenets
 
-- **Streams before files.** When whole-file work and live streams compete for step time or memory,
-  lean toward stream latency. This is a lean, not a reservation guarantee.
+The tenets are ordered: where two lean opposite ways on one decision, the earlier one prevails.
+
+- **Streams before files.** When whole-file work and live streams compete for step time or
+  memory, lean toward stream latency. This is a lean, not a reservation guarantee.
+- **Bounded startup before batch-size bitwise equality.** Outside batch-invariant mode, bounded
+  startup takes precedence over bitwise equality across encoder batch sizes; this never weakens
+  TXG's mandatory bitwise equivalence.
 
 ## System Design
 
@@ -678,13 +690,9 @@ that retained more graph memory than that profiling capture.
 - **One size list for every padded graph.** The decoder's tiers on the encoder's grid. Trigger: a
   measurement shows the decoder's power-of-two padding costing latency. Shape: the decoder calls
   the encoder's size function.
-- **Transaction-graph cells over the padded encoder.** While transaction graphs are on, the encoder
-  needs `encoder_capture_sizes` `"exact"` (the `registration` design, REG-VAL-009). Trigger: the
-  change to the `transaction-graph` design that lets a chunk cell nest the padded encoder is
-  approved. Shape: the `registration` design, Future roadmap 19.
 - **Transaction-graph cell bucketing.** Cells at the encoder's grid instead of every count, which
   would end the option's own startup growth (`2N` cells). Trigger: the option moves toward default-on
-  or `N` above 64. Shape: revisit the `transaction-graph` design's Lean, Exact counts before coverage.
+  or `N` above 64. Shape: the `transaction-graph` design's Future roadmap, Cell bucketing.
 - **Encoder capture cap.** A largest captured size below `max_num_seqs`, with split replays or the
   uncaptured transition above it. Trigger: a deployment whose graphs at its `max_num_seqs` do not
   fit. Shape: buckets above the cap replay the largest graph over several row slices, or run the

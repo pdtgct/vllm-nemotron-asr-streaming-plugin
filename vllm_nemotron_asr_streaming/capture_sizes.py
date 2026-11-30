@@ -13,9 +13,11 @@ The hf-config key ``encoder_capture_sizes`` selects the list:
 * ``"exact"``: every count from 1 to ``max_num_seqs``.
 
 A CHUNK bucket of ``n`` rows replays the graph of ``capture_size_for(n,
-sizes)``, the smallest listed size at least ``n``. ``capture_size_errors``
-holds the configuration's refusals, which the model-configuration hook and
-the encoder binding's construction both apply.
+sizes)``, the smallest listed size at least ``n``; a transaction-graph chunk
+cell at ``n`` CHUNK rows nests the same entry (TXG-CAP-003), so transaction
+graphs add no condition. ``capture_size_errors`` holds the configuration's
+refusals, which the model-configuration hook and the encoder binding's
+construction both apply.
 
 Importing this module imports neither vLLM nor torch.
 """
@@ -23,8 +25,6 @@ Importing this module imports neither vLLM nor torch.
 from __future__ import annotations
 
 from typing import Any
-
-from . import transaction_graph_config as _txg
 
 #: The hf-config key that selects the encoder capture sizes.
 KEY = "encoder_capture_sizes"
@@ -103,7 +103,7 @@ def capture_size_errors(hf_config: Any) -> list[str]:
     if mode == "exact":
         return errors
     # Any value other than "exact", an unknown one included, also fails the
-    # conditions of the graph cells below, whose remedy is "exact" alone.
+    # CHUNK-bucket graphs' condition below, whose remedy is "exact" alone.
     served = f'{KEY} "{mode}"' if known else f"{KEY} {mode!r}"
     chunk_populations = getattr(hf_config, "chunk_bucket_graph_populations", ())
     if chunk_populations:
@@ -111,13 +111,6 @@ def capture_size_errors(hf_config: Any) -> list[str]:
             f"{served} is not supported for this model with "
             f"chunk_bucket_graph_populations {chunk_populations!r}, whose "
             f'cells need an encoder graph at their exact counts: set {KEY} "exact"'
-        )
-    if _txg.transaction_graphs_on(hf_config):
-        errors.append(
-            f"{served} is not supported for this model while transaction "
-            f"graphs are on ({_txg.KEY} "
-            f"{getattr(hf_config, _txg.KEY, None)!r}): each chunk cell nests "
-            f'the encoder graph at its exact CHUNK count; set {KEY} "exact"'
         )
     return errors
 

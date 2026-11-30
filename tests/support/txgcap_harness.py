@@ -61,13 +61,11 @@ from support.txg_api import Sizing, sizing_settings
 
 OPTION = "transaction_graph_populations"
 LOOKAHEADS = (0, 1, 3, 6, 13)
-#: The default segment arms, which transaction graphs require (TXG-CFG-008).
+#: The default segment arms, which transaction graphs require (TXG-CFG-008),
+#: at the default encoder capture sizes (no ``encoder_capture_sizes`` key).
 DEFAULT_ARMS = {
     "encoder_execution_arm": "eager-graphed",
     "decode_dispatch_arm": "dense-graphed",
-    # Transaction graphs need one encoder graph per CHUNK count
-    # (REG-VAL-009); the option-off arm keeps the same sizes.
-    "encoder_capture_sizes": "exact",
 }
 FRESH_ENGINE = re.compile(r"fresh engine", re.IGNORECASE)
 #: The page count of every serving state pool a CPU environment's
@@ -908,8 +906,6 @@ def _hook_configuration(vllm_config: Any, populations: Any) -> None:
     from vllm.config import CompilationMode, CUDAGraphMode
 
     setattr(vllm_config.model_config.hf_config, OPTION, populations)
-    # The encoder capture sizes the option needs (REG-VAL-009).
-    vllm_config.model_config.hf_config.encoder_capture_sizes = "exact"
     vllm_config.model_config.enforce_eager = False
     compilation = vllm_config.compilation_config
     compilation.cudagraph_mode = CUDAGraphMode.NONE
@@ -929,6 +925,7 @@ def build_on_cpu(
     kv_cache_memory_bytes: int | None = None,
     num_gpu_blocks_override: int | None = None,
     capacity: int = CAPACITY,
+    overrides: dict[str, Any] | None = None,
 ) -> SimpleNamespace:
     """Transaction graphs on (``N = n``) through the fake-capture seam, under
     the restricted startup (TXG-CFG-017, TXG-CFG-018: synchronous
@@ -945,7 +942,8 @@ def build_on_cpu(
     cache); its profiling KV cache holds the override's blocks under a fixed
     block count, otherwise one block (:class:`TxgCoreOrder`, TXG-LIFE-004).
     ``max_num_active_seqs`` sets the admission limit below
-    ``max_num_seqs``."""
+    ``max_num_seqs``. ``overrides`` are further ``--hf-overrides`` keys over
+    :data:`DEFAULT_ARMS` (``encoder_capture_sizes``, for example)."""
     if sizing is None:
         sizing = (
             Sizing.BUDGET
@@ -971,7 +969,7 @@ def build_on_cpu(
         _card(tmp_path),
         right_context=right_context,
         max_num_seqs=max_num_seqs,
-        overrides=dict(DEFAULT_ARMS),
+        overrides={**DEFAULT_ARMS, **(overrides or {})},
     )
     _hook_configuration(vllm_config, [n] if populations is None else populations)
     set_cache(vllm_config, **sizing_settings(sizing, blocks=blocks, budget=budget))

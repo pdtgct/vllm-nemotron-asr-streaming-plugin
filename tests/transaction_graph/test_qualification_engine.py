@@ -474,6 +474,8 @@ def test_block_0_capture_serves_alone_equal_to_b_hook_under_each_sizing(
         record = reply["identity"]
         assert q.missing_run_record_fields(record) == [], record
         assert record["kv_cache_sizing"] == sizing
+        # The default encoder capture sizes, resolved in both runs.
+        assert record["encoder_capture_sizes"] == "vllm", record
     probes = on["probes"]
     captures = probes["captures"]
     record = on["capture_record"][Record.RECORD]

@@ -557,13 +557,36 @@ def test_the_replay_set_has_fresh_sentinel_continuing_live_and_mixed_rows(
             assert set(plan.is_file.tolist()) == {True, False}, label
 
 
-@pytest.fixture
-def eq003_cells(on_cpu, monkeypatch):
-    """An option-on CPU environment at ``N = max_num_seqs = EQ003_N`` whose
-    cells compute (``txg_eager.build_covered``)."""
-    from support import txg_eager as eager
+#: ``(N, max_num_seqs, encoder_capture_sizes)`` of TXG-EQ-003's CPU cells:
+#: ``None`` is the key absent (the default sizes). At (7, 9) the sizes are 1,
+#: 2, 4, 8, 9, so 3 runs 4 and 5 to 7 run 8 (``S(7) = 8 > N``); at (6, 7) they
+#: are 1, 2, 4, 7, so 5 and 6 run 7 (``S(K) > N``); ``"exact"`` runs every
+#: count at itself.
+EQ003_CELLS = ((EQ003_N, EQ003_N, None), (7, 9, None), (7, 9, "exact"), (6, 7, None))
 
-    run = on_cpu(n=EQ003_N, max_num_seqs=EQ003_N)
+
+def _capture_size_overrides(value):
+    return {} if value is None else {"encoder_capture_sizes": value}
+
+
+@pytest.fixture(
+    params=EQ003_CELLS, ids=lambda p: f"N{p[0]}-seqs{p[1]}-{p[2] or 'absent'}"
+)
+def eq003_cells(on_cpu, monkeypatch, request):
+    """An option-on CPU environment at ``(N, max_num_seqs)`` and encoder
+    capture sizes of :data:`EQ003_CELLS` whose cells compute
+    (``txg_eager.build_covered``); its pools hold at least ``max_num_seqs +
+    1`` pages."""
+    from support import txg_eager as eager
+    from support import txgcap_harness as t
+
+    n, max_num_seqs, value = request.param
+    run = on_cpu(
+        n=n,
+        max_num_seqs=max_num_seqs,
+        capacity=max(t.CAPACITY, max_num_seqs + 1),
+        overrides=_capture_size_overrides(value),
+    )
     return eager.build_covered(monkeypatch, run)
 
 
@@ -578,7 +601,7 @@ def test_each_cell_equals_its_fresh_continuing_and_mixed_sub_plans(eq003_cells, 
     steps = eq003_cells
     env = steps.env
     failures = []
-    for count in range(1, EQ003_N + 1):
+    for count in range(1, steps.run_env.n + 1):
         before = len(steps.cells.runs)
         sub_plans = tx.replay_set(env, kind, count, seed=count)
         for label, step in sub_plans:
@@ -587,4 +610,79 @@ def test_each_cell_equals_its_fresh_continuing_and_mixed_sub_plans(eq003_cells, 
                 failures.append((label, problems))
         ran = steps.cells.runs[before:]
         assert ran == [(env.geometry, kind, count)] * len(sub_plans), ran
+    assert not failures, failures
+
+
+#: ``S(K)`` of the default sizes at ``max_num_seqs`` 9 (1, 2, 4, 8, 9) and 7
+#: (1, 2, 4, 7), written out independently of the implementation.
+DEFAULT_SIZES = {
+    9: {1: 1, 2: 2, 3: 4, 4: 4, 5: 8, 6: 8, 7: 8, 8: 8, 9: 9},
+    7: {1: 1, 2: 2, 3: 4, 4: 4, 5: 7, 6: 7, 7: 7},
+}
+#: The dense decoder's tiers for ``K`` CHUNK rows: the powers of two below
+#: ``max_num_seqs`` and ``max_num_seqs`` itself, written out.
+DECODER_TIERS = {
+    9: {1: 1, 2: 2, 3: 4, 4: 4, 5: 8, 6: 8, 7: 8, 8: 8, 9: 9},
+    7: {1: 1, 2: 2, 3: 4, 4: 4, 5: 7, 6: 7, 7: 7},
+}
+
+
+@pytest.mark.engine
+@pytest.mark.parametrize(
+    "n, max_num_seqs, value",
+    [(9, 9, None), (9, 9, "exact"), (7, 9, None), (7, 9, "exact"), (6, 7, None)],
+    ids=lambda p: "absent" if p is None else str(p),
+)
+# @spec TXG-CELL-007, TXG-CELL-006
+def test_a_chunk_cell_runs_the_option_off_encoder_entry_and_decoder_tier(
+    on_cpu, monkeypatch, n, max_num_seqs, value
+):
+    """For every ``K`` from 1 to ``N``, one step of ``K`` continuing CHUNK rows
+    runs covered (the chunk cell at ``K``, its body run eagerly) and as the
+    option-off transaction: both legs stage the same encoder entry, of size
+    ``S(K)``, with the same masked rows, and run the same decoder tier, as
+    each leg's staging call shows (not the cell's labels); the covered step
+    equals the option-off transaction bit for bit."""
+    from support import txg_eager as eager
+    from support import txgcap_harness as t
+
+    run = on_cpu(
+        n=n,
+        max_num_seqs=max_num_seqs,
+        capacity=max(t.CAPACITY, max_num_seqs + 1),
+        overrides=_capture_size_overrides(value),
+    )
+    steps = eager.build_covered(monkeypatch, run)
+    spy = eager.StagingSpy(run.env.model).install(monkeypatch)
+    sizes = DEFAULT_SIZES[max_num_seqs]
+    failures = []
+    for count in range(1, n + 1):
+        size = count if value == "exact" else sizes[count]
+        tier = DECODER_TIERS[max_num_seqs][count]
+        label, step = tx.replay_set(steps.env, "chunk", count, seed=count)[1]
+        assert label.endswith("continuing"), label
+        encoder_mark, decoder_mark = len(spy.encoder), len(spy.decoder)
+        problems = steps.compare(step)
+        if problems:
+            failures.append((count, problems))
+        staged = spy.encoder[encoder_mark:]
+        # The option-off leg replays the entry; the covered leg runs it
+        # eagerly inside the cell's body.
+        modes = sorted(
+            ("graph" if r["mode"] == spy.graph_mode else "eager") for r in staged
+        )
+        assert modes == ["eager", "graph"], (count, modes)
+        assert {(r["live"], r["size"]) for r in staged} == {(count, size)}, (
+            count,
+            staged,
+        )
+        assert len({r["entry"] for r in staged}) == 1, count
+        assert {r["key"] for r in staged} == {(run.env.geometry, size)}, count
+        for record in staged:
+            assert spy.masked_rows_hold_the_mask(record), (count, record["mode"])
+        off, on = staged if staged[0]["mode"] == spy.graph_mode else staged[::-1]
+        for name in ("mel", "out_offsets", "out_lengths", "prompt_index"):
+            assert torch.equal(off["masked"][name], on["masked"][name]), (count, name)
+        decoded = spy.decoder[decoder_mark:]
+        assert [d["tier"] for d in decoded] == [tier, tier], (count, decoded)
     assert not failures, failures

@@ -58,7 +58,6 @@ TXG_ON = {
     **HOOK,
     "hf_overrides": {
         "num_lookahead_tokens": 1,
-        "encoder_capture_sizes": "exact",
         "transaction_graph_populations": [4],
     },
 }
@@ -91,7 +90,6 @@ _ARMS = {
         "num_gpu_blocks_override": 5,
         "hf_overrides": {
             "num_lookahead_tokens": 1,
-            "encoder_capture_sizes": "exact",
             "transaction_graph_populations": [4],
         },
     },

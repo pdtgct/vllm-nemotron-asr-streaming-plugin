@@ -10,6 +10,9 @@
   plugin installed). Skipped without CUDA.
 * ``card``: tests against a local copy of the published Hub card, named by
   ``NEMOTRON_CARD_DIR``. Skipped when unset. The card is never committed.
+
+``slow`` labels a case a tier record requires but a developer loop may
+deselect with ``-m "not slow"``; it skips nothing by itself.
 """
 
 from __future__ import annotations
@@ -74,6 +77,11 @@ def pytest_configure(config: pytest.Config) -> None:
     config.addinivalue_line("markers", "engine: needs the stage 1 vLLM build")
     config.addinivalue_line("markers", "gpu: needs an installed engine on CUDA")
     config.addinivalue_line("markers", "card: needs NEMOTRON_CARD_DIR")
+    config.addinivalue_line(
+        "markers",
+        "slow: an exhaustive case the tier record requires but a developer loop "
+        'may deselect (-m "not slow")',
+    )
     _bind_the_real_row_transaction()
 
 

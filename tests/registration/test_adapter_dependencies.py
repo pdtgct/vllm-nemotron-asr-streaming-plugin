@@ -1082,10 +1082,7 @@ def test_a_missing_accessor_fails_construction_while_on_naming_it(
         + f"""
 vllm_config = configure(
     {GRAPHED_CONFIGURATIONS["default arms"]!r},
-    after={{
-        "transaction_graph_populations": {value!r},
-        "encoder_capture_sizes": "exact",
-    }},
+    after={{"transaction_graph_populations": {value!r}}},
 )
 # The option runs under the hook configuration only; leave the dependency
 # gate as the first thing construction can refuse.
@@ -1115,10 +1112,7 @@ from vllm.v1.worker.gpu.model_states.interface import ModelState
 is_property = isinstance(vars(ModelState)["state_group_layouts"], property)
 vllm_config = configure(
     {GRAPHED_CONFIGURATIONS["default arms"]!r},
-    after={{
-        "transaction_graph_populations": [2],
-        "encoder_capture_sizes": "exact",
-    }},
+    after={{"transaction_graph_populations": [2]}},
 )
 vllm_config.model_config.enforce_eager = False
 raised, message = construct(vllm_config)
