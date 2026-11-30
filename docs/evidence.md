@@ -38,6 +38,8 @@ the record states; the README's current serve command sets neither flag.
 - [Chunked prefill on and off on the target core](#chunked-prefill-on-and-off-on-the-target-core)
 - [Tier 4 at 320 ms on the target core](#tier-4-at-320-ms-on-the-target-core)
 - [Segment-graph memory and `--max-num-seqs` on the target core](#segment-graph-memory-and---max-num-seqs-on-the-target-core)
+- [Encoder capture sizes on the target core](#encoder-capture-sizes-on-the-target-core)
+- [Transaction graphs over the padded encoder](#transaction-graphs-over-the-padded-encoder)
 - [Transaction graphs, tier 5](#transaction-graphs-tier-5)
 - [Owed](#owed)
 - [Historical entries](#historical-entries)
@@ -495,6 +497,106 @@ which confirms it, and it measured the plain default (no runner flag, `--async-s
   64 rows. A JSONDecodeError traceback in several server logs comes from vLLM's usage-report thread
   (`usage_lib.py`, `cpuinfo`), not from the model.
 
+## Encoder capture sizes on the target core
+
+With `encoder_capture_sizes` absent (`"vllm"`), the README's serve command gave the same final
+transcripts as the encoder captured at every count at all five chunk sizes with 64 rows, and at
+320 ms with 128, 256 and 512 rows. Across those comparisons the every-count server took 1.75 to
+10.57 times as long to become ready. This section claims no tier.
+
+- Build: `pdtgct/vllm` `pstate-impl-20261122` @ `9503e3b878`, precompiled wheel `842f74fa8d`
+  (cu132); plugin `feat/core-graphs-20261123` @ `3998510`; card revision `ea30d66d`; one NVIDIA A40
+  at FP32; 2026-11-30. Evidence: `pdtgct/nemotron-omni-port`
+  `experiments/2026-11-30-plugin-capture-sizes-txg-9503e3b878/` on branch
+  `exp/plugin-core-graphs-a40-20261125` (prepared and inputs frozen `0988eac`, results `388cc72`).
+- Servers: the README's serve command (no runner flag, `--async-scheduling`, chunked prefill on).
+  Unless stated otherwise, each streaming pass is 32 paced `/v1/realtime` sessions over the first
+  200 LibriSpeech test-clean utterances. The `"exact"` side of each comparison is the
+  [second round](#second-round-split-limit-and-plain-default)'s server of the same chunk size and
+  row count (plugin `4dbbc2c`, one encoder graph per count, the behaviour of `"exact"`), except
+  `320-X-n64`, which sets `"exact"` on this build.
+
+| `--max-num-seqs` | Capture sizes | Ready (s) | Segment capture (s) | Segment graphs retained (MiB) | Available KV cache (GiB) | KV blocks | Every count: ready (s), retained (MiB), KV blocks |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 64 | 11 | 35.5 | 6.2 | 962 | 40.70 | 6,533 | 76.0, 1,544, 6,441; this build 73.0, 1,544, 6,441 |
+| 128 | 19 | 45.6 | 15.9 | 1,756 | 39.75 | 6,141 | 172.2, 2,924, 5,946 |
+| 256 | 35 | 92.2 | 51.9 | 3,346 | 37.81 | 5,297 | 534.7, 5,690, 4,911 |
+| 512 | 51 | 183.4 | 119.6 | 6,232 | 33.91 | 3,659 | 1,938.4, 11,170, 2,837 |
+
+  At 320 ms. Retained memory grows about 12 MiB per added row, against about 22 MiB with every count.
+
+| Chunk (ms), 64 rows | Ready (s) | Segment capture (s) | Segment graphs retained (MiB) | Available KV cache (GiB) | Every count: ready (s), retained (MiB) |
+| ---: | ---: | ---: | ---: | ---: | --- |
+| 80 | 33.4 | 4.9 | 738 | 40.82 | 67.9, 1,358 |
+| 160 | 37.6 | 5.5 | 810 | 40.80 | 65.8, 1,408 |
+| 320 | 35.5 | 6.2 | 962 | 40.70 | 76.0, 1,544 |
+| 560 | 38.5 | 7.7 | 1,248 | 40.61 | 81.0, 1,820 |
+| 1120 | 40.5 | 9.8 | 1,780 | 40.36 | 96.3, 2,344 |
+
+- Transcripts: every default-size server's finals equal its `"exact"` counterpart's, 200 of 200, at
+  each chunk size and at 128, 256 and 512 rows; `320-X-n64` equals the second round's 64-row server,
+  200 of 200. WER is unchanged at every chunk size. No request finished `abort`, `error` or `length`,
+  and `vllm:kv_cache_usage_perc` read 0 before the first pass and after every pass.
+- Memory after ready at 512 rows, 31,315 MiB, is below the startup peak, 44,631 MiB. The peak is
+  transient: the sampled peak falls roughly 47 s into startup (estimated from the 200 ms sampling
+  interval), during the persistent-state profile execution at 1 to 512 rows, and device memory in use falls to about 3 GiB before core reports 33.91 GiB available.
+  After the captures, the extensible KV cache keeps the warmup peak (7.91 GiB) free for transient
+  activations, plus a margin of max(1 GiB, 0.75 × peak) = 5.93 GiB
+  (`vllm/v1/worker/extensible_kv_cache.py:64-65` and `:620-625` at `9503e3b878`), and fills the
+  rest of the 35.36 GiB free: 21.52 GiB, 3,659 blocks. The same rule gives the block counts at 64,
+  128 and 256 rows, where the warmup peak is 1.15, 2.10 and 4.04 GiB. Which allocation sets the
+  warmup peak is not measured.
+- REG-ENG-035's workload repeated for the README's command as written (REG-ENG-035 itself names
+  `--enforce-eager --no-async-scheduling`): chunked prefill unset (token budget 2048) and
+  `--no-enable-chunked-prefill` (77000) gave equal transcripts for the 200 streams and for the
+  300 s and 600 s files, each request finishing `stop`; chunked prefill on left 40.70 GiB of
+  available KV cache against 26.55 GiB.
+- Batch invariance under `VLLM_BATCH_INVARIANT=1` at 80 and 320 ms (REG-ENG-015 at two of five
+  chunk sizes): 8 sessions give the same 200 transcripts as 32, and 1 session the same first 20; each
+  pass equals the [runner-mode matrix](#runner-mode-matrix-on-the-target-core)'s batch-invariant
+  server of the same chunk size. At 80 and 320 ms the segment graphs retain 1,174 and 1,496 MiB,
+  436 and 534 MiB more than without the variable, against 15,986 and 16,314 MiB on 2026-11-27; the
+  KV cache holds 6,513 and 6,427 blocks, against 210 and 439. Besides the shared encoder bank under
+  the variable (REG-MEM-030) and the default capture sizes, resolved chunked prefill changed from off
+  to on between the rounds; this round does not isolate their contributions.
+- Limits: one A40, one execution of each pass, no latency comparison. REG-ENG-036 names one build;
+  with transaction graphs off, this build ran `"exact"` only at 320 ms and 64 rows, and the other `"exact"` servers ran plugin
+  `4dbbc2c` on the same core.
+
+## Transaction graphs over the padded encoder
+
+With the encoder at the default capture sizes, transaction graphs at 80 and 160 ms gave the same
+final transcripts as `B_hook` and fell back on no step. This section claims no tier; tier 5 is
+not rerun.
+
+- Build and evidence: as in [Encoder capture sizes on the target core](#encoder-capture-sizes-on-the-target-core).
+- GPU tests on the pod: the encoder-padding, startup and geometry tests (3, 6 and 20 passed); the
+  transaction-graph tests at the default sizes (54 passed), at `N` = 25 (3 passed) and at
+  `"exact"` (3 passed); TXG-EQ-002's CUDA pass at the default sizes, 25 passed. These cover
+  TXG-CELL-007: each chunk cell at count `K` runs the encoder entry of size `S(K)`, the entry the
+  option-off transaction replays.
+- Served (TXG-QUAL-028's command, transaction graphs on against `B_hook`, `N` = 63, 64 rows, 32
+  sessions over the first 200 utterances); the counters were read through core's
+  `/collective_rpc` before shutdown:
+
+| | 80 ms | 160 ms |
+| --- | --- | --- |
+| Finals equal to `B_hook`'s | 200 of 200 | 200 of 200 |
+| Captured cells; fallbacks | 126; none | 126; none |
+| Chunk replays / echo replays / steps | 2,058 / 1,949 / 2,213 | 2,267 / 2,518 / 2,892 |
+| Largest chunk count replayed | 31 | 32 |
+| Ready, on (`B_hook`) | 60.8 s (32.6 s) | 64.8 s (34.5 s) |
+| Transaction-graph capture; memory | 31.3 s; 2,454 MiB | 34.7 s; 2,714 MiB |
+| KV blocks, on (`B_hook`) | 6,182 (6,590) | 6,124 (6,574) |
+
+- With `encoder_capture_sizes` `"exact"` at 80 ms the option captured the same 126 cells, fell back
+  on no step and was ready in 89.2 s (transaction-graph capture 54.8 s, 2,410 MiB).
+- On 2026-11-27 ([Runner-mode matrix on the target core](#runner-mode-matrix-on-the-target-core),
+  plugin `f64c83a`, every count captured), the same commands were ready in 92.2 s (80 ms) and
+  96.3 s (160 ms), the transaction-graph capture at 160 ms took 60.9 s, and the KV cache held 2,233
+  and 2,372 blocks; those servers kept 11.04 and 10.54 GiB free for transient activations, against
+  1.04 and 1.06 GiB here (figures from that round's server logs). This round does not attribute the differences.
+
 ## Transaction graphs, tier 5
 
 - Not met (state-pool build `9c40a6ffd6`; transaction level, body check and the revised TXG-QUAL-008 at
@@ -650,7 +752,8 @@ and `E ≤ N` make up at least 99 % of served steps. At `N` = 63 they make up 10
   REG-ENG-035 found equal transcripts at 320 ms with that configuration
   ([Chunked prefill on and off on the target core](#chunked-prefill-on-and-off-on-the-target-core)).
   The same comparison (chunked prefill unset against `--no-enable-chunked-prefill`, streams and two
-  files) for the plain command as written is owed. Served transcript
+  files) for the plain command as written passed on 2026-11-30
+  ([Encoder capture sizes on the target core](#encoder-capture-sizes-on-the-target-core)). Served transcript
   equality across runner modes, scheduling and batch invariance is measured
   ([Runner-mode matrix on the target core](#runner-mode-matrix-on-the-target-core)).
 - Served latency on the target core, with repeats (Served accuracy on the target core gives one
@@ -663,8 +766,10 @@ and `E ≤ N` make up at least 99 % of served steps. At `N` = 63 they make up 10
   32 sessions at `N` = 63 under core's default KV-cache sizing gave transcripts equal to `B_hook`'s
   ([Runner-mode matrix on the target core](#runner-mode-matrix-on-the-target-core)); the fallback
   counts of that run were not logged.
-- Transaction graphs at the default encoder capture sizes: TXG-EQ-002 to TXG-EQ-006 and
-  TXG-CELL-007 on CUDA, and served transcripts against `B_hook` at 80 and 160 ms.
+- REG-ENG-036 on one build: `"exact"` servers on plugin `3998510` at 80, 160, 560 and 1120 ms and
+  at 128, 256 and 512 rows. On 2026-11-30, with transaction graphs off, only 320 ms at 64 rows ran
+  `"exact"` on that build
+  ([Encoder capture sizes on the target core](#encoder-capture-sizes-on-the-target-core)).
 
 ## Historical entries
 
@@ -722,9 +827,13 @@ Owed lists the records due on the target core now. These records wait on a trigg
 - **The state-pool comparison.** Trigger: tier 2 and tier 5 met on the target core. Shape: an
   entry that compares them with the state-pool build's records above, by which RFC 1 retires the
   state pool.
-- **Segment-graph memory under batch invariance.** Trigger: a batch-invariant deployment needs more
-  KV blocks than the 210 to 439 the matrix round recorded. Shape: an entry that measures which
+- **Segment-graph memory under batch invariance.** At 80 and 320 ms with chunked prefill on, since
+  the shared encoder bank and the default capture sizes, the batch-invariant servers retain 436 to 534 MiB more than the others and hold
+  6,427 to 6,513 KV blocks ([Encoder capture sizes on the target core](#encoder-capture-sizes-on-the-target-core)).
+  Trigger: a batch-invariant deployment needs that memory. Shape: an entry that measures which
   segment graphs grow under `VLLM_BATCH_INVARIANT=1` and by how much.
+- **Warmup peak at 512 rows.** Trigger: a deployment at 512 rows needs more than 3,659 KV blocks.
+  Shape: an entry that attributes the 7.91 GiB transient peak the extensible KV cache keeps free.
 - **Fallback counts of served transaction-graph runs.** Trigger: a served transaction-graph run whose
   claim needs its fallback count. Shape: the count, read from the server log or the plugin's
   counters, in that run's entry.

@@ -369,13 +369,22 @@ admits. Each running request holds one state page, and core refuses to start whe
 holds fewer pages than requests that can be active. `--max-num-seqs` also sets the size of the
 segment graphs. The default `eager-graphed` encoder is
 captured at its capture sizes up to `max_num_seqs` ([Encoder capture sizes](#encoder-capture-sizes)).
-The figures in this section were measured with one encoder graph per CHUNK count, the behaviour of
-`encoder_capture_sizes` `"exact"`. Under `--enforce-eager`, segment-graph memory
-grows faster than linearly with `--max-num-seqs`, because core's split limit applies in the profiling
-step where the model captures
-([evidence](evidence.md#second-round-split-limit-and-plain-default)). Under the serve command,
-retained memory grows about linearly (1,544, 2,924, 5,690 and 11,170 MiB at 64, 128, 256 and 512
-rows at 320 ms, one A40, chunked prefill on), while startup time grows about quadratically (76, 172, 535 and 1,938 s).
+Under the serve command at the default capture sizes, retained memory grows about linearly (962,
+1,756, 3,346 and 6,232 MiB at 64, 128, 256 and 512 rows at 320 ms, one A40, chunked prefill on), and
+the server is ready in 35.5, 45.6, 92.2 and 183.4 s
+([evidence](evidence.md#encoder-capture-sizes-on-the-target-core)). With one encoder graph per
+CHUNK count, the behaviour of `encoder_capture_sizes` `"exact"`, it retained 1,544, 2,924, 5,690
+and 11,170 MiB and was ready in 76, 172, 535 and 1,938 s, about quadratic growth
+([evidence](evidence.md#second-round-split-limit-and-plain-default)). The other figures in this
+section were measured with one encoder graph per count. Under `--enforce-eager`, segment-graph
+memory grows faster than linearly with `--max-num-seqs`, because core's split limit applies in the
+profiling step where the model captures.
+
+At 512 rows, device memory in use after ready (31,315 MiB) is below the startup peak (44,631 MiB).
+The peak is transient, in the persistent-state profile execution. After the captures the extensible
+KV cache keeps the warmup peak, 7.91 GiB at 512 rows, free for transient activations, plus a margin
+of three quarters of it, and sizes the KV cache from the rest
+([evidence](evidence.md#encoder-capture-sizes-on-the-target-core)).
 
 The table gives two memory figures. Retained memory is what the captured graphs hold for the life
 of the server. The capture peak is the device memory in use during capture, weights included.
@@ -420,7 +429,9 @@ The graphed encoder captures one graph per size of a list that `encoder_capture_
   are masked and reach no state page or output. Transcripts equal the eager arm's; the encoder's
   outputs equal the eager arm's bit for bit only under `VLLM_BATCH_INVARIANT=1`.
 - `"exact"`: one graph at every count from 1 to `--max-num-seqs`, bitwise equal to the eager arm at
-  each step's own count. Startup takes longer, about quadratically in `--max-num-seqs`.
+  each step's own count. Startup takes longer, about quadratically in `--max-num-seqs`: at 320 ms
+  on one A40, 76.0 s at 64 rows and 1,938.4 s at 512, against 35.5 s and 183.4 s with `"vllm"`, with
+  the same transcripts ([evidence](evidence.md#encoder-capture-sizes-on-the-target-core)).
 
 ```bash
 --hf-overrides '{"encoder_capture_sizes": "exact"}'

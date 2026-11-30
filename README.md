@@ -106,16 +106,21 @@ vllm serve nvidia/nemotron-3.5-asr-streaming-0.6b \
   @ `9503e3b878`, plugin `4dbbc2c`) at 80, 160, 320, 560 and 1120 ms with `--max-num-seqs 64`: every
   final transcript of 200 utterances equals that of the `--enforce-eager --no-async-scheduling`
   server of the same chunk size, with chunked prefill on
-  ([evidence](docs/evidence.md#second-round-split-limit-and-plain-default)). At 320 ms and 64 rows
-  it retains 1,544 MiB of segment graphs and leaves 40.73 GiB of available KV cache; the
-  `--enforce-eager` server leaves 37.86 GiB and retains 2,404 MiB
+  ([evidence](docs/evidence.md#second-round-split-limit-and-plain-default)). At 320 ms and 64 rows,
+  with the default encoder capture sizes (plugin `3998510`), it is ready in 35.5 s, retains 962 MiB
+  of segment graphs, leaves 40.70 GiB of available KV cache and gives the same transcripts as the
+  encoder captured at every count
+  ([evidence](docs/evidence.md#encoder-capture-sizes-on-the-target-core)); the `--enforce-eager`
+  server, which captures every count, leaves 37.86 GiB and retains 2,404 MiB
   ([evidence](docs/evidence.md#segment-graph-memory-and---max-num-seqs-on-the-target-core)).
   The earlier tier 2 runs ([evidence](docs/evidence.md#tier-2-on-the-target-core)) used chunked
   prefill off. At 320 ms with `--enforce-eager --no-async-scheduling` added to this command, chunked
   prefill on and off gave the same 200 stream transcripts, the same 304.5 s and 589.6 s file
   transcripts and the same finish reasons, and chunked prefill on left 13.67 GiB more available KV
-  cache memory ([evidence](docs/evidence.md#chunked-prefill-on-and-off-on-the-target-core)). The
-  same comparison on the command as written is owed.
+  cache memory ([evidence](docs/evidence.md#chunked-prefill-on-and-off-on-the-target-core)). On the
+  command as written, the same comparison also gave equal transcripts, and chunked prefill on left
+  40.70 GiB of available KV cache against 26.55 GiB
+  ([evidence](docs/evidence.md#encoder-capture-sizes-on-the-target-core)).
 - Transcripts are equal across runner modes and scheduling: asynchronous scheduling with
   `--enforce-eager` or with no runner flag matched the synchronous `--enforce-eager` server on 200
   utterances at each of the five chunk sizes
@@ -169,13 +174,14 @@ unmeasured.
   grows faster than linearly with it under `--enforce-eager`, where an unpublished A40 measurement put
   the capture peak at 18.3 GiB for 64 and 44.4 GiB of the card's 45 GiB for 128
   ([evidence](docs/evidence.md#unpublished-measurement-under---enforce-eager)). Under the serve
-  command, retained segment-graph memory grows about linearly, 1,544 MiB at 64 rows and 2,924 MiB
-  at 128 at 320 ms, on one A40 on the target core
-  ([evidence](docs/evidence.md#second-round-split-limit-and-plain-default)); capture time still
-  grows faster than linearly (36.9 s at 64 rows, 114.1 s at 128). These figures were measured with
-  one encoder graph per CHUNK count, now `encoder_capture_sizes` `"exact"`; the default captures
-  the encoder at fewer sizes ([manual](docs/manual.md#encoder-capture-sizes)). The startup log
-  reports each capture's retained memory and capture time.
+  command at 320 ms on one A40 on the target core, retained segment-graph memory grows about
+  linearly, from 962 MiB at 64 rows to 6,232 MiB at 512, and the server is ready in 35.5, 45.6,
+  92.2 and 183.4 s at 64, 128, 256 and 512 rows
+  ([evidence](docs/evidence.md#encoder-capture-sizes-on-the-target-core)). With the encoder
+  captured at every count (`encoder_capture_sizes` `"exact"`,
+  [manual](docs/manual.md#encoder-capture-sizes)) it retained 1,544 to 11,170 MiB and was ready in
+  76.0 to 1,938.4 s ([evidence](docs/evidence.md#second-round-split-limit-and-plain-default)). The
+  startup log reports each capture's retained memory and capture time.
 - Mixed load: whole files slow concurrent streams on the same server. On the target core at
   320 ms, with chunked prefill off, one 304.5 s file in flight changed the p95 final latency of 32
   paced streams by a factor of 1.02 to 1.11 per block; tier 4 (mixed load) is not met
