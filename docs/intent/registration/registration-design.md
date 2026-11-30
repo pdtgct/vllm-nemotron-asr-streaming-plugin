@@ -1404,7 +1404,16 @@ Each item names what is deferred, the trigger that reopens it and the shape of t
    state pages) when a graphed mode reduces to NONE. Trigger: a measurement that records them. Shape: the user manual's
    Serving configurations cites it.
 4. **Hook capture of the other graphed arms.** The compiled `dense-graphed` encoder and
-   CHUNK-bucket graphs. Trigger: their exactness, fit and serving benefit are measured. Shape:
+   CHUNK-bucket graphs. Trigger: their exactness, fit and serving benefit are measured. The
+   compiled encoder was measured against `eager-graphed` on 2026-11-30 (one A40, 320 ms, 64 rows,
+   both under `--enforce-eager --async-scheduling`, two servers per arm; `pdtgct/nemotron-omni-port`
+   `experiments/2026-11-30-plugin-compiled-encoder-ab-9503e3b878/`, results `73f05ca`, claim check `bfe7146`): transcripts
+   equal; final latency p50 lower at 32 sessions, but at 64 sessions within the spread between the
+   two `eager-graphed` servers; final p90 lower at both session counts; the first server's startup
+   811.9 s against 55.8 s, 295 MiB more segment-graph memory and 0.43 GiB less KV cache. The
+   round's rule required a p50 gain beyond that spread at both session counts, so the trigger
+   stays open: it needs a p50 gain separated from server-to-server spread at 64 sessions, or a
+   tail-latency criterion, with a bounded cold start at large `max_num_seqs`. Shape:
    compilation and warm-up in `prepare_execution_memory`, profiling capture over core's minimal
    profiling KV cache, release in `clear_cudagraphs`, serving capture into core's graph pool, the
    same memory accounting and serving-over-profiling check; the hook-configuration refusal and the arm table
