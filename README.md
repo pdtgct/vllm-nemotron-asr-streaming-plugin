@@ -139,7 +139,9 @@ vllm serve nvidia/nemotron-3.5-asr-streaming-0.6b \
   flag, other lookaheads, `--max-model-len` sizing, the memory cost of `--max-num-seqs`, the eager
   arms and the refused settings.
 - Transaction graphs are opt-in. They start under this command's runner and scheduling settings at
-  80 or 160 ms; their served results under these settings await an A40 round. The
+  80 or 160 ms. Under these settings on one A40, their served transcripts equalled those of the same
+  server without them at 32 and 64 sessions, with no fallback
+  ([evidence](docs/evidence.md#the-transaction-graph-option-under-the-plain-serve-command)). The
   [manual's Transaction graphs section](docs/manual.md#transaction-graphs-opt-in) gives their serve
   command and limits.
 
@@ -266,6 +268,3 @@ deferred item with its trigger and shape. The items that change this README:
 - **Latency tier for the serve command.** No latency tier is met for the plain default, which runs
   asynchronous scheduling. Trigger: a served latency run with repeats on the target core. Shape:
   Expected performance cites that record.
-- **Transaction graphs under the serve command.** The option starts with this command's runner and
-  scheduling settings, and its served results ran with `-cc.cudagraph_mode none -cc.mode none
-  --no-async-scheduling`. Trigger: an A40 round under the plain command. Shape: Serve cites it.

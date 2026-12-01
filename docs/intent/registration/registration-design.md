@@ -1384,7 +1384,7 @@ adding it here and to the import-time check.
 | Graphed arms without static graphs | A stand-in wrapper that runs each entry eagerly, keeping the graphed arms' inventory and serving path | Refusing graphed arms off CUDA; resolving the default arms to the eager arms there | The card's default arms are graphed, so a refusal would fail every non-CUDA run of the default configuration, and silently switching arms would leave the graphed staging and checks untested off CUDA; the stand-in keeps one path whose outputs equal the eager arms' |
 | Core's runner graphs over the forward | None: the model state reports `AttentionCGSupport.NEVER`, core reduces every graphed mode it can to NONE, and the plugin refuses FULL and a piecewise mode under breakable graphs | Refuse every graphed mode; register the stateful segment operations as splitting ops; breakable graphs with host planning inside break operations; core full graphs with the model running eagerly during core's capture | Refusing would make every serve command without runner options name `-cc.cudagraph_mode none` while core can already reduce the mode itself, as it does for encoder-only model states. Splitting ops split a compiled graph, and the forward is not traceable; the code between its stateful segments is index uploads and a projection. Inside a breakable graph the whole forward would be one break operation, so core would capture nothing of value until planning and staging move out of the forward (Future roadmap 5). Core's full graphs replay without calling the forward, so its host planning would not run. The model's own graphs, captured through the hook, already key on its step shapes |
 | Compilation modes | Accept NONE, `DYNAMO_TRACE_ONCE` and `VLLM_COMPILE`, which compile nothing in an undecorated model, and a requested `STOCK_TORCH_COMPILE` that core sets to NONE; refuse `STOCK_TORCH_COMPILE` that would reach the runner | Require compilation off; accept every mode | The model has no `CustomOp` subclass, whose dispatch the compilation mode's `custom_ops` selects, so a compilation mode changes no operator dispatch in the model; `STOCK_TORCH_COMPILE` compiles the whole model with `fullgraph=True`, which a forward with host reads cannot pass |
-| Asynchronous scheduling | Accepted with transaction graphs on or off (TXG-CFG-018), with the call order checked in `prepare_inputs` (REG-MS-007) | Refuse it always; refuse it while transaction graphs are on (the earlier restricted startup) | Core's per-request barrier for state models runs each stream one step at a time, which is the property the model needs; the model reads commit status in `postprocess_state`, before the next step executes. Transaction graphs need the same order for their fixed-address buffers, which the worker keeps under asynchronous scheduling and the model state now checks; refusing them there rested on missing evidence, not on a known failure, and their served evidence under asynchronous scheduling is pending an A40 round (Future roadmap 8) |
+| Asynchronous scheduling | Accepted with transaction graphs on or off (TXG-CFG-018), with the call order checked in `prepare_inputs` (REG-MS-007) | Refuse it always; refuse it while transaction graphs are on (the earlier restricted startup) | Core's per-request barrier for state models runs each stream one step at a time, which is the property the model needs; the model reads commit status in `postprocess_state`, before the next step executes. Transaction graphs need the same order for their fixed-address buffers, which the worker keeps under asynchronous scheduling and the model state now checks; refusing them there rested on missing evidence, not on a known failure. Under asynchronous scheduling on one A40, their served transcripts equalled `B_hook`'s at 80 and 160 ms with no fallback, and REG-MS-007 never fired (`docs/evidence.md`, The transaction-graph option under the plain serve command); the rest of their qualification there is Future roadmap 8 |
 | Core hooks | Required in every configuration; a core without them is refused | Detect them and fall back to profiling-step capture | One core API to test (HLD, Key Design Decisions, Core API) |
 | Load-time checks | The state-layer surface in `register()` (the six model-state hooks, `take_failed_requests`, the `recomputable` parameter, `PERSISTENT_STATE` and `SupportsPersistentState`), none of which needs a model class module; every adapter symbol at model import | All checks in `register()`; only the hooks and `recomputable` in `register()`; a check of client calls in `register()` | `register()` and the session factory do not import the model class modules, so loading the plugin stays cheap, and a core that lacks any part of the state layer fails at plugin load, before model configuration; core's speech-to-text serving imports the model class in the API server when it starts, so importing it initializes no device and loads no weights. The target core admits a stream without a client call to check, and the session factory checks its own calls |
 | Whether the forward reads positions | `persistent_state_reads_positions = False`, declared | Core's default, True | The forward discards `positions`. Core compacts this model's history either way, because its only KV-cache group is non-recomputable; with True, compaction adds every dropped token to the request's position offset, which core counts against `max_model_len`, so a long session would end with a length cap for no gain |
@@ -1485,11 +1485,14 @@ Each item names what is deferred, the trigger that reopens it and the shape of t
 8. **Transaction graphs under the plain serve command, served.** The plugin accepts transaction
    graphs with every scheduling setting and every runner mode the hook configuration accepts
    (Engine settings; TXG-CFG-018), and the model state enforces the call order they rely on
-   (REG-MS-007); their served results so far ran with `-cc.cudagraph_mode none -cc.mode none
-   --no-async-scheduling`. Trigger: the A40 round under the plain serve command that the
-   `transaction-graph` design's Future roadmap names, with this design's REG-ENG-032 arm and
-   REG-STATE-019 arm. Shape: `docs/evidence.md` records it; a failed comparison becomes a refusal
-   with its measured reason (REG-ENG-030).
+   (REG-MS-007). On one A40 under the plain serve command, their served transcripts equalled
+   `B_hook`'s with no fallback, REG-MS-007 never fired, and the transaction-graph arms of this design's
+   REG-ENG-032 and REG-STATE-019 tests passed (their option-off arms keep the explicit NONE modes and
+   synchronous scheduling) (`docs/evidence.md`, The transaction-graph option under the plain
+   serve command). Trigger: the rest of that qualification, which the `transaction-graph` design's
+   Future roadmap names (Served evidence under the plain serve command). Shape:
+   `docs/evidence.md` records it; a failed comparison becomes a refusal with its measured reason
+   (REG-ENG-030).
 9. **Native burst on the state layer, with asynchronous scheduling.** Native burst is refused on
    this core: its history check requires a turn with `num_computed_tokens` 0 whose prompt is its
    whole history, and core delivers each later input compacted, with `num_computed_tokens` 1
@@ -1498,8 +1501,22 @@ Each item names what is deferred, the trigger that reopens it and the shape of t
    read-ahead sampler composes with core's per-request barrier; refuse the pair until a GPU tier
    shows equal transcripts.
 10. **Overlap under asynchronous scheduling.** The commit sink waits for each step's commit event
-    in `postprocess_state`, so asynchronous scheduling overlaps little for this model. Trigger: a
-    latency A/B that shows the wait on the critical path. Shape: read the commit status one step
+    in `postprocess_state`, so asynchronous scheduling overlaps little for this model. Measured
+    observation: in same-pod pairs with transaction graphs off on one A40 (2026-11-30, 32
+    sessions, one server each), the final latency median under asynchronous scheduling was 16.6
+    times (80 ms) and 8.5 times (160 ms) that under synchronous scheduling, and with transaction
+    graphs on the asynchronous medians of 2026-12-01, from another pod, were also higher
+    (`docs/evidence.md`, The transaction-graph option under the plain serve command; harness
+    `experiments/2026-11-30-plugin-capture-sizes-txg-9503e3b878/` and
+    `experiments/2026-12-01-plugin-txg-plain-695a7ce/`). The pairs also differed in the explicit
+    NONE runner and compilation modes and in a read-only worker extension, so the cause is not
+    measured. Hypothesis: core's per-request barrier keeps a state request out of two in-flight
+    steps, and the commit wait keeps the worker's steps serialized, so under asynchronous
+    scheduling a stream can advance at most every other step. Trigger: a latency A/B that shows the
+    wait on the critical path: one pod, interleaved, two servers per arm, synchronous against
+    asynchronous scheduling with transaction graphs off and on at 80 and 160 ms and off at 320 ms,
+    at 32 and 64 sessions, the runner and compilation modes logged, and per-request engine step
+    counts that test the every-other-step hypothesis. Shape: read the commit status one step
     later, from a ring of pinned buffers; the call-order check (REG-MS-007) then admits a step
     while the ring has a free slot.
 11. **Page initial values in core.** The layer's `initialize_pages` writes each fresh page after

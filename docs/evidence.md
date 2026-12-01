@@ -40,6 +40,7 @@ the record states; the README's current serve command sets neither flag.
 - [Segment-graph memory and `--max-num-seqs` on the target core](#segment-graph-memory-and---max-num-seqs-on-the-target-core)
 - [Encoder capture sizes on the target core](#encoder-capture-sizes-on-the-target-core)
 - [Padded encoder in transaction-graph cells](#padded-encoder-in-transaction-graph-cells)
+- [The transaction-graph option under the plain serve command](#the-transaction-graph-option-under-the-plain-serve-command)
 - [Transaction graphs, tier 5](#transaction-graphs-tier-5)
 - [Owed](#owed)
 - [Historical entries](#historical-entries)
@@ -633,6 +634,123 @@ not rerun.
   and 2,372 blocks; those servers kept 11.04 and 10.54 GiB free for transient activations, against
   1.04 and 1.06 GiB here (figures from that round's server logs). This round does not attribute the differences.
 
+## The transaction-graph option under the plain serve command
+
+No tier is met by this round; tier 5 for transaction graphs remains unmet
+([Transaction graphs, tier 5](#transaction-graphs-tier-5), [Owed](#owed)). Under the plain serve
+command, which sets no runner flag and no scheduling flag, core resolved asynchronous scheduling
+and reduced its default runner mode to NONE (TXG-CFG-018). With transaction graphs on, the served
+transcripts equalled `B_hook`'s at 80 and 160 ms, no step fell back, and the call-order check
+(REG-MS-007) never fired.
+
+- Build: `pdtgct/vllm` `pstate-impl-20261122` @ `9503e3b878`, precompiled wheel `842f74fa8d`
+  (cu132); plugin `feat/core-graphs-20261123` @ `695a7ce`; one NVIDIA A40 at FP32; 2026-12-01.
+  Evidence: `pdtgct/nemotron-omni-port` `experiments/2026-12-01-plugin-txg-plain-695a7ce/` on
+  branch `exp/plugin-core-graphs-a40-20261125` (results `574e8bf`).
+- Servers: the manual's transaction-graph serve command without `--num-gpu-blocks-override`, so
+  under core's default KV-cache sizing (the extensible KV cache), with `--max-num-seqs 64`,
+  `transaction_graph_populations` `[63]`, the default segment arms at the default encoder capture
+  sizes and `--max-model-len` 82,513 at 80 ms and 78,773 at 160 ms. `B_hook` is the same command
+  without the option. Both servers of each pair carried the same read-only worker extension, which
+  read the served counters and the capture record, so the option was the only difference. Each pair
+  served three paced `/v1/realtime` passes over the first 200 LibriSpeech test-clean utterances, at
+  32, 32 and 64 sessions. A profiled pair at 80 ms (`--no-enable-extensible-kv-cache`) served one
+  pass at 32 sessions.
+- Transcripts: the option-on server equalled `B_hook` in all 7 comparisons, 200 of 200 each: each
+  of the three passes at 80 and at 160 ms, and the profiled pair. The word-error rate was 3.15 % at
+  80 ms and 2.63 % at 160 ms on both arms, equal to the
+  [runner-mode matrix](#runner-mode-matrix-on-the-target-core)'s. Every request finished `stop`, no
+  request was preempted, and `vllm:kv_cache_usage_perc` read 0 at every idle reading. This is a
+  served stream comparison, not TXG-QUAL-008: that spec's `Q` and `M` workloads and its two
+  preregistered `B_hook` startups did not run.
+- Counters: each option-on server captured 126 cells and logged no fallback of any reason,
+  `signature` and `multi-token` included. Chunk replays, cumulative over the three passes: 7,060 at
+  80 ms and 6,032 at 160 ms; the largest chunk count replayed: 51 and 56. The profiled option-on
+  server, one pass: 2,683 chunk replays, largest chunk count 31.
+- Scheduling and process constants: the capture record of every option-on server reads
+  `async_scheduling` resolved `True`. The process constants read after the last pass equal those
+  recorded at the capture, so TXG-CAP-016's check found no change. The serve logs hold no REG-MS-007
+  call-order error, no changed process constant, no failed post-warmup verification, no latch, no
+  `EngineDeadError` and no traceback.
+- GPU tests on the pod passed with no skip, in three tiers:
+  - `tests/transaction_graph/test_qualification_engine.py` without the tests of TXG-QUAL-028 and
+    TXG-QUAL-029 (8 deselected, by plan): 41 passed. They cover TXG-QUAL-023's refusals; configuration
+    acceptance (core's `create_engine_config`, no engine started) under every scheduling setting and
+    every runner mode the hook configuration accepts, with PIECEWISE under breakable graphs refused
+    (TXG-CFG-018); engine startup under every KV-cache sizing;
+    TXG-QUAL-021 and TXG-QUAL-022; the qualification adapter's checks of TXG-QUAL-007 (fallback
+    steps) and TXG-QUAL-024 (the latch, and recovery in a fresh harness environment within the same pytest process;
+    recovery of a served engine in a fresh process stays owed); and one `U_api` leg per
+    arm (TXG-QUAL-016's per-leg checks).
+  - `tests/registration/test_startup_gpu.py`, `tests/session/test_geometry_check_gpu.py` and
+    `tests/transaction_graph/test_observability_gpu.py`, run as one tier: 37 passed. They cover
+    REG-ENG-032's and REG-STATE-019's arms, the geometry check and the multiprocess counter reader
+    (TXG-OBS-008). Their transaction-graph arms use the plain startup; the registration tests'
+    option-off hook and profiled arms keep the explicit NONE modes and synchronous scheduling, and the
+    geometry check's option-off arm runs eagerly with synchronous scheduling.
+  - TXG-QUAL-028's test in `tests/transaction_graph/test_qualification_engine.py`: 6 passed.
+    Block-0 capture under the extensible KV cache, a profiled budget (a profiling KV cache of 8
+    blocks at `max_num_seqs` 8) and a fixed block count, at 80 and 160 ms, each equal to `B_hook`.
+
+Startup and memory, one server per arm:
+
+| Server | Ready (s) | Available KV (GiB) | KV blocks | Transaction-graph capture (s) | Transaction-graph MiB (total / transient) |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 80-TON | 66.9 | 40.82 | 6,182 | 34.8 | 2,454 / 2,104 |
+| 80-TOFF | 35.5 | 40.82 | 6,590 | - | - |
+| 160-TON | 66.9 | 40.80 | 6,124 | 36.2 | 2,714 / 2,144 |
+| 160-TOFF | 38.5 | 40.80 | 6,574 | - | - |
+| 80-TON-P | 112.6 | 34.08 | - | 40.2 (profiling) + 34.0 | 2,454 then 426 / 2,104 |
+| 80-TOFF-P | 44.6 | 36.48 | - | - | - |
+
+- Under the extensible KV cache no profiling capture runs. Under the profiled budget the profiling
+  capture ran over 64 pages, core's `min(max_num_seqs, max_cudagraph_capture_size)` (TXG-LIFE-004).
+- Under the extensible KV cache the option adds 31.4 s (80 ms) and 28.4 s (160 ms) of startup and
+  costs 408 and 450 KV blocks (6 to 7 %) at 64 rows; under the profiled budget it adds 68.0 s. The
+  KV block counts equal those of the restricted startup on 2026-11-30
+  ([Padded encoder in transaction-graph cells](#padded-encoder-in-transaction-graph-cells)).
+- Latency, exploratory: one server per arm gives no same-configuration spread, so no difference
+  here counts as an effect. Final latency p50 (nearest rank) at 32 sessions, second pass: at 80 ms,
+  2,017 ms on against 5,050 ms off; at 160 ms, 111 ms on against 1,164 ms off. At 64 sessions:
+  5,458 against 8,337 ms at 80 ms, and 1,220 against 2,889 ms at 160 ms. TTFS p50 was 43 to 220 ms
+  lower with the option on.
+- Not covered by this round: TXG-QUAL-024's served half (a fault after a cell launch in a served
+  split step under asynchronous scheduling with a second step queued, and `EngineDeadError` at the
+  client); the `U_api` gain (TXG-QUAL-016's five brackets and TXG-QUAL-017); TXG-QUAL-029's
+  exactness runs; TXG-QUAL-008 in full; TXG-QUAL-019's and TXG-QUAL-020's figures; the manual's
+  fixed block count (`--num-gpu-blocks-override 65`); and 320 ms, which the option refuses (the
+  [user manual's Limits](manual.md#limits)).
+
+Scheduling and final latency, outside the round's question: asynchronous scheduling coincided with
+much higher final latency at 80 and 160 ms. That final latencies of seconds mean the server falls
+behind the paced audio is an inference. The 2026-11-30 round
+([Encoder capture sizes on the target core](#encoder-capture-sizes-on-the-target-core), plugin
+`3998510`, one pod, 32 sessions, first pass, one server each) ran the same model, `--max-num-seqs`,
+`--max-model-len` and lookahead under synchronous and asynchronous scheduling. Its option-off
+pairs differ in scheduling, in the explicit NONE runner and compilation modes of the synchronous
+servers (the asynchronous servers set no runner flag; with no runner flag the logs show the runner
+mode resolving to NONE and a construction-time compilation mode of `VLLM_COMPILE`, and do not log
+the final compilation mode separately) and in a read-only worker
+extension. The option-on asynchronous rows come from this round: another pod, plugin `695a7ce` and
+another reader. Medians average observations 100 and 101; p90 is nearest rank, observation 180 of
+200.
+
+| Chunk | Option | Synchronous, final median / p90 (ms) | Asynchronous, final median / p90 (ms) |
+| --- | --- | --- | --- |
+| 80 ms | off | 282.25 / 719.4 (`80-TOFF-V`, 11-30) | 4,673.90 / 10,586.8 (`80-V`, 11-30) |
+| 80 ms | on | 82.55 / 128.6 (`80-TON-V`, 11-30) | 2,250.85 / 5,398.3 (`80-TON` p1, this round) |
+| 160 ms | off | 104.85 / 213.1 (`160-TOFF-V`, 11-30) | 891.45 / 2,208.7 (`160-V`, 11-30) |
+| 160 ms | on | 86.35 / 163.1 (`160-TON-V`, 11-30) | 124.75 / 278.6 (`160-TON` p1, this round) |
+
+- In the same-pod option-off pairs, the asynchronous final median is 16.6 times the synchronous at
+  80 ms (4,391.65 ms more) and 8.5 times at 160 ms (786.60 ms more). For scale, the largest
+  same-configuration final p50 spread the harness records is 366.2 ms (320 ms, 64 sessions,
+  `experiments/2026-12-01-plugin-compiled-default-a084e54/`; its p90 spread was 1,111.2 ms), at
+  another chunk size and session count, so it bounds nothing here.
+- The cause is not measured. That scheduling causes the difference is an inference; the
+  [`registration` design's Future roadmap item 10](intent/registration/registration-design.md#future-roadmap)
+  states the candidate mechanism as a hypothesis and the round that would test it.
+
 ## Transaction graphs, tier 5
 
 - Not met (state-pool build `9c40a6ffd6`; transaction level, body check and the revised TXG-QUAL-008 at
@@ -797,18 +915,21 @@ and `E ≤ N` make up at least 99 % of served steps. At `N` = 63 they make up 10
   unprofiled run per chunk size).
 - Tier 5 for transaction graphs at 80 and 160 ms on the target core, under the plain serve
   command's scheduling and runner settings, which the plugin accepts with transaction graphs on
-  since 2026-12-01 (TXG-CFG-018, REG-MS-007). Every transaction-graph record below ran with
-  `-cc.cudagraph_mode none -cc.mode none --no-async-scheduling`; the A40 round owed under the
-  plain command reruns the served comparisons (TXG-QUAL-008, TXG-QUAL-028), `U_api`, failure and
-  recovery (TXG-QUAL-024), the refusals (TXG-QUAL-023), the estimate and memory checks
-  (TXG-QUAL-019 to TXG-QUAL-022, with the profiling capture over up to `max_num_seqs` profiling
-  pages) and REG-ENG-032's transaction-graph arm. The revised served comparison (TXG-QUAL-008) passed only on the state-pool build `9c40a6ffd6` at
-  `N` = 63 ([Transaction graphs, tier 5](#transaction-graphs-tier-5)). On the target core, one
-  stream or one file at a time was served at `N` = 8
-  ([Block-0 capture under every KV-cache sizing](#block-0-capture-under-every-kv-cache-sizing)), and
-  32 sessions at `N` = 63 under core's default KV-cache sizing gave transcripts equal to `B_hook`'s
-  ([Runner-mode matrix on the target core](#runner-mode-matrix-on-the-target-core)); the fallback
-  counts of that run were not logged.
+  since 2026-12-01 (TXG-CFG-018, REG-MS-007). Under the plain command, the round of 2026-12-01
+  ([The transaction-graph option under the plain serve command](#the-transaction-graph-option-under-the-plain-serve-command))
+  passed the served stream comparison at 32 and 64 sessions with no fallback, TXG-QUAL-028, the
+  refusals (TXG-QUAL-023), TXG-QUAL-021 and TXG-QUAL-022, the qualification adapter's checks of
+  TXG-QUAL-007 and TXG-QUAL-024, one `U_api` leg per arm, and the transaction-graph arms of REG-ENG-032 and
+  REG-STATE-019 (their option-off arms keep the explicit NONE modes and synchronous scheduling). Still owed under the plain command: TXG-QUAL-008 in full, TXG-QUAL-024's served half (a
+  fault with a second step queued), the `U_api` gain (TXG-QUAL-016's five brackets and
+  TXG-QUAL-017), TXG-QUAL-019's and TXG-QUAL-020's figures and TXG-QUAL-029. Every other
+  transaction-graph record ran with `-cc.cudagraph_mode none -cc.mode none
+  --no-async-scheduling`. The revised served comparison (TXG-QUAL-008) passed only on the
+  state-pool build `9c40a6ffd6` at `N` = 63
+  ([Transaction graphs, tier 5](#transaction-graphs-tier-5)), where the step rule (TXG-QUAL-010 to
+  TXG-QUAL-014) and `U_api` failed. On the target core, one stream or one file at a time was served
+  at `N` = 8
+  ([Block-0 capture under every KV-cache sizing](#block-0-capture-under-every-kv-cache-sizing)).
 
 ## Historical entries
 

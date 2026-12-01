@@ -136,9 +136,12 @@ profiled budget when the serving capture first reads the state pages, with a lar
 or budget, or a lower admission limit, as the remedy. Under the extensible KV cache the count is
 known only after the captures, and core's scheduler refuses a count too small for the requests
 that can be active, naming a lower `--max-num-seqs` or a larger cache as the remedy. Every
-declared population is at most the admission limit. The option's served results ran with
-synchronous scheduling and an explicit NONE runner mode; the same checks under the serve
-command's settings await an A40 round (Future roadmap).
+declared population is at most the admission limit. Under the serve command's settings, one A40
+round gave served transcripts equal to the option-off server's at 80 and 160 ms with no fallback,
+and passed the refusals, core's estimate check, the fixed-budget checks and the capture over
+block 0 under every KV-cache sizing (`docs/evidence.md`, The transaction-graph option under the
+plain serve command); served failure and recovery with a second step queued, and the `U_api`
+gain, have not run under those settings (Future roadmap).
 
 ### 5. Graphed segments by default
 
@@ -692,12 +695,14 @@ that retained more graph memory than that profiling capture.
 - **Runner-captured graphs.** Core capturing graphs over the model's forward, piecewise through
   breakable CUDA graphs or full. Trigger and shape: the `registration` design, Future roadmap
   items 5 to 7.
-- **Transaction graphs under the serve command, served.** The option starts under the serve
-  command's scheduling and runner settings, but its served results ran with synchronous
-  scheduling and an explicit NONE runner mode (Approach, section 4). Trigger: the A40 round that
-  reruns the served comparisons, failure and recovery, the refusals and the memory checks under
-  the serve command's settings. Shape: the `registration` design, Future roadmap item 8, and the
-  `transaction-graph` design's Future roadmap.
+- **Transaction graphs under the serve command, served.** Under the serve command's scheduling
+  and runner settings, one A40 round on 2026-12-01 passed the served stream comparisons, the
+  refusals, core's estimate check, the fixed-budget checks and the capture over block 0 under
+  every KV-cache sizing (Approach, section 4). The rest of the qualification has not run under
+  them: served failure and recovery with a second step queued, the `U_api` gain, TXG-QUAL-008 in
+  full, the capture figures (TXG-QUAL-019, TXG-QUAL-020) and the exactness runs' headroom
+  (TXG-QUAL-029). Trigger and shape: the `transaction-graph` design's Future roadmap, Served
+  evidence under the plain serve command.
 - **One size list for every padded graph.** The decoder's tiers on the encoder's grid. Trigger: a
   measurement shows the decoder's power-of-two padding costing latency. Shape: the decoder calls
   the encoder's size function.
@@ -710,8 +715,14 @@ that retained more graph memory than that profiling capture.
   uncaptured transition; the transaction-graph cells' nesting is specified with it.
 - **Latency tier for the plain default.** The README's serve command leaves scheduling at core's
   default, asynchronous, and no latency tier is met for it or for any other configuration on the
-  target core. Trigger: an unprofiled served latency run with repeats on the target core. Shape: the
-  run is recorded in `docs/evidence.md` and the README's Expected performance cites it.
+  target core. In same-pod pairs with transaction graphs off on 2026-11-30, the final latency
+  median under asynchronous scheduling was 16.6 times (80 ms) and 8.5 times (160 ms) that under
+  synchronous scheduling; the pairs also differed in the runner and compilation modes and a
+  read-only worker extension, and the cause is not measured (`docs/evidence.md`, The
+  transaction-graph option under the plain serve command). Trigger: an unprofiled served latency
+  run with repeats on the target core. Shape: the run is recorded in `docs/evidence.md` and the
+  README's Expected performance cites it; the `registration` design's Future roadmap item 10 holds
+  the scheduling comparison.
 - **Multi-unit rows.** A row that schedules several tokens, which only a direct engine client can
   send, fails its request alone (the `registration` design, REG-STATE-014). Trigger: a client or
   frontend needs to submit several units in one input. Shape and costs: the `registration`

@@ -205,7 +205,8 @@ to `--enforce-eager --no-async-scheduling` at every chunk size
 ([evidence](evidence.md#runner-mode-matrix-on-the-target-core)). The serve command leaves the option
 unset, which means asynchronous scheduling on the target core; no latency tier has been met with
 asynchronous scheduling. Add `--no-async-scheduling` to run synchronously, as the reference
-configuration does. Transaction graphs have no served result under asynchronous scheduling yet
+configuration does. With transaction graphs on, asynchronous scheduling gave served transcripts
+equal to the same server's with them off at 80 and 160 ms
 ([Transaction graphs](#transaction-graphs-opt-in)).
 
 ### Runner configuration
@@ -563,11 +564,14 @@ Transaction graphs need only the card's default segment arms, `eager-graphed` en
 `dense-graphed` decoder, which the command keeps; the compiled `dense-graphed` encoder is refused
 with them. The option accepts every scheduling setting and every runner mode the hook
 configuration accepts, so `--no-async-scheduling` and `-cc.cudagraph_mode none -cc.mode none` are
-optional. Earlier releases required those flags with transaction graphs on. No transaction-graph
-run has served under asynchronous scheduling or a reduced runner mode yet: served transcript
-equality, fallback counts and the profiling capture's memory under the plain command await an
-A40 round ([Future roadmap](#future-roadmap)); the results below ran with
-`-cc.cudagraph_mode none -cc.mode none --no-async-scheduling`.
+optional. Earlier releases required those flags with transaction graphs on. On the stage 1 build
+(core `9503e3b878`, plugin `695a7ce`), one A40 ran this command without
+`--num-gpu-blocks-override`, so under core's default KV-cache sizing, at 80 and 160 ms: the served
+transcripts at 32 and 64 sessions equalled those of the same command without the option, no step
+fell back, and core resolved asynchronous scheduling. Under a profiled budget at 80 ms the
+profiling capture ran over 64 pages
+([evidence](evidence.md#the-transaction-graph-option-under-the-plain-serve-command)). The other
+results below ran with `-cc.cudagraph_mode none -cc.mode none --no-async-scheduling`.
 
 The option starts under every KV-cache sizing core offers: core's default, the extensible KV
 cache; a profiled budget with `--no-enable-extensible-kv-cache`; a fixed
@@ -1012,8 +1016,8 @@ installed from the pinned commit.
 ## Evidence
 
 The [evidence document](evidence.md) lists every acceptance claim with its tier, build and
-revisions, and the measured figures. It marks earlier results historical. No run on the target core
-is recorded yet. The raw evidence for release `v0.1.0b2` on the state-pool build is in
+revisions, and the measured figures. It marks earlier results historical. It also records the runs on the
+target core, `pdtgct/vllm` `9503e3b878`. The raw evidence for release `v0.1.0b2` on the state-pool build is in
 `pdtgct/nemotron-omni-port`:
 
 - `experiments/2026-11-15-plugin-tier2-hook-build/`: tier 2;
@@ -1034,11 +1038,6 @@ Each item names a limit this manual states, the trigger that lifts it and what c
 - **Frontend streaming on the target core.** The session factory is not available there. Trigger:
   the session factory runs on core's automatic admission. Change: Builds and compatibility records
   a stage 2 commit, and Clients gains the frontend's streaming examples.
-- **Transaction graphs under the plain serve command.** The option starts with no runner flag and
-  no scheduling flag, but its served results ran with `-cc.cudagraph_mode none -cc.mode none
-  --no-async-scheduling`. Trigger: an A40 round that reruns the served comparisons, failure and
-  recovery, the refusals and the memory checks under the plain command. Change: Transaction graphs
-  cites that round, and the paragraph after the serve command loses its pending note.
 - **The transcription route's guards and terminal forms.** Trigger: a build the plugin targets
   carries vllm#67144 and vllm#67151. Change: Limits and the support boundary drops the
   partial-text and inactive-guard limits for that build.
