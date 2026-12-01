@@ -68,13 +68,6 @@ CONDITIONS: dict[str, tuple[str, tuple[str, ...]]] = {
         + _HOOK,
         (r"\beager-graphed\b", r"\bdense-graphed\b", r"--enforce-eager"),
     ),
-    # REG-ENG-025: encoder_execution_arm is not dense-graphed.
-    "compiled encoder": (
-        r"encoder_execution_arm\W{1,4}(?:is\W+|of\W+)?dense-graphed",
-        (r"--enforce-eager",),
-    ),
-    # REG-ENG-025: chunk_bucket_graph_populations is empty.
-    "chunk buckets": (r"chunk_bucket_graph_populations", (r"--enforce-eager",)),
 }
 
 

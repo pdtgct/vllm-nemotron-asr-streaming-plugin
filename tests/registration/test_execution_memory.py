@@ -15,8 +15,9 @@ capture hooks are called through ``support.core_order.CoreOrder``.
 Execution arms (``ARMS``), each at one server geometry: the eager arms
 (``eager`` encoder, ``dense-eager`` decoder, the reference), ``compiled-static``,
 a graphed decoder alone (``dense-graphed``), the card's default arms
-(``eager-graphed`` encoder and ``dense-graphed`` decoder) and CHUNK
-populations. CPU cannot capture graphs, so graphed arms run with
+(``eager-graphed`` encoder and ``dense-graphed`` decoder) and the compiled
+graphed encoder (``dense-graphed`` encoder and decoder). CPU cannot capture
+graphs, so graphed arms run with
 ``FakeGraphRuntime``: core's forward context and batch descriptors, and a
 wrapper with core's entry contract whose capture is logged and can be made to
 fail or to store no graph.
@@ -106,24 +107,22 @@ ARMS = {
         CARD_DEFAULT,
         2,
     ),
-    # CHUNK buckets accept populations 1, 31 and 63 only; with two
-    # sequences the maximum shape (2 rows) differs from the CHUNK cell (1 row).
-    "chunk": (
+    # The compiled encoder (torch.compile on CPU) with the graphed decoder.
+    # Three sequences: capture sizes 1, 2 and 3, so the singleton frame and
+    # the batch-dynamic frame (2 and 3 rows) both serve captured sizes.
+    "compiled": (
         {
+            "encoder_execution_arm": "dense-graphed",
             "decode_dispatch_arm": "dense-graphed",
-            "encoder_execution_arm": "eager-graphed",
-            "chunk_bucket_graph_populations": [1],
-            # CHUNK-bucket graphs reserve exact cells (REG-VAL-009).
-            "encoder_capture_sizes": "exact",
         },
         1,
-        2,
+        3,
     ),
 }
-GRAPHED = ("dense-graphed", "default", "chunk")
+GRAPHED = ("dense-graphed", "default", "compiled")
 #: Arms the hook configuration accepts (REG-ENG-005): at least one
-#: hook-captured graph, no compiled encoder and no CHUNK buckets.
-HOOK_ARMS = ("dense-graphed", "default")
+#: hook-captured graph, the compiled encoder included (REG-ENG-025).
+HOOK_ARMS = ("dense-graphed", "default", "compiled")
 
 
 def geometry_of(right_context: int) -> int:
@@ -152,9 +151,9 @@ def capture_sizes_of(maximum: int, mode: str = "vllm") -> list[int]:
 
 def expected_entries(env) -> int:
     """Graph entries the configuration requires, all at the server's one
-    geometry: each batch tier of a graphed decoder; each CHUNK count of a
-    graphed encoder, except the cells a CHUNK bucket owns; each CHUNK cell.
-    An arm the overrides do not set is the card's default arm."""
+    geometry: each batch tier of a graphed decoder; each encoder capture size
+    of a graphed encoder. An arm the overrides do not set is the card's
+    default arm."""
     overrides = env.overrides
     encoder = overrides.get("encoder_execution_arm", "eager-graphed")
     decoder = overrides.get("decode_dispatch_arm", "dense-graphed")
@@ -162,18 +161,27 @@ def expected_entries(env) -> int:
     if decoder == "dense-graphed":
         count += len(env.served_geometries) * len(batch_tiers(env.max_num_seqs))
     if encoder in ("dense-graphed", "eager-graphed"):
-        # One entry per encoder capture size (REG-MEM-030). On the CHUNK
-        # arm (max_num_seqs=2) those sizes coincide with the decoder's batch
-        # tiers (1, 2) only because max_num_seqs is 2; the two terms are
-        # counted separately.
+        # One entry per encoder capture size (REG-MEM-030).
         mode = overrides.get("encoder_capture_sizes", "vllm")
-        cells = {
-            (g, n)
-            for g in env.served_geometries
-            for n in capture_sizes_of(env.max_num_seqs, mode)
-        }
-        count += len(cells - set(env.chunk_cells))
-    return count + len(env.chunk_cells)
+        count += len(env.served_geometries) * len(
+            capture_sizes_of(env.max_num_seqs, mode)
+        )
+    return count
+
+
+@pytest.fixture(autouse=True)
+def _no_nnpack():
+    """CPU only: NNPACK's convolution heuristic (a batch of at least 16 rows)
+    guards the compiled encoder's batch-dynamic frame to fewer than 16 rows,
+    which violates its declared range at ``max_num_seqs`` above 15. CUDA
+    never selects NNPACK; the CPU tests turn it off so the frame is traced as
+    it is on the device the plugin serves."""
+    enabled = torch._C._get_nnpack_enabled()
+    torch._C._set_nnpack_enabled(False)
+    try:
+        yield
+    finally:
+        torch._C._set_nnpack_enabled(enabled)
 
 
 #: Free memory and the bytes each live captured segment graph holds.
@@ -231,9 +239,6 @@ def build(monkeypatch, tmp_path):
             max_geometry=geometry,
             served_geometries=[geometry],
             overrides=merged,
-            chunk_cells=[
-                (geometry, n) for n in merged.get("chunk_bucket_graph_populations", [])
-            ],
         )
 
     return make
@@ -332,7 +337,7 @@ def assert_dummy_output(output, embeds):
 
 
 def max_shapes(env) -> set[tuple[int, int]]:
-    return {(env.max_num_seqs, env.max_geometry), *((n, g) for g, n in env.chunk_cells)}
+    return {(env.max_num_seqs, env.max_geometry)}
 
 
 def profiled_shapes(env, calls=None) -> set[tuple[int, int]]:
@@ -3463,11 +3468,7 @@ _PREDICATE = {
             "encoder_execution_arm": "dense-graphed",
             "decode_dispatch_arm": "dense-eager",
         },
-        False,
-    ),
-    "chunk buckets on the eager arms": (
-        {**EAGER_ARMS, "chunk_bucket_graph_populations": [1]},
-        False,
+        True,
     ),
     "transaction graphs on the eager arms": (
         {**EAGER_ARMS, "transaction_graph_populations": [2]},
@@ -3591,6 +3592,172 @@ def test_hook_later_profiling_steps_accept_pending_segment_graphs(hook, arm):
 
 
 # ---------------------------------------------------------------------------
+# REG-MEM-018, REG-MEM-030: the compiled encoder's frames
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def compile_log(monkeypatch):
+    """Record every frame the compiled encoder's counting backend hands to
+    Inductor, with the startup stage the test names in ``log.stage`` and
+    whether the frame is batch-dynamic (Dynamo passes the dynamic sizes as
+    ``SymInt`` inputs)."""
+    from torch._dynamo.backends import registry
+
+    log = SimpleNamespace(stage=None, frames=[])
+    real = registry.lookup_backend
+
+    def lookup(name):
+        backend = real(name)
+        if name != "inductor":
+            return backend
+
+        def recording(graph, inputs, **kwargs):
+            dynamic = any(isinstance(value, torch.SymInt) for value in inputs)
+            log.frames.append((log.stage, dynamic))
+            return backend(graph, inputs, **kwargs)
+
+        return recording
+
+    monkeypatch.setattr(registry, "lookup_backend", lookup)
+    return log
+
+
+# @spec REG-MEM-018, REG-MEM-030, REG-ENG-025
+def test_hook_compiles_the_encoder_in_prepare_and_never_in_capture_or_serving(
+    hook, compile_log, captured_logs
+):
+    """Under the hook configuration the compiled encoder compiles its two
+    frames, a singleton and one batch-dynamic frame, in
+    ``prepare_execution_memory``; the profiling step, both capture calls and
+    a serving step compile nothing, and every encoder capture size is
+    captured from those frames."""
+    env = hook("compiled")
+    execution = env.model._encoder_execution
+    assert execution.arm == "dense-graphed"
+    assert list(execution.warmup_populations) == capture_sizes_of(env.max_num_seqs)
+    assert env.state.needs_cudagraph_capture() is True
+    compile_log.stage = "prepare_execution_memory"
+    env.runner.prepare_execution_memory()
+    assert env.graphs.captures == [], "prepare_execution_memory captured"
+    # One compile-attribution line once the warm-up sealed: both frames with
+    # their wall seconds, and the compiler's own readings.
+    lines = [
+        r.getMessage()
+        for r in captured_logs.records
+        if "compile attribution" in r.getMessage()
+    ]
+    assert len(lines) == 1, lines
+    assert "\n" not in lines[0], "the attribution spans several lines"
+    for needle in (
+        "'singleton'",
+        "'batch-dynamic'",
+        "compile_times=",
+        "inductor cache=",
+        "aot_autograd cache=",
+        "generated_kernel_count=",
+        "compile_threads=",
+    ):
+        assert needle in lines[0], (needle, lines[0])
+    compile_log.stage = "profiling step"
+    env.runner.profile_run(core_embeds=False)
+    env.core.bind_profiling()
+    compile_log.stage = "profiling capture"
+    _capture(env, profile_only=True)
+    env.core.clear()
+    pool(env)
+    compile_log.stage = "serving capture"
+    _capture(env, profile_only=False)
+    assert len(env.graphs.captured()) == expected_entries(env)
+    compile_log.stage = "serving"
+    output = h.scheduler_output(new=(stream(env, "s1"),), handles={"s1": 1})
+    env.runner.real_step(output)
+    assert env.advance.calls, "the step did not run"
+    assert compile_log.frames == [
+        ("prepare_execution_memory", False),
+        ("prepare_execution_memory", True),
+    ], compile_log.frames
+
+
+# @spec REG-MEM-018
+def test_the_eager_graphed_encoder_logs_no_compile_attribution(hook, captured_logs):
+    env = hook("default")
+    env.runner.prepare_execution_memory()
+    assert not [
+        r for r in captured_logs.records if "compile attribution" in r.getMessage()
+    ]
+
+
+@pytest.mark.parametrize(
+    "arm, max_num_seqs, frames",
+    [
+        ("compiled-static", 3, [True, False]),
+        ("compiled", 3, [True, False]),
+        ("compiled-static", 1, [True]),
+    ],
+    ids=["compiled-static-3", "dense-graphed-3", "compiled-static-1"],
+)
+# @spec REG-MEM-030, REG-MEM-018
+def test_compiled_arms_compile_their_frame_inventory(build, arm, max_num_seqs, frames):
+    """Both compiled arms compile, per geometry, a singleton frame and, at a
+    population of 2 or more, one batch-dynamic frame; at a population of 1
+    the singleton alone."""
+    env = build(arm=arm, max_num_seqs=max_num_seqs)
+    env.runner.prepare_execution_memory()
+    execution = env.model._encoder_execution
+    assert execution.warmed
+    geometry = env.max_geometry
+    assert [(g, single) for g, single, _ in execution._compiled_frames] == [
+        (geometry, single) for single in frames
+    ], execution._compiled_frames
+
+
+@pytest.mark.parametrize("arm", ["compiled-static", "compiled"])
+# @spec REG-MEM-030
+def test_a_compiled_arm_with_compilation_disabled_fails_sealing(
+    build, monkeypatch, arm
+):
+    """``TORCH_COMPILE_DISABLE`` makes ``torch.compile`` return the function
+    unchanged, so no frame compiles and the transition would run eagerly:
+    sealing fails, naming the expected frames and the disabled compile, and
+    the arm never seals under its compiled name. (``TORCHDYNAMO_DISABLE`` is
+    not toggled here: it marks the transition's code object skipped for the
+    rest of the process; this torch then fails the first ``fullgraph`` call.)"""
+    monkeypatch.setattr(torch, "compile", lambda fn, *a, **k: fn)
+    env = build(arm=arm, max_num_seqs=3)
+    error = h.call_with(env.runner.prepare_execution_memory)
+    assert error is not None, "a compiled arm sealed with no compiled frame"
+    assert not env.model._encoder_execution.warmed
+    assert any(
+        "compiled frames []" in str(cause)
+        and "batch-dynamic" in str(cause)
+        and "disabled" in str(cause)
+        for cause in _causes(error)
+    ), error
+
+
+# @spec REG-MEM-030
+def test_a_third_compiled_frame_fails_startup(hook, compile_log, monkeypatch):
+    """Without the batch-dynamic marking, the third size would need a third
+    frame: warm-up refuses it, so preparation fails instead of compiling a
+    frame per size."""
+    monkeypatch.setattr(torch._dynamo, "mark_dynamic", lambda *a, **k: None)
+    env = hook("compiled")
+    compile_log.stage = "prepare_execution_memory"
+    error = h.call_with(env.runner.prepare_execution_memory)
+    assert error is not None, "a third compiled frame was accepted"
+    assert any(
+        re.search(
+            r"extra encoder compiler variant|recompile|no compiled frames",
+            str(cause),
+            re.I,
+        )
+        for cause in _causes(error)
+    ), error
+    assert len(compile_log.frames) == 2, compile_log.frames
+
+
+# ---------------------------------------------------------------------------
 # REG-MEM-020, REG-MEM-021, REG-MEM-022: the capture hooks
 # ---------------------------------------------------------------------------
 
@@ -3671,7 +3838,6 @@ REMEDY_WORDS = (
     "encoder_execution_arm",
     "decode_dispatch_arm",
     "dense-eager",
-    "chunk_bucket_graph_populations",
     "transaction_graph_populations",
     "--enforce-eager",
 )
@@ -4420,9 +4586,9 @@ CONSTRUCTION_REFUSALS = {
         {"encoder_population_bucketing": False},
         ["encoder_population_bucketing"],
     ),
-    "chunk-bucket graphs at vllm": (
-        {"encoder_capture_sizes": "vllm", "chunk_bucket_graph_populations": [1]},
-        ["chunk_bucket_graph_populations"],
+    "retired chunk-bucket graphs": (
+        {"chunk_bucket_graph_populations": [1]},
+        ["chunk_bucket_graph_populations", "transaction_graph_populations"],
     ),
     "unknown value with transaction graphs": (
         {"encoder_capture_sizes": "pow2", "transaction_graph_populations": [2]},

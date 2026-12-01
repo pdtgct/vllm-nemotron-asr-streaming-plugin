@@ -145,8 +145,7 @@ def memory_contributors(config: Any) -> tuple[str, ...]:
     """The configured options that enlarge the model's execution memory or
     graphs (diagnostic only; core reads none of them): ``max_num_seqs``, the
     two segment arms and ``encoder_capture_sizes`` when graphed execution is
-    configured,
-    ``chunk_bucket_graph_populations`` when it is non-empty, and
+    configured, and
     ``transaction_graph_populations`` while transaction graphs are on."""
     from vllm_nemotron_asr_streaming.engine_flags import (
         graphed_execution_configured,
@@ -166,8 +165,6 @@ def memory_contributors(config: Any) -> tuple[str, ...]:
             "encoder_capture_sizes",
             "decode_dispatch_arm",
         ]
-    if getattr(config, "chunk_bucket_graph_populations", ()):
-        names.append("chunk_bucket_graph_populations")
     if transaction_graphs_on(config):
         names.append(TRANSACTION_GRAPH_KEY)
     return tuple(names)

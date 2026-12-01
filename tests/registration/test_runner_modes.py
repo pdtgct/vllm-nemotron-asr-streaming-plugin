@@ -241,7 +241,6 @@ def test_construction_lists_every_failed_condition_in_one_error(stages, stage):
         "mode": "stock",
         "cuda": False,
         "prefix_caching": True,
-        "hf": {"chunk_bucket_graph_populations": [1]},
     }
     if stage == "model":
         config = stages.config(**settings)
@@ -251,7 +250,7 @@ def test_construction_lists_every_failed_condition_in_one_error(stages, stage):
         model = stages.model(config)
         stages.apply(config, **settings)
         message = _refusal(stages.state, config, model)
-    for condition in ("graph mode", "compilation mode", "platform", "chunk buckets"):
+    for condition in ("graph mode", "compilation mode", "platform"):
         rc.assert_condition(message, condition)
     assert re.search(r"(?i)prefix caching|enable_prefix_caching", message), message
 

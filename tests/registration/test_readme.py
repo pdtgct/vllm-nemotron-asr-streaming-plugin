@@ -373,7 +373,6 @@ def test_readme_serve_command_serves_the_defaults(readme):
         "supported_num_lookahead_tokens",
         "encoder_execution_arm",
         "decode_dispatch_arm",
-        "chunk_bucket_graph_populations",
     ):
         assert key not in command, f"{key} in: {command}"
 
@@ -513,6 +512,24 @@ def test_manual_names_the_eager_arm_overrides_and_their_runner(manual):
         "dense-eager",
         "--enforce-eager",
     ), "no passage names the eager-arm overrides with the --enforce-eager they require"
+
+
+# @spec REG-ENG-010
+def test_manual_names_the_compiled_encoder_override_under_the_serve_command(manual):
+    """The override that selects the compiled encoder, said to run under the
+    serve command (no ``--enforce-eager`` needed), and its startup compile of
+    a singleton frame and one batch-dynamic frame."""
+    found = find(manual, '{"encoder_execution_arm": "dense-graphed"}')
+    assert found, "the manual gives no override selecting the compiled encoder"
+    assert find_re(manual, r"compiled", r"serve command", r"--enforce-eager"), (
+        "no passage says the compiled encoder runs under the serve command"
+    )
+    assert find_re(manual, r"singleton frame", r"batch-dynamic frame", r"startup"), (
+        "no passage says the compiled encoder compiles two frames at startup"
+    )
+    assert not find_re(
+        manual, r"compiled[^.]*dense-graphed[^.]*(also )?needs?[^.]*--enforce-eager"
+    ), "the manual still says the compiled encoder needs --enforce-eager"
 
 
 # @spec REG-ENG-010

@@ -556,31 +556,6 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
             hf_config,
             graph_binding=self._decode_graph_binding,
         )
-        self._chunk_bucket_binding = None
-        chunk_populations = getattr(hf_config, "chunk_bucket_graph_populations", ())
-        if not isinstance(chunk_populations, (tuple, list)):
-            raise ValueError("chunk_bucket_graph_populations must be a sequence")
-        if chunk_populations:
-            from vllm_nemotron_asr_streaming.nemotron_asr.chunk_bucket_graph import (
-                ExactChunkGraphBinding,
-            )
-            from vllm_nemotron_asr_streaming.nemotron_asr.native_burst import (
-                validate_native_burst_config,
-            )
-
-            # Reuse the existing initial-profile configuration guard only.
-            # This does not enable native burst; shared decoder scratch requires
-            # synchronous, non-speculative single-device worker execution.
-            if native_burst_enabled:
-                raise ValueError("CHUNK serving pilot requires native burst disabled")
-            validate_native_burst_config(vllm_config, hf_config=hf_config)
-            self._chunk_bucket_binding = ExactChunkGraphBinding(
-                self.core,
-                hf_config,
-                self._encoder_execution,
-                self._decode_graph_binding,
-                chunk_populations,
-            )
         self._commit_sink: BoundedCommitSink | None = None
         self._host_staging: HostStaging | None = None
         self._vllm_config = vllm_config
@@ -1014,9 +989,6 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
                 raise RuntimeError("encoder execution inventory is incomplete")
         elif not execution.ready:
             raise RuntimeError("encoder execution inventory is incomplete")
-        chunk_binding = getattr(self, "_chunk_bucket_binding", None)
-        if chunk_binding is not None and not chunk_binding.ready:
-            raise RuntimeError("CHUNK execution inventory is incomplete")
         binding = self._decode_graph_binding
         if binding is None:
             if getattr(self.config, "decode_dispatch_arm", None) == "dense-graphed":
@@ -1150,20 +1122,8 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
         )
         self._segment_graphs = PROFILING_STEP
         self._require_execution_ready()
-        chunk_binding = getattr(self, "_chunk_bucket_binding", None)
         # All retained graph buffers must coexist with this temporary
         # transaction so the profiler sees their combined high-water mark.
-        if chunk_binding is not None:
-            for geometry, population in sorted(
-                self._encoder_execution._chunk_graph_cells
-            ):
-                run_persistent_state_profile(
-                    self,
-                    num_rows=population,
-                    device=device,
-                    geometry_id=geometry,
-                    ready_domain=True,
-                )
         run_persistent_state_profile(
             self,
             num_rows=self._max_num_seqs,
@@ -1451,9 +1411,8 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
             _synchronize_quietly(None, stream)
 
     def _discard_segment_graphs(self) -> None:
-        """Release every segment graph and segment-graph buffer (encoder,
-        decoder and CHUNK-bucket entries), keeping the sealed execution
-        domain."""
+        """Release every segment graph and segment-graph buffer (encoder and
+        decoder entries), keeping the sealed execution domain."""
         execution = getattr(self, "_encoder_execution", None)
         if execution is not None:
             execution.release_graphs()
@@ -1472,8 +1431,8 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
         graph_pool: Any,
     ) -> tuple[int | None, int | None, float]:
         """Capture every segment graph for the server's geometry: the encoder
-        at each encoder capture size, then the decoder at each tier, then the
-        CHUNK-bucket cells, on ``stream`` into ``graph_pool`` (core's capture
+        at each encoder capture size, then the decoder at each tier, on
+        ``stream`` into ``graph_pool`` (core's capture
         hook) or core's own (``None``). Logs the capture line and returns the
         free-memory readings around the capture and its time.
 
@@ -1488,12 +1447,9 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
 
         execution = self._encoder_execution
         decoder = self._decode_graph_binding
-        chunk_binding = getattr(self, "_chunk_bucket_binding", None)
         execution.capture_in_progress = None
         if decoder is not None:
             decoder.capture_in_progress = None
-        if chunk_binding is not None:
-            chunk_binding.capture_in_progress = None
         free_before = graph_memory.free_memory(device, stream)
         started = time.perf_counter()
         try:
@@ -1507,8 +1463,6 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
                     stream=stream,
                     graph_pool=graph_pool,
                 )
-            if chunk_binding is not None:
-                chunk_binding.warmup(device)
         except Exception as error:
             seconds = time.perf_counter() - started
             try:
@@ -1547,8 +1501,6 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
         runtime = getattr(execution, "_graph_runtime", None)
         if runtime is not None and not runtime.captures_on(device):
             arms.append(f"encoder_execution_arm {execution.arm}")
-            if getattr(self, "_chunk_bucket_binding", None) is not None:
-                arms.append("chunk_bucket_graph_populations")
         decoder = self._decode_graph_binding
         runtime = getattr(decoder, "_runtime", None)
         if runtime is not None and not runtime.captures_on(device):
@@ -1604,13 +1556,6 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
             index: cadence_label(right)
             for index, (_left, right) in enumerate(CADENCES.values())
         }
-        chunk_binding = getattr(self, "_chunk_bucket_binding", None)
-        if chunk_binding is not None and chunk_binding.capture_in_progress:
-            geometry, population = chunk_binding.capture_in_progress
-            return (
-                f"the CHUNK-bucket graph at the {labels[geometry]} geometry with "
-                f"{population} rows (chunk_bucket_graph_populations)"
-            )
         decoder = self._decode_graph_binding
         if decoder is not None and decoder.capture_in_progress:
             geometry, tier = decoder.capture_in_progress
@@ -1630,7 +1575,6 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
             "a smaller --max-num-seqs",
             "--hf-overrides '{\"encoder_execution_arm\": \"eager\", "
             '"decode_dispatch_arm": "dense-eager", '
-            '"chunk_bucket_graph_populations": [], '
             '"transaction_graph_populations": []}\' together with --enforce-eager',
         ]
         if sizing.fixed_budget:
@@ -1752,9 +1696,6 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
             },
             "encoder": self._encoder_execution.ready_receipt(),
         }
-        chunk_binding = getattr(self, "_chunk_bucket_binding", None)
-        if chunk_binding is not None:
-            receipt["chunk"] = chunk_binding.receipt()
         return execution_mode(getattr(self, "core", None)).readiness_receipt(receipt)
 
     def _ensure_commit_sink(self, device: torch.device) -> BoundedCommitSink:
@@ -2026,7 +1967,7 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
             adapter=self._emission_adapter,
             decode_resolver=self._decode_resolver,
             encoder_transition=self._encoder_execution.transition,
-            bucket_transition=getattr(self, "_chunk_bucket_binding", None),
+            bucket_transition=None,
             placeholder_id=int(self.config.audio_chunk_token_id),
             park_id=int(self.config.eos_token_id),
             commit_sink=commit_sink,

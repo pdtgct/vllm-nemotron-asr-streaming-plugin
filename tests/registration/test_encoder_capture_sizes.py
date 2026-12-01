@@ -193,17 +193,29 @@ def test_the_retired_key_is_refused_naming_its_replacement(value):
 
 
 # @spec REG-VAL-009
-@pytest.mark.parametrize("value", [None, "vllm"])
-def test_chunk_bucket_graphs_need_exact(value):
-    fields = {"chunk_bucket_graph_populations": [1, 31, 63]}
+@pytest.mark.parametrize("value", [None, "vllm", "exact"])
+@pytest.mark.parametrize("populations", [[1], [1, 31, 63]])
+def test_chunk_bucket_graph_populations_are_refused_naming_transaction_graphs(
+    value, populations
+):
+    """The retired key with a non-empty value is refused at either capture
+    size value, naming transaction graphs as the replacement."""
+    fields = {"chunk_bucket_graph_populations": populations}
     if value is not None:
         fields["encoder_capture_sizes"] = value
     errors = cs.capture_size_errors(_hf(**fields))
     assert len(errors) == 1, errors
-    assert "chunk_bucket_graph_populations" in errors[0]
-    assert '"exact"' in errors[0] and "not supported for this model" in errors[0]
-    fields["encoder_capture_sizes"] = "exact"
-    assert cs.capture_size_errors(_hf(**fields)) == []
+    assert errors[0].startswith(
+        "chunk_bucket_graph_populations is not supported for this model"
+    ), errors
+    assert "transaction_graph_populations" in errors[0], errors
+    assert "exact" not in errors[0], errors
+
+
+# @spec REG-VAL-009
+@pytest.mark.parametrize("value", [[], ()], ids=["list", "tuple"])
+def test_an_empty_chunk_bucket_graph_populations_adds_no_condition(value):
+    assert cs.capture_size_errors(_hf(chunk_bucket_graph_populations=value)) == []
 
 
 # @spec REG-VAL-009
@@ -236,10 +248,9 @@ def test_every_condition_is_reported_together():
 
 # @spec REG-VAL-009
 @pytest.mark.parametrize("value", ["pow2", None, 64])
-def test_an_unknown_value_with_graph_cells_reports_each_condition(value):
-    """An unknown value with CHUNK-bucket graphs on reports that condition
-    too, naming ``"exact"``: the remedy for the unknown value alone (either
-    value) does not satisfy it. Transaction graphs add no condition, so an
+def test_an_unknown_value_with_the_retired_keys_reports_each_condition(value):
+    """An unknown value with the retired chunk key reports both conditions,
+    each with its own remedy. Transaction graphs add no condition, so an
     unknown value with them on gives only the unknown-value error."""
     errors = cs.capture_size_errors(
         _hf(
@@ -251,10 +262,9 @@ def test_an_unknown_value_with_graph_cells_reports_each_condition(value):
     assert len(errors) == 2, errors
     unknown, chunk = errors
     assert '"vllm"' in unknown and '"exact"' in unknown, unknown
+    assert repr(value) in unknown, unknown
     assert "chunk_bucket_graph_populations" in chunk, chunk
-    assert chunk.endswith('set encoder_capture_sizes "exact"'), chunk
-    assert '"vllm"' not in chunk, chunk
-    assert repr(value) in chunk and "not supported for this model" in chunk
+    assert "transaction_graph_populations" in chunk, chunk
     only_txg = cs.capture_size_errors(
         _hf(encoder_capture_sizes=value, transaction_graph_populations=[2])
     )

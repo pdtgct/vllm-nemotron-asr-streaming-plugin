@@ -1000,7 +1000,8 @@ emit(raised=raised, message=message)
 
 
 #: Configurations that configure graphed execution (registration design,
-#: Segment arms): the default arms, each graphed arm alone, CHUNK buckets.
+#: Segment arms): the default arms, each graphed arm alone and the compiled
+#: graphed encoder.
 GRAPHED_CONFIGURATIONS = {
     "default arms": {
         "encoder_execution_arm": "eager-graphed",
@@ -1008,6 +1009,7 @@ GRAPHED_CONFIGURATIONS = {
     },
     "graphed decoder": {"decode_dispatch_arm": "dense-graphed"},
     "graphed encoder": {"encoder_execution_arm": "eager-graphed"},
+    "compiled graphed encoder": {"encoder_execution_arm": "dense-graphed"},
 }
 
 

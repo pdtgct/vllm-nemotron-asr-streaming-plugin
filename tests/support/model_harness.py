@@ -48,8 +48,8 @@ Seams the doubles rely on (call-time lookups in the plugin):
   ``tests/registration/test_execution_memory.py``);
 * ``advance.advance_model_rows`` (``AdvanceSpy`` wraps it and calls through);
 * ``decode_graph.platform_graph_runtime``, also bound by name in
-  ``chunk_bucket_graph`` and ``encoder_execution`` (``FakeGraphRuntime``
-  replaces it, since CPU cannot capture graphs).
+  ``encoder_execution`` (``FakeGraphRuntime`` replaces it, since CPU cannot
+  capture graphs).
 """
 
 from __future__ import annotations
@@ -653,12 +653,11 @@ class FakeGraphRuntime:
 
     def install(self, monkeypatch: Any) -> FakeGraphRuntime:
         from vllm_nemotron_asr_streaming.nemotron_asr import (
-            chunk_bucket_graph,
             decode_graph,
             encoder_execution,
         )
 
-        for module in (decode_graph, chunk_bucket_graph, encoder_execution):
+        for module in (decode_graph, encoder_execution):
             if hasattr(module, "platform_graph_runtime"):
                 monkeypatch.setattr(module, "platform_graph_runtime", self.build)
         return self

@@ -198,10 +198,14 @@ hook configuration with the extensible KV cache off and either a fixed budget or
 disabled, at the serving capture after core plans capacity. A capture that cannot
 allocate fails startup with the model's message, naming those figures and a complete remedy: a
 smaller `max_num_seqs`, or the overrides that select the eager arms together with the runner
-setting they need (`--enforce-eager`, with transaction graphs and CHUNK-bucket graphs off). A later capacity failure is core's
+setting they need (`--enforce-eager`, with transaction graphs off). A later capacity failure is core's
 own, and the logged line is its diagnosis. The `registration` design may project the total from
 the first captured sizes and fail before capturing the rest. The eager arms (`eager` encoder, `dense-eager` decoder) remain selectable through
-`--hf-overrides` and are the reference that the graphed arms are tested against.
+`--hf-overrides` and are the reference that the graphed arms are tested against. The compiled
+`dense-graphed` encoder is selectable the same way and runs under the README's serve command as
+well as under `--enforce-eager`: at startup it compiles the encoder transition as a singleton
+frame and, when `--max-num-seqs` is at least 2, one batch-dynamic frame, and captures the same
+sizes from them.
 
 ## Target Users
 

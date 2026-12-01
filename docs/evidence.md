@@ -39,7 +39,7 @@ the record states; the README's current serve command sets neither flag.
 - [Tier 4 at 320 ms on the target core](#tier-4-at-320-ms-on-the-target-core)
 - [Segment-graph memory and `--max-num-seqs` on the target core](#segment-graph-memory-and---max-num-seqs-on-the-target-core)
 - [Encoder capture sizes on the target core](#encoder-capture-sizes-on-the-target-core)
-- [Transaction graphs over the padded encoder](#transaction-graphs-over-the-padded-encoder)
+- [Padded encoder in transaction-graph cells](#padded-encoder-in-transaction-graph-cells)
 - [Transaction graphs, tier 5](#transaction-graphs-tier-5)
 - [Owed](#owed)
 - [Historical entries](#historical-entries)
@@ -599,7 +599,7 @@ default / exact: startup 35.5 / 73.0 s; segment capture 6.2 / 36.0 s; retained s
 - The 80 ms default-size server, the round's first, became ready in 52.7 s against 33.4 s in the
   first round; the round does not attribute the difference.
 
-## Transaction graphs over the padded encoder
+## Padded encoder in transaction-graph cells
 
 With the encoder at the default capture sizes, transaction graphs at 80 and 160 ms gave the same
 final transcripts as `B_hook` and fell back on no step. This section claims no tier; tier 5 is

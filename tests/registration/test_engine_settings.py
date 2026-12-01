@@ -866,12 +866,20 @@ _HOOK_ACCEPTED = {
     "default arms": {},
     "graphed encoder only": {"decode_dispatch_arm": "dense-eager"},
     "graphed decoder only": {"encoder_execution_arm": "eager"},
+    # The compiled encoder is captured through the hook (REG-ENG-025).
+    "compiled encoder": {"encoder_execution_arm": "dense-graphed"},
+    "compiled encoder only": {
+        "encoder_execution_arm": "dense-graphed",
+        "decode_dispatch_arm": "dense-eager",
+    },
+    # An empty retired list selects nothing (REG-VAL-009).
+    "empty chunk_bucket_graph_populations": {"chunk_bucket_graph_populations": []},
 }
 
 
 @pytest.mark.parametrize("case", list(_HOOK_ACCEPTED))
 @STAGES
-# @spec REG-ENG-005, REG-ENG-006
+# @spec REG-ENG-005, REG-ENG-006, REG-ENG-025
 def test_the_hook_configuration_is_accepted(engine_config, platform, case, stage):
     config = _hook_config(
         engine_config,
@@ -1182,18 +1190,6 @@ _HOOK_REFUSED = {
         {"encoder_execution_arm": "eager", "decode_dispatch_arm": "dense-eager"},
         "hook-captured graph",
     ),
-    "compiled encoder": (
-        "both",
-        {},
-        {"encoder_execution_arm": "dense-graphed"},
-        "compiled encoder",
-    ),
-    "chunk buckets": (
-        "both",
-        {},
-        {"chunk_bucket_graph_populations": [1]},
-        "chunk buckets",
-    ),
 }
 
 _REFUSED_CASES = [
@@ -1237,9 +1233,8 @@ def test_every_unmet_hook_condition_is_named_in_one_error(
         cudagraph="full",
         breakable=None if stage == "hook" else False,
         cuda=False,
-        encoder_execution_arm="dense-graphed",
+        encoder_execution_arm="eager",
         decode_dispatch_arm="dense-eager",
-        chunk_bucket_graph_populations=[1],
     )
     message = _refused_at(config, stage)
     for condition in (
@@ -1247,8 +1242,6 @@ def test_every_unmet_hook_condition_is_named_in_one_error(
         "compilation mode",
         "platform",
         "hook-captured graph",
-        "compiled encoder",
-        "chunk buckets",
     ):
         rc.assert_condition(message, condition)
 
@@ -1266,10 +1259,9 @@ def test_breakable_piecewise_is_named_with_the_other_unmet_conditions(
         cudagraph="piecewise",
         breakable=None if stage == "hook" else True,
         cuda=False,
-        chunk_bucket_graph_populations=[1],
     )
     message = _refused_at(config, stage)
-    for condition in ("breakable piecewise", "platform", "chunk buckets"):
+    for condition in ("breakable piecewise", "platform"):
         rc.assert_condition(message, condition)
 
 
@@ -1284,12 +1276,8 @@ def _eager_remedies_name_removing_transaction_graphs(message: str) -> bool:
 
 _EAGER_REMEDY_CONDITIONS = pytest.mark.parametrize(
     "settings",
-    [
-        {"cuda": False},
-        {"encoder_execution_arm": "dense-graphed"},
-        {"chunk_bucket_graph_populations": [1]},
-    ],
-    ids=["not CUDA", "compiled encoder", "chunk buckets"],
+    [{"cuda": False}],
+    ids=["not CUDA"],
 )
 
 

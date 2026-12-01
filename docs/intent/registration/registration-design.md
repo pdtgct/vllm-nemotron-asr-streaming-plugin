@@ -246,7 +246,8 @@ server before any worker starts.
 Validation never changes `encoder_execution_arm`, `decode_dispatch_arm` or
 `encoder_capture_sizes`: a value given in `--hf-overrides` is the served value.
 `verify_and_update_model_config` also checks `encoder_capture_sizes` and the retired
-`encoder_population_bucketing` (Segment arms, Encoder capture sizes).
+`encoder_population_bucketing` and `chunk_bucket_graph_populations` (Segment arms, Encoder
+capture sizes).
 
 ## Engine settings
 
@@ -401,11 +402,11 @@ Two runner configurations are accepted:
     `TORCH_COMPILE_DISABLE=1`), and refused otherwise (remedy `-cc.mode none`, or leave the option
     unset). NONE, `DYNAMO_TRACE_ONCE` and `VLLM_COMPILE` compile nothing in the model.
   - **platform**: CUDA (remedy `--enforce-eager`).
-  - **hook-captured graphs**: at least one graph the hook captures, the `eager-graphed` encoder,
-    the `dense-graphed` decoder, or transaction graphs (remedy: select the `eager-graphed` encoder
-    or the `dense-graphed` decoder, or `--enforce-eager`); and no graph it does not capture: the compiled `dense-graphed` encoder
-    arm and CHUNK-bucket graphs (`chunk_bucket_graph_populations`) are refused with the remedy
-    `--enforce-eager`. The eager arms alone capture nothing, so they need `--enforce-eager`.
+  - **hook-captured graphs**: at least one graph the hook captures: a graphed encoder arm (the
+    `eager-graphed` encoder or the compiled `dense-graphed` encoder), the `dense-graphed`
+    decoder, or transaction graphs (remedy: select a graphed encoder arm or the `dense-graphed`
+    decoder, or `--enforce-eager`). The eager arms alone capture nothing, so they need
+    `--enforce-eager`.
 
 `enforce_eager` is not core's default, so the hook configuration is the configuration a serve
 command without runner options selects. A refusal names each unmet condition with its remedy;
@@ -527,7 +528,9 @@ with it: by the same bound, `1 + (floor(N / s) + 1) × Q + 1` tokens for `N` sam
 82,513 tokens at lookahead 0 (80 ms), 78,773 at 1 (160 ms), 76,918 at 3, 76,114 at 6 and 75,578
 at 13, so 77,000 covers 3, 6 and 13, and an override to 0 or 1 needs a correspondingly larger
 `--max-model-len` (at least 82,513 or 78,773 for 600 s files); that, under `--enforce-eager`, encoder graph memory grows faster than linearly with `--max-num-seqs` (core's split limit in the profiling step), while under the serve command retained memory grows about linearly and startup time faster than linearly; the
-`--hf-overrides` that select the eager arms and the `--enforce-eager` they need; and that a fixed
+`--hf-overrides` that select the eager arms and the `--enforce-eager` they need; the override
+that selects the compiled encoder (`encoder_execution_arm` `dense-graphed`) under the serve
+command, and that it compiles a singleton frame and one batch-dynamic frame at startup; and that a fixed
 `--kv-cache-memory-bytes` must leave room for the segment graphs. The transaction-graph section of
 the user manual belongs to that component. The README carries the overview, the build definitions, this serve
 command and a performance summary; acceptance claims and their figures are in `docs/evidence.md` (REG-DOC-002, REG-DOC-004).
@@ -540,9 +543,9 @@ split limit and plain default), so the serve command carries no interim value.
 The encoder and the RNN-T decoder each have execution arms, selected by `encoder_execution_arm`
 and `decode_dispatch_arm` in the served configuration:
 - encoder: `eager`, `compiled-static` (compiled, warmed, not graphed), `dense-graphed` (compiled
-  and graphed) and `eager-graphed` (the uncompiled transition, captured at the encoder capture
-  sizes); every arm runs the first pointwise convolution with batch and frames
-  folded into one axis;
+  and captured at the encoder capture sizes) and `eager-graphed` (the uncompiled transition,
+  captured at the same sizes); every arm runs the first pointwise convolution with batch and
+  frames folded into one axis;
 - decoder: `dense-eager` and `dense-graphed` (captured at padded population tiers), and the
   `compact-eager` dispatch.
 
@@ -554,10 +557,33 @@ nothing and so need `--enforce-eager` (Engine settings). An already-translated c
 used as it stands: an absent `encoder_execution_arm` is the configuration class's `eager`.
 
 **Segment graphs** are the graphs of the graphed arms: the encoder at each encoder capture size and
-the decoder at each tier, both for the server's one geometry, and under `--enforce-eager` any
-configured CHUNK-bucket graphs. Graphed execution is configured exactly when
-`decode_dispatch_arm` is `dense-graphed`, `encoder_execution_arm` is `dense-graphed` or
-`eager-graphed`, or `chunk_bucket_graph_populations` is non-empty.
+the decoder at each tier, both for the server's one geometry. Graphed execution is configured
+exactly when `decode_dispatch_arm` is `dense-graphed` or `encoder_execution_arm` is
+`dense-graphed` or `eager-graphed`. Both graphed encoder arms are captured in either runner
+configuration: on the profiling dummy step under `--enforce-eager`, through core's capture hook
+otherwise.
+
+**Compiled encoder frames.** The compiled arms (`compiled-static` and `dense-graphed`) compile the
+transition with Inductor's own CUDA graphs off, with batch-invariant mode on or off, as one
+singleton frame per geometry (1 row) plus, when `max_num_seqs` is at least 2, one batch-dynamic
+frame whose population axes (batch rows of the inputs and caches) are dynamic from 2 to
+`max_num_seqs`. A counting compiler backend refuses any further frame and any frame requested
+outside warm-up, so a recompile fails startup instead of compiling inside a capture or a serving
+step, and sealing checks that warm-up compiled exactly that inventory, so a startup with
+compilation disabled (`TORCHDYNAMO_DISABLE`, `TORCH_COMPILE_DISABLE`) fails instead of running
+eagerly under the compiled arm's name. `prepare_execution_memory` warms every listed size, and so
+compiles the frames, before core profiles or captures; the profiling dummy step under the hook
+configuration runs the compiled transition uncaptured, and each capture call stages and captures
+every encoder capture size from those frames with recompilation an error. Once
+warm-up seals, a compiled arm logs one INFO line attributing its compile time: each frame's wall
+seconds, Dynamo's compile times, the Inductor and AOT-autograd cache hits and misses, the
+generated kernel count and Inductor's compile threads (a reading this torch lacks logs as
+unavailable). Each
+captured graph is checked at startup, bit for bit, against the compiled frame it captures at the
+same size. Batch-invariant mode adds selective decomposition, which keeps eager pointwise
+rounding (PORT-PREC-026); outside it Inductor fuses as it does by default, so the frames'
+kernels may round differently from the eager transition's, and transcript equality with
+`eager-graphed` is a GPU-tier comparison, not a startup check.
 
 ### Encoder capture sizes
 
@@ -604,13 +630,14 @@ because core schedules at most `max_num_seqs` requests. The encoder size and the
 each a function of the bucket's count alone. The `dense-graphed` encoder uses the same list; the
 `compiled-static` arm, which captures no graph, warms every count from 1 to `max_num_seqs`
 whatever the key. Where REG-MEM-028's stand-in wrapper serves the entries, the same staging
-applies and the stand-in runs the transition eagerly at `s` rows. CHUNK-bucket graphs replace
-the encoder's own graph at exact declared cells (1, 31 and 63 at 160 ms), which the `"vllm"` list
-does not hold, so they need `"exact"` (Future roadmap 4). A transaction-graph chunk cell at count
+applies and the stand-in runs the transition eagerly at `s` rows. A transaction-graph chunk cell at count
 `K` nests the entry at `K`'s replay size with the masked rows a served replay stages (the
 `transaction-graph` design, TXG-CAP-003), so transaction graphs run with either value.
 `encoder_population_bucketing` is retired: a configuration that carries it is refused, naming
-`encoder_capture_sizes`. Validation never changes `encoder_capture_sizes`, and any value other
+`encoder_capture_sizes`. `chunk_bucket_graph_populations`, which captured the whole CHUNK
+transition at three exact counts at 160 ms, is retired too: a non-empty value is refused, naming
+transaction graphs (`transaction_graph_populations`) as its replacement; an empty value selects
+nothing and is accepted. Validation never changes `encoder_capture_sizes`, and any value other
 than the two strings is refused. Each refusal is a condition of REG-VAL-009, which the
 model-configuration hook raises with the others.
 
@@ -644,12 +671,12 @@ The model prepares in three places, by runner configuration:
 
 | Where | `--enforce-eager` | Hook configuration |
 | --- | --- | --- |
-| `prepare_execution_memory()` | Allocates long-lived working memory and warms uncaptured execution (static encoder execution, compilation of a compiled arm). Captures nothing. | The same. |
-| First profiling dummy step | Captures the segment graphs, verifies the inventory, then, with every graph retained, runs the profile transaction at its maximum shape. | Verifies the uncaptured inventory and runs the profile transaction once at its maximum shape over the arms' uncaptured paths (the `eager-graphed` binding's uncaptured transition and the dense decoder's uncaptured decode, at that shape's row count). Captures nothing. |
+| `prepare_execution_memory()` | Allocates long-lived working memory and warms uncaptured execution (static encoder execution, compilation of a compiled arm's frames, the only place any encoder frame compiles). Captures nothing. | The same. |
+| First profiling dummy step | Captures the segment graphs, verifies the inventory, then, with every graph retained, runs the profile transaction at its maximum shape. | Verifies the uncaptured inventory and runs the profile transaction once at its maximum shape over the arms' uncaptured paths (the graphed encoder binding's uncaptured transition, already compiled for `dense-graphed`, and the dense decoder's uncaptured decode, at that shape's row count). Captures nothing. |
 | `capture_cudagraphs()` | Not called. | Captures the segment graphs (below). |
 
-The profile transaction's maximum shape is `max_num_seqs` rows at the server's geometry and each
-configured CHUNK-bucket graph population; transaction graphs add no shape to it, and
+The profile transaction's maximum shape is `max_num_seqs` rows at the server's geometry;
+transaction graphs add no shape to it, and
 `max_num_seqs` is always an encoder capture size. It sizes the option-off transaction's transient use and its use of core's
 workspace, which core locks after the serving capture.
 
@@ -835,12 +862,12 @@ capture line's retained figure is the span of the call's segment-graph part.
   the aggregate comparison), not with this message. Entry-check refusals keep their own messages
   (Ordering, A second serving capture). The message of a segment-graph capture failure names the
   arms, the geometry, `max_num_seqs`, the graph whose capture
-  failed (encoder capture size, decoder tier, or CHUNK-bucket geometry and count), the bytes
+  failed (encoder capture size or decoder tier), the bytes
   retained so far, the capture time so far, the budget setting, named by the one sizing
   function that REG-MEM-023 and TXG-MEM-019 share, and a complete remedy: a smaller
   `--max-num-seqs`; or `--hf-overrides` selecting `encoder_execution_arm` `eager` and
-  `decode_dispatch_arm` `dense-eager` with `chunk_bucket_graph_populations` and
-  `transaction_graph_populations` empty, together with `--enforce-eager`; under a fixed budget,
+  `decode_dispatch_arm` `dense-eager` with `transaction_graph_populations` empty, together
+  with `--enforce-eager`; under a fixed budget,
   also a smaller `--kv-cache-memory-bytes`; for a serving capture
   under a profiled budget with the extensible KV cache off, also a lower
   `--gpu-memory-utilization`, or, when
@@ -1331,7 +1358,9 @@ adding it here and to the import-time check.
 | Where model execution memory is prepared | Long-lived working memory in `prepare_execution_memory`; the profile transaction on core's first profiling dummy step (classified in `prepare_inputs`); segment graphs on that step under `--enforce-eager` and in `capture_cudagraphs` under the hook configuration | `initialize_kv_cache` or first serving step: graphs created after core sized the KV cache, so their memory is unbudgeted. Capturing in `prepare_execution_memory`: the hook's contract forbids capture there. Capturing on the profiling step under the hook configuration too: core's estimate would not see those graphs as graph memory, and the profiling and serving captures would differ | Each stage runs where #67583 budgets it. A failed preparation ends worker startup and the engine is restarted: partial preparation is not safely retryable in the worker, and no serving state outlives the failure |
 | Served geometry | One per server, fixed at startup: `num_lookahead_tokens` when given, else the card's `default_num_lookahead_tokens`; any of the five implemented lookaheads; `supported_num_lookahead_tokens` refused | A served set with a default (every geometry warmed and captured, multiplying graph memory and startup time); requiring the override (ignores what the checkpoint declares); ignoring `supported_num_lookahead_tokens` silently (an old serve command would start at a geometry its operator did not choose); only the card's four lookaheads (drops the tested 160 ms geometry) | One geometry keeps graph memory and capture time to one set of segment graphs, and matches how a Hugging Face Transformers model fixes its lookahead |
 | Default segment arms | `eager-graphed` encoder and `dense-graphed` decoder, declared at translation; overrides kept | The eager arms by default; the compiled `dense-graphed` encoder | The pair measured fastest with equal transcripts (HLD, Key Design Decisions); the eager arms stay selectable as the reference |
-| Arms under the hook configuration | The `eager-graphed` encoder and `dense-graphed` decoder (and transaction graphs); the compiled `dense-graphed` encoder and CHUNK-bucket graphs refused there | Capture every graphed arm in the hook; capture the unsupported ones on the profiling step | Capture of the compiled encoder and of CHUNK-bucket graphs through the hook is not yet specified or qualified, and the HLD forbids profiling-step capture in the hook configuration; both stay available under `--enforce-eager`. The refusal holds until their hook capture is specified and measured (Future roadmap 4); nothing technical prevents it |
+| Arms under the hook configuration | Every graphed arm: the `eager-graphed` and compiled `dense-graphed` encoders and the `dense-graphed` decoder (and transaction graphs), each captured through the hook | Refuse the compiled encoder there; capture it on the profiling step | The compiled encoder compiles in `prepare_execution_memory`, before core profiles or captures, so its hook capture stages and captures already compiled frames by the same procedure as `eager-graphed`, with the same memory accounting; the HLD forbids profiling-step capture in the hook configuration. An A40 round under `--enforce-eager` (Future roadmap 4) gave transcripts equal to `eager-graphed` |
+| Compiled encoder frames | One singleton frame per geometry, plus one batch-dynamic frame (population axes dynamic from 2 to `max_num_seqs`) when `max_num_seqs` is at least 2, with batch-invariant mode on or off; a further frame fails warm-up and another inventory fails sealing | One static specialization per encoder capture size outside batch-invariant mode; a dynamic frame without the singleton | Two frames bound the number of compilations at any `max_num_seqs`, where one specialization per size compiles once per listed size (the first compiled server of the 2026-11-30 round started in 811.9 s against 55.8 s for `eager-graphed`; how much of that was compilation is unmeasured); batch-invariant mode already compiled this way. Dynamo specializes a size-1 axis, so the singleton needs its own frame. The startup check compares every captured graph with the frame it captures at its size |
+| `chunk_bucket_graph_populations` | Retired: a non-empty value refused, naming transaction graphs; an empty value accepted | Keep the binding under `--enforce-eager`; refuse an empty value too | Transaction graphs capture the whole CHUNK transaction through the hook; the binding covered three exact counts at 160 ms, needed `"exact"` and never ran under the hook configuration. An empty value selects nothing, so accepting it costs nothing and keeps configurations written for the old remedy text valid |
 | Segment-graph memory under the hook | Core's estimate through the profiling capture, a flat charged margin per call and an aggregate serving-over-profiling check, the same procedure as the transaction-graph cells, or, under the extensible KV cache, core's reading of free memory after the serving capture, logged as measured | A per-graph comparison; a warning only | Core's charge is aggregate and allocator rounding arises per segment over the call; a warning would serve with uncharged memory where core estimated or measured |
 | Graphed arms without static graphs | A stand-in wrapper that runs each entry eagerly, keeping the graphed arms' inventory and serving path | Refusing graphed arms off CUDA; resolving the default arms to the eager arms there | The card's default arms are graphed, so a refusal would fail every non-CUDA run of the default configuration, and silently switching arms would leave the graphed staging and checks untested off CUDA; the stand-in keeps one path whose outputs equal the eager arms' |
 | Core's runner graphs over the forward | None: the model state reports `AttentionCGSupport.NEVER`, core reduces every graphed mode it can to NONE, and the plugin refuses FULL and a piecewise mode under breakable graphs | Refuse every graphed mode; register the stateful segment operations as splitting ops; breakable graphs with host planning inside break operations; core full graphs with the model running eagerly during core's capture | Refusing would make every serve command without runner options name `-cc.cudagraph_mode none` while core can already reduce the mode itself, as it does for encoder-only model states. Splitting ops split a compiled graph, and the forward is not traceable; the code between its stateful segments is index uploads and a projection. Inside a breakable graph the whole forward would be one break operation, so core would capture nothing of value until planning and staging move out of the forward (Future roadmap 5). Core's full graphs replay without calling the forward, so its host planning would not run. The model's own graphs, captured through the hook, already key on its step shapes |
@@ -1353,7 +1382,7 @@ adding it here and to the import-time check.
 | Request shape | Accept only the request the processor builds, by one rule (`request_shape_fault`) checked at each `add_request`: its prompt (one token from `num_computed_tokens` on, a stream's first row a CHUNK, one feature on each stream carrier and none elsewhere, no file carrier in a stream, a file prompt of its carrier alone), its features' placement (one carrier position, no embedding mask, in offset order) and its items (fields, field class, dtype, rank, a file's host placement), the placement and item rules shared by file intake, encoder-input screening and envelope resolution (Model-state interface, Request shape) | Refuse each fault as it is found; check only placements and items; register a stream at a fresh non-CHUNK row and let the transaction judge it; refuse every control token in a stream | Core's decoder lets a client choose the prompt, each placeholder range, each field's class and each tensor's dtype, so a list of found faults leaves every shape not yet found free to end the server; five review rounds each found one more. Core's gather reads the placement as well as the item, and core stacks a batch into its first tensor's dtype before the model's own cast, so a lower-precision envelope rounds or fails its neighbours. A stream registered at a non-CHUNK row would have no admitted geometry or prompt from its first unit. A control token in a continuing turn is a direct client's forced EOU, which the transaction already judges (TXG-COV-012) |
 | Retirement of a finished request | A file request within `remove_request`; a stream request at the next model-state call | Every request at the next model-state call; every request within `remove_request` | A file is one request that core never continues, so nothing after its removal reads its buffer, and a deferred retirement would keep the last file's buffer (64,000 bytes per second of audio) on an idle engine. A stream's `remove_request` may precede its next turn's `add_request`, which keeps the admission generation, so retiring it at once would lose the generation a continuing turn needs; the deferred stream record holds no host buffer |
 | Settings core refuses before the configuration hook | Core's message, which names one setting (Engine settings, Core's checks first); the plugin keeps its own rules for them | Ask core to defer its check to the hook; drop the plugin's rules for those settings | Core's check runs while it builds the engine configuration, before the hook, and its message names the setting to remove, which is the remedy. The plugin's rules still list every failed check when the hook is called directly, and keep the plugin's refusals independent of core's list |
-| Encoder capture sizes | Core's default grid pattern truncated at `max_num_seqs`; `"exact"` selectable | Exact counts only; powers of two (`encoder_population_bucketing`); a capture cap | Summed captured rows fall 12.5 times at 512 rows; at most 7 idle rows up to 256 and 15 above, against 255 for powers of two; operators know vLLM's grid. Exact stays as the bitwise control and for CHUNK-bucket cells. A cap adds a serving path and leaves cells without storage (HLD roadmap) |
+| Encoder capture sizes | Core's default grid pattern truncated at `max_num_seqs`; `"exact"` selectable | Exact counts only; powers of two (`encoder_population_bucketing`); a capture cap | Summed captured rows fall 12.5 times at 512 rows; at most 7 idle rows up to 256 and 15 above, against 255 for powers of two; operators know vLLM's grid. Exact stays as the bitwise control. A cap adds a serving path and leaves cells without storage (HLD roadmap) |
 | Pad-row contents | Masked rows (zeros, `valid` 0, `out_lengths` 0, full `mel_lengths`) | Stale rows left from earlier steps; zero `mel_lengths` | Any finite values are correct, since the graph has no value-dependent control flow and the encoder is row-local; fixed values make pad compute independent of history and keep it finite |
 | Top size | `max_num_seqs`, appended when off the grid | The first grid size at or above `max_num_seqs` | Core's list contains `max_num_seqs` itself; appending keeps the bank and the profile shape at `max_num_seqs` |
 | Padded replay failure | Raise with the domain intact | Discard the domain, as the bucketed path did | A replay failure is the step's, and a discarded domain fails every later step on the worker (recover, don't latch) |
@@ -1403,24 +1432,19 @@ Each item names what is deferred, the trigger that reopens it and the shape of t
    capture's own transient peak, and no record isolates the larger profiling KV cache (more temporary
    state pages) when a graphed mode reduces to NONE. Trigger: a measurement that records them. Shape: the user manual's
    Serving configurations cites it.
-4. **Hook capture of the other graphed arms.** The compiled `dense-graphed` encoder and
-   CHUNK-bucket graphs. Trigger: their exactness, fit and serving benefit are measured. The
-   compiled encoder was measured against `eager-graphed` on 2026-11-30 (one A40, 320 ms, 64 rows,
-   both under `--enforce-eager --async-scheduling`, two servers per arm; `pdtgct/nemotron-omni-port`
-   `experiments/2026-11-30-plugin-compiled-encoder-ab-9503e3b878/`, results `73f05ca`, claim check `bfe7146`): transcripts
-   equal; final latency p50 lower at 32 sessions, but at 64 sessions within the spread between the
-   two `eager-graphed` servers; final p90 lower at both session counts; the first server's startup
-   811.9 s against 55.8 s, 295 MiB more segment-graph memory and 0.43 GiB less KV cache. The
-   round's rule required a p50 gain beyond that spread at both session counts, so the trigger
-   stays open: it needs a p50 gain separated from server-to-server spread at 64 sessions, or a
-   tail-latency criterion, with a bounded cold start at large `max_num_seqs`. Shape:
-   compilation and warm-up in `prepare_execution_memory`, profiling capture over core's minimal
-   profiling KV cache, release in `clear_cudagraphs`, serving capture into core's graph pool, the
-   same memory accounting and serving-over-profiling check; the hook-configuration refusal and the arm table
-   change, and their capture specs join REG-MEM-016 to REG-MEM-022. CHUNK-bucket graphs then
-   reserve encoder capture sizes instead of the exact cells 1, 31 and 63 and pad their gathered
-   bucket as REG-MEM-031 stages a replay, with their own exactness evidence, and REG-VAL-009 drops
-   its CHUNK-bucket condition.
+4. **Compiled encoder as the default.** The compiled `dense-graphed` encoder is captured through
+   core's hook (Segment arms, Compiled encoder frames). It was measured against `eager-graphed`
+   on 2026-11-30 (one A40, 320 ms, 64 rows, both under `--enforce-eager --async-scheduling`, two
+   servers per arm, with one static specialization per encoder capture size;
+   `pdtgct/nemotron-omni-port` `experiments/2026-11-30-plugin-compiled-encoder-ab-9503e3b878/`,
+   results `73f05ca`, claim check `bfe7146`): transcripts equal; final latency p50 lower at 32
+   sessions, but at 64 sessions within the spread between the two `eager-graphed` servers; final
+   p90 lower at both session counts; the first server's startup 811.9 s against 55.8 s, 295 MiB
+   more segment-graph memory and 0.43 GiB less KV cache. Pete decided that it becomes the default
+   arm after an A40 check. Trigger: an A40 round of the two-frame compile under the README's serve
+   command that shows transcripts equal to `eager-graphed`, its startup time and its segment-graph
+   memory and KV cache. Shape: card translation declares `dense-graphed` as the default encoder
+   arm (REG-CARD-008), and the README, user manual and evidence follow.
 5. **Runner piecewise graphs through breakable CUDA graphs.** Core capturing the dense work
    between the model's stateful operations, with the model's graphs replayed inside core's eager
    breaks. Trigger: a bounded prototype shows a step-time gain over the model's own graphs at a
@@ -1471,7 +1495,7 @@ Each item names what is deferred, the trigger that reopens it and the shape of t
 12. **Memory contributors in core's failures.** The target core reads no list of the options that
     enlarge the model's memory (Execution memory, Memory diagnostics). Trigger: core accepts such
     a list from a model. Shape: the model passes `max_num_seqs`, the two segment arms and
-    `encoder_capture_sizes` when graphed execution is configured, `chunk_bucket_graph_populations` when it is non-empty and
+    `encoder_capture_sizes` when graphed execution is configured and
     `transaction_graph_populations` while transaction graphs are on; core names them in a failure
     of profiling, capture or capacity planning.
 13. **Session factory on the target core.** The session factory is not available on the target

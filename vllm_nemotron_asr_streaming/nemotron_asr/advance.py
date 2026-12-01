@@ -3192,7 +3192,6 @@ def prepare_model_rows(
     )
     ready = len(unresolved)
     buckets: list[PreparedBucket] = []
-    resolve_bucket = getattr(bucket_transition, "resolve", None)
     for geometry, positions, _, _ in unresolved:
         live = int(positions.numel())
         if (lookaheads[geometry] + 1) * MAX_SYMBOLS_PER_STEP > cap:
@@ -3215,17 +3214,6 @@ def prepare_model_rows(
         transition: Callable[..., ChunkBucketResult] = (
             advance_chunk_bucket if bucket_transition is None else bucket_transition
         )
-        if callable(resolve_bucket):
-            selected = resolve_bucket(
-                geometry=geometry,
-                population=live,
-                decode_fn=resolved.decode_fn,
-                encoder_transition=encoder_transition,
-                capture=capture,
-            )
-            if not callable(selected):
-                raise ValueError("CHUNK resolver returned an invalid transition")
-            transition = selected
         buckets.append(PreparedBucket(geometry, positions, resolved, transition))
 
     # PORT-OBS-008 (amended): one (cadence_ms, rows) entry per executed

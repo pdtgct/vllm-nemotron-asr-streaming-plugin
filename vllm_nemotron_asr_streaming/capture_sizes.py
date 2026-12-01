@@ -16,8 +16,10 @@ A CHUNK bucket of ``n`` rows replays the graph of ``capture_size_for(n,
 sizes)``, the smallest listed size at least ``n``; a transaction-graph chunk
 cell at ``n`` CHUNK rows nests the same entry (TXG-CAP-003), so transaction
 graphs add no condition. ``capture_size_errors`` holds the configuration's
-refusals, which the model-configuration hook and the encoder binding's
-construction both apply.
+refusals, those of ``encoder_capture_sizes`` and of the retired keys
+``encoder_population_bucketing`` and ``chunk_bucket_graph_populations``, which
+the model-configuration hook and the encoder binding's construction both
+apply.
 
 Importing this module imports neither vLLM nor torch.
 """
@@ -34,6 +36,9 @@ MODES: tuple[str, ...] = ("vllm", "exact")
 DEFAULT_MODE = "vllm"
 #: The retired key that selected powers-of-two tiers for the compiled arm.
 RETIRED_KEY = "encoder_population_bucketing"
+#: The retired key that selected CHUNK-bucket graphs; transaction graphs
+#: (``transaction_graph_populations``) replace them.
+RETIRED_CHUNK_KEY = "chunk_bucket_graph_populations"
 
 _ABSENT = object()
 
@@ -84,13 +89,14 @@ def capture_size_for(n: int, sizes: tuple[int, ...]) -> int:
 
 # @spec REG-VAL-009
 def capture_size_errors(hf_config: Any) -> list[str]:
-    """The refusals of ``encoder_capture_sizes`` and the retired
-    ``encoder_population_bucketing``, each naming its remedy."""
+    """The refusals of ``encoder_capture_sizes`` and of the retired keys
+    ``encoder_population_bucketing`` (present) and
+    ``chunk_bucket_graph_populations`` (non-empty; an empty value selects
+    nothing and is accepted), each naming its remedy."""
     errors: list[str] = []
     mode = served_mode(hf_config)
     accepted = " or ".join(f'"{m}"' for m in MODES)
-    known = isinstance(mode, str) and mode in MODES
-    if not known:
+    if not (isinstance(mode, str) and mode in MODES):
         errors.append(
             f"{KEY} {mode!r} is not supported for this model: set {KEY} to "
             f"{accepted} in --hf-overrides"
@@ -100,17 +106,11 @@ def capture_size_errors(hf_config: Any) -> list[str]:
             f"{RETIRED_KEY} is not supported for this model: remove it; "
             f"{KEY} ({accepted}) selects the encoder capture sizes"
         )
-    if mode == "exact":
-        return errors
-    # Any value other than "exact", an unknown one included, also fails the
-    # CHUNK-bucket graphs' condition below, whose remedy is "exact" alone.
-    served = f'{KEY} "{mode}"' if known else f"{KEY} {mode!r}"
-    chunk_populations = getattr(hf_config, "chunk_bucket_graph_populations", ())
-    if chunk_populations:
+    if getattr(hf_config, RETIRED_CHUNK_KEY, ()):
         errors.append(
-            f"{served} is not supported for this model with "
-            f"chunk_bucket_graph_populations {chunk_populations!r}, whose "
-            f'cells need an encoder graph at their exact counts: set {KEY} "exact"'
+            f"{RETIRED_CHUNK_KEY} is not supported for this model: remove it; "
+            "transaction graphs (transaction_graph_populations) replace "
+            "CHUNK-bucket graphs"
         )
     return errors
 
@@ -119,6 +119,7 @@ __all__ = [
     "DEFAULT_MODE",
     "KEY",
     "MODES",
+    "RETIRED_CHUNK_KEY",
     "RETIRED_KEY",
     "capture_size_errors",
     "capture_size_for",

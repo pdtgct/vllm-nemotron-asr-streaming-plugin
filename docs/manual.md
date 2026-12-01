@@ -221,8 +221,9 @@ that:
 | Eager arms | refused (no graph to capture) | accepted |
 | Measured | on the target core, tier 2 met at every chunk size with `--max-num-seqs 64`, and transcripts equal `--enforce-eager`'s | on the target core, tier 2 met at every chunk size with `--max-num-seqs 64` |
 
-The hook configuration requires at least one graph that the hook captures: the `eager-graphed`
-encoder, the `dense-graphed` decoder or transaction graphs. The default segment arms include two of
+The hook configuration requires at least one graph that the hook captures: a graphed encoder
+(`eager-graphed` or the compiled `dense-graphed`), the `dense-graphed` decoder or transaction
+graphs. The default segment arms include two of
 these. Startup refuses a command that gives neither configuration, and the message names each unmet
 condition and its remedy ([Troubleshooting](#troubleshooting)).
 
@@ -230,8 +231,8 @@ The serve command above runs the hook configuration: on the target core an unset
 resolves to `cudagraph_mode` NONE for this model, with the same segment-graph entries as
 `-cc.cudagraph_mode none -cc.mode none` (REG-ENG-012), which transaction graphs need stated
 explicitly. To run the reference configuration, add `--enforce-eager` (with `--no-async-scheduling`
-for the synchronous reference). Use `--enforce-eager` for the eager arms, the compiled
-`dense-graphed` encoder or `chunk_bucket_graph_populations`, or on a platform other than CUDA.
+for the synchronous reference). Use `--enforce-eager` for the eager arms, or on a platform other
+than CUDA.
 
 ### Lookahead selection
 
@@ -371,18 +372,18 @@ segment graphs. The default `eager-graphed` encoder is
 captured at its capture sizes up to `max_num_seqs` ([Encoder capture sizes](#encoder-capture-sizes)).
 Under the serve command at the default capture sizes, retained memory grows about linearly (962,
 1,756, 3,346 and 6,232 MiB at 64, 128, 256 and 512 rows at 320 ms, one A40, chunked prefill on), and
-the server is ready in 35.5, 45.6, 92.2 and 183.4 s
+startup takes 35.5, 45.6, 92.2 and 183.4 s
 ([evidence](evidence.md#encoder-capture-sizes-on-the-target-core)). With one encoder graph per
 CHUNK count, the behaviour of `encoder_capture_sizes` `"exact"`, it retained 1,544, 2,924, 5,690
-and 11,170 MiB and was ready in 76, 172, 535 and 1,938 s, about quadratic growth
+and 11,170 MiB (chunked prefill on) and was ready in 76, 172, 535 and 1,938 s, about quadratic growth
 ([evidence](evidence.md#second-round-split-limit-and-plain-default)). The other figures in this
 section were measured with one encoder graph per count. Under `--enforce-eager`, segment-graph
 memory grows faster than linearly with `--max-num-seqs`, because core's split limit applies in the
 profiling step where the model captures.
 
-At 512 rows, device memory in use after ready (31,315 MiB) is below the startup peak (44,631 MiB).
+At 512 rows with chunked prefill on, device memory in use after ready (31,315 MiB) is below the startup peak (44,631 MiB).
 The peak is transient, in the persistent-state profile execution. After the captures the extensible
-KV cache keeps the warmup peak, 7.91 GiB at 512 rows, free for transient activations, plus a margin
+KV cache keeps the warmup peak, 7.91 GiB at 512 rows with chunked prefill on, free for transient activations, plus a margin
 of three quarters of it, and sizes the KV cache from the rest
 ([evidence](evidence.md#encoder-capture-sizes-on-the-target-core)).
 
@@ -437,8 +438,7 @@ The graphed encoder captures one graph per size of a list that `encoder_capture_
 --hf-overrides '{"encoder_capture_sizes": "exact"}'
 ```
 
-`chunk_bucket_graph_populations` needs `"exact"`; the plugin refuses it with `"vllm"` or with the
-key absent. Transaction graphs run with either value. Any other value, and the retired key
+Transaction graphs run with either value. Any other value, and the retired key
 `encoder_population_bucketing`, are refused.
 
 ### The eager arms
@@ -455,9 +455,30 @@ server's one lookahead only. The eager arms capture nothing. The tests use them 
 
 The overrides `encoder_execution_arm` `eager` and `decode_dispatch_arm` `dense-eager` select the
 eager arms. Because they capture nothing, they need `--enforce-eager`. With the eager arms, startup
-took about 25 s in the unpublished A40 measurement at 320 ms. The compiled `dense-graphed` encoder and `chunk_bucket_graph_populations` also need
-`--enforce-eager`. To combine the eager arms with another lookahead, put all the keys in one
-`--hf-overrides` object.
+took about 25 s in the unpublished A40 measurement at 320 ms. To combine the eager arms with
+another lookahead, put all the keys in one `--hf-overrides` object.
+
+### The compiled encoder
+
+The compiled `dense-graphed` encoder compiles the encoder transition with `torch.compile` and
+captures it at the encoder capture sizes, as the default `eager-graphed` encoder captures the
+uncompiled transition. It runs under the serve command above, with no runner flag, and under
+`--enforce-eager`:
+
+```bash
+--hf-overrides '{"encoder_execution_arm": "dense-graphed"}'
+```
+
+At startup, before core profiles memory, it compiles a singleton frame and one batch-dynamic frame
+for the server's lookahead: one for a single row and one for every row count from 2 to
+`--max-num-seqs` (with `--max-num-seqs 1`, the singleton frame alone). It then captures every
+encoder capture size from those frames, and checks each captured graph against the frame it
+captures. No step compiles; a startup that would compile a further frame, or that runs with
+`torch.compile` disabled, fails. Its transcripts and latency on the target core under the serve command are
+not yet in the [evidence](evidence.md). Transaction graphs refuse it.
+
+`chunk_bucket_graph_populations` is retired: a non-empty value is refused, naming transaction
+graphs ([Transaction graphs (opt-in)](#transaction-graphs-opt-in)) as the replacement.
 
 ### `--kv-cache-memory-bytes`
 
@@ -642,7 +663,7 @@ each capture took about 70 to 74 s. If startup exceeds `VLLM_ENGINE_READY_TIMEOU
   hook under `--enforce-eager`.
 - Native burst is refused on the target core, with or without transaction graphs.
 - Segment arms other than the defaults (`eager-graphed` encoder, `dense-graphed` decoder) are
-  refused, and so is `chunk_bucket_graph_populations`.
+  refused, the compiled `dense-graphed` encoder included.
 - On a core whose `ModelState` lacks the state-group layout accessor `state_group_layouts`, the
   option is refused.
 - The session factory is not available on the target core, so no frontend serves streams with
@@ -885,8 +906,8 @@ failed start names every problem. The message begins with one of these prefixes:
 | `the installed vLLM's ModelState lacks the model-state hooks ...; the plugin requires vllm#67583's model-state hooks` | a build without #67583 | the same |
 | `enforce_eager is off, so the hook configuration is required; unmet: ...` | no `--enforce-eager`, and the hook configuration is incomplete; the message lists each unmet condition | add `--enforce-eager`, or the missing `-cc.cudagraph_mode none` / `-cc.mode none` |
 | `no graph core's capture hook captures is selected` | the hook configuration with only eager arms | add `--enforce-eager` |
-| `encoder_execution_arm dense-graphed (compiled) is not captured through core's capture hook`, or the same for `chunk_bucket_graph_populations` | these need `--enforce-eager` | add `--enforce-eager` |
-| `encoder_capture_sizes ... is not supported for this model` | an unknown value, or `"vllm"` (or no value) with CHUNK-bucket graphs | set `encoder_capture_sizes` `"vllm"` or `"exact"`; `"exact"` for CHUNK-bucket graphs |
+| `encoder_capture_sizes ... is not supported for this model` | an unknown value | set `encoder_capture_sizes` `"vllm"` or `"exact"` |
+| `chunk_bucket_graph_populations is not supported for this model` | the retired key with a non-empty value | remove it; transaction graphs (`transaction_graph_populations`) replace CHUNK-bucket graphs |
 | `encoder_population_bucketing is not supported for this model` | the retired key | remove it; `encoder_capture_sizes` selects the sizes |
 | `prefix caching must be False` | set explicitly on | remove the setting |
 | `experimental_native_burst` ... not supported on the state layer | native burst set | remove `experimental_native_burst` |

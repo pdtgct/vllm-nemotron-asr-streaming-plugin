@@ -164,24 +164,25 @@ _COMPILATION_MODE_NAMES = {
 
 def graphed_execution_configured(hf_config: Any) -> bool:
     """Whether the configuration selects graphed execution: the
-    ``dense-graphed`` decoder, a graphed encoder arm (``dense-graphed`` or
-    ``eager-graphed``) or CHUNK-bucket graphs."""
+    ``dense-graphed`` decoder or a graphed encoder arm (``dense-graphed`` or
+    ``eager-graphed``)."""
     return bool(
         getattr(hf_config, "decode_dispatch_arm", None) == "dense-graphed"
         or getattr(hf_config, "encoder_execution_arm", None)
         in ("dense-graphed", "eager-graphed")
-        or getattr(hf_config, "chunk_bucket_graph_populations", ())
     )
 
 
 # @spec REG-ENG-025, REG-MEM-019
 def selects_hook_captured_graph(hf_config: Any) -> bool:
     """Whether the configuration selects a graph core's capture hook
-    captures: the ``eager-graphed`` encoder, the ``dense-graphed`` decoder,
-    or transaction graphs on. The one predicate of hook-captured graphs, for
-    the runner check and the model state's ``needs_cudagraph_capture``."""
+    captures: a graphed encoder arm (``eager-graphed`` or the compiled
+    ``dense-graphed``), the ``dense-graphed`` decoder, or transaction graphs
+    on. The one predicate of hook-captured graphs, for the runner check and
+    the model state's ``needs_cudagraph_capture``."""
     return (
-        getattr(hf_config, "encoder_execution_arm", None) == "eager-graphed"
+        getattr(hf_config, "encoder_execution_arm", None)
+        in ("dense-graphed", "eager-graphed")
         or getattr(hf_config, "decode_dispatch_arm", None) == "dense-graphed"
         or _txg.transaction_graphs_on(hf_config)
     )
@@ -336,19 +337,8 @@ def runner_mode_refusals(vllm_config: Any, *, stage: str) -> list[str]:
     if not selects_hook_captured_graph(hf_config):
         refusals.append(
             "no graph that core's capture hook captures is selected (select "
-            "encoder_execution_arm eager-graphed or decode_dispatch_arm "
-            f"dense-graphed in --hf-overrides, or pass {eager})"
-        )
-    if getattr(hf_config, "encoder_execution_arm", None) == "dense-graphed":
-        refusals.append(
-            "encoder_execution_arm dense-graphed (the compiled encoder) is not "
-            f"captured through core's capture hook (pass {eager})"
-        )
-    chunk_populations = getattr(hf_config, "chunk_bucket_graph_populations", ())
-    if chunk_populations:
-        refusals.append(
-            f"chunk_bucket_graph_populations {chunk_populations!r} are not "
-            f"captured through core's capture hook (pass {eager})"
+            "encoder_execution_arm eager-graphed or dense-graphed, or "
+            f"decode_dispatch_arm dense-graphed, in --hf-overrides, or pass {eager})"
         )
     return refusals
 
