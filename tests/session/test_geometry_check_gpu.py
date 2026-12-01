@@ -6,9 +6,9 @@ another geometry) at the server's geometry and at others.
 
 The server runs at 160 ms (``num_lookahead_tokens`` 1), with transaction graphs
 off (``--enforce-eager``) and on (the hook configuration with
-``transaction_graph_populations`` under the restricted startup, TXG-CFG-017
-and TXG-CFG-018: synchronous scheduling and explicit ``cudagraph_mode`` and
-compilation mode NONE, at core's default KV-cache sizing; TXG-CFG-006 serves
+``transaction_graph_populations`` under the plain serve command's scheduling
+and runner settings, TXG-CFG-018: no scheduling and no runner setting, at
+core's default KV-cache sizing; TXG-CFG-006 serves
 them only at 80 and 160 ms). The target core admits each
 stream when ``AsyncLLM.generate`` is given an input generator; there is no
 admission argument, and a failed request ends with finish reason ``error``
@@ -49,7 +49,7 @@ ARMS = {
     ),
     "graphs-on": dict(
         enforce_eager=False,
-        compilation_config={"mode": "none", "cudagraph_mode": "none"},
+        async_scheduling=None,
         max_num_seqs=4,
         hf_overrides={
             "num_lookahead_tokens": SERVER_RIGHT_CONTEXT,
@@ -76,11 +76,10 @@ def served_engine(request):
         config_format="nemotron_asr_streaming",
         tokenizer_mode="nemotron_asr_streaming",
         dtype="float32",
-        async_scheduling=False,
         enable_prefix_caching=False,
         max_model_len=4096,
         gpu_memory_utilization=0.5,
-        **ARMS[request.param],
+        **{"async_scheduling": False, **ARMS[request.param]},
     )
 
     async def start():

@@ -25,7 +25,8 @@ scheduled token; a window past its recorded prompt; a malformed envelope or
 file item; a malformed endpoint policy) fails alone at planning, before core's
 encoder path reads it; ``postprocess_state`` records it with the step's other failed
 rows, and core ends those requests through ``take_failed_requests``. A
-violation of core's model-state contract raises.
+violation of core's model-state contract raises, among them a step prepared
+while an earlier real step's commit status awaits ``postprocess_state``.
 
 The model owns every graph it runs: core's runner captures no graph over its
 forward (``get_additional_cg_support``, ``initialize_kv_cache``,
@@ -427,7 +428,7 @@ class NemotronASRModelState(ModelState):
     def _state_layer(self) -> Any:
         return self.model._persistent_state_layer
 
-    # @spec REG-ENG-017, REG-ENG-018, REG-STATE-013
+    # @spec REG-ENG-017, REG-ENG-018, REG-STATE-013, TXG-CFG-018
     def initialize_kv_cache(
         self, kv_cache_config: KVCacheConfig, block_tables: Any
     ) -> None:
@@ -1048,13 +1049,40 @@ class NemotronASRModelState(ModelState):
             for index, req_id in enumerate(input_batch.req_ids)
         ]
 
+    # @spec REG-MS-007
+    def _require_previous_step_collected(self) -> None:
+        """Refuse to prepare a step while an earlier real step's commit
+        status awaits ``postprocess_state``. Core collects each real step it
+        ran (``sample_tokens`` runs ``postprocess_state`` before the next
+        ``execute_model``) and never collects a dummy step, which stages no
+        commit; a step whose forward raised before it staged left nothing to
+        collect. The check changes nothing, so a ``postprocess_state`` that
+        follows it still collects the earlier step."""
+        if not self.model.commit_status_awaits_collection():
+            return
+        snapshot = self._snapshot
+        step = (
+            "an earlier real step"
+            if snapshot is None or snapshot.dummy_run
+            else f"real step {snapshot.epoch} (requests {list(snapshot.req_ids)})"
+        )
+        raise RuntimeError(
+            f"core prepared a step while the commit status of {step} awaits "
+            "postprocess_state: the model state collects each real step before "
+            "the next step is prepared, because the next step reuses the "
+            "step's commit status slot and step buffers; the earlier step's "
+            "request outcomes are not known to core, so a fresh engine is "
+            "required"
+        )
+
     # @spec REG-MEM-001, REG-MEM-012, REG-STATE-002, REG-STATE-003
-    # @spec REG-STATE-007, REG-STATE-010, REG-STATE-014
+    # @spec REG-STATE-007, REG-STATE-010, REG-STATE-014, REG-MS-007
     def prepare_inputs(
         self,
         input_batch: InputBatch,
         req_states: RequestState,
     ) -> dict[str, Any]:
+        self._require_previous_step_collected()
         self._decide_pending()
         attn_prepared, self._attn_prepared = self._attn_prepared, False
         added, self._step_added = self._step_added, []

@@ -4,8 +4,8 @@
 The model, its ``ModelState``, its state layer and the row transaction
 (scatter, commit sink and collection included) run as core's model runner
 drives them (``support.model_harness``): on CPU with the option-off
-transaction (``engine`` tier), and on CUDA with transaction graphs on under
-the restricted startup through core's capture hooks in core's order
+transaction (``engine`` tier), and on CUDA with transaction graphs on through
+core's capture hooks in core's order
 (``support.core_order``; ``gpu`` tier, the same test bodies).
 
 Observation points (all call-through wrappers; nothing in the step is

@@ -7,7 +7,7 @@ margin_rounding``, and each free-memory reading is logged, so the record's
 figures, the margin's retained charge from its two raw readings, the
 aggregate serving-over-profiling guard, the required-profiling decision and
 every failure message are checked against hand-computed values. Each test
-names its KV-cache sizing under the restricted startup: a fixed
+names its KV-cache sizing under the plain startup (TXG-CFG-018): a fixed
 ``--num-gpu-blocks-override`` (``support.txgcap_harness.CAPACITY``) with
 core's estimate enabled where its subject includes the estimate or the
 profiling capture (the HLD's choice for the checks that need the

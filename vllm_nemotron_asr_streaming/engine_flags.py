@@ -253,6 +253,7 @@ def _enforce_eager_remedy(hf_config: Any) -> str:
 
 # @spec REG-ENG-005, REG-ENG-006, REG-ENG-011, REG-ENG-021, REG-ENG-022
 # @spec REG-ENG-023, REG-ENG-024, REG-ENG-025, REG-ENG-026, REG-ENG-027
+# @spec TXG-CFG-018
 def runner_mode_refusals(vllm_config: Any, *, stage: str) -> list[str]:
     """The conditions of the hook configuration that ``vllm_config`` misses,
     each with its remedy (empty under ``--enforce-eager`` or when every one
@@ -269,10 +270,9 @@ def runner_mode_refusals(vllm_config: Any, *, stage: str) -> list[str]:
     ``compilation_config.use_breakable_cudagraph``, and a surviving
     ``STOCK_TORCH_COMPILE`` is refused.
 
-    While transaction graphs are on, the remedies of the mode conditions are
-    the explicit NONE alone, the only value their own runner-mode condition
-    accepts (TXG-CFG-018), and every ``--enforce-eager`` remedy names
-    removing their option.
+    The conditions and their remedies are the same with transaction graphs
+    on or off (TXG-CFG-018), except that every ``--enforce-eager`` remedy
+    names removing their option while they are on.
     """
     if stage not in RUNNER_STAGES:
         raise ValueError(f"stage must be one of {RUNNER_STAGES}, not {stage!r}")
@@ -280,7 +280,6 @@ def runner_mode_refusals(vllm_config: Any, *, stage: str) -> list[str]:
     if getattr(model, "enforce_eager", False):
         return []
     hf_config = getattr(model, "hf_config", None)
-    transaction_graphs = _txg.transaction_graphs_on(hf_config)
     eager = _enforce_eager_remedy(hf_config)
     compilation = getattr(vllm_config, "compilation_config", None)
     graph = _mode_name(getattr(compilation, "cudagraph_mode", None), _GRAPH_MODE_NAMES)
@@ -305,32 +304,24 @@ def runner_mode_refusals(vllm_config: Any, *, stage: str) -> list[str]:
             "(pass -cc.mode none)"
         )
     if graph == "FULL":
-        remedy = "-cc.cudagraph_mode none"
-        if not transaction_graphs:
-            remedy += ", or leave cudagraph_mode unset"
         refusals.append(
             "cudagraph_mode FULL is not supported: core cannot reduce its "
-            f"full graphs for a model that captures its own (pass {remedy})"
+            "full graphs for a model that captures its own (pass "
+            "-cc.cudagraph_mode none, or leave cudagraph_mode unset)"
         )
     if graph == "PIECEWISE" and breakable:
-        remedy = "-cc.cudagraph_mode none"
-        if not transaction_graphs:
-            remedy = f"{BREAKABLE_CUDAGRAPH_ENV}=0, or {remedy}"
         refusals.append(
             "cudagraph_mode PIECEWISE is not supported while breakable CUDA "
             "graphs are on: core would capture the forward as one breakable "
-            f"graph (pass {remedy})"
+            f"graph (pass {BREAKABLE_CUDAGRAPH_ENV}=0, or -cc.cudagraph_mode none)"
         )
     if mode == "STOCK_TORCH_COMPILE" and (
         constructor or not (breakable or compile_disabled)
     ):
-        remedy = "-cc.mode none"
-        if not transaction_graphs:
-            remedy += ", or leave the compilation mode unset"
         refusals.append(
             "compilation mode STOCK_TORCH_COMPILE is not supported: it would "
             "compile the whole model, whose forward plans each step on the "
-            f"host (pass {remedy})"
+            "host (pass -cc.mode none, or leave the compilation mode unset)"
         )
     if not _cuda_platform():
         refusals.append(f"the hook configuration needs a CUDA platform (pass {eager})")
@@ -364,10 +355,10 @@ def persistent_state_config_errors(
     ``resolved=False`` is the configuration hook (``runner_mode_refusals``
     stage ``"hook"``); ``resolved=True`` is model and model-state
     construction against the final engine configuration (stage
-    ``"constructor"``). ``async_scheduling`` is refused only while
-    transaction graphs are on (their scheduling condition). The result also
-    lists every model-state hook the core lacks, native burst on the state
-    layer and every condition ``transaction_graph_config_errors`` returns.
+    ``"constructor"``). No ``async_scheduling`` value is refused, with
+    transaction graphs on or off (REG-ENG-001). The result also lists every
+    model-state hook the core lacks, native burst on the state layer and
+    every condition ``transaction_graph_config_errors`` returns.
     """
     errors: list[str] = []
     cache = vllm_config.cache_config

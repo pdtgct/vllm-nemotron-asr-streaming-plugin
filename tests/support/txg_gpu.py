@@ -11,9 +11,9 @@ environment's ``core`` (``support.txgcap_harness.TxgCoreOrder``, a
 ``support.core_order.CoreOrder`` whose bindings set core's state-group layout
 accessor) takes it through core's startup order with ``graph_capture``'s
 stream and core's graph pools; ``build_option_on`` runs that startup unless
-``startup=False``. The configuration meets the restricted startup
-(TXG-CFG-017, TXG-CFG-018: synchronous scheduling, ``cudagraph_mode`` and
-compilation mode NONE) under the KV-cache sizing ``sizing``
+``startup=False``. The configuration is synchronous scheduling with
+``cudagraph_mode`` and compilation mode NONE, one of the startups
+transaction graphs accept (TXG-CFG-018), under the KV-cache sizing ``sizing``
 (``txg_api.Sizing``), core's default, the extensible KV cache, unless a test
 names another: a test sets a fixed block count or budget only where its spec
 names one. Under the extensible KV cache the startup runs no profiling

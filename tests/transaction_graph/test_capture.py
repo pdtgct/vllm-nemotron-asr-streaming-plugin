@@ -847,16 +847,20 @@ def test_the_block_count_check_uses_the_admission_limit(on_cpu, limit, passes):
     assert t.fake_graph_count(run.env) == (2 * run.env.n if passes else 0)
 
 
+@pytest.mark.parametrize(
+    "startup, blocks", [("plain", 2), ("explicit-none", 1)], ids=["plain", "none"]
+)
 # @spec TXG-CAP-008, TXG-LIFE-004
-def test_the_profiling_capture_makes_no_page_count_check(on_cpu):
+def test_the_profiling_capture_makes_no_page_count_check(on_cpu, startup, blocks):
     """Under a profiled budget with the extensible KV cache off, core's
-    profiling KV cache holds one block under the explicit NONE runner mode,
-    fewer than the admission limit plus one: the profiling capture's cells
-    need block 0 alone and its page count is not the serving count, so the
-    profiling capture captures every cell over it."""
-    run = on_cpu(n=2, max_num_seqs=2, sizing=Sizing.PROFILED)
+    profiling KV cache holds ``min(max_num_seqs, max_cudagraph_capture_size)``
+    blocks under the plain serve command's reduced mode and one block under an
+    explicit NONE, both fewer than the admission limit plus one: the
+    profiling capture's cells need block 0 alone and its page count is not the
+    serving count, so the profiling capture captures every cell over it."""
+    run = on_cpu(n=2, max_num_seqs=2, sizing=Sizing.PROFILED, startup=startup)
     env, core = run.env, run.core
-    assert core.profiling_capacity() == 1
+    assert core.profiling_capacity() == blocks
     core.prepare()
     core.bind_profiling()
     error = h.call_with(core.profiling_capture)
@@ -1321,21 +1325,27 @@ def test_a_capture_call_addresses_only_block_zero_of_the_state_pools(on_cpu):
     assert_only_block_zero(rec, "the serving capture")
 
 
+@pytest.mark.parametrize(
+    "startup, blocks", [("plain", 3), ("explicit-none", 1)], ids=["plain", "none"]
+)
 # @spec TXG-CAP-018, TXG-LIFE-004
-def test_the_profiling_capture_addresses_only_block_zero_of_its_one_block_cache(
-    on_cpu,
+def test_the_profiling_capture_addresses_only_block_zero_of_its_profiling_cache(
+    on_cpu, startup, blocks
 ):
-    """The profiling capture over core's one-block profiling KV cache (a
-    profiled budget with the extensible KV cache off) addresses block 0
-    alone: no operation reaches past the cache's only block. The cache is
-    bound as one page over a storage of four, and the reading covers the
-    whole storage, so an operation on any page past block 0 is observed."""
-    run = on_cpu(n=3, max_num_seqs=3, sizing=Sizing.PROFILED)
+    """The profiling capture over core's profiling KV cache (a profiled
+    budget with the extensible KV cache off) addresses block 0 alone, under
+    the plain serve command's reduced mode, whose cache holds
+    ``min(max_num_seqs, max_cudagraph_capture_size)`` blocks, and under an
+    explicit NONE, whose cache holds one: no operation reaches past block 0.
+    The cache is bound over a storage three pages larger, and the reading
+    covers the whole storage, so an operation on any page past block 0 is
+    observed."""
+    run = on_cpu(n=3, max_num_seqs=3, sizing=Sizing.PROFILED, startup=startup)
     run.core.prepare()
-    assert run.core.profiling_capacity() == 1
-    storage = run.core.bindings(4)
-    bindings = run.core.bind_profiling(t.narrow_pool(storage, 1))
-    assert h.core_bindings(bindings).capacity == 1
+    assert run.core.profiling_capacity() == blocks
+    storage = run.core.bindings(blocks + 3)
+    bindings = run.core.bind_profiling(t.narrow_pool(storage, blocks))
+    assert h.core_bindings(bindings).capacity == blocks
     with t.BlockAccesses(h.core_bindings(storage).tensor) as rec:
         run.core.profiling_capture()
     assert t.fake_graph_count(run.env) == 2 * run.env.n

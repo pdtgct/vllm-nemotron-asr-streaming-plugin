@@ -3,7 +3,7 @@
 qualification and calibration (TXG-QUAL-*, TXG-CAL-001 to TXG-CAL-003).
 
 These are the measurement harness's decision arithmetic, written once so the
-preregistered run and its CPU tests use the same code: the restricted startup
+preregistered run and its CPU tests use the same code: the plain startup
 every qualifying engine runs under and the KV-cache sizing beside it
 (TXG-QUAL-001, -010, -021, -025), the step rule (TXG-QUAL-013, -014), the
 ``U_api`` procedure and gain (TXG-QUAL-016, -017), the served checks of
@@ -34,26 +34,25 @@ TIER5_FLOOR = 63
 COVERAGE = 0.99
 
 # ---------------------------------------------------------------------------
-# The restricted startup of every qualifying engine, and its KV-cache sizing
+# The runner and scheduling settings of every qualifying engine, and its
+# KV-cache sizing
 
 #: Core's graph-memory estimate (enabled for the step rule, the installed
 #: engine checks and the fit of TXG-QUAL-025).
 ESTIMATE_ENV = "VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS"
 
 
-def restricted_startup() -> dict[str, Any]:
-    """The ``AsyncEngineArgs`` keywords of the restricted startup
-    (TXG-CFG-017, TXG-CFG-018): synchronous scheduling and an explicit NONE
-    ``cudagraph_mode`` and compilation mode. It names no KV-cache setting:
-    the sizing is :func:`kv_cache_sizing`'s, core's default (the extensible
-    KV cache) unless a spec names a fixed block count or budget
-    (TXG-QUAL-001). ``B_hook`` keeps these settings and the run's sizing;
-    only ``transaction_graph_populations`` differs."""
-    return {
-        "async_scheduling": False,
-        "enable_prefix_caching": False,
-        "compilation_config": {"cudagraph_mode": "NONE", "mode": 0},
-    }
+def plain_startup() -> dict[str, Any]:
+    """The ``AsyncEngineArgs`` keywords of the plain serve command's runner
+    and scheduling (TXG-CFG-018, TXG-QUAL-001): no scheduling and no runner
+    setting, so core resolves asynchronous scheduling and reduces its
+    default modes to NONE; prefix caching off, as core resolves it for this
+    model. It names no KV-cache setting: the sizing is
+    :func:`kv_cache_sizing`'s, core's default (the extensible KV cache)
+    unless a spec names a fixed block count or budget. ``B_hook`` keeps these
+    settings and the run's sizing; only ``transaction_graph_populations``
+    differs."""
+    return {"enable_prefix_caching": False}
 
 
 def kv_cache_sizing(
@@ -75,7 +74,7 @@ def kv_cache_sizing(
 def estimate_startup(
     max_num_seqs: int, *, max_num_active_seqs: int | None = None
 ) -> dict[str, Any]:
-    """The restricted startup under the fixed block count of the checks that
+    """The plain startup under the fixed block count of the checks that
     need core's graph-memory estimate (the step rule, the estimate check and
     the first A40 run; TXG-QUAL-010, -020, -021): ``--num-gpu-blocks-override``
     the admission limit plus one, with the estimate enabled
@@ -83,7 +82,7 @@ def estimate_startup(
     option-off engines the same page count."""
     limit = max_num_seqs if max_num_active_seqs is None else max_num_active_seqs
     return {
-        **restricted_startup(),
+        **plain_startup(),
         **kv_cache_sizing(Sizing.BLOCK_COUNT, blocks=int(limit) + 1),
     }
 
@@ -98,7 +97,7 @@ def fit_startup(max_num_seqs: int) -> dict[str, Any]:
     succeed under ``--num-gpu-blocks-override`` ``max_num_seqs + 1`` with
     core's graph-memory estimate enabled (:func:`estimate_enabled`)."""
     return {
-        **restricted_startup(),
+        **plain_startup(),
         **kv_cache_sizing(Sizing.BLOCK_COUNT, blocks=int(max_num_seqs) + 1),
     }
 

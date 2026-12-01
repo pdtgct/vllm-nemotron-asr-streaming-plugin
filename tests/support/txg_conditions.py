@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """How a refusal of transaction graphs names its condition and remedy
-(TXG-CFG-003 to TXG-CFG-009, TXG-CFG-016 to TXG-CFG-020) and how a capture
+(TXG-CFG-003 to TXG-CFG-009, TXG-CFG-016, TXG-CFG-020) and how a capture
 failure routes its remedies (TXG-CAP-008, TXG-MEM-010 to TXG-MEM-013,
 TXG-MEM-017), for the tests that read those messages. Imports no vLLM.
 
@@ -19,6 +19,8 @@ import re
 KEY = "transaction_graph_populations"
 
 #: Remedies, each a pattern for what its spec names.
+#: The remedies of the retired restricted startup, which no transaction-graph
+#: condition names any longer (TXG-CFG-018): tests assert their absence.
 NO_ASYNC_SCHEDULING = re.compile(r"--no-async-scheduling")
 RUNNER_MODES_NONE = re.compile(r"(?i)-cc\.cudagraph_mode[ =]none\s+-cc\.mode[ =]none")
 BLOCKS_OVERRIDE = re.compile(r"--num-gpu-blocks-override")
@@ -130,9 +132,8 @@ def is_block_count_condition(error: str) -> bool:
 def is_sizing_condition(error: str) -> bool:
     """A refusal of a KV-cache sizing: an error naming the option that asks
     for an explicit block count or KV budget, or names the extensible KV
-    cache as the reason to refuse. The restricted startup has no such
-    condition (TXG-CFG-017 and TXG-CFG-018 are its settings), so no option-on
-    configuration error matches it."""
+    cache as the reason to refuse. Transaction graphs have no such condition,
+    so no option-on configuration error matches it."""
     return KEY in error and (
         (found(BLOCKS_OVERRIDE, error) and found(KV_BYTES, error))
         or (found(EXTENSIBLE, error) and not found(BLOCKS_OVERRIDE, error))

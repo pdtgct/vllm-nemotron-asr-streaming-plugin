@@ -3,8 +3,9 @@
 -010 to -014, -016, -019, TXG-CAL-001 to -003).
 
 One process per run: ``python -m support.txg_qual_driver SPEC.json OUT.json``
-(``PYTHONPATH`` naming ``tests``). Every engine runs the restricted startup
-(``txgcap_qual.restricted_startup``) with core's graph-memory estimate
+(``PYTHONPATH`` naming ``tests``). Every engine runs the plain serve command's
+scheduling and runner settings (``txgcap_qual.plain_startup``, TXG-CFG-018)
+with core's graph-memory estimate
 enabled, under the run's KV-cache sizing (:func:`run_sizing`): core's
 default, the extensible KV cache, except the step rule, which runs under a
 fixed ``--num-gpu-blocks-override`` (TXG-QUAL-001, -010), and a spec that
@@ -1608,7 +1609,7 @@ def run_sizing(spec: dict[str, Any]) -> str:
 
 
 def engine_settings(spec: dict[str, Any]) -> dict[str, Any]:
-    """The run's ``AsyncEngineArgs`` keywords: the restricted startup under
+    """The run's ``AsyncEngineArgs`` keywords: the plain startup under
     the run's KV-cache sizing (:func:`run_sizing`); under a fixed block count
     ``--num-gpu-blocks-override`` is the spec's, or the admission limit plus
     one. ``B_hook`` is the same spec with ``transaction_graph_populations``
@@ -1644,7 +1645,7 @@ def engine_settings(spec: dict[str, Any]) -> dict[str, Any]:
         # Both runs take the spec's encoder capture sizes, so B_hook differs
         # from the option-on run only in the option.
         hf_overrides=dict(spec["hf_overrides"]),
-        **q.restricted_startup(),
+        **q.plain_startup(),
         **q.kv_cache_sizing(sizing, blocks=blocks, budget=budget),
     )
     if active is not None:

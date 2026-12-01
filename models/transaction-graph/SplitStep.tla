@@ -72,8 +72,10 @@
 \*  pages after a failed scatter, each request's failure delivery through
 \*  take_failed_requests (TXG-FAIL-008), the sink's own refusal of a second
 \*  reservation (the model stops later steps by the latch or by the failed
-\*  worker, never by that refusal), concurrency between steps (synchronous
-\*  scheduling serializes them), and the capture lifecycle
+\*  worker, never by that refusal), concurrency between steps (the model
+\*  state prepares no step while an earlier real step's commit status awaits
+\*  postprocess_state, REG-MS-007, which serializes them under synchronous
+\*  and asynchronous scheduling alike), and the capture lifecycle
 \*  (CaptureLifecycle.tla).
 \*
 \* INVARIANTS (SplitStep.cfg). A check of one step's record applies to the

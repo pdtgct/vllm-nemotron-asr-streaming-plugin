@@ -139,8 +139,11 @@ class CommitTicket:
 class BoundedCommitSink:
     """Bounded composite sink over one engine worker's serial steps.
 
-    The synchronous engine loop runs one transaction at a time, so one
-    in-flight reservation is the capacity model; a second ``reserve``
+    The worker runs one transaction at a time: the model state prepares no
+    step while an earlier step's commit status awaits collection
+    (``awaits_collection``, REG-MS-007), so one in-flight reservation is the
+    capacity model under synchronous and asynchronous scheduling; a second
+    ``reserve
     before the previous step's ``collect`` (or cancel) fails
     pre-commit rather than overwriting staged-but-unconsumed status.
     """
@@ -304,6 +307,15 @@ class BoundedCommitSink:
     @property
     def has_staged(self) -> bool:
         return self._staged is not None
+
+    # @spec REG-MS-007
+    @property
+    def awaits_collection(self) -> bool:
+        """Whether a step's commit status awaits its collection: a staged
+        commit, or a completion event ``record_fence`` recorded, that no
+        collection has taken. A step whose transaction raised before it
+        staged leaves neither (its reservation is cancelled)."""
+        return self._staged is not None or self._fenced
 
     # @spec REG-ENG-020
     def record_fence(self) -> None:

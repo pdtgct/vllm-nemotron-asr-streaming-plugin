@@ -82,9 +82,9 @@ _DEADLINE_BUDGET_NS_BY_GEOMETRY: tuple[int, ...] = tuple(
 
 
 #: Ready deadline of a FILE row's chunk: far beyond any stream deadline, so a
-#: FILE row never makes its geometry's bucket more urgent (FILE-ROW-001,
-#: FILE-ENG-004). An absolute nanosecond stamp, comparable with the stream
-#: deadlines it is ordered against.
+#: FILE row never makes its geometry's bucket more urgent (FILE-ROW-001: a
+#: file request's rows carry no unit deadline). An absolute nanosecond stamp,
+#: comparable with the stream deadlines it is ordered against.
 FILE_READY_DEADLINE_NS = 1 << 62
 
 

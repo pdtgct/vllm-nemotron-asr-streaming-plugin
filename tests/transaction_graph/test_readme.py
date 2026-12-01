@@ -102,14 +102,27 @@ SIZING_FLAGS = (
 )
 
 
+#: Runner and scheduling flags; the serve command sets none (TXG-CFG-018).
+RUNNER_AND_SCHEDULING_FLAGS = (
+    "--async-scheduling",
+    "--no-async-scheduling",
+    "--enforce-eager",
+    "-cc.cudagraph_mode",
+    "-cc.mode",
+    "-O",
+    "--compilation-config",
+)
+
+
 # @spec TXG-DOC-001
-def test_serve_command_runs_the_restricted_startup(section):
-    """``-cc.cudagraph_mode none -cc.mode none --no-async-scheduling``
-    (TXG-CFG-017, TXG-CFG-018)."""
+def test_serve_command_sets_no_runner_or_scheduling_flag(section):
+    """The plain serve command's runner and scheduling (TXG-CFG-018)."""
     argv = the_command(section())
-    assert (flag(argv, "-cc.cudagraph_mode") or "").lower() == "none", argv
-    assert (flag(argv, "-cc.mode") or "").lower() == "none", argv
-    assert "--no-async-scheduling" in argv, argv
+    for argument in argv:
+        for name in RUNNER_AND_SCHEDULING_FLAGS:
+            assert not (argument == name or argument.startswith(name + "=")), argv
+        assert not argument.startswith("-cc."), argv
+        assert not re.fullmatch(r"-O\d?", argument), argv
 
 
 #: TXG-DOC-001's serve command and its verified ``N`` follow the tier 5 A40
@@ -290,7 +303,7 @@ def test_section_states_that_the_default_sizing_sizes_the_cache_after_the_captur
         ("multi-token", "without transaction graphs", "counted"),
         ("--enforce-eager", "refused"),
         ("native burst", "refused"),
-        ("restricted startup", "refused"),
+        ("scheduling", "runner mode", "not conditions"),
         ("frontend", "locale only"),
     ],
     ids=[
@@ -302,7 +315,7 @@ def test_section_states_that_the_default_sizing_sizes_the_cache_after_the_captur
         "multi-token",
         "enforce-eager",
         "native-burst",
-        "restricted-startup",
+        "scheduling-and-runner-modes",
         "frontend",
     ],
 )
@@ -327,27 +340,22 @@ def table_rows(text: str) -> list[list[str]]:
 
 # @spec TXG-DOC-003
 @pytest.mark.parametrize(
-    "setting", ["--no-async-scheduling", "-cc.cudagraph_mode none", "-cc.mode none"]
+    "setting",
+    [
+        "--no-async-scheduling",
+        "-cc.cudagraph_mode none",
+        "-cc.mode none",
+        *SIZING_FLAGS,
+    ],
 )
-def test_section_names_each_restricted_startup_setting_with_its_reason(
-    section, setting
-):
-    """The restricted startup's settings (TXG-CFG-017, TXG-CFG-018), each
-    with the reason it is required."""
+def test_no_table_row_requires_a_scheduling_runner_or_sizing_setting(section, setting):
+    """No table row of the section names a scheduling, runner-mode or
+    KV-cache sizing setting as a requirement: the option starts with every
+    scheduling setting, every runner mode the hook configuration accepts and
+    every sizing core offers."""
     section = section()
     rows = [r for r in table_rows(section) if setting in r[0]]
-    assert rows, f"no row names {setting}"
-    assert all(len(r) > 1 and len(r[1].split()) >= 5 for r in rows), rows
-
-
-# @spec TXG-DOC-003
-@pytest.mark.parametrize("setting", SIZING_FLAGS)
-def test_no_kv_cache_sizing_is_a_restricted_startup_setting(section, setting):
-    """The restricted startup's settings table names no KV-cache sizing: the
-    option starts under every sizing core offers."""
-    section = section()
-    rows = [r for r in table_rows(section) if setting in r[0]]
-    assert rows == [], (f"a restricted-startup row names {setting}", rows)
+    assert rows == [], (f"a table row names {setting}", rows)
 
 
 # @spec TXG-DOC-003

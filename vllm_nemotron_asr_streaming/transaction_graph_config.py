@@ -9,11 +9,14 @@ value is on and is validated before ``N``, its largest entry, is computed.
 ``transaction_graphs_on`` is the one implementation of that predicate, and
 ``transaction_graph_config_errors`` the one implementation of the option's
 own conditions: populations, admission limit, block count, geometry, native
-burst, segment arms, ``--enforce-eager``, the state-group layout accessor and
-the restricted startup (scheduling, runner modes, pool). Startup validation
-(``streaming_config``, through ``engine_flags``) and model and model-state
-construction call it. The hook configuration's own runner and platform
-conditions are ``engine_flags.runner_mode_refusals``', not repeated here.
+burst, segment arms, ``--enforce-eager`` and the state-group layout accessor.
+Startup validation (``streaming_config``, through ``engine_flags``) and model
+and model-state construction call it. The option accepts every
+``async_scheduling`` value and every runner mode the hook configuration
+accepts: the hook configuration's runner and platform conditions are
+``engine_flags.runner_mode_refusals``', and the model state's
+``initialize_kv_cache`` refuses a resolved ``cudagraph_mode`` other than NONE
+(TXG-CFG-018); neither is repeated here.
 
 Importing this module imports no vLLM.
 """
@@ -228,45 +231,9 @@ def _arm_condition(hf_config: Any) -> str | None:
     )
 
 
-def _mode_name(mode: Any) -> str | None:
-    """A mode by its name (``None`` while unset)."""
-    if mode is None:
-        return None
-    name = getattr(mode, "name", None)
-    return name if isinstance(name, str) else repr(mode)
-
-
-def _is_none_mode(mode: Any) -> bool:
-    """NONE: a mode whose value is 0 (an unset mode is not NONE)."""
-    if mode is None:
-        return False
-    value = getattr(mode, "value", mode)
-    return _is_int(value) and value == 0
-
-
-def _runner_mode_condition(vllm_config: Any) -> str | None:
-    compilation = getattr(vllm_config, "compilation_config", None)
-    shown = []
-    for label, mode in (
-        ("cudagraph_mode", getattr(compilation, "cudagraph_mode", None)),
-        ("the compilation mode", getattr(compilation, "mode", None)),
-    ):
-        if not _is_none_mode(mode):
-            name = _mode_name(mode)
-            shown.append(f"{label} is {'unset' if name is None else name}")
-    if not shown:
-        return None
-    return (
-        f"{KEY} needs cudagraph_mode and the compilation mode NONE, and here "
-        + " and ".join(shown)
-        + " (pass -cc.cudagraph_mode none -cc.mode none)"
-    )
-
-
 # @spec TXG-CFG-003, TXG-CFG-004, TXG-CFG-005, TXG-CFG-006, TXG-CFG-007
 # @spec TXG-CFG-008, TXG-CFG-009, TXG-CFG-010, TXG-CFG-011, TXG-CFG-012
-# @spec TXG-CFG-013, TXG-CFG-015, TXG-CFG-016, TXG-CFG-017, TXG-CFG-018
-# @spec TXG-CFG-020
+# @spec TXG-CFG-013, TXG-CFG-015, TXG-CFG-016, TXG-CFG-018, TXG-CFG-020
 def transaction_graph_config_errors(
     vllm_config: Any, *, has_state_group_layouts: bool
 ) -> list[str]:
@@ -280,8 +247,8 @@ def transaction_graph_config_errors(
     configuration duck-typed and changes nothing. The hook configuration's
     own conditions (graph mode, breakable piecewise, compilation mode,
     platform, graph selection) are ``engine_flags.runner_mode_refusals``'s and
-    are not repeated here; the runner-mode condition below is this option's
-    narrower one.
+    are not repeated here. Neither ``async_scheduling`` nor a runner mode is
+    a condition of this option (TXG-CFG-018).
     """
     model_config = getattr(vllm_config, "model_config", None)
     hf_config = getattr(model_config, "hf_config", None)
@@ -312,17 +279,4 @@ def transaction_graph_config_errors(
             "under --enforce-eager, so no cell would be captured (remove "
             f"--enforce-eager to run the hook configuration, or remove {KEY})"
         )
-    scheduler = getattr(vllm_config, "scheduler_config", None)
-    scheduling = getattr(scheduler, "async_scheduling", None)
-    if scheduling is not False:
-        shown = (
-            "unset, which the target core resolves to asynchronous scheduling"
-            if scheduling is None
-            else repr(scheduling)
-        )
-        errors.append(
-            f"{KEY} needs synchronous scheduling, and async_scheduling is "
-            f"{shown} (pass --no-async-scheduling)"
-        )
-    errors.append(_runner_mode_condition(vllm_config))
     return [error for error in errors if error is not None]

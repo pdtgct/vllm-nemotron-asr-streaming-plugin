@@ -32,12 +32,10 @@ Configuration module (imports no vLLM; TXG-CFG-012)
   ``vllm_config.scheduler_config.max_num_seqs``,
   ``.max_num_batched_tokens`` (``None`` while unresolved, TXG-CFG-015),
   ``.max_num_active_seqs`` (``None`` when unset: the admission limit is then
-  ``max_num_seqs``, TXG-CFG-005, TXG-CFG-020) and ``.async_scheduling``
-  (TXG-CFG-017); ``vllm_config.cache_config.num_gpu_blocks_override``
-  (TXG-CFG-005);
-  ``vllm_config.compilation_config.cudagraph_mode`` and ``.mode`` (``None``
-  while unset; NONE is a mode whose value is 0, TXG-CFG-018); the geometry
-  through ``lookahead.served_lookahead(hf_config)`` (REG-LA-001).
+  ``max_num_seqs``, TXG-CFG-005, TXG-CFG-020);
+  ``vllm_config.cache_config.num_gpu_blocks_override`` (TXG-CFG-005); the
+  geometry through ``lookahead.served_lookahead(hf_config)`` (REG-LA-001).
+  It reads neither ``async_scheduling`` nor a runner mode (TXG-CFG-018).
   :func:`config_errors` passes the capability as that keyword.
 
 Model module

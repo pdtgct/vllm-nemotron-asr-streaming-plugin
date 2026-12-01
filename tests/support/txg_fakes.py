@@ -101,18 +101,19 @@ def engine_config(
     num_gpu_blocks_override: Any = None,
     kv_cache_memory_bytes: int | None = None,
     enable_extensible_kv_cache: Any = _DEFAULT,
-    async_scheduling: Any = False,
+    async_scheduling: Any = None,
     enforce_eager: bool = False,
-    cudagraph_mode: Any = GraphMode.NONE,
-    compilation_mode: Any = CompilationMode.NONE,
+    cudagraph_mode: Any = None,
+    compilation_mode: Any = None,
     device_type: str = "cuda",
 ) -> SimpleNamespace:
     """An engine configuration double in core's attribute shape.
 
-    The defaults meet the restricted startup (TXG-CFG-017, TXG-CFG-018):
-    synchronous scheduling, ``cudagraph_mode`` and compilation mode NONE,
-    under core's default KV-cache sizing: neither ``num_gpu_blocks_override``
-    nor ``kv_cache_memory_bytes`` is set, so the extensible KV cache is on.
+    The defaults are the plain serve command's as the configuration hook
+    sees them (TXG-CFG-018): ``async_scheduling``, ``cudagraph_mode`` and
+    the compilation mode unset, under core's default KV-cache sizing:
+    neither ``num_gpu_blocks_override`` nor ``kv_cache_memory_bytes`` is
+    set, so the extensible KV cache is on.
     ``enable_extensible_kv_cache`` resolves as core resolves it
     (``VllmConfig._resolve_extensible_kv_cache``): on for a CUDA device when
     neither fixed setting is set, otherwise off; an explicit value replaces

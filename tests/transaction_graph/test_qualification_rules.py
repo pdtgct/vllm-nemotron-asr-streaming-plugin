@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """The tier 5 decision rules (``support.txgcap_qual``) on hand-made figures:
 each biconditional at and across its boundary, the void rule and seed list,
-the preregistration freeze, the ``U_api`` procedure, the restricted startup
+the preregistration freeze, the ``U_api`` procedure, the plain startup
 of every qualifying engine and its KV-cache sizing, the record of every run,
 the exactness runs' headroom, and the choice of ``N`` (TXG-QUAL-001, -005,
 -010, -013, -014, -016 to -018, -025, -027, -029). CPU only; no vLLM."""
@@ -300,21 +300,26 @@ def test_fits_means_both_captures_under_max_num_seqs_plus_one_with_the_estimate(
     assert q.estimate_enabled() == {q.ESTIMATE_ENV: "1"}
     assert "kv_cache_memory_bytes" not in settings
     assert {k: v for k, v in settings.items() if k not in KV_SETTINGS} == (
-        q.restricted_startup()
+        q.plain_startup()
     )
 
 
 # @spec TXG-QUAL-001
-def test_the_restricted_startup_names_no_kv_cache_setting():
-    """The restricted startup is synchronous scheduling and an explicit NONE
-    runner and compilation mode (TXG-CFG-017, TXG-CFG-018) and nothing else:
-    every qualifying engine runs at core's default KV-cache sizing, the one a
-    serve command without KV-cache options selects, unless a spec names a
-    fixed block count or budget."""
-    settings = q.restricted_startup()
-    assert settings["async_scheduling"] is False
-    assert settings["compilation_config"] == {"cudagraph_mode": "NONE", "mode": 0}
-    for name in (*KV_SETTINGS, "enable_extensible_kv_cache"):
+def test_the_plain_startup_names_no_runner_scheduling_or_kv_cache_setting():
+    """Every qualifying engine runs the plain serve command's runner and
+    scheduling (TXG-CFG-018): no ``async_scheduling`` and no compilation
+    setting, so core resolves asynchronous scheduling and reduces its default
+    modes to NONE; and core's default KV-cache sizing, the one a serve
+    command without KV-cache options selects, unless a spec names a fixed
+    block count or budget."""
+    settings = q.plain_startup()
+    for name in (
+        "async_scheduling",
+        "compilation_config",
+        "enforce_eager",
+        *KV_SETTINGS,
+        "enable_extensible_kv_cache",
+    ):
         assert name not in settings, name
     assert q.kv_cache_sizing() == {}, "core's default sizing sets an option"
 
@@ -374,7 +379,9 @@ def test_the_driver_runs_b_hook_with_the_same_settings_and_the_estimate():
             k: v for k, v in b.items() if k != "hf_overrides"
         }, mode
         assert d.run_sizing(on) == d.run_sizing(off) == sizing, mode
-        assert a["async_scheduling"] is False
+        # The plain serve command's scheduling and runner settings
+        # (TXG-CFG-018): neither is set.
+        assert "async_scheduling" not in a and "compilation_config" not in a, a
         assert d.engine_env(on)[q.ESTIMATE_ENV] == "1"
         if sizing == Sizing.EXTENSIBLE:
             assert not set(KV_SETTINGS) & set(a), a

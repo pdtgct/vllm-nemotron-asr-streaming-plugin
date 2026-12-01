@@ -123,10 +123,12 @@ addresses, which the model reads at capture from the target core's state-group l
 at every capture a cell addresses only block 0, the only page core guarantees backed then, and it
 reaches each held page at replay by the block ID the step carries; core keeps the layout's base,
 strides and page count until it releases the KV cache, so the extensible KV cache's growth needs
-no recapture. On the target core the option starts only under a *restricted startup*:
-synchronous scheduling (`--no-async-scheduling`) and explicit `-cc.cudagraph_mode none -cc.mode
-none`. Every other startup with the option on is refused, naming each unmet condition and its
-remedy. The option runs under every KV-cache sizing core offers. The state pages must number at
+no recapture. The option starts under the serve command's own scheduling and runner settings:
+every `async_scheduling` value and every runner mode the hook configuration accepts, which core
+resolves to NONE. Under asynchronous scheduling the worker still collects each step's commit
+status before it prepares the next step, and the model state refuses a step prepared while an
+earlier real step is uncollected, so the cells' fixed buffers serve one step at a time. The
+option runs under every KV-cache sizing core offers. The state pages must number at
 least the admission limit plus one: core's scheduler refuses fewer state pages than requests that
 can be active, and core builds it only after the model's captures, so the plugin refuses a
 smaller `--num-gpu-blocks-override` at startup, and a smaller page count under a fixed or
@@ -134,8 +136,9 @@ profiled budget when the serving capture first reads the state pages, with a lar
 or budget, or a lower admission limit, as the remedy. Under the extensible KV cache the count is
 known only after the captures, and core's scheduler refuses a count too small for the requests
 that can be active, naming a lower `--max-num-seqs` or a larger cache as the remedy. Every
-declared population is at most the admission limit. The restriction lifts when the qualification
-covers asynchronous scheduling and the reduced runner modes (Future roadmap).
+declared population is at most the admission limit. The option's served results ran with
+synchronous scheduling and an explicit NONE runner mode; the same checks under the serve
+command's settings await an A40 round (Future roadmap).
 
 ### 5. Graphed segments by default
 
@@ -234,8 +237,8 @@ sizes from them.
 - Transaction graphs become the default configuration. They ship opt-in until the default-on gate
   in the `transaction-graph` design passes and the maintainers approve the change; every design choice keeps
   that path open (cells keyed by geometry, no configuration that only an opt-in feature tolerates),
-  and the restricted startup the option needs on the target core (Approach, section 4) is lifted
-  before the option becomes the default.
+  and the option starts under the default serve command's settings (Approach, section 4), whose
+  served qualification precedes the option becoming the default.
   Once the option is on by default, `--enforce-eager` turns it off with a log line; an explicit
   request for it under `--enforce-eager` is refused.
 - The default configuration runs graphed segments (Approach, section 5). Tiers 1 to 4 are
@@ -361,10 +364,10 @@ the leaf designs cite them where they depend on them.
   runs. Python `>=3.11,<3.15`.
 - **Engine settings.** The resolved engine settings must be no prefix caching and a runner that
   captures no CUDA graph over the model's forward and compiles none of the model, and the plugin
-  refuses to start otherwise. Asynchronous scheduling is accepted with transaction graphs off:
-  core's per-request barrier for state models advances each stream one step at a time. With
-  transaction graphs on, the restricted startup requires synchronous scheduling (Approach,
-  section 4). The forward plans each step on the
+  refuses to start otherwise. Asynchronous scheduling is accepted with transaction graphs on or
+  off: core's per-request barrier for state models advances each stream one step at a time, and
+  the worker collects each step's commit status before it prepares the next step, which the
+  model state checks (Approach, section 4). The forward plans each step on the
   host and replays the model's own graphs, which a runner graph of core's cannot record, so the
   model owns every graph it runs. Two configurations give such a runner:
   - `--enforce-eager`. Core then runs none of the three graph-capture hooks (it still calls
@@ -375,8 +378,8 @@ the leaf designs cite them where they depend on them.
     the model supports no runner graphs, so core resolves every `cudagraph_mode` it can reduce to
     NONE; the plugin accepts each mode that resolves so and each compilation mode that compiles
     nothing in the model, and refuses the rest with a remedy (the `registration` design, Runner
-    configurations). With transaction graphs on it accepts only an explicit NONE for both
-    (Approach, section 4). A serve command without runner options selects this configuration.
+    configurations), with transaction graphs on or off. A serve command without runner options
+    selects this configuration.
     Every graph the model runs, segment graphs and transaction graphs alike, is then captured in
     `capture_cudagraphs`, and none on the profiling dummy step. This configuration is accepted
     only when it selects at least one graph that the hook captures; the `registration` design
@@ -462,8 +465,10 @@ the leaf designs cite them where they depend on them.
   sizing. The plugin refuses the CuMem allocator and sleep mode (`registration`'s REG-ENG-003).
   With transaction graphs on, every sizing arises: the extensible KV cache (measured after the
   captures); a profiled budget with it off and the estimate enabled (the estimate over a
-  profiling KV cache of exactly one block, since the restricted startup's explicit NONE leaves
-  core no capture sizes); a fixed block count (the estimate, when enabled, over a profiling KV
+  profiling KV cache of `min(max_num_seqs, max_cudagraph_capture_size)` blocks under the serve
+  command's runner mode, which core reduces to NONE only when it initializes that cache, and of
+  one block under an explicit NONE, which leaves core no capture sizes; the cells capture over
+  block 0 of it either way); a fixed block count (the estimate, when enabled, over a profiling KV
   cache of that many blocks); and a fixed `--kv-cache-memory-bytes` (no estimate).
 - **Engine surface.** Session operations use only `AsyncLLM` / `EngineClient` public and
   RFC-proposed calls, never `engine_core` or scheduler internals. The model adapter's own
@@ -484,8 +489,9 @@ the leaf designs cite them where they depend on them.
   v0.4.0b1 reads the factory's served cadences when it starts and passes a cadence to `open`, so
   it fails startup against this plugin. The experimental native-burst mode requires the
   160 ms geometry. Transaction graphs require the 80 or 160 ms geometry and native burst off.
-  The plugin refuses native burst on the target core and accepts transaction graphs there only
-  under the restricted startup (the `registration` design, Engine settings).
+  The plugin refuses native burst on the target core and accepts transaction graphs there with
+  every scheduling setting and runner mode the hook configuration accepts (the `registration`
+  design, Engine settings).
 - **Admission on stage 1.** Core admits a state stream when `AsyncLLM.generate` opens it, before it
   reads any input, and refuses one with `StreamAdmissionError` (reasons `active_limit`, at core's
   admission limit, and `engine_paused`). Core's `/v1/realtime` sends `session.created` when it
@@ -544,7 +550,7 @@ the leaf designs cite them where they depend on them.
 | Graph-memory accounting | Core's own accounting, through the capture hook: its graph-memory estimate (the profiling capture over core's minimal profiling KV cache, then the serving capture into core's graph pool) when it runs, or, under the extensible KV cache, its reading of free memory after the serving capture, from which it sizes the KV cache | A model-owned admission inventory and graph pool, retained through the profiling window and checked against the serving capture: core's estimate, or its reading after capture, already measures the same graphs before it sizes the state pages, and the inventory needs its own fit rule and release check. Extrapolating from one captured cell: unsound, because cells do not share memory predictably |
 | Served geometry | One per server, any of the five implemented geometries, fixed at startup; the checkpoint's default lookahead unless `num_lookahead_tokens` overrides it | A served set with a cadence chosen per stream: every geometry is warmed and captured, multiplying graph memory and startup time (the default segment graphs retain about 2.3 GiB at 64 rows at 320 ms, and capture takes about a minute), and a model loaded in Hugging Face Transformers already fixes its lookahead the same way. Only the card's four lookaheads: drops the tested 160 ms geometry. A fixed plugin default such as 160 ms: overrides what the checkpoint declares |
 | Transaction graphs by geometry | First release: the 80 and 160 ms geometries; cells are keyed by geometry so that more geometries add cells, not a redesign | All five at once: the 320 to 1120 ms geometries have no exactness or latency evidence for transactions the replay accepts; they are needed for default-on and follow as measured increments |
-| Transaction graphs on the target core | Offered under the restricted startup (Approach, section 4): synchronous scheduling and explicit NONE modes, under every KV-cache sizing, with every capture over block 0 | Refuse the option until the qualification covers every KV-cache sizing: the KV-cache sizings need no exactness qualification of their own, because the cells address the same block IDs under each, and tier 5 checks startup and served equality at the default sizing. Capture over model-owned scratch pages: core permits a capture over memory the model owns, but every step would then copy each row's state between the scratch and its page. Require an explicit block count or budget: core's capture rule makes the default sizing safe for the cells, and a serve command without KV-cache options sets neither |
+| Transaction graphs on the target core | Offered under the serve command's scheduling and runner settings (Approach, section 4), under every KV-cache sizing, with every capture over block 0 and the call order checked in the model state | Require synchronous scheduling and an explicit NONE runner mode (the earlier restricted startup): it rested on missing evidence, not on a known failure, since the worker stays one step at a time under asynchronous scheduling and a reduced mode leaves the runner capturing nothing. Refuse the option until the qualification covers every KV-cache sizing: the KV-cache sizings need no exactness qualification of their own, because the cells address the same block IDs under each, and tier 5 checks startup and served equality at the default sizing. Capture over model-owned scratch pages: core permits a capture over memory the model owns, but every step would then copy each row's state between the scratch and its page. Require an explicit block count or budget: core's capture rule makes the default sizing safe for the cells, and a serve command without KV-cache options sets neither |
 | Steps that mix CHUNK and other rows under transaction graphs | Split by kind: a chunk graph at the step's CHUNK count and an echo graph at its other rows' count, two launches under one reservation; freshness and file membership are per-row masks | One graph per exact (row count, CHUNK count): one launch, but P + 1 graphs per row count (98 for counts 1, 31 and 63; about 594 for 1 to 33). Pad the other rows into a chunk graph: changes the encoder's batch dimension, so bitwise equality is unlikely. Run mixed steps without transaction graphs: if streams are paced independently and 90 % of rows are CHUNK, an illustrative estimate puts about 57 %, 81 % and 97 % of steps at 8, 16 and 32 rows as mixed, so under that assumption the option would cover few steps (the served mix is unmeasured) |
 | Default segment execution | `eager-graphed` encoder at the capture-size grid, padded, and `dense-graphed` decoder at padded tiers: the fastest pair measured, with equal transcripts (in this plugin on A40 at 320 ms and 64 rows, median final latency about 416 → 163 ms and p95 789 → 243 ms in one light run; on the in-tree copy, on A100 at 160 ms and 64 streams under overload, encoder graphs with the batch-folded convolution cut regular service time about 52 %, without per-component attribution; the decoder graphs cut median final latency 58 % on A100 with 4 streams at 160 ms and the eager encoder, and 2 to 5 times on A40 with 32 streams at 560 and 1120 ms); bounded by `max_num_seqs`, which the serve command sets | The eager arms: the slowest measured pair, kept as the reference. The compiled `dense-graphed` encoder: lower host time per call, but its serving result was mixed (median response time rose). The `compact-eager` decoder: beaten by `dense-graphed` |
 | Encoder capture sizes | Core's default grid pattern below `max_num_seqs`, plus `max_num_seqs`; a bucket pads to the next size; transcript-equal outside batch-invariant mode, bitwise inside it; exact counts selectable; measured on an A40 at 320 ms: ready 35.5 s at 64 rows and 183.4 s at 512, with the same transcripts as exact counts | Every count from 1 to `max_num_seqs`: bitwise per step, but startup measured 76 s at 64 rows and 1,938 s at 512 on an A40 at 320 ms. Powers of two: 10 graphs at 512, but a 257-row bucket replays 512 rows. A capture cap with split replays or eager above it: bounds memory, but adds replays or an eager serving path per step, and leaves transaction-graph cells above the cap without encoder storage. The grid is arm-independent, so the compiled `dense-graphed` encoder's capture through core's hook (Future roadmap) uses it with fewer compiled shapes |
@@ -571,7 +577,7 @@ implementations differ:
 | Live streaming (`/v1/realtime`, frontends) | no | designed for it (frontends once the session factory runs on the target core) |
 | Whole-file length | encoder frames ≤ min(5000, `max_model_len`): files above about 164 s are refused at the default `max_model_len` of 2048, above about 400 s at 5000 | no model limit by design; one state page walks the file in bounded steps |
 | Lookahead | accepted by the model per request; its transcription API sets only the language, so the processor default applies | the server's one geometry, fixed at startup, for streams and files alike |
-| Engine settings | Model Runner V2, `--enforce-eager`, TP = PP = 1; no quantization or speculative decoding | no prefix caching, a runner that captures no graph over the forward under any accepted `cudagraph_mode`; asynchronous scheduling accepted with transaction graphs off (Constraints) |
+| Engine settings | Model Runner V2, `--enforce-eager`, TP = PP = 1; no quantization or speculative decoding | no prefix caching, a runner that captures no graph over the forward under any accepted `cudagraph_mode`; asynchronous scheduling accepted with transaction graphs on or off (Constraints) |
 
 ## Success Metrics
 
@@ -600,8 +606,8 @@ runs on neither build until then, so no leg that drives it through a real engine
 5. **Transaction graphs** (opt-in; met separately at 80 ms and at 160 ms, on the A40 at FP32,
    on stage 1):
    - the graphs are captured through #67583's capture hook with `cudagraph_mode` NONE, without
-     `--enforce-eager` and without a model-owned graph pool, under the restricted startup
-     (Approach, section 4) and core's default KV-cache sizing, which the option-off runs share;
+     `--enforce-eager` and without a model-owned graph pool, under the serve command's
+     scheduling and runner settings (Approach, section 4) and core's default KV-cache sizing, which the option-off runs share;
      the checks that need core's graph-memory estimate run under a fixed
      `--num-gpu-blocks-override` with the estimate enabled;
    - "option-off" below means the same engine configuration with only the option changed: both
@@ -641,11 +647,11 @@ runs on neither build until then, so no leg that drives it through a real engine
      the plugin's binding check accepting core's extension, with no recapture and the option still
      on, later steps replaying the cells, and transcripts equal to the option-off run's, and a
      check under a profiled budget with the extensible KV cache off shows the profiling capture
-     over its one-block profiling KV cache; under a fixed budget the startup log reports the
+     over block 0 of its profiling KV cache; under a fixed budget the startup log reports the
      uncharged graph memory, and under the extensible KV cache the measured graph memory; each
      refusal in Constraints refuses its configuration (the option
-     under `--enforce-eager`, at a geometry other than 80 or 160 ms, with native burst, outside the
-     restricted startup, with a population above core's admission limit, with a
+     under `--enforce-eager`, at a geometry other than 80 or 160 ms, with native burst, under a
+     runner mode the hook configuration refuses, with a population above core's admission limit, with a
      `--num-gpu-blocks-override` below that limit plus one, on a core without
      #67583's hooks or without the state-group layout accessor);
    - TLA+ models of the capture lifecycle on the hook, versioned in this repository as a system
@@ -686,11 +692,12 @@ that retained more graph memory than that profiling capture.
 - **Runner-captured graphs.** Core capturing graphs over the model's forward, piecewise through
   breakable CUDA graphs or full. Trigger and shape: the `registration` design, Future roadmap
   items 5 to 7.
-- **Transaction graphs beyond the restricted startup.** The option needs synchronous scheduling
-  and an explicit NONE runner and compilation mode on the target core (Approach, section 4).
-  Trigger: the qualification covers the reduced modes and asynchronous scheduling. Shape: the
-  `registration` design, Future roadmap item 8, and the `transaction-graph` design's Future
-  roadmap.
+- **Transaction graphs under the serve command, served.** The option starts under the serve
+  command's scheduling and runner settings, but its served results ran with synchronous
+  scheduling and an explicit NONE runner mode (Approach, section 4). Trigger: the A40 round that
+  reruns the served comparisons, failure and recovery, the refusals and the memory checks under
+  the serve command's settings. Shape: the `registration` design, Future roadmap item 8, and the
+  `transaction-graph` design's Future roadmap.
 - **One size list for every padded graph.** The decoder's tiers on the encoder's grid. Trigger: a
   measurement shows the decoder's power-of-two padding costing latency. Shape: the decoder calls
   the encoder's size function.

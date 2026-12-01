@@ -290,17 +290,35 @@ def _sized(config, sizing):
 TRANSACTION_GRAPHS_ON = {"transaction_graph_populations": [2]}
 
 
+#: The runner and scheduling settings construction sees: the plain serve
+#: command (``-O2``: core's build leaves FULL_AND_PIECEWISE with
+#: ``VLLM_COMPILE`` and resolves an unset ``async_scheduling``), and an
+#: explicit NONE with synchronous scheduling.
+_STARTUPS = {
+    "plain-async": dict(
+        cudagraph="full_and_piecewise", mode="compile", async_scheduling=True
+    ),
+    "plain-sync": dict(
+        cudagraph="full_and_piecewise", mode="compile", async_scheduling=False
+    ),
+    "explicit-none-sync": dict(cudagraph="none", mode="none", async_scheduling=False),
+}
+
+
+@pytest.mark.parametrize("startup", list(_STARTUPS))
 @pytest.mark.parametrize("sizing", list(_SIZINGS))
 @pytest.mark.parametrize("stage", ["model", "model-state"])
-# @spec REG-ENG-006, REG-VAL-008, REG-018, TXG-CFG-016, TXG-CFG-003, TXG-CFG-011
-def test_construction_accepts_transaction_graphs_under_the_restricted_startup(
-    stages, stage, sizing
+# @spec REG-ENG-001, REG-ENG-006, REG-ENG-011, REG-VAL-008, REG-018
+# @spec TXG-CFG-016, TXG-CFG-018, TXG-CFG-003, TXG-CFG-011
+def test_construction_accepts_transaction_graphs_under_every_startup(
+    stages, stage, sizing, startup
 ):
     """On the target core (``ModelState.state_group_layouts`` defined), with
-    synchronous scheduling, explicit ``cudagraph_mode`` and compilation mode
-    NONE and a population within the admission limit, construction accepts
-    transaction graphs under every KV-cache sizing core offers."""
-    settings = {"hf": TRANSACTION_GRAPHS_ON}
+    a population within the admission limit, construction accepts
+    transaction graphs under asynchronous and synchronous scheduling, under
+    the modes core's build leaves for the plain serve command and under an
+    explicit NONE, and under every KV-cache sizing core offers."""
+    settings = {"hf": TRANSACTION_GRAPHS_ON, **_STARTUPS[startup]}
     if stage == "model":
         config = _sized(stages.config(right_context=0, **settings), sizing)
         stages.model(config)
@@ -311,33 +329,33 @@ def test_construction_accepts_transaction_graphs_under_the_restricted_startup(
         stages.state(config, model)
 
 
-@pytest.mark.parametrize("sizing", list(_SIZINGS))
 @pytest.mark.parametrize("stage", ["model", "model-state"])
-# @spec REG-ENG-006, REG-VAL-008, TXG-CFG-016, TXG-CFG-017, TXG-CFG-011
-def test_construction_refuses_transaction_graphs_outside_the_restricted_startup(
-    stages, stage, sizing
-):
-    """Asynchronous scheduling (TXG-CFG-017) is refused at construction under
-    every KV-cache sizing, naming that condition; nothing is refused for the
-    KV-cache sizing or for the state layer itself."""
+# @spec REG-ENG-005, REG-ENG-006, REG-ENG-021, TXG-CFG-018
+def test_construction_refuses_full_with_transaction_graphs_as_without(stages, stage):
+    """FULL is refused with transaction graphs on by the hook configuration's
+    graph-mode condition, with the remedy it names with them off; no
+    transaction-graph condition is added."""
     from support import txg_conditions as c
 
-    settings = {
-        "hf": TRANSACTION_GRAPHS_ON,
-        "async_scheduling": True,
-    }
-    if stage == "model":
-        config = _sized(stages.config(right_context=0, **settings), sizing)
-        message = _refusal(stages.model, config)
-    else:
-        config = _sized(stages.config(right_context=0), sizing)
-        model = stages.model(config)
-        stages.apply(config, **settings)
-        message = _refusal(stages.state, config, model)
-    assert rc.TRANSACTION_GRAPH_KEY in message, message
-    assert c.found(c.NO_ASYNC_SCHEDULING, message), message
-    assert not c.is_sizing_condition(message), message
-    _no_state_layer_refusal(message)
+    messages = []
+    for hf in (None, TRANSACTION_GRAPHS_ON):
+        settings = {"hf": hf, "cudagraph": "full", "mode": "compile"}
+        if stage == "model":
+            config = stages.config(right_context=0, **settings)
+            messages.append(_refusal(stages.model, config))
+        else:
+            config = stages.config(right_context=0)
+            model = stages.model(config)
+            stages.apply(config, **settings)
+            messages.append(_refusal(stages.state, config, model))
+    off, on = messages
+    assert rc.TRANSACTION_GRAPH_KEY not in off, off
+    for message in (off, on):
+        assert "cudagraph_mode FULL" in message, message
+        assert re.search(r"(?i)leave cudagraph_mode unset", message), message
+    assert not c.found(c.NO_ASYNC_SCHEDULING, on), on
+    assert not c.found(c.RUNNER_MODES_NONE, on), on
+    _no_state_layer_refusal(on)
 
 
 # ---------------------------------------------------------------------------
@@ -1296,7 +1314,7 @@ def test_the_target_core_returns_no_state_layer_condition(value):
 
 
 # @spec TXG-CFG-016, TXG-CFG-003
-def test_the_target_core_accepts_a_valid_option_under_the_restricted_startup():
+def test_the_target_core_accepts_a_valid_option_under_the_plain_startup():
     from support import txg_api as api
     from support.txg_fakes import engine_config, hf_config
 

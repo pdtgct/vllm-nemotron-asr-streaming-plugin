@@ -251,15 +251,17 @@ capture sizes).
 
 ## Engine settings
 
-The persistent-state model needs one copy of each session's state and a single device. With
-transaction graphs off it accepts asynchronous scheduling in every setting (`async_scheduling`
-`True`, `False` or unset): core's per-request barrier for state models schedules no state request
-while the output of its previous step is still in flight, so each stream still advances one step
-at a time. With transaction graphs on it accepts only `False` (the restricted startup, below). The worker
-also stays one step at a time for the model under either setting: it runs a step's
-`postprocess_state` before it executes the next step, and there the model waits for the step's
-commit event, which follows every device read of the step's staged inputs and state, then reads
-the step's commit status. A request that leaves the engine (finish, abort, error; core never
+The persistent-state model needs one copy of each session's state and a single device. It
+accepts asynchronous scheduling in every setting (`async_scheduling` `True`, `False` or unset),
+with transaction graphs on or off: core's per-request barrier for state models schedules no state
+request while the output of its previous step is still in flight, so each stream still advances
+one step at a time. The worker also stays one step at a time for the model under either setting:
+it runs a step's `postprocess_state` before it executes the next step (core's `sample_tokens`
+runs it right after `execute_model`, and the engine loop executes no step before that call), and
+there the model waits for the step's commit event, which follows every device read of the step's
+staged inputs and state, then reads the step's commit status. The model state enforces that
+order: its `prepare_inputs` raises while an earlier real step's commit status awaits collection
+(Model-state interface, Call order; REG-MS-007). A request that leaves the engine (finish, abort, error; core never
 preempts a request whose state cannot be recomputed) reaches the model state through
 `remove_request`, which core calls when it applies the next step's finished request IDs, also on
 a step with no forward work. The model state retires a file request in that call and a stream
@@ -270,11 +272,8 @@ specified (Future roadmap 9), so it meets asynchronous scheduling nowhere yet. T
 refuses:
 - on this core, native burst (`experimental_native_burst`), at model construction and in the
   configuration hook, naming the state layer and the remedy of removing it;
-- while transaction graphs are on, every startup outside the **restricted startup** of the
-  `transaction-graph` design's configuration checks: an `async_scheduling` other than `False`
-  (TXG-CFG-017) and a `cudagraph_mode` or compilation mode other than an explicit NONE
-  (TXG-CFG-018), each named with its remedy, until the qualification covers the other settings
-  (Future roadmap 8); a core whose `ModelState` lacks `state_group_layouts` (TXG-CFG-016); and a
+- while transaction graphs are on, the `transaction-graph` design's configuration checks, among
+  them a core whose `ModelState` lacks `state_group_layouts` (TXG-CFG-016); and a
   population above core's admission limit (`--max-num-active-seqs`, or `max_num_seqs` when it is
   unset), which no step can reach (TXG-CFG-020); and a `--num-gpu-blocks-override` below the
   admission limit plus one, which core's scheduler would refuse only after both captures
@@ -413,11 +412,10 @@ command without runner options selects. A refusal names each unmet condition wit
 every remedy that names `--enforce-eager` also names removing `transaction_graph_populations`
 when it is set (the option is refused under `--enforce-eager`).
 
-While transaction graphs are on, the hook configuration narrows to explicit
-`-cc.cudagraph_mode none -cc.mode none` (TXG-CFG-018): every other accepted mode, an unset one
-included, is refused, and the remedies of the graph-mode, breakable-piecewise and
-compilation-mode conditions name only `-cc.cudagraph_mode none` and `-cc.mode none`. The
-`transaction-graph` design owns that condition; this design's conditions still apply beside it.
+Transaction graphs change none of these conditions or remedies (TXG-CFG-018): every mode this
+section accepts, an unset one included, is accepted with them on, and the resolved-mode check at
+`initialize_kv_cache` (REG-ENG-017) is the one check that core's runner captures no graph over
+the forward.
 
 One function in `engine_flags` holds these conditions. Three stages apply it, each to what core
 has settled by then:
@@ -453,7 +451,9 @@ mode reduced while the configuration is built, has no capture sizes and so holds
 block count, the serving page count (`may_override_num_blocks` in
 `vllm/v1/core/kv_cache_planning.py`). The model's graphs and its serving state pages do not
 change; the profiling capture's transient memory does (Future roadmap 3). Transaction-graph cells
-capture over block 0 alone, so the profiling KV cache's page count does not limit them.
+capture over block 0 alone, under either count: every capture row names block 0 and is rejected,
+so the cells read the null page, store to no page and never address the other profiling pages,
+and the profiling KV cache's page count does not limit them.
 
 ### Qualification of the runner configurations
 
@@ -898,7 +898,7 @@ these overrides, which the runner calls on the worker:
 | `add_request(req_index, new_req_data)` | Decides a pending removal, records the request (its prompt, slot, admission generation, `NewRequestData` and whether it is shaped as the processor builds it, Request shape, below) and takes a file request's samples (State-slot access; the `transcription` design). |
 | `remove_request(req_id)` | Decides a pending removal, then retires a file request at once or records a stream request as the one pending removal, which the model state's next call decides (State-slot access). |
 | `initialize_kv_cache(kv_cache_config, block_tables)` | Checks that the one KV-cache group holds exactly the state layer and that core bound its pages, then the resolved runner mode (REG-ENG-017). |
-| `prepare_inputs(input_batch, req_states)` | Decides a pending removal, classifies the step (Execution memory), fails at planning a real row that schedules more than one token (Error boundary, below), binds the step's rows to their slots and plans the step once. |
+| `prepare_inputs(input_batch, req_states)` | Refuses the step while an earlier real step's commit status awaits collection (Call order, below), then decides a pending removal, classifies the step (Execution memory), fails at planning a real row that schedules more than one token (Error boundary, below), binds the step's rows to their slots and plans the step once. |
 | `prepare_attn(...)` | Decides a pending removal, builds no attention metadata and returns `{}`; refuses a capture, a FULL step and a micro-batch (REG-ENG-029). |
 | `postprocess_state(...)` | Waits for the step's commit event, collects the step's commit status, applies file queue counts, and records the step's failed requests (Row failure, below). |
 | `take_failed_requests()` | Returns the requests `postprocess_state` recorded as failed and clears the record. |
@@ -944,6 +944,25 @@ starts nor continues a request, except core's continuation of a file request (St
 also raises for the configuration and lifecycle refusals of Engine settings and Execution memory. A
 planning fault that no list here names takes its class by the same test: it fails the request when
 the request's own prompt or multimodal items can cause it, and raises otherwise (REG-STATE-015).
+
+**Call order.** Core collects every real step before it prepares the next: `sample_tokens` runs
+`postprocess_state` right after `execute_model`, under synchronous and asynchronous scheduling
+alike, and the engine loop executes no step before that call. The model's commit status slot,
+its step staging and transaction graphs' fixed-address buffers rely on that order, so
+`prepare_inputs` checks it first: if an earlier real step's commit status awaits collection (its
+forward staged a commit or recorded its commit event, and no `postprocess_state` has collected
+it), it raises, before it decides a pending removal or reads the batch, naming the step and its
+requests and stating that a fresh engine is required (REG-MS-007). The check changes nothing, so
+a later `postprocess_state` still collects the earlier step. Calls that are not real steps are
+exempt by construction: a dummy step (core's profiling run, its kernel warm-up and the dummy
+forwards around the serving capture) stages no commit and is never collected, the captures run
+in `capture_cudagraphs` and prepare no step, and a step whose forward raised before it staged left
+nothing to collect. The violation is a break of core's contract that would recur on every step,
+not a fault of one request, so the model state raises as it does for the other contract
+violations (Error boundary): failing the step's requests and serving on would leave a server that
+reports healthy and fails every stream at its next step. Core reports the engine dead, and an
+engine restart recovers. Before this check, `prepare_inputs` replaced an uncollected plan
+silently, and only the commit sink's refusal of a second reservation failed the next forward.
 
 **Request identity.** A request's ID is also the client's: core's `add_request` checks only that it
 is a string, and its msgpack decoder and `NewRequestData` keep it as sent, the empty string
@@ -1365,7 +1384,7 @@ adding it here and to the import-time check.
 | Graphed arms without static graphs | A stand-in wrapper that runs each entry eagerly, keeping the graphed arms' inventory and serving path | Refusing graphed arms off CUDA; resolving the default arms to the eager arms there | The card's default arms are graphed, so a refusal would fail every non-CUDA run of the default configuration, and silently switching arms would leave the graphed staging and checks untested off CUDA; the stand-in keeps one path whose outputs equal the eager arms' |
 | Core's runner graphs over the forward | None: the model state reports `AttentionCGSupport.NEVER`, core reduces every graphed mode it can to NONE, and the plugin refuses FULL and a piecewise mode under breakable graphs | Refuse every graphed mode; register the stateful segment operations as splitting ops; breakable graphs with host planning inside break operations; core full graphs with the model running eagerly during core's capture | Refusing would make every serve command without runner options name `-cc.cudagraph_mode none` while core can already reduce the mode itself, as it does for encoder-only model states. Splitting ops split a compiled graph, and the forward is not traceable; the code between its stateful segments is index uploads and a projection. Inside a breakable graph the whole forward would be one break operation, so core would capture nothing of value until planning and staging move out of the forward (Future roadmap 5). Core's full graphs replay without calling the forward, so its host planning would not run. The model's own graphs, captured through the hook, already key on its step shapes |
 | Compilation modes | Accept NONE, `DYNAMO_TRACE_ONCE` and `VLLM_COMPILE`, which compile nothing in an undecorated model, and a requested `STOCK_TORCH_COMPILE` that core sets to NONE; refuse `STOCK_TORCH_COMPILE` that would reach the runner | Require compilation off; accept every mode | The model has no `CustomOp` subclass, whose dispatch the compilation mode's `custom_ops` selects, so a compilation mode changes no operator dispatch in the model; `STOCK_TORCH_COMPILE` compiles the whole model with `fullgraph=True`, which a forward with host reads cannot pass |
-| Asynchronous scheduling | Accepted while transaction graphs are off; refused while they are on (TXG-CFG-017) | Refuse it always; accept it with transaction graphs too | Core's per-request barrier for state models runs each stream one step at a time, which is the property the model needs; the model reads commit status in `postprocess_state`, before the next step executes. Transaction graphs' baseline `B_hook` and their qualification run synchronously, and the worker's call order under asynchronous scheduling is unverified with cells |
+| Asynchronous scheduling | Accepted with transaction graphs on or off (TXG-CFG-018), with the call order checked in `prepare_inputs` (REG-MS-007) | Refuse it always; refuse it while transaction graphs are on (the earlier restricted startup) | Core's per-request barrier for state models runs each stream one step at a time, which is the property the model needs; the model reads commit status in `postprocess_state`, before the next step executes. Transaction graphs need the same order for their fixed-address buffers, which the worker keeps under asynchronous scheduling and the model state now checks; refusing them there rested on missing evidence, not on a known failure, and their served evidence under asynchronous scheduling is pending an A40 round (Future roadmap 8) |
 | Core hooks | Required in every configuration; a core without them is refused | Detect them and fall back to profiling-step capture | One core API to test (HLD, Key Design Decisions, Core API) |
 | Load-time checks | The state-layer surface in `register()` (the six model-state hooks, `take_failed_requests`, the `recomputable` parameter, `PERSISTENT_STATE` and `SupportsPersistentState`), none of which needs a model class module; every adapter symbol at model import | All checks in `register()`; only the hooks and `recomputable` in `register()`; a check of client calls in `register()` | `register()` and the session factory do not import the model class modules, so loading the plugin stays cheap, and a core that lacks any part of the state layer fails at plugin load, before model configuration; core's speech-to-text serving imports the model class in the API server when it starts, so importing it initializes no device and loads no weights. The target core admits a stream without a client call to check, and the session factory checks its own calls |
 | Whether the forward reads positions | `persistent_state_reads_positions = False`, declared | Core's default, True | The forward discards `positions`. Core compacts this model's history either way, because its only KV-cache group is non-recomputable; with True, compaction adds every dropped token to the request's position offset, which core counts against `max_model_len`, so a long session would end with a length cap for no gain |
@@ -1375,7 +1394,7 @@ adding it here and to the import-time check.
 | State group type | `MambaSpec` with `mamba_type` `PERSISTENT_STATE` | `SHORT_CONV`, the short-convolution type with the same KV-cache shape handling; another Mamba type | Core refuses a group its tokens cannot rebuild unless its spec is a `MambaSpec` of `mamba_type` `PERSISTENT_STATE`. The model builds no attention metadata, so the backend the type selects changes nothing else for it |
 | Per-request failure | `postprocess_state` records the step's failed rows and `take_failed_requests` returns them, so core finishes each failed request alone with finish reason `error` | Raise from `postprocess_state`; retry or roll back the row in the model | A raise ends the engine, and with it every stream on the server, for one row's failure. A retry or rollback cannot recover a row: a stream row's status is final, and a file row's position has already advanced (the `transcription` design). Core's channel needs no host synchronization beyond the wait `postprocess_state` already makes |
 | Faults a request's inputs cause | Fail the request alone at planning, through the planning-failed set and `take_failed_requests`; raise only for a violation of core's contract with the model state; a fault no list names takes its class by whether a request's input can cause it | Raise for every fault; fail a contract violation per request too; raise for every unlisted fault | A direct engine client can send a multi-token prompt, a unit at another geometry or a malformed file item, and a raise would end every stream on the server for one client's input. A contract violation means core and the model disagree about a request's state, so no outcome confined to that request is safe. Raising for every unlisted fault would end the server for an input the lists missed; the class test needs no list to be complete |
-| Observing the release of the profiling KV cache | A `StorageWeakRef` taken at the profiling binding, expired at the serving binding (REG-STATE-019), in an arm under `--num-gpu-blocks-override` with transaction graphs on under the restricted startup and an arm under a profiled budget with them off | Device and allocator memory readings after core's teardown; the override arm with transaction graphs off | The only model-state call between core's teardown and the serving KV-cache allocation is `get_additional_cg_support()`, a capability query that is neither a release point nor a measurement point, so the plugin has no measurement point there without a core change; a reading at the serving binding, which follows the allocation, mixes both caches. With transaction graphs on, the override arm also exercises core's state-group layout and the profiling cells, which read the profiling KV cache; the profiled-budget arm runs with them off, so that it isolates the segment graphs' release |
+| Observing the release of the profiling KV cache | A `StorageWeakRef` taken at the profiling binding, expired at the serving binding (REG-STATE-019), in an arm under `--num-gpu-blocks-override` with transaction graphs on and an arm under a profiled budget with them off | Device and allocator memory readings after core's teardown; the override arm with transaction graphs off | The only model-state call between core's teardown and the serving KV-cache allocation is `get_additional_cg_support()`, a capability query that is neither a release point nor a measurement point, so the plugin has no measurement point there without a core change; a reading at the serving binding, which follows the allocation, mixes both caches. With transaction graphs on, the override arm also exercises core's state-group layout and the profiling cells, which read the profiling KV cache; the profiled-budget arm runs with them off, so that it isolates the segment graphs' release |
 | Rows that schedule more than one token | Fail the row's request alone at planning (REG-STATE-014; the request-shape rule's one-token clause also refuses every input that could schedule one), through the planning-failed set and `take_failed_requests`; the step's other rows run at their own token positions | Sample the row's last token and drop the others; run the row's tokens in order as several stream units, as vLLM's and SGLang's Mamba prefill scan a multi-token row from the request's state | Each token of this model's stream is one unit of audio, and the design keeps per-step work and per-request state constant: one unit per request per step, so a step's cost does not depend on what one client sends. A multi-token row would let one request's work grow within a step. Sampling the last token and dropping the rest discards audio and returns a wrong transcript with no error. Running the tokens as several units costs `k` dependent encoder and decoder passes for a `k`-unit row, which every co-batched row waits for; it needs the intermediate units' labels to pass through the model's own output queue, since core samples one position per row; and the transaction-graph cells and their per-unit checks (TXG-TXN-010, TXG-EXEC-007) would address units, not rows. Plugin-packed input never schedules a multi-token row. A consumer that needs multi-token input uses a design that re-prefills or scans history, such as Mamba prefill or bounded sessions. Running the tokens as several units is Future roadmap 14 |
 | State-layer view lifetime | Views held by reference in a cache keyed on the bound `kv_cache` object, dropped at a binding, at an identity mismatch and in `clear_cudagraphs` (State-slot access, View lifetime) | Derive the views on every read; hold weak references to the bound tensors; keep the views as plain attributes replaced at each binding | Deriving on every read needs no hook but costs about 2.7 µs per read, and weak references about 3.8 µs, against about 0.02 µs for the identity comparison (CPU measurements). Plain attributes hold the profiling KV cache until the serving binding, after core has allocated the serving KV cache |
 | Envelope-header faults | Each fault in one of REG-STATE-015's two classes, by whether a request's input can cause it (Model-state interface, Error boundary) | Raise for every envelope fault; fail the request for every one | Core lets a direct engine client bypass the processor, so a malformed item reaches planning, and a raise would end every stream on the server. A fault that no request input can cause means core and the model disagree about the step, which no per-request outcome makes safe |
@@ -1463,16 +1482,14 @@ Each item names what is deferred, the trigger that reopens it and the shape of t
 7. **`STOCK_TORCH_COMPILE`.** Trigger: item 5 leaves a forward that Dynamo can trace whole.
    Shape: accept the mode once the traced forward's transcripts equal `--enforce-eager`'s at every
    configured chunk size.
-8. **Transaction graphs beyond the restricted startup.** While transaction graphs are on, the
-   plugin accepts only synchronous scheduling and an explicit `cudagraph_mode` NONE with
-   compilation mode NONE (Engine settings), under every KV-cache sizing core offers. Triggers: for
-   the runner modes, a transaction-graph run with the option on under each reduced mode that core
-   resolves to NONE (an unset mode, FULL_DECODE_ONLY, PIECEWISE and FULL_AND_PIECEWISE under
-   `VLLM_COMPILE`), with exactness and served transcripts equal to `B_hook`'s; for scheduling, the
-   transaction-graph qualification under asynchronous scheduling. Shape: each condition drops when
-   its trigger fires; the `transaction-graph` design's Future roadmap holds the same item; here,
-   REG-ENG-001, REG-ENG-011 and REG-ENG-026 lose their transaction-graph exceptions and
-   REG-ENG-005 its narrowed remedies as each condition drops.
+8. **Transaction graphs under the plain serve command, served.** The plugin accepts transaction
+   graphs with every scheduling setting and every runner mode the hook configuration accepts
+   (Engine settings; TXG-CFG-018), and the model state enforces the call order they rely on
+   (REG-MS-007); their served results so far ran with `-cc.cudagraph_mode none -cc.mode none
+   --no-async-scheduling`. Trigger: the A40 round under the plain serve command that the
+   `transaction-graph` design's Future roadmap names, with this design's REG-ENG-032 arm and
+   REG-STATE-019 arm. Shape: `docs/evidence.md` records it; a failed comparison becomes a refusal
+   with its measured reason (REG-ENG-030).
 9. **Native burst on the state layer, with asynchronous scheduling.** Native burst is refused on
    this core: its history check requires a turn with `num_computed_tokens` 0 whose prompt is its
    whole history, and core delivers each later input compacted, with `num_computed_tokens` 1
@@ -1483,7 +1500,8 @@ Each item names what is deferred, the trigger that reopens it and the shape of t
 10. **Overlap under asynchronous scheduling.** The commit sink waits for each step's commit event
     in `postprocess_state`, so asynchronous scheduling overlaps little for this model. Trigger: a
     latency A/B that shows the wait on the critical path. Shape: read the commit status one step
-    later, from a ring of pinned buffers.
+    later, from a ring of pinned buffers; the call-order check (REG-MS-007) then admits a step
+    while the ring has a free slot.
 11. **Page initial values in core.** The layer's `initialize_pages` writes each fresh page after
     core's `StatePageInitializer` has zeroed it. Every descriptor's initializer is zero or one
     scalar (the blank label), and the layout has no bytes outside its states, so the spec's

@@ -22,6 +22,10 @@ HOOK = {
     "compilation_config": {"mode": "none", "cudagraph_mode": "none"},
 }
 EAGER = {"enforce_eager": True}
+#: The hook configuration as the plain serve command runs it: no runner flag
+#: and no scheduling flag, so core reduces its default modes to NONE and
+#: resolves an unset ``async_scheduling`` (TXG-CFG-018).
+PLAIN = {"enforce_eager": False, "async_scheduling": None}
 
 
 def _settings(**settings):
@@ -51,11 +55,11 @@ def _run(tmp_path, settings, patch, **request):
     return reply
 
 
-#: Transaction graphs on under the hook configuration and the restricted
-#: startup (TXG-CFG-017 and TXG-CFG-018), at 160 ms, with no KV-cache option:
-#: the extensible KV cache at its default.
+#: Transaction graphs on under the plain serve command's hook configuration
+#: (TXG-CFG-018), at 160 ms, with no KV-cache option: the extensible KV cache
+#: at its default.
 TXG_ON = {
-    **HOOK,
+    **PLAIN,
     "hf_overrides": {
         "num_lookahead_tokens": 1,
         "transaction_graph_populations": [4],
@@ -82,11 +86,11 @@ def test_startup_adds_no_request_before_the_first_client_request(tmp_path, runne
 #: REG-STATE-019's two arms, both with core's graph-memory estimate running
 #: and the extensible KV cache off.
 _ARMS = {
-    # transaction graphs on under the restricted startup (TXG-CFG-017 and
-    # TXG-CFG-018) and a fixed block count at 160 ms: core's state-group
-    # layout and profiling cells
+    # transaction graphs on under the plain serve command's hook
+    # configuration (TXG-CFG-018) and a fixed block count at 160 ms: core's
+    # state-group layout and profiling cells
     "block-count-override": {
-        **HOOK,
+        **PLAIN,
         "num_gpu_blocks_override": 5,
         "hf_overrides": {
             "num_lookahead_tokens": 1,

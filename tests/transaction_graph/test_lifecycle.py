@@ -250,15 +250,49 @@ def test_profiling_capture_runs_segments_warm_up_cells_then_the_margin(on_cpu):
     assert all(i < min(warmups) for i in outside), (outside, min(warmups))
 
 
+@pytest.mark.parametrize("max_num_seqs", [2, 8, 64, 512])
+@pytest.mark.parametrize("startup", ["plain", "explicit-none"])
+# @spec TXG-LIFE-004, TXG-QUAL-028
+def test_the_profiling_block_count_follows_cores_capture_sizes(
+    monkeypatch, tmp_path, startup, max_num_seqs
+):
+    """Under a profiled budget the profiling KV cache holds ``min(max_num_seqs,
+    max_cudagraph_capture_size) or 1`` blocks, with the capture sizes core's
+    own ``VllmConfig._set_cudagraph_sizes`` gives the plain startup (at most
+    ``2 * max_num_seqs`` and 512, so ``max_num_seqs`` blocks; TXG-QUAL-028's
+    ``max_num_seqs`` 8 gives 8) and none under an explicit NONE (one block)."""
+    env = t.build_on_cpu(
+        monkeypatch,
+        tmp_path,
+        n=2,
+        max_num_seqs=max_num_seqs,
+        sizing=Sizing.PROFILED,
+        startup=startup,
+    )
+    sizes = env.vllm_config.compilation_config.max_cudagraph_capture_size
+    if startup == "plain":
+        assert sizes == min(2 * max_num_seqs, 512), sizes
+        assert t.profiling_block_count(env.vllm_config) == max_num_seqs
+    else:
+        assert not sizes, sizes
+        assert t.profiling_block_count(env.vllm_config) == 1
+
+
+@pytest.mark.parametrize(
+    "startup, blocks", [("plain", 2), ("explicit-none", 1)], ids=["plain", "none"]
+)
 # @spec TXG-LIFE-004
-def test_profiling_capture_over_one_block_under_a_profiled_budget(on_cpu):
+def test_profiling_capture_over_block_0_under_a_profiled_budget(
+    on_cpu, startup, blocks
+):
     """Under a profiled budget with the extensible KV cache off, core's
-    minimal profiling KV cache holds one block under the explicit NONE
-    runner mode that TXG-CFG-018 requires: the profiling capture runs the
-    segment graphs, the scatter warm-up and every profiling cell over block
-    0 of that one-block cache into the pool core passes, then allocates the
-    charged margin."""
-    run = on_cpu(n=2, sizing=Sizing.PROFILED)
+    minimal profiling KV cache holds ``min(max_num_seqs,
+    max_cudagraph_capture_size)`` blocks under the plain serve command's
+    reduced mode and one block under an explicit NONE: in each, the
+    profiling capture runs the segment graphs, the scatter warm-up and every
+    profiling cell over block 0 into the pool core passes, then allocates
+    the charged margin."""
+    run = on_cpu(n=2, sizing=Sizing.PROFILED, startup=startup)
     env, core = run.env, run.core
     core.prepare()
     core.bind_profiling()
@@ -266,7 +300,7 @@ def test_profiling_capture_over_one_block_under_a_profiled_budget(on_cpu):
         shape[0]
         for _, layouts in t.component_layouts(env.state)
         for _, shape, *_ in layouts
-    } == {1}, "core's profiling KV cache under explicit NONE holds one block"
+    } == {blocks}, "core's profiling KV cache has another block count"
     mark = len(env.events)
     error = h.call_with(core.profiling_capture)
     assert error is None, t.text(error)

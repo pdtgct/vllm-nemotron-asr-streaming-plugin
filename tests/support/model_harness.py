@@ -115,9 +115,10 @@ def build_vllm_config(
     ``-cc.cudagraph_mode none``), which transaction graphs require
     (TXG-CFG-009); ``support.core_order.CoreOrder`` then runs core's capture
     hooks. The CPU tests keep the eager runner. While ``overrides`` turn
-    transaction graphs on, the configuration is the restricted startup
-    (TXG-CFG-017, TXG-CFG-018: synchronous scheduling and both modes NONE)
-    under core's default KV-cache sizing. ``sizing`` (``txg_api.Sizing``,
+    transaction graphs on, the configuration is synchronous scheduling with
+    both modes NONE, one of the startups they accept (TXG-CFG-018; the plain
+    serve command's is ``txgcap_harness.build_on_cpu``'s default), under
+    core's default KV-cache sizing. ``sizing`` (``txg_api.Sizing``,
     with ``blocks`` for a fixed block count and ``budget`` for a fixed
     budget) passes that sizing's engine arguments
     (``txg_api.sizing_arguments``) to the cache configuration as it is

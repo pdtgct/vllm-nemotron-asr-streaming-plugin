@@ -1712,6 +1712,15 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
             self._host_staging = HostStaging(self._max_num_seqs)
         return self._host_staging
 
+    # @spec REG-MS-007
+    def commit_status_awaits_collection(self) -> bool:
+        """Whether a step's commit status awaits its collection by
+        ``collect_commit_status``: the step staged a commit or recorded its
+        completion event, and no collection has taken it. A model whose
+        initialization did not complete has no sink and nothing pending."""
+        sink = getattr(self, "_commit_sink", None)
+        return sink is not None and sink.awaits_collection
+
     # @spec FILE-QC-005, REG-ENG-020
     def collect_commit_status(self) -> CommitCollection:
         """Consume the staged step once: the resolved statuses, the requests

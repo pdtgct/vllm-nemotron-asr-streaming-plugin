@@ -6,13 +6,13 @@ The target core's ``ModelState`` defines ``state_group_layouts``, so the
 checks return TXG-CFG-016's state-layer condition only for a core without
 it; ``api.config_errors`` passes that capability (``state_group_layouts``,
 default the target core's). The configuration doubles
-(``support.txg_fakes.engine_config``) meet the restricted startup by default
-(TXG-CFG-017 and TXG-CFG-018): synchronous scheduling, ``cudagraph_mode``
-and compilation mode NONE, under core's default KV-cache sizing, the
-extensible KV cache (neither ``num_gpu_blocks_override`` nor
-``kv_cache_memory_bytes``). A test that violates one condition therefore
-sees exactly that condition; a test sets a fixed block count or budget only
-where its spec names one.
+(``support.txg_fakes.engine_config``) default to the plain serve command as
+the configuration hook sees it: ``async_scheduling``, ``cudagraph_mode`` and
+the compilation mode unset, which transaction graphs accept (TXG-CFG-018),
+under core's default KV-cache sizing, the extensible KV cache (neither
+``num_gpu_blocks_override`` nor ``kv_cache_memory_bytes``). A test that
+violates one condition therefore sees exactly that condition; a test sets a
+fixed block count or budget only where its spec names one.
 
 CPU tests on configuration doubles (``support.txg_fakes``), except the
 callers of TXG-CFG-011 and TXG-CFG-016, which use the stage 1 build
@@ -533,96 +533,61 @@ def test_the_platform_condition_is_not_repeated():
     assert errors_for(device_type="cpu") == []
 
 
+#: Runner modes as the configuration hook may see them: unset, the modes
+#: core reduces to NONE for this model, and the modes the hook
+#: configuration refuses (REG-ENG-021 to REG-ENG-023).
+RUNNER_MODES = {
+    "unset": {"cudagraph_mode": None, "compilation_mode": None},
+    "none": {
+        "cudagraph_mode": GraphMode.NONE,
+        "compilation_mode": CompilationMode.NONE,
+    },
+    "piecewise-compile": {
+        "cudagraph_mode": GraphMode.PIECEWISE,
+        "compilation_mode": CompilationMode.VLLM_COMPILE,
+    },
+    "full": {"cudagraph_mode": GraphMode.FULL},
+    "stock-torch-compile": {"compilation_mode": CompilationMode.STOCK_TORCH_COMPILE},
+}
+
+
 # @spec TXG-CFG-010, TXG-CFG-018
-@pytest.mark.parametrize(
-    "setting, shown",
-    [
-        ({"cudagraph_mode": GraphMode.FULL}, "FULL"),
-        ({"cudagraph_mode": GraphMode.PIECEWISE}, "PIECEWISE"),
-        ({"compilation_mode": CompilationMode.STOCK_TORCH_COMPILE}, "STOCK_TORCH"),
-    ],
-    ids=["full", "piecewise", "stock-torch-compile"],
-)
-def test_the_hook_conditions_are_not_repeated_beside_the_runner_mode_one(
-    setting, shown
-):
-    """A mode the hook configuration refuses (REG-ENG-021 to REG-ENG-023)
-    gives this function's one runner-mode condition only: the hook
-    configuration's own condition is ``registration``'s and is not
-    repeated."""
-    error = only(errors_for(**setting))
-    assert cond.found(cond.RUNNER_MODES_NONE, error), error
-    assert shown in error, error
+@pytest.mark.parametrize("modes", list(RUNNER_MODES))
+def test_no_runner_mode_is_a_condition_of_the_option(modes):
+    """Every runner mode, unset included, gives no condition here: the hook
+    configuration's own mode conditions are ``registration``'s and are not
+    repeated, and the resolved mode is checked at ``initialize_kv_cache``
+    (REG-ENG-017)."""
+    assert errors_for(**RUNNER_MODES[modes]) == []
 
 
 # ---------------------------------------------------------------------------
-# The restricted startup (TXG-CFG-017 and TXG-CFG-018)
-
-
-# @spec TXG-CFG-017, TXG-CFG-003
-@pytest.mark.parametrize("value", [True, None], ids=["async", "unset"])
-def test_scheduling_other_than_synchronous_is_refused(value):
-    """``True``, or unset, which the target core resolves to asynchronous
-    scheduling: the condition names the value and ``--no-async-scheduling``."""
-    error = only(errors_for(async_scheduling=value))
-    assert "async_scheduling" in error, error
-    assert shows_value(error, value) or (value is None and "unset" in error), error
-    assert cond.found(cond.NO_ASYNC_SCHEDULING, error), error
-    assert errors_for(async_scheduling=False) == []
+# Scheduling and runner modes (TXG-CFG-018)
 
 
 # @spec TXG-CFG-018, TXG-CFG-003
-@pytest.mark.parametrize(
-    "setting, shown",
-    [
-        ({"cudagraph_mode": GraphMode.FULL}, ["FULL"]),
-        ({"cudagraph_mode": None}, [None]),
-        ({"compilation_mode": CompilationMode.VLLM_COMPILE}, ["VLLM_COMPILE"]),
-        ({"compilation_mode": None}, [None]),
-        (
-            {
-                "cudagraph_mode": GraphMode.PIECEWISE,
-                "compilation_mode": CompilationMode.VLLM_COMPILE,
-            },
-            ["PIECEWISE", "VLLM_COMPILE"],
-        ),
-    ],
-    ids=["graph-full", "graph-unset", "compile", "compile-unset", "both"],
-)
-def test_runner_modes_other_than_none_are_refused(setting, shown):
-    """Each mode that is not NONE (an unset mode included) is named, in one
-    runner-mode condition, with the remedy ``-cc.cudagraph_mode none
-    -cc.mode none``."""
-    error = only(errors_for(**setting))
-    for value in shown:
-        if value is None:
-            assert "unset" in error.lower() or shows_value(error, None), error
-        else:
-            assert value in error, (value, error)
-    assert cond.found(cond.RUNNER_MODES_NONE, error), error
+@pytest.mark.parametrize("value", [True, False, None], ids=["async", "sync", "unset"])
+def test_every_scheduling_value_is_accepted(value):
+    """``True``, ``False`` or unset, which the target core resolves to
+    asynchronous scheduling: no condition."""
+    assert errors_for(async_scheduling=value) == []
 
 
 # @spec TXG-CFG-018
 @pytest.mark.engine
-def test_core_none_modes_are_accepted_and_others_refused():
-    """Core's own enum members, as model construction sees them."""
+def test_core_modes_that_reduce_to_none_are_accepted():
+    """Core's own enum members, as model construction sees them under the
+    plain serve command (``-O2``: FULL_AND_PIECEWISE with ``VLLM_COMPILE``)
+    and under an explicit NONE."""
     from vllm.config import CUDAGraphMode
     from vllm.config.compilation import CompilationMode as CoreCompilationMode
 
-    assert (
-        errors_for(
-            cudagraph_mode=CUDAGraphMode.NONE,
-            compilation_mode=CoreCompilationMode.NONE,
-        )
-        == []
-    )
-    error = only(
-        errors_for(
-            cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
-            compilation_mode=CoreCompilationMode.NONE,
-        )
-    )
-    assert "FULL_AND_PIECEWISE" in error, error
+    for graph, mode in (
+        (CUDAGraphMode.NONE, CoreCompilationMode.NONE),
+        (CUDAGraphMode.FULL_AND_PIECEWISE, CoreCompilationMode.VLLM_COMPILE),
+        (CUDAGraphMode.FULL_DECODE_ONLY, CoreCompilationMode.NONE),
+    ):
+        assert errors_for(cudagraph_mode=graph, compilation_mode=mode) == []
 
 
 #: Every KV-cache sizing core offers, as the configuration checks see it:
@@ -643,36 +608,25 @@ SIZINGS = {
 
 
 @pytest.mark.parametrize("sizing", list(SIZINGS))
-# @spec TXG-CFG-003
-def test_every_kv_cache_sizing_meets_the_restricted_startup(sizing):
-    """The restricted startup is synchronous scheduling and an explicit NONE
-    runner and compilation mode, under every KV-cache sizing core offers:
-    each capture addresses only block 0, which core backs at every capture,
-    so neither an explicit block count nor a KV budget is a condition."""
-    assert errors_for(max_num_seqs=64, **SIZINGS[sizing]) == []
-
-
-@pytest.mark.parametrize("sizing", list(SIZINGS))
 @pytest.mark.parametrize(
-    "unmet, check",
-    [
-        ({"async_scheduling": None}, cond.NO_ASYNC_SCHEDULING),
-        ({"async_scheduling": True}, cond.NO_ASYNC_SCHEDULING),
-        ({"cudagraph_mode": GraphMode.FULL}, cond.RUNNER_MODES_NONE),
-        ({"compilation_mode": None}, cond.RUNNER_MODES_NONE),
-    ],
-    ids=["scheduling-unset", "async", "graph-full", "compile-unset"],
+    "scheduling", [True, False, None], ids=["async", "sync", "unset"]
 )
-# @spec TXG-CFG-017, TXG-CFG-018, TXG-CFG-003
-def test_the_restricted_startup_refuses_under_every_kv_cache_sizing(
-    sizing, unmet, check
+@pytest.mark.parametrize("modes", list(RUNNER_MODES))
+# @spec TXG-CFG-003, TXG-CFG-018
+def test_every_kv_cache_sizing_scheduling_and_runner_mode_is_accepted(
+    sizing, scheduling, modes
 ):
-    """Under each sizing, an unmet scheduling or runner-mode setting is
-    refused with its own remedy, and the refusal is the only condition: no
-    KV-cache sizing is one."""
-    error = only(errors_for(max_num_seqs=64, **SIZINGS[sizing], **unmet))
-    assert cond.found(check, error), error
-    assert not cond.is_sizing_condition(error), error
+    """Each capture addresses only block 0, which core backs at every
+    capture, so neither an explicit block count nor a KV budget is a
+    condition; nor is any scheduling value or runner mode, and no condition
+    names the remedies of the retired restricted startup."""
+    errors = errors_for(
+        max_num_seqs=64,
+        async_scheduling=scheduling,
+        **SIZINGS[sizing],
+        **RUNNER_MODES[modes],
+    )
+    assert errors == [], errors
 
 
 # ---------------------------------------------------------------------------
@@ -718,8 +672,9 @@ def test_the_state_layer_condition_is_its_own_entry():
 # @spec TXG-CFG-003, TXG-CFG-011
 def test_every_violated_condition_is_returned():
     """Each violated condition is its own entry, naming the option: here
-    every condition but the block count's (no block count is fixed), nine in
-    all, none of them a KV-cache sizing."""
+    every condition but the block count's (no block count is fixed), seven
+    in all, none of them a KV-cache sizing, a scheduling value or a runner
+    mode."""
     from support.txg_fakes import _ABSENT
 
     errors = errors_for(
@@ -734,7 +689,7 @@ def test_every_violated_condition_is_returned():
         cudagraph_mode=None,
         compilation_mode=None,
     )
-    assert len(errors) == 9, errors
+    assert len(errors) == 7, errors
     for error in errors:
         assert KEY in error, error
     for check in (cond.is_state_layer_condition, cond.is_admission_condition):
@@ -746,16 +701,16 @@ def test_every_violated_condition_is_returned():
         "experimental_native_burst",
         "encoder_execution_arm",
         "--enforce-eager",
-        "--no-async-scheduling",
     ):
         assert mentioning(errors, needle), (needle, errors)
-    assert [e for e in errors if cond.found(cond.RUNNER_MODES_NONE, e)], errors
+    for retired in (cond.NO_ASYNC_SCHEDULING, cond.RUNNER_MODES_NONE):
+        assert not [e for e in errors if cond.found(retired, e)], errors
 
 
 # @spec TXG-CFG-003, TXG-CFG-005
 def test_the_block_count_condition_is_returned_with_the_others():
     errors = errors_for(
-        [4], max_num_seqs=8, num_gpu_blocks_override=4, async_scheduling=True
+        [4], max_num_seqs=8, num_gpu_blocks_override=4, native_burst=True
     )
     assert len(errors) == 2, errors
     assert len([e for e in errors if cond.is_block_count_condition(e)]) == 1, errors

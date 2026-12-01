@@ -20,9 +20,9 @@ The option is `transaction_graph_populations`, off by default. The cells are cap
 vllm#67583's model-state capture hook (`capture_cudagraphs`), into core's graph pool, on core's
 capture stream, while core's runner captures no graph over the forward (its resolved
 `cudagraph_mode` is NONE). The model keeps
-no graph pool and no memory admission of its own. On the target core the option starts only
-under a restricted startup: synchronous scheduling and an explicit NONE runner and compilation
-mode (Configuration checks).
+no graph pool and no memory admission of its own. The option starts under the plain serve
+command's scheduling and runner settings: asynchronous or synchronous scheduling, and any runner
+mode that core resolves to NONE (Configuration checks).
 
 **Interface.** The rules of this design use the target core's state layer, `pdtgct/vllm` at
 `9503e3b878` (the `registration` design, State-slot access): the state layer's views, which core
@@ -133,10 +133,11 @@ cells.
 
 With the option on, the configuration must satisfy every condition below. A failure of a
 transaction-graph-specific condition (Populations, Admission limit, Block count, Geometry, Native
-burst, Segment arms, `enforce_eager` in Runner, State layer, Scheduling and Runner modes) is a
+burst, Segment arms, `enforce_eager` in Runner and State layer) is a
 configuration error that names `transaction_graph_populations`, the condition, the rejected
 value and the remedy. The shared runner and platform conditions are reported as `registration` states them
-(REG-ENG-005, REG-ENG-006). Scheduling and Runner modes form the **restricted startup**.
+(REG-ENG-005, REG-ENG-006). Scheduling and the runner modes are not conditions of the option
+(the last row).
 
 | Condition | Rule |
 | --- | --- |
@@ -148,8 +149,7 @@ value and the remedy. The shared runner and platform conditions are reported as 
 | Segment arms | The arms the model will run are the default arms: `encoder_execution_arm` `eager-graphed` and `decode_dispatch_arm` `dense-graphed`, configured or written by card translation (REG-CARD-008). An unset key resolves to an eager arm (`eager` encoder, `compact-eager` decoder) and is refused. Every other arm is refused as well, the `dense-graphed` encoder included (Deferred 4); `registration` refuses a non-empty `chunk_bucket_graph_populations`, a retired option (REG-VAL-009), not this function. |
 | Runner | `enforce_eager` off. The hook configuration's `cudagraph_mode`, compilation-mode and platform conditions are `registration`'s (the `registration` design, Runner configurations), which it validates (REG-ENG-005 in the configuration hook, REG-ENG-006 at model-state construction); this function does not repeat those conditions. |
 | State layer | The running core's `ModelState` defines `state_group_layouts`, as the target core does. The cells bake in state-page addresses, which the model reads from that accessor at capture (Rules of the capture call). Refused on a core without it (remedy: remove `transaction_graph_populations`). |
-| Scheduling | `async_scheduling` is `False` (remedy `--no-async-scheduling`). An unset value is refused, because the target core resolves it to asynchronous scheduling. `B_hook` and the qualification run synchronously, and the worker's call order under asynchronous scheduling is unverified with cells. |
-| Runner modes | `cudagraph_mode` and the compilation mode are NONE: requested explicitly in the configuration hook (an unset mode is refused), and NONE as core's configuration build left them at construction (remedy `-cc.cudagraph_mode none -cc.mode none`). The qualification covers explicit NONE only. A mode that core reduces to NONE only when it initializes the KV cache leaves the runner capturing nothing, as explicit NONE does, but no transaction-graph run has shown its served equality (Future roadmap). This condition narrows the hook configuration's; it does not replace it. |
+| Scheduling and runner modes | Not conditions (TXG-CFG-018). Every `async_scheduling` value is accepted: under asynchronous scheduling the worker still runs a step's `postprocess_state`, which waits for the step's commit event, before it executes the next step, and the model state refuses to prepare a step while an earlier real step's commit status awaits collection (REG-MS-007), so the cells' fixed-address buffers and the single pinned status slot serve one step at a time (Failure containment, Invariants). Every runner mode the hook configuration accepts is accepted, an unset one included: the cells need core's runner to capture no graph over the forward and to compile no part of the model, which the hook configuration's conditions give (REG-ENG-021 to REG-ENG-023, with the same remedies with the option on or off) and the model state's check of the resolved `cudagraph_mode` at `initialize_kv_cache` enforces (REG-ENG-017). A mode that core reduces to NONE only when it initializes the KV cache changes the profiling KV cache's block count, not the cells (When core's estimate runs). |
 
 **`--enforce-eager`.** Core runs no capture hook under `--enforce-eager`, so the option on
 with `--enforce-eager` is refused, naming both. Once the option is the default, the default
@@ -167,22 +167,25 @@ defines `state_group_layouts` (a property counts) is a capability that its calle
 through `engine_flags` and pass in. `registration`'s post-override validation
 includes its result in the single `ValueError` that lists every failed check (REG-VAL-003), so a
 misconfiguration fails in the API server before any worker starts. The model state's construction
-runs it again against the final engine configuration, because core resolves `cudagraph_mode` and
-the compilation mode after the configuration hook.
+runs it again against the final engine configuration, because core resolves `max_num_seqs` and
+`max_num_batched_tokens` after the configuration hook (TXG-CFG-015).
 
 ### Option-off baseline
 
 Every comparison in this design ("the option-off transaction", "option-off run") is against
 **baseline `B_hook`**: the same engine configuration with `transaction_graph_populations`
-absent. That is the hook configuration with `-cc.cudagraph_mode none`, `-cc.mode none` and
-`--no-async-scheduling` (no `--enforce-eager`), with the default segment arms captured through
-the hook (`eager-graphed` encoder at the encoder capture sizes, `dense-graphed` decoder at its
-tiers), native burst off, and the same `encoder_capture_sizes`,
+absent. For the qualification that is the user manual's transaction-graph serve command without
+the option: the plain serve command (no runner flag and no scheduling flag, so asynchronous
+scheduling and a runner mode that core reduces to NONE; no `--enforce-eager`), with the default
+segment arms captured through the hook (`eager-graphed` encoder at the encoder capture sizes,
+`dense-graphed` decoder at its tiers), native burst off, and the same `encoder_capture_sizes`,
 geometry, batching limits, dtype, device and KV-cache sizing (core's extensible KV cache, a
 profiled budget with it off, the same `--num-gpu-blocks-override`, or the same
-`--kv-cache-memory-bytes`), so the option changes exactly one setting. `B_hook` is defined by
-these runner flags, not by the README's default serve command, which sets no runner flag and no
-scheduling flag.
+`--kv-cache-memory-bytes`), so the option changes exactly one setting. It differs from the
+README's serve command only in the geometry (`num_lookahead_tokens` 0 or 1) and the KV-cache
+sizing under test. Records made before 2026-12-01 ran both engines with `-cc.cudagraph_mode none
+-cc.mode none --no-async-scheduling`; each names its flags, and the option still changed exactly
+one setting there.
 
 ## Transaction structure
 
@@ -713,7 +716,7 @@ replay-cell oracle).
 | `prepare_execution_memory()` | Called once before the profiling forward pass, before core binds any state page, in both runner configurations. This component allocates nothing there: its buffers belong to the captures, which core's estimate charges when it runs and core's reading of free memory after the captures charges under the extensible KV cache. |
 | profiling forward pass | Runs under the hook configuration too, as the profiling dummy step that the model state's `prepare_inputs` classifies (REG-MEM-001); `registration` runs its profile transaction there, on the first profiling dummy step only (REG-MEM-016), over model-owned storage, at the maximum shape. It is a dummy step, so it never calls `execute` and is never counted as a fallback. No cell is captured or replayed. |
 | core's KV-cache binding and `initialize_kv_cache` | Core binds the state layer's views (`bind_kv_cache`) and sets `state_group_layouts` before `initialize_kv_cache`: first for its profiling KV cache, when its estimate runs, then for the serving KV cache. This component records nothing there; each capture call reads the layout itself (Rules of the capture call). Core clears the layout when it releases the profiling KV cache, after `clear_cudagraphs`. Under the extensible KV cache core binds the serving views again after `post_warmup` and before the first request, with no more pages, over the same base and strides (Repeated bindings). A binding after the serving capture follows Repeated bindings. |
-| `capture_cudagraphs(profile_only=True)` | Runs only when core's estimate runs (a profiled budget or a fixed block count, with the extensible KV cache off). The profiling capture: segment graphs, the scatter warm-up, every cell, then the charged margin (Graph memory), over block 0 of the profiling pools, which hold the override's block count when it is set, otherwise `min(max_num_seqs, max_cudagraph_capture_size) or 1` blocks (one block under the explicit NONE the restricted startup requires), into the pool core passes (the estimate's throwaway pool). A fixed `kv_cache_memory_bytes` runs no profiling capture. |
+| `capture_cudagraphs(profile_only=True)` | Runs only when core's estimate runs (a profiled budget or a fixed block count, with the extensible KV cache off). The profiling capture: segment graphs, the scatter warm-up, every cell, then the charged margin (Graph memory), over block 0 of the profiling pools, which hold the override's block count when it is set, otherwise `min(max_num_seqs, max_cudagraph_capture_size) or 1` blocks (up to `max_num_seqs` blocks under the plain serve command's reduced mode, one under an explicit NONE; When core's estimate runs), into the pool core passes (the estimate's throwaway pool). A fixed `kv_cache_memory_bytes` runs no profiling capture. |
 | `clear_cudagraphs()` | Releases every graph, buffer, signature, recorded layout and the margin the profiling capture created, this component's part before the segment graphs. It keeps the capture record, whose profiling totals are host integers. Core calls it also when the profiling capture raised or was never reached, so it tolerates nothing captured. In the same call the model state drops the state layer's views (`registration`, REG-STATE-018), so when the call returns the plugin's objects hold the profiling KV cache only through the references core installed and clears in its teardown (the layer's `kv_cache` and the model state's `_state_group_layouts`), and after that teardown nothing of the plugin's keeps it allocated. |
 | `capture_cudagraphs(profile_only=False)` | Runs whenever `needs_cudagraph_capture()` is true and `enforce_eager` is off. Its entry checks run first, in this order: Ordering, A second serving capture, `registration`'s segment-graph entry check (REG-MEM-024), then whether a profiling capture was required (When core's estimate does not run). The serving capture: the same procedure, without the margin, over the serving pools, into core's global graph pool; then the memory comparison. Records the plain-value pool layout for post-warmup verification. |
 | `post_warmup()` | Called once per run of the worker's warmup; at startup after the serving capture and before the worker serves. Post-warmup verification. Allocates no device memory and replays nothing. |
@@ -887,11 +890,21 @@ separate from the capture layout's page count.
 
 Core subtracts from the budget what its profiling capture window retains, read when the hook
 returns. Core runs its estimate under a profiled budget or a fixed block count with the
-extensible KV cache off. Its profiling KV cache holds the override's block count when one is set,
-otherwise `min(max_num_seqs, max_cudagraph_capture_size) or 1` blocks, one block under the
-explicit NONE the restricted startup requires. The profiling capture runs the serving capture's
-procedure on the same cells over block 0 of those pools; a cell's allocations depend on its rows,
-not on the pools' page count, so the comparison of the two calls does not depend on that count.
+extensible KV cache off; under the extensible KV cache, core's default sizing, its estimate
+returns 0 without a profiling KV cache (`profile_cudagraph_memory` in
+`vllm/v1/worker/gpu/model_runner.py`). Its profiling KV cache holds the override's block count
+when one is set, otherwise `min(max_num_seqs, max_cudagraph_capture_size) or 1` blocks
+(`_init_minimal_kv_cache_for_profiling` in `vllm/v1/worker/gpu/cudagraph_utils.py`). Core sizes
+it from the capture sizes its configuration build left, before it resolves the runner mode at
+that cache's `initialize_kv_cache`: under a mode that core reduces to NONE only there, such as the plain serve
+command's FULL_AND_PIECEWISE under `VLLM_COMPILE`, the configuration keeps its capture sizes and
+the cache holds up to `max_num_seqs` blocks; an explicit NONE leaves no capture sizes, so it holds
+one block. The profiling capture runs the serving capture's procedure on the same cells over
+block 0 of those pools in either case: every capture row names block 0 and is rejected, so the
+cells read the null page, store to no page and never address the other pages, and a cell's
+allocations depend on its rows, not on the pools' page count, so the comparison of the two calls
+does not depend on that count. The larger profiling KV cache adds only its own pages to the
+memory resident during the profiling capture (Future roadmap).
 The profiling capture then allocates a **charged margin**: one device
 buffer of `m` bytes, held until `clear_cudagraphs`. The model reads free memory immediately before
 and after allocating it, under the convention of Measurement (capture stream synchronized,
@@ -997,7 +1010,8 @@ option off.
 ### Temporary profiling pool
 
 Core allocates its profiling KV cache before the profiling capture: the override's block count
-when it is set, otherwise one block under the explicit NONE the restricted startup requires. When the device cannot hold it,
+when it is set, otherwise `min(max_num_seqs, max_cudagraph_capture_size) or 1` blocks (When core's
+estimate runs). When the device cannot hold it,
 the allocation's own exception fails startup and core calls neither `capture_cudagraphs` nor
 `clear_cudagraphs`. The target core names no model option in that failure, in a capture failure or
 in a planned-capacity failure; the model's own capture line and capture-failure messages name the
@@ -1085,8 +1099,15 @@ until the next step's launches; the commit stage and the escaped-row copy consum
 
 **Invariants.** No slot is freed or reassigned between the reservation and the sink's
 collection, which the worker places before the next step's planning: it runs the step's
-`postprocess_state`, where the sink is collected, before it executes the next step (the option
-runs with synchronous scheduling, Configuration checks). A request abort
+`postprocess_state`, where the sink is collected, before it executes the next step, under
+synchronous and asynchronous scheduling alike (core's `sample_tokens` runs `postprocess_state`
+right after `execute_model`, and its engine loop executes no step before that call). The model
+state enforces the order: `prepare_inputs` raises, before it changes anything, while an earlier
+real step's commit status awaits collection (REG-MS-007). Dummy steps stage no commit and are
+never collected, and a step whose transaction raised before it staged leaves nothing to collect,
+so neither is refused. The violation is a break of core's call order, not a fault of a request:
+it would recur on every later step, so the model state fails the worker rather than failing the
+step's requests and serving on, and core reports the engine dead; a fresh engine recovers. A request abort
 is not ticket cancellation: a launched step completes its stage and collection, and core
 suppresses the aborted output, frees the request's page only after the step, and reuses a page
 only after its request's terminal finish (the `registration` design, State-slot access). Cells may share graph-pool memory for
@@ -1211,14 +1232,15 @@ a stream count belongs to its consumer (Open Questions).
 ## Qualification
 
 The HLD's tier 5 is met separately at 80 ms and at 160 ms, on an A40 at FP32, on the stage 1
-build, under the restricted startup and core's default KV-cache sizing (the extensible KV cache).
+build, under the plain serve command's scheduling and runner settings (asynchronous scheduling,
+no runner flag) and core's default KV-cache sizing (the extensible KV cache).
 Every option-on/off comparison is against `B_hook`. Runs that need core's graph-memory estimate
 (the step rule, the fit choice of `N`, the estimate check below) use a fixed
 `--num-gpu-blocks-override` with the estimate enabled. The record of every run, option on and
 `B_hook`, holds the resolved `encoder_capture_sizes` (`"vllm"` when the key is absent), the
 KV-cache sizing, each capture layout's page count and, under the extensible
 KV cache, the final bound count read after the extension; that the option changes exactly one
-setting (Option-off baseline) refers to the runner flags, and the engines' final counts are
+setting (Option-off baseline) refers to the engine settings, and the engines' final counts are
 reported, not equated. The qualification driver assigns slots only below the final committed
 count (TXG-QUAL-026) and copies only the pages it can assign; it digests the other committed pages
 (TXG-QUAL-003).
@@ -1436,16 +1458,18 @@ voids the run.
   core's minimum blocks backed, the extension's binding accepted without a latch, the
   measured-memory INFO line (When core's estimate does not run), steps after the extension
   replaying cells with no `signature` fallback, and transcripts equal to `B_hook`'s; a second arm
-  under a profiled budget with the extensible KV cache off shows the profiling capture over a
-  one-block profiling KV cache; a third arm under a fixed `--num-gpu-blocks-override` shows both
+  under a profiled budget with the extensible KV cache off shows the profiling capture over block 0
+  of a profiling KV cache of `min(max_num_seqs, max_cudagraph_capture_size)` blocks, and records
+  that count and the capture's transient peak; a third arm under a fixed `--num-gpu-blocks-override` shows both
   captures over block 0 passing. Block-0 capture has no GPU evidence under any sizing until these
   arms run. The round that runs these arms also runs `registration`'s REG-STATE-019 arm with
   transaction graphs on and its REG-ENG-032 arm with transaction graphs on under the hook
   configuration.
 - Each refusal refuses its configuration: the option under `--enforce-eager`, at a geometry other
   than 80 or 160 ms, with native burst at 160 ms (at 80 ms the lookahead check refuses it first),
-  every other row of Configuration checks (each unmet restricted-startup condition with its
-  remedy, a population above the admission limit, and a core without `state_group_layouts`), and
+  every other row of Configuration checks (a population above the admission limit and a core
+  without `state_group_layouts` among them), the hook configuration's refusals of FULL, PIECEWISE
+  under breakable graphs and `STOCK_TORCH_COMPILE` with the option on, and
   a core without #67583's hooks
   (`registration`).
 - **Recovery.** A test-only fault injected after the first launch of a split step latches the
@@ -1523,16 +1547,17 @@ through `take_failed_requests` is outside both models.
 
 This component owns the option's sections of the user manual (`docs/manual.md`) and of
 `docs/evidence.md`. The manual's section gives a serve command that runs the hook configuration
-(no `--enforce-eager`) under the restricted startup (`-cc.cudagraph_mode none -cc.mode none
---no-async-scheduling`) with core's default KV-cache sizing, the default segment arms at the default encoder capture sizes (no `encoder_capture_sizes` key), `num_lookahead_tokens` 0 or 1 and `transaction_graph_populations` in
+(no `--enforce-eager`) with no runner flag and no scheduling flag and with core's default
+KV-cache sizing, the default segment arms at the default encoder capture sizes (no `encoder_capture_sizes` key), `num_lookahead_tokens` 0 or 1 and `transaction_graph_populations` in
 `--hf-overrides`, a `--max-model-len` that covers the geometry (`registration`, REG-ENG-010), at
 the `--max-num-seqs` and `N` that the tier 5 run verified to fit the A40. It states that a fixed
 budget must leave room for the graphs, which the startup log reports, and that under core's
 default sizing the KV cache is sized after the captures, from the memory they leave; the limits (one geometry per server, 80 or 160 ms; `N` bounded by `max_num_seqs` and the
 admission limit `--max-num-active-seqs`; a fixed block count or budget, when set, that holds at
 least the admission limit plus one state pages; steps beyond `N` CHUNK or other rows, and steps with a
-multi-token row, run option-off and are counted; refused under `--enforce-eager`,
-with native burst, and outside the restricted startup, each setting with its reason); that the server needs a frontend release that opens streams by locale only;
+multi-token row, run option-off and are counted; refused under `--enforce-eager` and with native
+burst; accepted with every scheduling setting and every runner mode the hook configuration
+accepts); that the server needs a frontend release that opens streams by locale only;
 and the tier each claim met, with its build. Its troubleshooting text states that under core's
 default KV-cache sizing, a state page count below the admission limit plus one is refused by
 core's scheduler after the captures with "Lower max_num_seqs or enlarge the cache", even when
@@ -1577,9 +1602,10 @@ Each sibling owner applies its own; this list does not change their documents.
   (A second serving capture); the six-hook core check, with `post_warmup` in
   `MODEL_STATE_GRAPH_HOOKS`; REG-010, REG-014 and REG-018 specifying Permitted dependencies, with
   `state_group_layouts` a conditional row; `transaction_graphs_on` for every on/off decision
-  (TXG-CFG-014); the one measurement implementation both parts call (REG-MEM-027); the restricted
-  startup's exceptions to the accepted scheduling and runner modes (REG-ENG-001, REG-ENG-011,
-  REG-ENG-026) and remedies (REG-ENG-005); the state layer's report of every binding after the
+  (TXG-CFG-014); the one measurement implementation both parts call (REG-MEM-027); no
+  transaction-graph exception to the accepted scheduling and runner modes (REG-ENG-001,
+  REG-ENG-011, REG-ENG-026) or to their remedies (REG-ENG-005); the model state's refusal to
+  prepare a step while an earlier real step's commit status awaits collection (REG-MS-007); the state layer's report of every binding after the
   serving capture, which the binding accepts when the views fit (TXG-LIFE-009); the state layer's view lifetime, by reference to the bound
   storage and dropped in `clear_cudagraphs` (REG-STATE-018); the failure at planning of a
   multi-token row, with every other row at its own token positions (REG-STATE-014); REG-VAL-009
@@ -1619,9 +1645,8 @@ default is 320 ms); served fallback rates and the `(K, E)` histogram under admit
 and whole-file load; A40 fit, transient peaks and startup time of both captures at each
 geometry, with the resident capacity they cost accepted explicitly; the counter reader in routine
 use under a multiprocess engine; U(1) calibrated with the option on and used by admission; the
-`--enforce-eager` resolution of Configuration checks; the restricted startup lifted (Future
-roadmap), because a default-on option cannot require settings that the default serve command does
-not set; and a frontend release that opens streams by locale only.
+`--enforce-eager` resolution of Configuration checks; the qualification under the default serve
+command's scheduling and runner settings (Future roadmap); and a frontend release that opens streams by locale only.
 
 ## Implementation notes
 
@@ -1661,17 +1686,18 @@ not set; and a frontend release that opens streams by locale only.
 | Profiling capture content | The serving capture's procedure and cells over the profiling pools, plus the charged margin | A synthetic upper bound; extrapolation from one cell | The same procedure gives the same allocation sequence; extrapolation is unsound because cells do not share memory predictably |
 | Serving against profiling | Aggregate call totals; startup fails when the serving total exceeds the profiling total, which includes one flat charged margin | A per-cell margin; a per-cell inequality; a warning only; an uncharged tolerance | Rounding arises per allocator segment over the whole call, so a per-cell margin overcharges at large `N` and undercharges at small `N`; per-cell growth is order-dependent under reuse; a warning serves with uncharged memory where core estimated; an uncharged tolerance hides real overruns. The margin is memory core charges, so the strict comparison still bounds serving memory |
 | Missing profiling capture | Required from the effective cache configuration at the serving capture; logged as measured whenever the effective extensible KV cache is on, otherwise as uncharged | Treat the extensible KV cache as uncharged; require the estimate by turning the extensible KV cache off | Under the extensible KV cache core reads free memory after the captures and sizes the cache from it, so "uncharged" would misreport the budget; turning the cache off re-imposes a startup setting the default serve command lacks |
-| Startup on the target core | A restricted startup of synchronous scheduling and an explicit NONE runner and compilation mode, under every KV-cache sizing core offers; every other startup refused, naming each unmet condition and its remedy | Also require a `--num-gpu-blocks-override` or a positive `--kv-cache-memory-bytes`; capture the cells over model-owned scratch pages; accept every startup | Core guarantees memory behind block 0 at every capture and keeps the layout's base, strides and page count until release, so a capture over block 0 is valid under every sizing and needs no setting a serve command without KV-cache options lacks. Core permits a capture over model-owned scratch pages, but every step would then copy each row's state between the scratch and its page. Asynchronous scheduling and the reduced runner modes have no transaction-graph evidence |
+| Startup on the target core | The plain serve command's settings: every `async_scheduling` value and every runner mode the hook configuration accepts, under every KV-cache sizing core offers; the option adds no scheduling or runner-mode condition (TXG-CFG-018), and the model state enforces the call order the cells rely on (REG-MS-007) | A restricted startup of synchronous scheduling and an explicit NONE runner and compilation mode (the earlier rule); also require a `--num-gpu-blocks-override` or a positive `--kv-cache-memory-bytes`; capture the cells over model-owned scratch pages | Core guarantees memory behind block 0 at every capture and keeps the layout's base, strides and page count until release, so a capture over block 0 is valid under every sizing and needs no setting a serve command without KV-cache options lacks. Core permits a capture over model-owned scratch pages, but every step would then copy each row's state between the scratch and its page. The restricted startup rested on missing evidence, not on a known failure: the worker stays one step at a time under asynchronous scheduling (Failure containment, Invariants), now checked in code, and a reduced mode leaves the runner capturing nothing, as an explicit NONE does, with the resolved mode checked at `initialize_kv_cache` (REG-ENG-017); the served evidence under the plain command is pending its A40 round (Future roadmap) |
 | Pool source at capture | Core's accessor `ModelState.state_group_layouts`, checked against the state layer's bound views, keeping only plain values | The state layer's own views (`component_pools`), which hold the same tensors | The accessor is core's contract that a held page keeps its block ID and address until terminal finish, and core sets it only while a KV cache is bound. The layer holds its views by reference to the bound storage and drops them when core rebinds, when the bound object changes and in `clear_cudagraphs` (`registration`, REG-STATE-018), so both name the same tensors at a capture; the identity check keeps the two in agreement |
 | A binding after the serving capture | Accept views that fit the recorded layout; latch on any other | Exact equality; reading the accessor at each binding; ignoring later bindings | Exact equality latches at the extensible KV cache's growth, which binds no more pages over the same base, and fewer when the final count is below the capacity. The accessor is read only inside capture calls (TXG-CAP-008), and core keeps the layout fixed, so a read would return the recorded values. Ignoring bindings would miss a pool moved to another address |
 | Option-off body regression | Tier 5 rests on the option-on/off comparisons of one body (TXG-QUAL-002 to TXG-QUAL-006); no check compares the option-off step time with a commit from before the phase split | A preregistered non-regression check of the option-off step time against the newest commit whose `advance_model_rows` is not composed of prepare, body and commit functions; rebasing that commit onto the target core | That commit runs only on the state-pool core, which the plugin refuses (REG-002), so the check cannot run on the target core. Rebasing it would time a body that no release ships on a core it never ran on. Its result on the state-pool core stays in `docs/evidence.md` as a historical record |
 | Feed-to-park client path | `AsyncLLM.generate` with an input generator of packer-built `StreamingInput` units, in a multiprocess engine | The session factory's `feed`; an `LLM.generate` arm | The factory is not available on the target core (HLD, Approach, section 2). An input generator is the client path the target core offers and the one core's `/v1/realtime` uses. `LLM.generate` takes complete prompts only, so an `LLM` arm can time only a whole one-unit request, not a feed into an open stream (Future roadmap) |
 | Steps with a multi-token row | The step falls back with reason `multi-token`; the option-off transaction places every row by its token positions | Cells and static inputs addressed by token position; failing every request of the step | Planning fails the multi-token row, and only a direct engine client produces one. Token-position addressing in the cells would size the static inputs by `max_num_batched_tokens` and change the arena and every cell for a step that plugin-packed input never produces. Failing the whole step would fail requests that did nothing wrong |
 | Populations above the admission limit | Refused (TXG-CFG-020) | Accepted; `N` clamped to the limit | Core schedules at most the admission limit's rows per step, so cells above it are captured, charged and never replayed. Clamping would capture an inventory other than the one declared, without telling the operator |
-| Block count | At least the admission limit plus one: refused in the configuration hook under `num_gpu_blocks_override` (TXG-CFG-005), and checked against the layout's page count at the serving capture's pool access under every other sizing (TXG-CAP-008); no check at the profiling capture | At least `N + 1`; a check at both captures; a check of the final count after the extension; leave every check to core's scheduler | Core builds its scheduler after the captures, so a count between `N + 1` and the limit would capture `2N` cells, twice when core's estimate runs, and then fail with core's message. The profiling cache holds one block under a profiled budget with the extensible KV cache off and the explicit NONE the restricted startup requires (core's default sizing runs no profiling capture), and its count is not the serving count, so a check there would refuse every profiled startup. Under the extensible KV cache the final count is known only after the one capture; the state layer's binding report at the extension could check it, but core's scheduler refuses a final count too small itself, with a message that names the remedy (`vllm/v1/core/sched/scheduler.py:166-170`), and only one capture has run by then |
+| Block count | At least the admission limit plus one: refused in the configuration hook under `num_gpu_blocks_override` (TXG-CFG-005), and checked against the layout's page count at the serving capture's pool access under every other sizing (TXG-CAP-008); no check at the profiling capture | At least `N + 1`; a check at both captures; a check of the final count after the extension; leave every check to core's scheduler | Core builds its scheduler after the captures, so a count between `N + 1` and the limit would capture `2N` cells, twice when core's estimate runs, and then fail with core's message. The profiling cache holds `min(max_num_seqs, max_cudagraph_capture_size) or 1` blocks under a profiled budget with the extensible KV cache off (one under an explicit NONE; core's default sizing runs no profiling capture), and its count is not the serving count, so a check there would refuse every profiled startup with fewer than the admission limit plus one blocks. Under the extensible KV cache the final count is known only after the one capture; the state layer's binding report at the extension could check it, but core's scheduler refuses a final count too small itself, with a message that names the remedy (`vllm/v1/core/sched/scheduler.py:166-170`), and only one capture has run by then |
 | Pool-access remedy | For too few blocks, a larger block count or budget, or a lower admission limit (TXG-MEM-017); for a break of core's state-group layout contract, no configuration remedy (TXG-CAP-008) | TXG-MEM-013's smaller `--kv-cache-memory-bytes`; the remedies of TXG-MEM-011 to TXG-MEM-013 for every pool-access failure | A block-count failure means the budget holds too few state pages, and a smaller budget holds fewer still. TXG-MEM-013 answers a serving capture that ran out of device memory after pool access. A layout count other than one, or a component tensor that is not the layer's bound view, is a break of core's contract that no setting changes, so a configuration remedy would direct the operator to the wrong cause |
 | Pages of rejected fresh rows | Initialized before the transaction whether or not the row is rejected; preservation starts after initialization (Fresh rows) | Initialize only the rows that commit; preserve a rejected fresh row's recycled contents | The body finds a per-row rejection on the device, after the initialization has run, so initializing only committed rows would need every rejection on the host before the step. Preserving recycled contents would leave an earlier request's state in a page that the rejected request holds |
 | Exactness copy extent | The detached copy holds block 0 and one page for each request the run can hold, the only pages the adapter's lowest-free assignment gives its requests: pages 0 to the admission limit for `Q` and `M` (TXG-QUAL-003), 0 to `N + 4` for the uncovered steps (TXG-QUAL-007), from one function of the mode's most requests; every other committed page is digested in place before the run and after it, and a changed digest fails the run; a final committed count below the extent fails the run before its first step; the headroom is the extent's pages plus a stated margin (TXG-QUAL-029) | Copy every committed page, up to the final committed count, under a headroom of the whole committed cache | Under the extensible KV cache the committed count is sized from the memory the headroom leaves, so a whole-cache copy needs a headroom near half the device: the KV cache under test would shrink far below serving's, and the copy's figure would depend on the count it shrinks. The written pages are only the extent's pages, a figure known before the run; a run whose final count falls below the extent fails, because a whole-cache copy in its place would bring back the shrunken cache. A digest still catches a write to an unassigned committed page, which a narrower copy alone would miss |
+| A step prepared while an earlier real step is uncollected | `prepare_inputs` raises before it changes anything, naming the step and stating that a fresh engine is required; the earlier step stays collectable (REG-MS-007) | Reset the uncollected plan silently (the earlier code); collect the earlier step late and fail its requests through the failure channel, then serve on | Core collects every real step before it prepares the next, so the violation is a break of core's call order that would recur on every step, not a fault of a request. Failing the requests and serving on would leave a server that reports healthy and fails every stream at its next step; the silent reset lost the step's failed rows and file counts and left the sink's own refusal to fail the forward later, with a less precise message. Raising is the pattern of core-contract breaks such as REG-STATE-012, and an engine restart recovers |
 | Qualification adapter's call order | Core's runner order: finished requests removed first, then each request delivered as `NewRequestData` in `scheduled_new_reqs` (a new request or a stream's next turn) removed and at once added; a cached request gets neither call (TXG-QUAL-026) | All removals, then all additions; a removal and an addition for every scheduled request | With all removals first, the next request's removal retires a continuing request's pending removal (REG-STATE-011), and the model state then refuses that request's continuing turn (REG-STATE-012), so the adapter would not drive the model state as core does. Core makes no model-state call for a cached request; a removal there would retire a running file at once (REG-STATE-016), and the addition after it would raise (REG-STATE-012), failing every file at its second step |
 | Option-off baseline | `B_hook`: the default segment arms under the hook configuration | The eager encoder; the `--enforce-eager` graphed configuration | `B_hook` runs the same segment arms and geometry, so the option is the only difference; the eager encoder would credit the option with the encoder graphs' gain |
 | Encoder size inside a chunk cell | The cell at `K` nests the encoder entry at `S(K)`, the entry the option-off transaction replays for `K` CHUNK rows, with the same masked rows; one uncaptured transition per `K` | Require `encoder_capture_sizes` `"exact"` while the option is on; one transition per capture size that takes the live count from its input; cells only at capture sizes (cell bucketing); an exact-count encoder entry captured for each cell beside the capture sizes | The option-off transaction pads the bucket to `S(K)`, so a cell that nests the same entry with the same staging runs the same kernels on the same tensors, and TXG-EQ-001 holds at either value. Requiring `"exact"` keeps the encoder's quadratic startup with the option on and is a configuration only the opt-in option needs, which the HLD's default-on goal excludes. A transition per size would accept a bucket of any count up to that size and pad it silently; a transition per `K` refuses any other count and keeps one identity per count (TXG-CELL-005). Cell bucketing changes which rows a cell replays and the Lean (Future roadmap). Exact entries beside the capture sizes would give the cell an encoder that differs from the option-off transaction's outside batch-invariant mode, breaking TXG-EQ-001 |
@@ -1740,14 +1766,19 @@ not set; and a frontend release that opens streams by locale only.
 
 ## Future roadmap
 
-- **Transaction graphs beyond the restricted startup.** On the target core the option needs
-  synchronous scheduling and an explicit NONE runner and compilation mode (Configuration checks).
-  Triggers: for Runner modes, a transaction-graph run with the option on under each reduced mode
-  that core resolves to NONE (an unset mode, FULL_DECODE_ONLY, PIECEWISE and FULL_AND_PIECEWISE
-  under `VLLM_COMPILE`), with exactness and served transcripts equal to `B_hook`'s; for
-  Scheduling, the qualification under asynchronous scheduling. Shape: each condition is dropped
-  when its trigger fires, and `B_hook` and the qualification specs take the new settings. The
-  `registration` design's Future roadmap item 8 holds the same item.
+- **Served evidence under the plain serve command.** The option starts under asynchronous
+  scheduling and the runner modes core reduces to NONE (TXG-CFG-018), and the model state
+  enforces the call order (REG-MS-007), but no transaction-graph run has served under them yet.
+  Trigger: the A40 round that reruns, under the plain command, the served comparisons
+  (TXG-QUAL-008, TXG-QUAL-028, with `B_hook` the same command without the option), `U_api`
+  (TXG-QUAL-016, TXG-QUAL-017), failure and recovery (TXG-QUAL-024), the refusals (TXG-QUAL-023),
+  the estimate and memory checks (TXG-QUAL-019 to TXG-QUAL-022, the profiling capture's transient
+  peak with up to `max_num_seqs` profiling pages included) and `registration`'s REG-ENG-032 arm.
+  Shape: `docs/evidence.md` records each result, and a failure becomes a refusal with its
+  measured reason. The `registration` design's Future roadmap item 8 holds the same item.
+- **Commit status one step later.** The model state's call-order check (REG-MS-007) keeps one
+  step in flight. Trigger: the `registration` design's Future roadmap item 10 fires. Shape: a ring
+  of pinned status slots, and the check admits a step while the ring has a free slot.
 - **Calibration across KV-cache sizings.** A calibration applies only at its own sizing. Trigger:
   the U(1) and ladder of the default sizing and of the step rule's fixed override agree within the
   preregistered noise. Shape: a preregistered transfer rule in TXG-CAL-003, and TXG-DEF-002

@@ -246,9 +246,9 @@ def _multiprocess_reader_run() -> dict:
             api.KEY: [N],
         },
         gpu_memory_utilization=0.3,
-        # the restricted startup (TXG-CFG-017 and TXG-CFG-018): synchronous
-        # scheduling and runner modes NONE, at core's default KV-cache sizing
-        **q.restricted_startup(),
+        # the plain serve command's scheduling and runner settings
+        # (TXG-CFG-018), at core's default KV-cache sizing
+        **q.plain_startup(),
     )
     # A callable sent through collective_rpc is pickled, which core allows
     # only with insecure serialization on.

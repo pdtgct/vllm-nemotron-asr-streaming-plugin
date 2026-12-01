@@ -918,104 +918,80 @@ def _sized(config, sizing):
 
 def _default_sizing(config):
     """Core's default KV-cache sizing, the extensible KV cache: no block count
-    and no budget. The restricted startup's settings are TXG-CFG-017's and
-    TXG-CFG-018's alone."""
+    and no budget."""
     return _sized(config, "extensible")
 
 
+#: The runner modes each stage sees for the plain serve command (no runner
+#: flag: unset in the configuration hook; FULL_AND_PIECEWISE with
+#: ``VLLM_COMPILE`` after core's ``-O2`` build) and for an explicit NONE.
+_TXG_MODES = {
+    "plain": {
+        "hook": dict(mode=None, cudagraph=None),
+        "constructor": dict(mode="compile", cudagraph="full_and_piecewise"),
+    },
+    "explicit-none": {
+        "hook": dict(mode="none", cudagraph="none"),
+        "constructor": dict(mode="none", cudagraph="none"),
+    },
+}
+
+
 @pytest.mark.parametrize("sizing", _SIZINGS)
+@pytest.mark.parametrize("modes", list(_TXG_MODES))
+@pytest.mark.parametrize("scheduling", [True, False, None], ids=repr)
 @STAGES
-# @spec REG-ENG-005, REG-ENG-006, REG-ENG-025, TXG-CFG-016, TXG-CFG-003
-def test_transaction_graphs_at_80_ms_are_accepted_under_the_restricted_startup(
-    engine_config, platform, stage, sizing
+# @spec REG-ENG-001, REG-ENG-005, REG-ENG-006, REG-ENG-011, REG-ENG-025
+# @spec TXG-CFG-016, TXG-CFG-018, TXG-CFG-003
+def test_transaction_graphs_at_80_ms_are_accepted_under_every_startup(
+    engine_config, platform, stage, sizing, modes, scheduling
 ):
-    """80 ms, the default arms, NONE/NONE on CUDA and synchronous scheduling:
-    accepted on the target core under every KV-cache sizing core offers."""
+    """80 ms and the default arms on CUDA: accepted on the target core under
+    the plain serve command's modes and an explicit NONE, with
+    ``async_scheduling`` ``True``, ``False`` or unset, under every KV-cache
+    sizing core offers."""
     config = _hook_config(
         engine_config,
         platform,
         breakable=None if stage == "hook" else False,
         num_lookahead_tokens=0,
         transaction_graph_populations=[2],
+        **_TXG_MODES[modes][stage],
     )
+    config.scheduler_config.async_scheduling = scheduling
     _check(_sized(config, sizing), stage)
 
 
-@pytest.mark.parametrize("extensible", [True, False], ids=["extensible", "profiled"])
-@STAGES
-# @spec REG-ENG-005, REG-ENG-006, TXG-CFG-016, TXG-CFG-003, TXG-CFG-011
-def test_transaction_graphs_without_a_block_count_or_budget_are_accepted(
-    engine_config, platform, stage, extensible
-):
-    """Every condition of the restricted startup holds, and neither a block
-    count nor a KV budget is set, with the extensible KV cache on or off:
-    nothing refuses transaction graphs, for the KV-cache sizing or for the
-    state layer."""
-    config = _hook_config(
-        engine_config,
-        platform,
-        breakable=None if stage == "hook" else False,
-        num_lookahead_tokens=0,
-        transaction_graph_populations=[2],
-    )
-    _check(_sized(config, "extensible" if extensible else "profiled"), stage)
-
-
-@pytest.mark.parametrize("value", [True, None], ids=repr)
-@STAGES
-# @spec REG-ENG-001, TXG-CFG-017
-def test_transaction_graphs_refuse_any_async_scheduling_but_false(
-    engine_config, platform, stage, value
-):
-    """REG-ENG-001's exception: while transaction graphs are on, an
-    ``async_scheduling`` that is not ``False`` is refused, naming the value
-    and ``--no-async-scheduling``."""
-    config = _default_sizing(
-        _hook_config(
-            engine_config,
-            platform,
-            breakable=None if stage == "hook" else False,
-            num_lookahead_tokens=0,
-            transaction_graph_populations=[2],
-        )
-    )
-    config.scheduler_config.async_scheduling = value
-    message = _refused_at(config, stage)
-    assert "--no-async-scheduling" in message, message
-    assert rc.TRANSACTION_GRAPH_KEY in message, message
-
-
-#: REG-ENG-005 while transaction graphs are on: each condition's one remedy,
-#: and the alternatives it must not offer (TXG-CFG-018 accepts only an
-#: explicit NONE).
-_TXG_ONLY_REMEDY = {
+#: REG-ENG-005 with transaction graphs on: each mode condition's remedy is
+#: the one it names with them off (TXG-CFG-018), alternatives included.
+_TXG_SAME_REMEDY = {
     "graph mode": (
         {"cudagraph": "full"},
-        r"(?i)-cc\.cudagraph_mode[ =]none",
-        (r"(?i)\bunset\b",),
+        (r"(?i)-cc\.cudagraph_mode[ =]none", r"(?i)\bunset\b"),
     ),
     "breakable piecewise": (
         {"cudagraph": "piecewise", "breakable": True},
-        r"(?i)-cc\.cudagraph_mode[ =]none",
-        (r"VLLM_USE_BREAKABLE_CUDAGRAPH=0",),
+        (r"(?i)-cc\.cudagraph_mode[ =]none", r"VLLM_USE_BREAKABLE_CUDAGRAPH=0"),
     ),
     "compilation mode": (
         {"mode": "stock"},
-        r"(?i)-cc\.mode[ =]none",
-        (r"(?i)\bunset\b",),
+        (r"(?i)-cc\.mode[ =]none", r"(?i)\bunset\b"),
     ),
 }
 
 
-@pytest.mark.parametrize("condition", list(_TXG_ONLY_REMEDY))
-# @spec REG-ENG-005, REG-ENG-021, REG-ENG-022, REG-ENG-023
-def test_with_transaction_graphs_on_each_mode_remedy_is_the_explicit_none_alone(
+@pytest.mark.parametrize("condition", list(_TXG_SAME_REMEDY))
+# @spec REG-ENG-005, REG-ENG-021, REG-ENG-022, REG-ENG-023, TXG-CFG-018
+def test_with_transaction_graphs_on_each_mode_remedy_is_unchanged(
     engine_config, platform, condition
 ):
     """At model-state construction (the modes as core's build left them):
-    the clause naming the condition gives ``-cc.cudagraph_mode none`` or
-    ``-cc.mode none`` and no other alternative."""
-    modes, remedy, forbidden = _TXG_ONLY_REMEDY[condition]
+    the clause naming the condition gives every remedy it gives with
+    transaction graphs off, and no refusal names the retired restricted
+    startup's remedies."""
+    from support import txg_conditions as c
+
+    modes, remedies = _TXG_SAME_REMEDY[condition]
     settings = {"breakable": False, **modes}
     config = _default_sizing(
         _hook_config(
@@ -1027,12 +1003,13 @@ def test_with_transaction_graphs_on_each_mode_remedy_is_the_explicit_none_alone(
         )
     )
     message = _refuse_resolved(config)
-    found = [c for c in rc.clauses(message) if rc.names_condition(c, condition)]
+    found = [cl for cl in rc.clauses(message) if rc.names_condition(cl, condition)]
     assert found, (condition, message)
     for clause in found:
-        assert re.search(remedy, clause), (condition, clause)
-        for alternative in forbidden:
-            assert not re.search(alternative, clause), (condition, clause)
+        for remedy in remedies:
+            assert re.search(remedy, clause), (condition, clause)
+    assert not c.found(c.NO_ASYNC_SCHEDULING, message), message
+    assert not c.found(c.RUNNER_MODES_NONE, message), message
 
 
 @pytest.mark.parametrize("cudagraph", ACCEPTED_GRAPHS)

@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tier 5 pass/fail checks that run on an A40 (``gpu``).
 
-Every engine runs the restricted startup (``txgcap_qual.restricted_startup``:
-``--no-async-scheduling`` and ``-cc.cudagraph_mode none -cc.mode none``) with
-core's graph-memory estimate enabled, under core's default KV-cache sizing
-(the extensible KV cache), unless a check names another sizing
+Every engine runs the plain serve command's scheduling and runner settings
+(``txgcap_qual.plain_startup``: no scheduling and no runner setting,
+TXG-CFG-018) with core's graph-memory estimate enabled, under core's default
+KV-cache sizing (the extensible KV cache), unless a check names another sizing
 (``txgcap_qual.kv_cache_sizing``); ``B_hook`` is the same settings with
 ``transaction_graph_populations`` absent, its KV-cache sizing included
 (TXG-QUAL-001). The checks that need core's graph-memory estimate run under a
@@ -75,7 +75,7 @@ def engine_settings(
     **overrides: Any,
 ) -> dict[str, Any]:
     """The ``AsyncEngineArgs`` keywords of the hook configuration under the
-    restricted startup with the option at ``N`` and the KV-cache sizing
+    plain startup with the option at ``N`` and the KV-cache sizing
     ``sizing``, core's default unless named (under a fixed block count,
     ``blocks`` or the admission limit plus one; under a fixed budget,
     ``budget``; ``hf`` entries and settings set to ``...`` are removed: an
@@ -95,7 +95,7 @@ def engine_settings(
         max_model_len=4096,
         max_num_seqs=N,
         hf_overrides=hf,
-        **q.restricted_startup(),
+        **q.plain_startup(),
         **q.kv_cache_sizing(
             sizing,
             blocks=(blocks or N + 1) if sizing == Sizing.BLOCK_COUNT else None,
@@ -158,31 +158,6 @@ REFUSALS: dict[str, tuple[dict[str, Any], tuple[re.Pattern[str], ...]]] = {
         (ARMS,),
     ),
     "eager-decoder": (dict(hf={"decode_dispatch_arm": "compact-eager"}), (ARMS,)),
-    # The restricted startup (TXG-CFG-017 and TXG-CFG-018).
-    "async-scheduling": (dict(async_scheduling=True), (c.NO_ASYNC_SCHEDULING,)),
-    "async-scheduling-unset": (dict(async_scheduling=...), (c.NO_ASYNC_SCHEDULING,)),
-    **{
-        f"cudagraph-mode-{mode.lower()}": (
-            dict(compilation_config={"cudagraph_mode": mode, "mode": 0}),
-            (c.RUNNER_MODES_NONE,),
-        )
-        for mode in ("PIECEWISE", "FULL", "FULL_DECODE_ONLY", "FULL_AND_PIECEWISE")
-    },
-    "cudagraph-mode-unset": (
-        dict(compilation_config={"mode": 0}),
-        (c.RUNNER_MODES_NONE,),
-    ),
-    **{
-        f"compilation-mode-{value}": (
-            dict(compilation_config={"cudagraph_mode": "NONE", "mode": value}),
-            (c.RUNNER_MODES_NONE,),
-        )
-        for value in (1, 2, 3)
-    },
-    "compilation-mode-unset": (
-        dict(compilation_config={"cudagraph_mode": "NONE"}),
-        (c.RUNNER_MODES_NONE,),
-    ),
     # TXG-CFG-020: a population above the admission limit
     # --max-num-active-seqs sets.
     "above-admission-limit": (
@@ -191,9 +166,56 @@ REFUSALS: dict[str, tuple[dict[str, Any], tuple[re.Pattern[str], ...]]] = {
     ),
 }
 
+#: The hook configuration's refusals of runner modes, which apply with the
+#: option on as with it off, with the same remedies (TXG-CFG-018,
+#: TXG-QUAL-023): case -> (settings, remedy pattern).
+HOOK_REFUSALS = {
+    "cudagraph-mode-full": (
+        dict(compilation_config={"cudagraph_mode": "FULL"}),
+        re.compile(r"(?i)-cc\.cudagraph_mode[ =]none, or leave cudagraph_mode unset"),
+    ),
+    "compilation-mode-stock-torch-compile": (
+        dict(compilation_config={"mode": 1}),
+        re.compile(r"(?i)-cc\.mode[ =]none, or leave the compilation mode unset"),
+    ),
+}
+
+#: PIECEWISE under breakable CUDA graphs (REG-ENG-022), refused with the
+#: option on as with it off, with the same remedy (TXG-CFG-018,
+#: TXG-QUAL-023); breakable graphs come from the environment core's
+#: configuration build reads.
+BREAKABLE_PIECEWISE = (
+    dict(compilation_config={"cudagraph_mode": "PIECEWISE"}),
+    re.compile(r"(?i)VLLM_USE_BREAKABLE_CUDAGRAPH=0, or -cc\.cudagraph_mode[ =]none"),
+)
+
+#: Scheduling and runner settings, each a valid startup with the option on
+#: (TXG-CFG-018): the plain serve command's (unset), asynchronous and
+#: synchronous scheduling, each mode core reduces to NONE for this model, and
+#: an explicit NONE.
+STARTUPS = {
+    "plain": {},
+    "async": dict(async_scheduling=True),
+    "sync": dict(async_scheduling=False),
+    **{
+        f"cudagraph-mode-{mode.lower()}": dict(
+            compilation_config={"cudagraph_mode": mode}
+        )
+        for mode in ("PIECEWISE", "FULL_DECODE_ONLY", "FULL_AND_PIECEWISE")
+    },
+    **{
+        f"compilation-mode-{value}": dict(compilation_config={"mode": value})
+        for value in (0, 2, 3)
+    },
+    "explicit-none-sync": dict(
+        async_scheduling=False,
+        compilation_config={"cudagraph_mode": "NONE", "mode": 0},
+    ),
+}
+
 #: Every KV-cache sizing core offers, each a valid startup with the option on
-#: under the restricted startup (TXG-QUAL-001; no setting of the sizing is a
-#: condition of TXG-QUAL-023's refusals).
+#: (TXG-QUAL-001; no setting of the sizing is a condition of TXG-QUAL-023's
+#: refusals).
 SIZINGS = {
     "extensible": dict(sizing=Sizing.EXTENSIBLE),
     "profiled": dict(sizing=Sizing.PROFILED),
@@ -212,10 +234,51 @@ def refusal(case: str, settings: dict[str, Any]) -> str:
 @pytest.mark.parametrize("sizing", list(SIZINGS))
 # @spec TXG-QUAL-001, TXG-QUAL-023
 def test_the_valid_hook_configuration_starts_configuration(sizing):
-    """The option under the restricted startup configures under every
-    KV-cache sizing: core's default (no KV-cache option), a profiled budget,
-    a fixed block count and a fixed budget."""
+    """The option under the plain startup configures under every KV-cache
+    sizing: core's default (no KV-cache option), a profiled budget, a fixed
+    block count and a fixed budget."""
     create_config(engine_args(**SIZINGS[sizing]))
+
+
+@pytest.mark.card
+@pytest.mark.parametrize("startup", list(STARTUPS))
+# @spec TXG-QUAL-001, TXG-QUAL-023, TXG-CFG-018
+def test_the_option_configures_under_every_scheduling_and_runner_mode(startup):
+    """No scheduling setting and no runner mode the hook configuration
+    accepts refuses the option."""
+    create_config(engine_args(**STARTUPS[startup]))
+
+
+@pytest.mark.card
+@pytest.mark.parametrize("case", list(HOOK_REFUSALS))
+# @spec TXG-QUAL-023, TXG-CFG-018, REG-ENG-005
+def test_the_hook_configurations_mode_refusals_apply_with_the_option_on(case):
+    """FULL and ``STOCK_TORCH_COMPILE`` are refused with the option on, each
+    naming the remedy it names with the option off; no refusal names the
+    retired restricted startup's remedies."""
+    settings, remedy = HOOK_REFUSALS[case]
+    message = refusal(case, dict(settings))
+    assert remedy.search(message), (case, message)
+    assert not c.found(c.NO_ASYNC_SCHEDULING, message), message
+    assert not c.found(c.RUNNER_MODES_NONE, message), message
+
+
+@pytest.mark.card
+# @spec TXG-QUAL-023, TXG-CFG-018, REG-ENG-005, REG-ENG-022
+def test_piecewise_under_breakable_graphs_is_refused_with_the_option_on(monkeypatch):
+    """With ``VLLM_USE_BREAKABLE_CUDAGRAPH=1``, core's configuration build of
+    the option-on engine with ``cudagraph_mode`` PIECEWISE is refused by the
+    hook configuration's breakable-piecewise condition, naming its remedy
+    (``VLLM_USE_BREAKABLE_CUDAGRAPH=0`` or ``-cc.cudagraph_mode none``) as
+    with the option off; the same build without the variable is accepted."""
+    settings, remedy = BREAKABLE_PIECEWISE
+    create_config(engine_args(**settings))
+    monkeypatch.setenv("VLLM_USE_BREAKABLE_CUDAGRAPH", "1")
+    message = refusal("breakable-piecewise", dict(settings))
+    assert remedy.search(message), message
+    assert re.search(r"(?i)PIECEWISE", message), message
+    assert not c.found(c.NO_ASYNC_SCHEDULING, message), message
+    assert not c.found(c.RUNNER_MODES_NONE, message), message
 
 
 @pytest.mark.card
@@ -394,6 +457,16 @@ def run_driver(spec: dict[str, Any], tmp_path: Path, name: str) -> dict[str, Any
     return json.loads(out.read_text())
 
 
+def driver_engine_config(spec: dict[str, Any]) -> Any:
+    """Core's engine configuration for the driver's run of ``spec``
+    (``txg_qual_driver.engine_settings``), as its build leaves it before the
+    worker resolves the runner mode; it loads no weights."""
+    from support import txg_qual_driver as d
+    from vllm.engine.arg_utils import AsyncEngineArgs
+
+    return create_config(AsyncEngineArgs(**d.engine_settings(spec)))
+
+
 #: TXG-QUAL-028's server: ``N`` and ``max_num_seqs`` (the check concerns the
 #: capture rule and served equality, which no ``N`` changes; a small ``N``
 #: keeps the twelve engine processes of the check short).
@@ -458,8 +531,10 @@ def test_block_0_capture_serves_alone_equal_to_b_hook_under_each_sizing(
     extensible KV cache has committed only its minimum blocks, core's
     extension binds views that fit the recorded layout and leaves the binding
     unlatched, and the measured-memory INFO line appears; under a profiled
-    budget the profiling capture runs over a one-block profiling KV cache;
-    under a fixed block count both captures pass. Under each sizing one
+    budget the profiling capture runs over core's profiling KV cache of
+    ``min(max_num_seqs, max_cudagraph_capture_size)`` blocks under the plain
+    startup's reduced mode (``txgcap_harness.profiling_block_count``, ``ALONE_N``
+    here); under a fixed block count both captures pass. Under each sizing one
     stream, served alone through the client path of core's ``/v1/realtime``
     as TXG-QUAL-024 serves it, and each of TXG-QUAL-004's files, each alone
     on the idle server as core's transcription serving submits it, completes
@@ -506,7 +581,10 @@ def test_block_0_capture_serves_alone_equal_to_b_hook_under_each_sizing(
         )
         assert record[Record.FINAL_BOUND_COUNT] == on["identity"]["final_bound_count"]
     elif sizing == Sizing.PROFILED:
-        assert record[Record.PROFILING][Record.PAGE_COUNT] == 1, record
+        spec = driver_spec(lookahead, sizing, option=True)
+        blocks = t.profiling_block_count(driver_engine_config(spec))
+        assert blocks == ALONE_N, blocks
+        assert record[Record.PROFILING][Record.PAGE_COUNT] == blocks, record
         assert "profiling" in captures and "serving" in captures
     else:
         assert set(captures) == {"profiling", "serving"}

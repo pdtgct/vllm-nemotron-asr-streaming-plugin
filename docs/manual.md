@@ -197,14 +197,15 @@ harmless.
 
 ### Scheduling
 
-With transaction graphs off, the plugin accepts asynchronous scheduling: core's per-request barrier
-for state models advances each stream one step at a time. On the target core,
+The plugin accepts asynchronous scheduling, with transaction graphs on or off: core's
+per-request barrier for state models advances each stream one step at a time, and the worker
+collects each step's commit status before it prepares the next step. On the target core,
 asynchronous scheduling with no runner flag or with `--enforce-eager` gave served transcripts equal
 to `--enforce-eager --no-async-scheduling` at every chunk size
 ([evidence](evidence.md#runner-mode-matrix-on-the-target-core)). The serve command leaves the option
 unset, which means asynchronous scheduling on the target core; no latency tier has been met with
 asynchronous scheduling. Add `--no-async-scheduling` to run synchronously, as the reference
-configuration does. With transaction graphs on, the plugin requires `--no-async-scheduling`
+configuration does. Transaction graphs have no served result under asynchronous scheduling yet
 ([Transaction graphs](#transaction-graphs-opt-in)).
 
 ### Runner configuration
@@ -229,8 +230,8 @@ condition and its remedy ([Troubleshooting](#troubleshooting)).
 
 The serve command above runs the hook configuration: on the target core an unset runner flag
 resolves to `cudagraph_mode` NONE for this model, with the same segment-graph entries as
-`-cc.cudagraph_mode none -cc.mode none` (REG-ENG-012), which transaction graphs need stated
-explicitly. To run the reference configuration, add `--enforce-eager` (with `--no-async-scheduling`
+`-cc.cudagraph_mode none -cc.mode none` (REG-ENG-012), with transaction graphs on or off. To run
+the reference configuration, add `--enforce-eager` (with `--no-async-scheduling`
 for the synchronous reference). Use `--enforce-eager` for the eager arms, or on a platform other
 than CUDA.
 
@@ -512,8 +513,9 @@ each refused setting. The refused settings are:
 - a generation configuration with an EOS other than the park token, or a token limit
   (`max_tokens`) from the checkpoint's generation configuration or `--override-generation-config`;
   pass `--generation-config vllm`;
-- with transaction graphs on, every setting outside their restricted startup
-  ([Transaction graphs](#transaction-graphs-opt-in)).
+- with transaction graphs on, the conditions of
+  [Transaction graphs](#transaction-graphs-opt-in) (geometry, segment arms, populations and block
+  count).
 
 ### Transaction graphs (opt-in)
 
@@ -543,9 +545,6 @@ vllm serve nvidia/nemotron-3.5-asr-streaming-0.6b \
     --dtype float32 \
     --config-format nemotron_asr_streaming \
     --tokenizer-mode nemotron_asr_streaming \
-    -cc.cudagraph_mode none \
-    -cc.mode none \
-    --no-async-scheduling \
     --max-num-seqs 64 \
     --num-gpu-blocks-override 65 \
     --max-model-len 82513 \
@@ -558,12 +557,17 @@ default segment arms at the default encoder capture sizes
 holds a 600 s file at 80 ms. For 160 ms, set `num_lookahead_tokens` to 1 and `--max-model-len` to
 at least 78,773.
 
-On the target core the option starts only under a restricted startup, which the command sets:
-
-| Setting | Why |
-| --- | --- |
-| `--no-async-scheduling` | the baseline and the qualification run synchronously, and the worker's call order under asynchronous scheduling is unverified with cells; an unset value means asynchronous scheduling and is refused |
-| `-cc.cudagraph_mode none -cc.mode none`, both explicit | the qualification covers explicit NONE only: a mode that core reduces to NONE only when it initializes the KV cache leaves the runner capturing nothing, as explicit NONE does, but no transaction-graph run has shown its served equality; an unset mode is refused |
+The command sets no runner flag and no scheduling flag, as the README's serve command does: core
+resolves asynchronous scheduling and reduces its default runner mode to NONE for this model.
+Transaction graphs need only the card's default segment arms, `eager-graphed` encoder and
+`dense-graphed` decoder, which the command keeps; the compiled `dense-graphed` encoder is refused
+with them. The option accepts every scheduling setting and every runner mode the hook
+configuration accepts, so `--no-async-scheduling` and `-cc.cudagraph_mode none -cc.mode none` are
+optional. Earlier releases required those flags with transaction graphs on. No transaction-graph
+run has served under asynchronous scheduling or a reduced runner mode yet: served transcript
+equality, fallback counts and the profiling capture's memory under the plain command await an
+A40 round ([Future roadmap](#future-roadmap)); the results below ran with
+`-cc.cudagraph_mode none -cc.mode none --no-async-scheduling`.
 
 The option starts under every KV-cache sizing core offers: core's default, the extensible KV
 cache; a profiled budget with `--no-enable-extensible-kv-cache`; a fixed
@@ -587,7 +591,10 @@ a smaller page count when the serving capture first reads the state pages, befor
 cell. Under the extensible KV cache the final count is known only after the capture, and core's
 scheduler refuses a count that is too small ([Troubleshooting](#troubleshooting)). Under the
 override, core still runs its graph-memory estimate, over a profiling KV cache of 65 blocks, and
-under a profiled budget with the extensible KV cache off, over a profiling KV cache of one block.
+under a profiled budget with the extensible KV cache off, over a profiling KV cache of
+`min(max_num_seqs, max_cudagraph_capture_size)` blocks under the command's reduced runner mode
+(64 here), or one block under `-cc.cudagraph_mode none`. The cells capture over block 0 of it in
+every case.
 A fixed `--kv-cache-memory-bytes` runs no estimate, and under core's default sizing core sizes
 the KV cache after the captures, from the memory they leave
 ([Memory and the startup log](#memory-and-the-startup-log)).
@@ -648,7 +655,9 @@ each capture took about 70 to 74 s. If startup exceeds `VLLM_ENGINE_READY_TIMEOU
 - `N` is bounded by `max_num_seqs`, by `max_num_batched_tokens` and by core's admission limit
   (`--max-num-active-seqs`). A fixed block count or budget, when set, must hold at least the
   admission limit plus one state pages.
-- Startup outside the restricted startup is refused, naming each unmet setting and its remedy.
+- Startup with a refused setting is refused, naming each unmet condition and its remedy
+  ([Troubleshooting](#troubleshooting)). Scheduling and the runner mode are not conditions of the
+  option.
 - Steps with more than `N` CHUNK rows (`chunk-uncovered`) or more than `N` other rows
   (`echo-uncovered`) run without transaction graphs and are counted.
 - A step whose structural inputs differ from its cells' (`signature`) also runs without transaction
@@ -935,8 +944,6 @@ With transaction graphs on, these conditions are also refused. Each refusal name
 | Condition | Meaning | Remedy |
 | --- | --- | --- |
 | state layer | the core's `ModelState` lacks the state-group layout accessor `state_group_layouts` | remove `transaction_graph_populations`, or install the target core |
-| scheduling | `async_scheduling` is on or unset (unset means asynchronous on the target core) | `--no-async-scheduling` |
-| runner modes | `cudagraph_mode` or the compilation mode is not an explicit NONE | `-cc.cudagraph_mode none -cc.mode none` |
 | block count | `--num-gpu-blocks-override` minus 1 is below core's admission limit or a population; core would refuse it only after both captures | `--num-gpu-blocks-override` of at least the admission limit plus one, or a lower admission limit with the largest population at most it |
 | admission limit | a population above core's admission limit (`--max-num-active-seqs`, or `--max-num-seqs` when it is unset) | a largest population of at most the limit, or a larger `--max-num-active-seqs` (at most `--max-num-seqs`) or none |
 
@@ -1027,9 +1034,11 @@ Each item names a limit this manual states, the trigger that lifts it and what c
 - **Frontend streaming on the target core.** The session factory is not available there. Trigger:
   the session factory runs on core's automatic admission. Change: Builds and compatibility records
   a stage 2 commit, and Clients gains the frontend's streaming examples.
-- **Transaction graphs beyond the restricted startup.** Trigger: the qualification covers the
-  reduced modes and asynchronous scheduling. Change: the restricted startup's rows leave the
-  Transaction graphs section.
+- **Transaction graphs under the plain serve command.** The option starts with no runner flag and
+  no scheduling flag, but its served results ran with `-cc.cudagraph_mode none -cc.mode none
+  --no-async-scheduling`. Trigger: an A40 round that reruns the served comparisons, failure and
+  recovery, the refusals and the memory checks under the plain command. Change: Transaction graphs
+  cites that round, and the paragraph after the serve command loses its pending note.
 - **The transcription route's guards and terminal forms.** Trigger: a build the plugin targets
   carries vllm#67144 and vllm#67151. Change: Limits and the support boundary drops the
   partial-text and inactive-guard limits for that build.

@@ -657,7 +657,7 @@ Tier 5 is not met at either lookahead.
   fallbacks (TXG-QUAL-007); the revised served comparison (TXG-QUAL-008) at both lookaheads; the
   capture figures (TXG-QUAL-019).
 - Failed: the step rule (TXG-QUAL-010 to -014), both groups at both lookaheads; `U_api`
-  (TXG-QUAL-016, -017) at both lookaheads; the body check (TXG-QUAL-015, since retired; historical)
+  (TXG-QUAL-016, -017) at both lookaheads; the retired option-off step-time check (historical; Body check below)
   at population 1, one block per lookahead. The first served `M` run at 80 ms (plugin `8166d85`)
   failed its original file criterion, equality with one `B_hook` run (123 of 124 files);
   TXG-QUAL-008 as revised replaced that criterion (see the note after the served-run table).
@@ -691,7 +691,8 @@ block 1 median (TXG-CAL-001): 15.06 ms on and 21.97 ms off at 80 ms, 17.46 ms on
 
 #### Body check
 
-Body check (TXG-QUAL-015, since retired; this record is historical): the option-off step time of
+Body check (the retired option-off step-time check, whose spec was deleted; this record is
+historical): the option-off step time of
 this release (`adfb24b`) against plugin `4cc1381`, both under `--enforce-eager` with transaction
 graphs off, in two blocks of legs OLD1, NEW, OLD2 per population. Medians of 21 counted steps (ms);
 a block passes when NEW − min(OLD1, OLD2) ≤ max(1 ms, |OLD1 − OLD2|). These are engine step times,
@@ -794,8 +795,14 @@ and `E ≤ N` make up at least 99 % of served steps. At `N` = 63 they make up 10
   ([Runner-mode matrix on the target core](#runner-mode-matrix-on-the-target-core)).
 - Served latency on the target core, with repeats (Served accuracy on the target core gives one
   unprofiled run per chunk size).
-- Tier 5 for transaction graphs at 80 and 160 ms on the target core, under the restricted startup.
-  The revised served comparison (TXG-QUAL-008) passed only on the state-pool build `9c40a6ffd6` at
+- Tier 5 for transaction graphs at 80 and 160 ms on the target core, under the plain serve
+  command's scheduling and runner settings, which the plugin accepts with transaction graphs on
+  since 2026-12-01 (TXG-CFG-018, REG-MS-007). Every transaction-graph record below ran with
+  `-cc.cudagraph_mode none -cc.mode none --no-async-scheduling`; the A40 round owed under the
+  plain command reruns the served comparisons (TXG-QUAL-008, TXG-QUAL-028), `U_api`, failure and
+  recovery (TXG-QUAL-024), the refusals (TXG-QUAL-023), the estimate and memory checks
+  (TXG-QUAL-019 to TXG-QUAL-022, with the profiling capture over up to `max_num_seqs` profiling
+  pages) and REG-ENG-032's transaction-graph arm. The revised served comparison (TXG-QUAL-008) passed only on the state-pool build `9c40a6ffd6` at
   `N` = 63 ([Transaction graphs, tier 5](#transaction-graphs-tier-5)). On the target core, one
   stream or one file at a time was served at `N` = 8
   ([Block-0 capture under every KV-cache sizing](#block-0-capture-under-every-kv-cache-sizing)), and

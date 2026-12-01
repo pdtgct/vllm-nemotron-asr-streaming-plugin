@@ -19,8 +19,10 @@ Two ways to hold a model state on CPU (the CUDA environment is
   The option is set on the final configuration after core's configuration
   hooks ran (they refuse a CPU platform and ``--enforce-eager``), as an
   already-translated configuration stores it (TXG-CFG-001); the runner is
-  then core's hook configuration (``enforce_eager`` off, ``cudagraph_mode``
-  NONE, compilation off).
+  then core's hook configuration (``enforce_eager`` off) under the startup
+  ``build_on_cpu`` names: the plain serve command's modes, which core
+  reduces to NONE when it initializes each KV cache (:func:`resolve_runner_mode`),
+  by default, or an explicit NONE.
 * ``on_cpu`` pairs an option-on environment with its
   ``support.core_order.CoreOrder`` (``core_of``, a :class:`TxgCoreOrder`),
   which calls the model state's hooks in core's order, one call at a time.
@@ -745,8 +747,11 @@ class TxgCoreOrder(CoreOrder):
 
     * the profiling KV cache holds ``num_gpu_blocks_override`` blocks when
       that is set, otherwise ``min(max_num_seqs, max_cudagraph_capture_size)
-      or 1`` blocks, one under the explicit NONE runner mode
-      (``vllm/v1/worker/gpu/cudagraph_utils.py``; TXG-LIFE-004);
+      or 1`` blocks: ``max_num_seqs`` under the plain startup, one under an
+      explicit NONE (``vllm/v1/worker/gpu/cudagraph_utils.py``;
+      TXG-LIFE-004);
+    * each binding first resolves the runner mode as core does
+      (:func:`resolve_runner_mode`);
     * ``startup`` runs the profiling capture only when core's estimate runs
       (:func:`estimate_runs`), and under the extensible KV cache follows
       ``post_warmup`` with core's extension (:meth:`extend`).
@@ -768,16 +773,9 @@ class TxgCoreOrder(CoreOrder):
         return kv_cache_sizing(self.vllm_config) == Sizing.EXTENSIBLE
 
     def profiling_capacity(self) -> int:
-        """The block count of core's profiling KV cache."""
-        cache = self.vllm_config.cache_config
-        override = getattr(cache, "num_gpu_blocks_override", None)
-        if override is not None:
-            return int(override)
-        sizes = getattr(
-            self.vllm_config.compilation_config, "max_cudagraph_capture_size", None
-        )
-        seqs = int(self.vllm_config.scheduler_config.max_num_seqs)
-        return min(seqs, int(sizes or 0)) or 1
+        """The block count of core's profiling KV cache
+        (:func:`profiling_block_count`)."""
+        return profiling_block_count(self.vllm_config)
 
     def bindings(self, capacity: int | None = None) -> Any:
         """A fresh state pool of ``capacity`` pages (the serving capacity
@@ -791,10 +789,17 @@ class TxgCoreOrder(CoreOrder):
 
     def bind_profiling(self, bindings: Any = None) -> Any:
         """Core's profiling KV cache, of :meth:`profiling_capacity` blocks
-        unless ``bindings`` are given."""
+        unless ``bindings`` are given; core sizes it before it resolves the
+        runner mode (:func:`resolve_runner_mode`)."""
         if bindings is None:
             bindings = self.bindings(self.profiling_capacity())
+        resolve_runner_mode(self.state, self.vllm_config)
         return super().bind_profiling(bindings)
+
+    def bind_serving(self, bindings: Any = None) -> Any:
+        """Core's serving KV cache, after it resolves the runner mode."""
+        resolve_runner_mode(self.state, self.vllm_config)
+        return super().bind_serving(bindings)
 
     def extend(self, final: int | None = None) -> Any:
         """Core's extension of the extensible KV cache after
@@ -901,15 +906,75 @@ def build_off(
     )
 
 
-def _hook_configuration(vllm_config: Any, populations: Any) -> None:
-    """The option on the final configuration, core's hook runner."""
+#: The runner and scheduling settings an option-on CPU environment starts
+#: under: ``"plain"``, the plain serve command as core's ``-O2`` build leaves
+#: it (FULL_AND_PIECEWISE with ``VLLM_COMPILE``, capture sizes up to
+#: ``2 * max_num_seqs``, asynchronous scheduling), which core reduces to NONE
+#: when it initializes each KV cache; ``"explicit-none"``, ``-cc.cudagraph_mode
+#: none -cc.mode none --no-async-scheduling``, which leaves no capture sizes.
+STARTUPS = ("plain", "explicit-none")
+
+
+def _hook_configuration(
+    vllm_config: Any, populations: Any, startup: str = "plain"
+) -> None:
+    """The option on the final configuration, core's hook runner, under the
+    runner and scheduling settings ``startup`` (:data:`STARTUPS`)."""
     from vllm.config import CompilationMode, CUDAGraphMode
 
+    if startup not in STARTUPS:
+        raise ValueError(f"startup must be one of {STARTUPS}, not {startup!r}")
     setattr(vllm_config.model_config.hf_config, OPTION, populations)
     vllm_config.model_config.enforce_eager = False
     compilation = vllm_config.compilation_config
-    compilation.cudagraph_mode = CUDAGraphMode.NONE
-    compilation.mode = CompilationMode.NONE
+    compilation.use_breakable_cudagraph = False
+    if startup == "plain":
+        compilation.cudagraph_mode = CUDAGraphMode.FULL_AND_PIECEWISE
+        compilation.mode = CompilationMode.VLLM_COMPILE
+        # Core's own capture-size defaults for the unset sizes
+        # (``VllmConfig._set_cudagraph_sizes``), as its build sets them for a
+        # graphed mode outside ``--enforce-eager``.
+        compilation.max_cudagraph_capture_size = None
+        compilation.cudagraph_capture_sizes = None
+        vllm_config._set_cudagraph_sizes()
+        set_scheduler(vllm_config, async_scheduling=True)
+    else:
+        compilation.cudagraph_mode = CUDAGraphMode.NONE
+        compilation.mode = CompilationMode.NONE
+        compilation.max_cudagraph_capture_size = 0
+        set_scheduler(vllm_config, async_scheduling=False)
+
+
+def profiling_block_count(vllm_config: Any) -> int:
+    """The block count of core's profiling KV cache for ``vllm_config``
+    (``_init_minimal_kv_cache_for_profiling`` in
+    ``vllm/v1/worker/gpu/cudagraph_utils.py``, with ``may_override_num_blocks``):
+    ``num_gpu_blocks_override`` when set, otherwise ``min(max_num_seqs,
+    max_cudagraph_capture_size) or 1``, read from the configuration as core's
+    build left it, before core resolves the runner mode (TXG-LIFE-004)."""
+    override = getattr(vllm_config.cache_config, "num_gpu_blocks_override", None)
+    if override is not None:
+        return int(override)
+    sizes = getattr(vllm_config.compilation_config, "max_cudagraph_capture_size", None)
+    seqs = int(vllm_config.scheduler_config.max_num_seqs)
+    return min(seqs, int(sizes or 0)) or 1
+
+
+def resolve_runner_mode(state: Any, vllm_config: Any) -> Any:
+    """Core's resolution of the runner mode when it initializes a KV cache,
+    before the model state's ``initialize_kv_cache``
+    (``GPUModelRunner.initialize_kv_cache``: the model state's graph support,
+    and no piecewise capture, since the model has no compiled submodule and
+    breakable graphs are off). Core stores the resolved mode on the
+    compilation configuration, where the model state reads it (REG-ENG-017,
+    TXG-CFG-018)."""
+    support, name = state.get_additional_cg_support()
+    compilation = vllm_config.compilation_config
+    return compilation.resolve_cudagraph_mode_and_sizes(
+        support,
+        name,
+        piecewise_capture_available=bool(compilation.use_breakable_cudagraph),
+    )
 
 
 def build_on_cpu(
@@ -926,11 +991,12 @@ def build_on_cpu(
     num_gpu_blocks_override: int | None = None,
     capacity: int = CAPACITY,
     overrides: dict[str, Any] | None = None,
+    startup: str = "plain",
 ) -> SimpleNamespace:
     """Transaction graphs on (``N = n``) through the fake-capture seam, under
-    the restricted startup (TXG-CFG-017, TXG-CFG-018: synchronous
-    scheduling, an explicit NONE runner and compilation mode) and the
-    KV-cache sizing ``sizing`` (``txg_api.Sizing``). The sizing is core's
+    the runner and scheduling settings ``startup`` (:data:`STARTUPS`; the
+    plain serve command's by default, TXG-CFG-018) and the KV-cache sizing
+    ``sizing`` (``txg_api.Sizing``). The sizing is core's
     default, the extensible KV cache, unless ``kv_cache_memory_bytes`` fixes
     a budget, ``num_gpu_blocks_override`` a block count, or ``sizing`` names
     another; a test sets a fixed setting only where its spec names one.
@@ -940,7 +1006,9 @@ def build_on_cpu(
     Every serving state pool the environment's ``CoreOrder`` binds holds
     ``capacity`` pages (the reservation capacity under the extensible KV
     cache); its profiling KV cache holds the override's blocks under a fixed
-    block count, otherwise one block (:class:`TxgCoreOrder`, TXG-LIFE-004).
+    block count, otherwise ``min(max_num_seqs, max_cudagraph_capture_size)``
+    blocks, or one under an explicit NONE (:class:`TxgCoreOrder`,
+    TXG-LIFE-004).
     ``max_num_active_seqs`` sets the admission limit below
     ``max_num_seqs``. ``overrides`` are further ``--hf-overrides`` keys over
     :data:`DEFAULT_ARMS` (``encoder_capture_sizes``, for example)."""
@@ -971,7 +1039,9 @@ def build_on_cpu(
         max_num_seqs=max_num_seqs,
         overrides={**DEFAULT_ARMS, **(overrides or {})},
     )
-    _hook_configuration(vllm_config, [n] if populations is None else populations)
+    _hook_configuration(
+        vllm_config, [n] if populations is None else populations, startup
+    )
     set_cache(vllm_config, **sizing_settings(sizing, blocks=blocks, budget=budget))
     set_scheduler(vllm_config, max_num_active_seqs=max_num_active_seqs)
     monkeypatch.setenv("VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS", "1")
@@ -1335,6 +1405,7 @@ __all__ = [
     "SinkSpy",
     "build_off",
     "build_on_cpu",
+    "profiling_block_count",
     "core_of",
 ]
 
