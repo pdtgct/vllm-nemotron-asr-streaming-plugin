@@ -3,8 +3,9 @@
 
 Registered in ``MODELS_CONFIG_MAP`` under ``Nemotron3_5AsrStreamingForRNNT``
 only. ``verify_and_update_model_config`` runs at the end of model
-configuration, after core has applied every ``--hf-overrides`` key, and
-resolves the server's one geometry (``lookahead.served_lookahead``);
+configuration, after core has applied every ``--hf-overrides`` key, resolves
+the server's one geometry (``lookahead.served_lookahead``) and turns the
+multimodal processor cache off;
 ``verify_and_update_config`` runs once while the engine configuration is
 resolved and refuses the engine settings the model cannot run under, the
 transaction-graph conditions included.
@@ -25,6 +26,10 @@ from .locales import locale_language, unmapped_languages
 from .lookahead import cadence_label, served_lookahead
 
 logger = logging.getLogger(__name__)
+#: A child of vLLM's ``vllm`` logger, whose handler ``vllm serve`` configures;
+#: the module logger above has no handler there, so its INFO lines are dropped
+#: (REG-ENG-038).
+vllm_logger = logging.getLogger("vllm.nemotron_asr_streaming")
 
 
 _ABSENT = object()
@@ -89,6 +94,30 @@ def _locale_errors(hf_config: Any) -> list[str]:
     return errors
 
 
+# @spec REG-ENG-037, REG-ENG-038
+def _turn_off_mm_processor_cache(model_config: Any) -> None:
+    """Set the multimodal processor cache's size to 0 and log it once.
+
+    Core reads no per-model setting for the size and records no source for it,
+    so an explicit ``--mm-processor-cache-gb`` is replaced like core's default,
+    as core's own override for encoder-decoder models replaces it.
+    """
+    mm_config = getattr(model_config, "multimodal_config", None)
+    if mm_config is None:
+        return
+    previous = mm_config.mm_processor_cache_gb
+    mm_config.mm_processor_cache_gb = 0
+    replaced = f"; replaced {previous:g}" if previous else ""
+    vllm_logger.info(
+        "Multimodal processor cache off for %s (mm_processor_cache_gb 0%s): the "
+        "cache avoids processing a repeated multimodal item again, a purpose "
+        "that does not apply to streaming audio, so --mm-processor-cache-gb "
+        "has no effect for this model.",
+        ARCHITECTURE,
+        replaced,
+    )
+
+
 def _generation_errors(model_config: Any, park: int | None) -> list[str]:
     errors: list[str] = []
     if park is not None:
@@ -118,7 +147,7 @@ class Nemotron3_5AsrStreamingConfig(VerifyAndUpdateConfig):
     @staticmethod
     # @spec REG-LA-002, REG-LA-003, REG-LA-004, REG-LA-006, REG-LA-008
     # @spec REG-VAL-001, REG-VAL-002, REG-VAL-003, REG-VAL-004, REG-VAL-005
-    # @spec REG-VAL-006, REG-VAL-007, REG-VAL-009
+    # @spec REG-VAL-006, REG-VAL-007, REG-VAL-009, REG-ENG-037, REG-ENG-038
     def verify_and_update_model_config(model_config: Any) -> None:
         from .nemotron_asr.manifests import REALTIME_MAX_TOKENS
 
@@ -166,6 +195,7 @@ class Nemotron3_5AsrStreamingConfig(VerifyAndUpdateConfig):
             raise ValueError(
                 f"{ARCHITECTURE} configuration refused: " + "; ".join(errors)
             )
+        _turn_off_mm_processor_cache(model_config)
 
     @staticmethod
     # @spec REG-VAL-003, REG-VAL-008, REG-ENG-005, REG-ENG-027

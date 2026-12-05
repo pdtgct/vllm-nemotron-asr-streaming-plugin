@@ -378,6 +378,32 @@ def test_readme_serve_command_serves_the_defaults(readme):
 
 
 # @spec REG-ENG-007
+def test_readme_serve_command_sets_no_multimodal_processor_cache_size(readme):
+    """The plugin sets the size itself (REG-ENG-037), so the command does not."""
+    command = serve_command(readme)
+    assert "--mm-processor-cache-gb" not in command, command
+    assert "mm_processor_cache_gb" not in command, command
+
+
+# @spec REG-ENG-039
+def test_readme_says_the_plugin_turns_the_multimodal_processor_cache_off(readme):
+    assert find(
+        section(readme, "Serve"),
+        "multimodal processor cache",
+        "off",
+        "--mm-processor-cache-gb",
+        "no effect",
+        "repeated multimodal item",
+        "streaming audio",
+        "IPC reuse",
+    ), (
+        "no passage beside the serve command states that the plugin turns the "
+        "multimodal processor cache off, that --mm-processor-cache-gb has no "
+        "effect, why, and that no processor or IPC reuse occurs"
+    )
+
+
+# @spec REG-ENG-007
 def test_readme_serve_command_turns_on_no_refused_setting(readme):
     """``--no-enable-prefix-caching`` may be omitted (core resolves it off for
     this model); an unset ``--async-scheduling`` resolves to asynchronous

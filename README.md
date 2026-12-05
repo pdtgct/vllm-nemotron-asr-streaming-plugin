@@ -135,6 +135,11 @@ vllm serve nvidia/nemotron-3.5-asr-streaming-0.6b \
   budget with chunked prefill on and off and the memory cost of each. A server that serves only
   streams can run `--max-model-len 144` instead
   ([user manual, Serving streams only](docs/manual.md#serving-streams-only)).
+- The plugin turns vLLM's multimodal processor cache off for this model (`mm_processor_cache_gb`
+  0), so `--mm-processor-cache-gb` has no effect; startup logs one INFO line saying so. The cache
+  avoids processing a repeated multimodal item again, such as an image sent again in a chat, a
+  purpose that does not apply to streaming audio, and for this plugin no processor or IPC reuse
+  occurs. Core's default size is 4 GiB.
 - The [user manual's Serving configurations](docs/manual.md#serving-configurations) explains each
   flag, other lookaheads, `--max-model-len` sizing, the memory cost of `--max-num-seqs`, the eager
   arms and the refused settings.

@@ -230,7 +230,8 @@ Default sampling limits come from `model_config.get_diff_sampling_param()`, whic
 `--override-generation-config`: it must contain no `max_tokens`; the remedy is
 `--generation-config vllm` and no token-limit override. It logs each language
   that complete-file transcription cannot map (several distinct rows, no locale named for the
-  language itself, and no `language_locales` entry).
+  language itself, and no `language_locales` entry). On a configuration it accepts, it then sets
+  the multimodal processor cache's size to 0 (Engine settings, Multimodal processor cache).
 - `verify_and_update_config(vllm_config)` runs once while the engine configuration is resolved,
   after `verify_and_update_model_config`, and refuses the engine settings below. It also calls the
   transaction-graph component's configuration checks (`transaction_graph_config_errors`; the
@@ -335,6 +336,64 @@ to REG-ENG-004), which list every failed check when the hook is called directly 
 configuration. Core's check does not cover decode-context and
 prefill-context parallelism, dual-batch overlap, sleep mode, the cumem allocator or hierarchical
 sparse attention; for them the configuration hook's refusal is the operator's message.
+
+### Multimodal processor cache
+
+The plugin turns core's multimodal processor cache off for this model:
+`verify_and_update_model_config` sets `model_config.multimodal_config.mm_processor_cache_gb` to 0
+on every configuration it accepts and logs one INFO line saying so (REG-ENG-037, REG-ENG-038).
+Pete decided this default on 2026-12-05. The cache exists to avoid processing a repeated
+multimodal item again, such as an image sent again in a multi-turn chat; that purpose does not
+apply to streaming audio, and real-time streaming audio least of all. For this plugin no processor
+or IPC reuse occurs: the processor bypasses the cache's lookup and insertion, and the realtime
+route never retrieves a payload from the engine core's copy of the cache. Rows identical across
+streams could still share carrier embeddings in core's encoder cache while the cache's content
+hash names them; how often that happens and what it saves are unmeasured. With core's default
+size of 4 GiB, the cache cost this plugin about 4.1 GiB more engine-core memory, and full
+(generation 2) garbage collections took 233 to 339 ms once it was full, against about 5 to 12 ms
+with it off, on the target core. Transcripts were equal with the cache on and off, and no stable
+latency effect was established. With the cache at 0 and prefix caching off (core resolves prefix
+caching off for this model), core supplies a per-request identifier for each multimodal item that
+has no explicit `multi_modal_uuids` entry, instead of hashing the item's audio content
+(`vllm/renderers/base.py`, `_process_mm_uuids`). An explicit identifier, such as the one the
+plugin's whole-file prompt supplies, stays unchanged, and processor options can still be hashed
+with an identifier.
+
+Core reads no per-model setting for the cache's size. It does force the size to 0 for every
+encoder-decoder model in `ModelConfig.__post_init__` (`vllm/config/model.py`), and the plugin
+follows that precedent for the mechanism. Core's `EngineArgs` passes the size to `ModelConfig` as
+an init-only value and records no source for it, so the hook cannot tell an explicit
+`--mm-processor-cache-gb 4` from the default; the override is therefore unconditional, as core's
+is, and the log names any nonzero value it replaced. `--mm-processor-cache-gb` has no effect for
+this model, and the README's serve command does not set it (REG-ENG-007, REG-ENG-039).
+
+The override sits in `verify_and_update_model_config`, which core calls at the end of
+`ModelConfig.__post_init__`, after it has built `multimodal_config`. That is before
+`VllmConfig.__post_init__` runs `verify_and_update_config`, and before every consumer of the
+size: the processor cache and the processor-only cache (`processor_cache_from_config` and
+`processor_only_cache_from_config` in `vllm/multimodal/cache/factories.py`, built by the API
+server's renderer and by the encoder budget), the engine core's receiver cache
+(`engine_receiver_cache_from_config`, in `EngineCore.__init__`), the workers' shared-memory
+receiver cache, and the renderer's choice between a content hash and a per-request identifier.
+The engine core and the workers receive the API server's `VllmConfig` object rather than
+rebuilding it, so they read the same value. `verify_and_update_config` would also run before
+those consumers, but it leaves a `ModelConfig` built without a `VllmConfig` with the cache on,
+and it is further from core's precedent. Three other places touch the size:
+- `ModelConfig.__post_init__` refuses `--renderer-num-workers` above 1 with the cache on before
+  the hook runs, but only for a pooling runner, which this model does not use, so the override
+  changes no outcome there.
+- `vllm serve` sets the size to 0 itself when it serves through its Rust frontend, before it
+  builds the configuration; the hook leaves 0 unchanged.
+- The Mooncake EC connector refuses its cross-encoder cache when the size is 0, but core refuses
+  every EC connector for this model before the configuration hook (Core's checks first), so that
+  check never runs for it.
+The size is outside the compilation hash (`MultiModalConfig.compile_factors`), so the override
+invalidates no compiled artifact.
+
+The INFO line goes through a child of vLLM's `vllm` logger, so vLLM's handler and
+`VLLM_LOGGING_LEVEL` apply to it. The plugin's module loggers sit outside that hierarchy; under
+`vllm serve` vLLM's default logging configuration does not handle them, so their INFO lines appear
+only when additional logging configuration enables and handles those loggers (Future roadmap 20).
 
 ### Synthetic warmup
 
@@ -1406,6 +1465,7 @@ adding it here and to the import-time check.
 | Top size | `max_num_seqs`, appended when off the grid | The first grid size at or above `max_num_seqs` | Core's list contains `max_num_seqs` itself; appending keeps the bank and the profile shape at `max_num_seqs` |
 | Padded replay failure | Raise with the domain intact | Discard the domain, as the bucketed path did | A replay failure is the step's, and a discarded domain fails every later step on the worker (recover, don't latch) |
 | `generate` task | Not advertised (model-state override) | Advertise for compatibility | The model emits transcript labels, not text generation |
+| Multimodal processor cache | Off: `verify_and_update_model_config` sets `mm_processor_cache_gb` to 0 on every accepted configuration and logs one INFO line, naming any nonzero value it replaced (Pete, 2026-12-05) | `--mm-processor-cache-gb 0` in the README's serve command only; an override of core's default alone, keeping an explicit value; refusing a nonzero value; the override in `verify_and_update_config` | The cache's purpose, avoiding repeated processing of a multimodal item, does not apply to streaming audio, and for this plugin no processor or IPC reuse occurs, while the default 4 GiB cost about 4.1 GiB of engine-core memory and full garbage collections of 233 to 339 ms. A README flag leaves every other serve command paying that cost. Core's `EngineArgs` records no source for the size, so the hook cannot tell an explicit 4 from the default; it would have to guess. A refusal would fail every serve command, since core's default is nonzero. `verify_and_update_config` also runs before every consumer, but leaves a `ModelConfig` built alone with the cache on and is further from core's precedent in `ModelConfig.__post_init__` |
 
 ## References
 
@@ -1591,3 +1651,21 @@ Each item names what is deferred, the trigger that reopens it and the shape of t
     captured and never replayed, because no step holds more CHUNK rows than the budget. Trigger: a
     served configuration whose budget is below `max_num_seqs`. Shape: the list ends at the smaller
     of the two, as the `transaction-graph` design's `P_max` does.
+20. **Plugin INFO lines under `vllm serve`.** Only REG-ENG-038's line goes through a child of
+    vLLM's `vllm` logger. The plugin's module loggers have no handler under `vllm serve`, so the
+    other INFO lines in the user manual's Startup log lines table appear only when additional
+    logging configuration enables and handles those loggers. Trigger: a decision that those lines
+    must appear without additional logging configuration. Shape: the package's loggers move under
+    the `vllm` logger, as REG-ENG-038's does, and the manual drops the qualification before its
+    table.
+21. **A per-model cache setting in core.** The plugin overrides the multimodal processor cache's
+    size unconditionally because core reads no per-model setting for it and records no source for
+    the value (REG-ENG-037). Trigger: core gains a per-model default for the size, or records
+    whether the operator set it. Shape: the plugin declares its default there, drops the override,
+    and an explicit `--mm-processor-cache-gb` takes effect again.
+22. **Carrier embeddings shared across streams.** With the multimodal processor cache off, core
+    names each unit that has no explicit `multi_modal_uuids` entry by a per-request identifier, so
+    such rows identical across streams no longer share carrier embeddings in core's encoder cache. How often such rows occur and what sharing saved
+    are unmeasured. Trigger: a measurement showing that identical rows across streams are frequent
+    enough for the sharing to matter. Shape: the session gives each unit a content identifier
+    through `multi_modal_uuids`, or the cache returns for this model; either needs a measured gain.

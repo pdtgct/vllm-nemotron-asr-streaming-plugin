@@ -498,6 +498,18 @@ extensible KV cache, core's default on CUDA, core sizes the KV cache from the me
 the capture, whatever the budget or estimate setting, and the startup log reports the same bytes
 as measured in an INFO line.
 
+### The multimodal processor cache
+
+The plugin sets vLLM's multimodal processor cache to size 0 for this model on every configuration
+it accepts, so `--mm-processor-cache-gb` has no effect; startup logs one INFO line that says so and
+names any nonzero size it replaced. The cache avoids processing a repeated multimodal item again,
+such as an image sent again in a chat. That purpose does not apply to streaming audio, and for this
+plugin no processor or IPC reuse occurs. With the cache off and prefix caching off, core supplies a
+per-request identifier for each audio item that has no explicit `multi_modal_uuids` entry, instead
+of hashing its audio content; an explicit identifier stays unchanged. Core cannot tell an explicit
+`--mm-processor-cache-gb` from its default, so the plugin replaces any value, as core does for
+encoder-decoder models.
+
 ### Refused settings
 
 The persistent-state model needs no prefix caching and a single device. Startup fails and names
@@ -850,7 +862,11 @@ security settings.
 
 ### Startup log lines
 
-The plugin logs these lines at startup, among core's own lines:
+The plugin logs these lines at startup, among core's own lines. vLLM's default logging
+configuration shows the multimodal processor cache line, which goes through a child of the `vllm`
+logger. The plugin's other INFO lines come from its own module loggers, which vLLM's default
+configuration does not handle, so they appear when additional logging configuration (for example
+`VLLM_LOGGING_CONFIG_PATH`) enables and handles those loggers.
 
 | Level | Message begins | When |
 | --- | --- | --- |
@@ -858,6 +874,7 @@ The plugin logs these lines at startup, among core's own lines:
 | INFO | `Nemotron segment graphs: <runner> runner, <capture>; encoder_execution_arm ..., decode_dispatch_arm ...; encoder_capture_sizes ... (<n> sizes, largest <m>); geometry ... (lookahead ...); max_num_seqs ...; retained ..., capture time ... s` | each segment-graph capture |
 | INFO | `Nemotron graphed arms run eagerly on <device>, a platform or device without static graphs` | graphed arms requested on a device that cannot capture graphs |
 | WARNING | `Serving lookahead <r> (<ms>), a geometry the checkpoint does not declare` | lookahead 1 on the published card |
+| INFO | `Multimodal processor cache off for Nemotron3_5AsrStreamingForRNNT (mm_processor_cache_gb 0[; replaced <size>]): ...` | every accepted configuration; `; replaced <size>` appears when the size was not 0. It goes through vLLM's `vllm` logger, so vLLM's logging configuration serves it |
 | WARNING | `Nemotron segment graphs were not charged to the budget` | the hook configuration with the extensible KV cache off and either a fixed budget or core's estimate disabled; under the extensible KV cache an INFO line reports the same figures as measured, because core sizes the KV cache from the memory left after the capture |
 | WARNING | `Complete-file requests for language <code> cannot be mapped to a prompt row` | each language that needs a `language_locales` entry |
 | INFO | `Nemotron transaction graphs (...): the <capture> capture captured <n> cells ...` | each transaction-graph capture, with the call and transaction totals, the transient peak and the capture time |
