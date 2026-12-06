@@ -42,6 +42,7 @@ the record states; the README's current serve command sets neither flag.
 - [Padded encoder in transaction-graph cells](#padded-encoder-in-transaction-graph-cells)
 - [The transaction-graph option under the plain serve command](#the-transaction-graph-option-under-the-plain-serve-command)
 - [Transaction graphs, tier 5](#transaction-graphs-tier-5)
+- [Tiers 1 to 4 on plugin `61ffe98`](#tiers-1-to-4-on-plugin-61ffe98)
 - [Owed](#owed)
 - [Historical entries](#historical-entries)
 - [Future roadmap](#future-roadmap)
@@ -51,16 +52,15 @@ the record states; the README's current serve command sets neither flag.
 - Stage 1 (target core): `pdtgct/vllm` `pstate-impl-20261122` @ `9503e3b878`, the persistent-state
   layer with the #67583 model-state hooks. Tier 2 is met on it with chunked prefill off
   ([Tier 2 on the target core](#tier-2-on-the-target-core)); with chunked prefill on, the README
-  command's default now, no tier is met yet (Owed). The served
+  command's default now, tier 2 is met at 320 ms for `--enforce-eager --no-async-scheduling` and
+  tier 3's core-route file and stream equivalence leg at 320 and 80 ms
+  ([Tiers 1 to 4 on plugin `61ffe98`](#tiers-1-to-4-on-plugin-61ffe98)). The served
   accuracy round below ran on its ancestor `cbf13fed4a`; the light round below ran on `de0b0bccdb`,
-  the parent of `cbf13fed4a`, which differs only in core's persistent-state detokenizer. Every
-  round on `9503e3b878` below except
-  [Chunked prefill on and off on the target core](#chunked-prefill-on-and-off-on-the-target-core)
-  was measured with chunked prefill off: the plugin revisions those rounds ran did not declare
-  `persistent_state_chunked_prefill`, so core kept chunked prefill off for the model, raised the
-  unset token budget to at least `--max-model-len` and refused an explicit
-  `enable_chunked_prefill`. The plugin declares the setting from `4dbbc2c` on (REG-TASK-006), and
-  core then turns chunked prefill on by default.
+  the parent of `cbf13fed4a`, which differs only in core's persistent-state detokenizer. Plugin
+  revisions before `4dbbc2c` did not declare `persistent_state_chunked_prefill`, so this core kept
+  chunked prefill off for the model, raised the unset token budget to at least `--max-model-len`
+  and refused an explicit `enable_chunked_prefill`. From `4dbbc2c` on (REG-TASK-006), core turns
+  chunked prefill on by default; each record below states the configuration it measured.
   Cores `cbf13fed4a` and `de0b0bccdb` predate that refusal and ran the model with chunked prefill
   on.
 - State-pool build (historical; the baseline for retiring the state pool, with plugin `v0.1.0b2`):
@@ -894,25 +894,84 @@ and `E ≤ N` make up at least 99 % of served steps. At `N` = 63 they make up 10
 (99.10 %; serving capture 832 MiB call total, 268 MiB transaction total) and of 36 at 160 ms
 (99.07 %; 794 and 180 MiB).
 
+## Tiers 1 to 4 on plugin `61ffe98`
+
+Recorded 2026-12-06 on stage 1 (core `9503e3b878`, plugin `61ffe98`). The GPU tiers ran with chunked
+prefill on (core resolves it on for this model; the servers set no chunked-prefill flag) and
+transaction graphs off.
+
+- **Achieved, tier 1 (CPU conformance), on macOS without a GPU**, with core `9503e3b878` from its
+  source tree on `PYTHONPATH`: the full suite reported 3,349 passed, 265 skipped, 2 xfailed and none
+  failed. The frontend's seam conformance suite and its pin checks, rerun with
+  `NEMOTRON_CONFORMANCE_ACCEPTANCE=1` (the only flag that changes them), reported 62 passed: both
+  installed distributions record a VCS install at the pinned frontend commit `125ac19`. Plugin
+  `61ffe98` changes only a test from `b5dfe7e`: it gives the chunked-prefill construction test a CPU
+  device when core resolves no platform. Evidence: `pdtgct/nemotron-omni-port`
+  `experiments/2026-12-06-plugin-tiers-61ffe98/cpu-tier1/` (the suite's summary line, and the
+  acceptance-lane run's invocation, per-test results and the installed `direct_url.json` records).
+- **Partly achieved, tier 3 (equivalence): the core-route file and stream equivalence leg, at 320 ms
+  and at 80 ms**, under the
+  README's serve command (no runner flag, no scheduling flag, so core resolves asynchronous
+  scheduling on). For each of eight public AMI clips of 20.16 to 427.84 s, the whole-file
+  transcript from core's transcription route equals the final transcript of a `/v1/realtime`
+  session streaming the same audio on the same server, by exact string equality. Every file
+  request returned HTTP 200 with finish reason `stop`, and every session finished. Not met by
+  this record: the comparison with the offline plugin at a matched lookahead, and the `Recognize`
+  leg (stage 2). Chunk sizes 160, 560 and 1120 ms were not run.
+- **Achieved, tier 2 (installed-engine cycle), at 320 ms, for `--enforce-eager
+  --no-async-scheduling` with chunked prefill on**: the procedure of
+  [Tier 2 on the target core](#tier-2-on-the-target-core) (32 sessions over 200 paced utterances,
+  then one session over the first 20). Every utterance finalized with a non-empty transcript,
+  no request finished with `length`, and `vllm:kv_cache_usage_perc` read 0 before the first pass
+  and after each pass. Both passes' transcripts equal the README command's server on the same
+  utterances. The README command's servers at 320 ms (12 passes) and 80 ms (one pass) met the same
+  serving checks.
+- **Not met, tier 4 (mixed load), at 320 ms under the README's serve command: inconclusive.** The
+  procedure of [Tier 4 at 320 ms on the target core](#tier-4-at-320-ms-on-the-target-core) with
+  five blocks instead of three. The five passes without the file gave p95 final latency of 366.7
+  to 457.9 ms, a spread (max / min) of 1.249, above the rule's 1.10; p95 with the file over p95
+  without it was 0.991, 1.133, 1.156, 0.941 and 1.002 per block. In every block the pass with the
+  file gave the same 200 transcripts as the pass without it, no request was preempted, and the
+  file request finished after the streams ended (86.7 to 89.3 s, HTTP 200, word-error rate
+  4.41 %). Information, computed after the round and not the round's rule: pooled over the five
+  blocks (1,000 sessions each way), p95 with the file over p95 without it is 1.017, and a
+  bootstrap over the five blocks gives a 95 % interval of 0.963 to 1.107.
+- **Served latency with repeats, 320 ms, README's serve command, 32 paced sessions:** across the
+  five passes without the file, final latency p50 244.0 to 299.6 ms and p95 366.7 to 457.9 ms;
+  TTFS p50 769.8 to 787.0 ms and p95 1,368.8 to 1,394.7 ms. One server on one pod.
+- Build: `pdtgct/vllm` `pstate-impl-20261122` @ `9503e3b878`, with precompiled wheel `842f74fa8d`
+  (cu132); plugin `feat/core-graphs-20261123` @ `61ffe98`; one NVIDIA A40 at FP32; 2026-12-06.
+  Evidence: `pdtgct/nemotron-omni-port` `experiments/2026-12-06-plugin-tiers-61ffe98/` (prepared
+  at `4577b01`, inputs frozen at `b095c52`, results recorded at `a400180`).
+- Servers: `--max-num-seqs 64` and the manual's `--max-model-len` (77,000 at 320 ms, 82,513 at
+  80 ms), unprofiled. The clips are the AMI excerpts of the harness's committed recipe, cut and
+  concatenated as the README of the evidence directory lists, each checked against a pinned
+  SHA-256.
+
 ## Owed
 
-- Tiers 1, 3 and 4 on the target core at the current plugin. Tier 4 at 320 ms is not met with
+- Tiers 3 and 4 on the target core at the current plugin (tier 1 is met on `61ffe98`). Tier 4 at 320 ms is not met with
   chunked prefill off ([Tier 4 at 320 ms on the target core](#tier-4-at-320-ms-on-the-target-core)).
   Tier 2 is met for `--enforce-eager --no-async-scheduling` and the hook configuration with chunked
   prefill off ([Tier 2 on the target core](#tier-2-on-the-target-core)). For the README's serve
   command since 2026-11-29 (no runner flag, asynchronous scheduling, chunked prefill on, outside the
   batch-invariant configuration), tier 2's serving checks pass at every chunk size
   ([Second round: split limit and plain default](#second-round-split-limit-and-plain-default)).
-  `--enforce-eager --no-async-scheduling` with chunked prefill on is not rerun at tier 2;
-  REG-ENG-035 found equal transcripts at 320 ms with that configuration
-  ([Chunked prefill on and off on the target core](#chunked-prefill-on-and-off-on-the-target-core)).
+  `--enforce-eager --no-async-scheduling` with chunked prefill on meets tier 2 at 320 ms only; the
+  other chunk sizes are not rerun
+  ([Tiers 1 to 4 on plugin `61ffe98`](#tiers-1-to-4-on-plugin-61ffe98)). Tier 3's core-route
+  file and stream equivalence leg is met at 320 and 80 ms; still owed are that leg at 160, 560 and
+  1120 ms, the comparison with the offline plugin and, on stage 2, `Recognize`. Tier 4 at 320 ms with chunked prefill on stayed
+  inconclusive with five blocks: per-block p95 of 200 sessions varies more between repeats than
+  the rule's 10 % bound, so a claim needs a rule with lower variance, fixed before the round.
   The same comparison (chunked prefill unset against `--no-enable-chunked-prefill`, streams and two
   files) for the plain command as written passed on 2026-11-30
   ([Encoder capture sizes on the target core](#encoder-capture-sizes-on-the-target-core)). Served transcript
   equality across runner modes, scheduling and batch invariance is measured
   ([Runner-mode matrix on the target core](#runner-mode-matrix-on-the-target-core)).
-- Served latency on the target core, with repeats (Served accuracy on the target core gives one
-  unprofiled run per chunk size).
+- Served latency on the target core, with repeats, at chunk sizes other than 320 ms (Served
+  accuracy on the target core gives one unprofiled run per chunk size; 320 ms has five repeats on
+  one server in [Tiers 1 to 4 on plugin `61ffe98`](#tiers-1-to-4-on-plugin-61ffe98)).
 - Tier 5 for transaction graphs at 80 and 160 ms on the target core, under the plain serve
   command's scheduling and runner settings, which the plugin accepts with transaction graphs on
   since 2026-12-01 (TXG-CFG-018, REG-MS-007). Under the plain command, the round of 2026-12-01
