@@ -84,7 +84,7 @@ def test_one_info_line_names_the_reason_and_the_replaced_size(
     record = lines[0]
     message = record.getMessage()
     assert record.levelno == logging.INFO
-    assert record.name.startswith("vllm."), record.name
+    assert record.name == "vllm_nemotron_asr_streaming.streaming_config", record.name
     assert ARCH in message
     assert "repeated multimodal item" in message
     assert "streaming audio" in message
@@ -102,10 +102,11 @@ def test_the_line_names_no_replaced_size_when_the_size_was_zero(
     assert "replaced" not in lines[0].getMessage()
 
 
-# @spec REG-ENG-038
+# @spec REG-ENG-038, REG-021
 def test_the_line_reaches_vllms_logging_configuration(make_model_config, card_dir):
-    """The line goes through a child of the ``vllm`` logger, so a handler on
-    that logger (vLLM's own, under ``vllm serve``) receives it."""
+    """The line goes through the module logger, which the package places
+    under the ``vllm`` logger (REG-021), so a handler on that logger (vLLM's
+    own, under ``vllm serve``) receives it."""
     records: list[logging.LogRecord] = []
 
     class _Collect(logging.Handler):

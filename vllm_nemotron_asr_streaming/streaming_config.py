@@ -26,10 +26,6 @@ from .locales import locale_language, unmapped_languages
 from .lookahead import cadence_label, served_lookahead
 
 logger = logging.getLogger(__name__)
-#: A child of vLLM's ``vllm`` logger, whose handler ``vllm serve`` configures;
-#: the module logger above has no handler there, so its INFO lines are dropped
-#: (REG-ENG-038).
-vllm_logger = logging.getLogger("vllm.nemotron_asr_streaming")
 
 
 _ABSENT = object()
@@ -108,7 +104,7 @@ def _turn_off_mm_processor_cache(model_config: Any) -> None:
     previous = mm_config.mm_processor_cache_gb
     mm_config.mm_processor_cache_gb = 0
     replaced = f"; replaced {previous:g}" if previous else ""
-    vllm_logger.info(
+    logger.info(
         "Multimodal processor cache off for %s (mm_processor_cache_gb 0%s): the "
         "cache avoids processing a repeated multimodal item again, a purpose "
         "that does not apply to streaming audio, so --mm-processor-cache-gb "

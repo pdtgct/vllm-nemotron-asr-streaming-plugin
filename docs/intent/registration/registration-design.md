@@ -71,6 +71,53 @@ mode below do not exist and core rejects `--config-format nemotron_asr_streaming
 `register()` is idempotent within a process. The model-adapter dependencies (below) are checked
 when the model class is imported in the worker, before any weights load.
 
+### Logging
+
+Each module that logs names its logger by its module path (`logging.getLogger(__name__)` or
+vLLM's `init_logger(__name__)`). When the package is imported, it makes vLLM's `vllm` logger the
+parent of its root logger, `vllm_nemotron_asr_streaming`, and keeps that logger's handlers, level
+and `propagate` (REG-021). Unless an existing logging configuration named it, the logger has
+Python's defaults: no handler, level `NOTSET` and `propagate` true. Assigning `parent` does not
+clear the level decisions that loggers cache, so a module logger that checked a level before the
+import would keep the old answer; the package sets the root logger's level to its current value,
+which clears every logger's cache. Under core's default logging
+configuration, with no override for a plugin logger, a record from any module logger then reaches
+the handlers of the `vllm` logger once and follows its level, which `VLLM_LOGGING_LEVEL` sets, so
+the plugin's INFO lines appear under `vllm serve` without additional logging configuration.
+vLLM-Omni assigns the parent the same way for `vllm_omni` (`vllm_omni/logger.py`), and also
+clears that logger's handlers and resets its `propagate` and level. The plugin does not, because
+logging configuration may already exist when the package is imported, and a reset would discard
+what it set for `vllm_nemotron_asr_streaming`. The target core configures logging explicitly
+(`configure_logging_from_args` in the CLI); its order relative to plugin loading depends on the
+entry path (the CLI loads plugins while it builds the `serve` parser, before it configures
+logging). The step needs only
+`logging.getLogger("vllm")`, so importing the package still imports no vLLM module.
+
+Core's default logging configuration attaches a handler to the `vllm` logger alone, with
+`propagate` false; a logger outside that hierarchy gets no handler under `vllm serve`. Under that
+configuration the re-parented logger holds no handler of its own, so it keeps reaching whatever handler vLLM
+installs when it reconfigures logging in a process. Python documents `Logger.parent` as
+read-only; the package assigns it directly, following vLLM-Omni's pattern.
+
+The guarantee holds for core's default configuration only, which sets `disable_existing_loggers`
+to false. A custom configuration (`VLLM_LOGGING_CONFIG_PATH`) applied with `dictConfig` disables
+every logger that exists at that moment and that it neither names nor holds as a dotted-name child
+of a named logger, unless it sets `disable_existing_loggers` to false; the plugin's loggers are
+children of `vllm` by `parent` only. Loggers created afterward are not disabled, and a disabled
+logger does not stop records that an enabled descendant propagates through it, so which plugin
+lines such a configuration suppresses depends on import order. To avoid that, a custom
+configuration sets `disable_existing_loggers` to false or names `vllm_nemotron_asr_streaming`. A custom
+configuration that gives both `vllm` and Python's root logger a handler and lets `vllm` propagate
+prints each plugin line twice, as it does each core line. With `VLLM_CONFIGURE_LOGGING=0`, core
+installs no handler, and the application's own logging configuration decides where the plugin's
+lines go.
+
+Rejected alternatives: logging straight to the `vllm` logger, as some platform plugins do, which
+loses each module's logger name, so a logging configuration cannot set a level or handler for the
+plugin's modules apart from core's; copying vLLM's handlers onto the package logger, which must be repeated after each
+reconfiguration; and a logger named under `vllm` that is not a vLLM module, which no core logger
+does.
+
 ## Card parser
 
 The Hub card's `model_type` (`nemotron3_5_asr`) has no vLLM configuration class, and its
@@ -390,10 +437,9 @@ and it is further from core's precedent. Three other places touch the size:
 The size is outside the compilation hash (`MultiModalConfig.compile_factors`), so the override
 invalidates no compiled artifact.
 
-The INFO line goes through a child of vLLM's `vllm` logger, so vLLM's handler and
-`VLLM_LOGGING_LEVEL` apply to it. The plugin's module loggers sit outside that hierarchy; under
-`vllm serve` vLLM's default logging configuration does not handle them, so their INFO lines appear
-only when additional logging configuration enables and handles those loggers (Future roadmap 20).
+The INFO line goes through the module logger of `streaming_config`, which the package places
+under vLLM's `vllm` logger (Entry point and `register()`, Logging), so vLLM's handler and
+`VLLM_LOGGING_LEVEL` apply to it.
 
 ### Synthetic warmup
 
@@ -1651,19 +1697,12 @@ Each item names what is deferred, the trigger that reopens it and the shape of t
     captured and never replayed, because no step holds more CHUNK rows than the budget. Trigger: a
     served configuration whose budget is below `max_num_seqs`. Shape: the list ends at the smaller
     of the two, as the `transaction-graph` design's `P_max` does.
-20. **Plugin INFO lines under `vllm serve`.** Only REG-ENG-038's line goes through a child of
-    vLLM's `vllm` logger. The plugin's module loggers have no handler under `vllm serve`, so the
-    other INFO lines in the user manual's Startup log lines table appear only when additional
-    logging configuration enables and handles those loggers. Trigger: a decision that those lines
-    must appear without additional logging configuration. Shape: the package's loggers move under
-    the `vllm` logger, as REG-ENG-038's does, and the manual drops the qualification before its
-    table.
-21. **A per-model cache setting in core.** The plugin overrides the multimodal processor cache's
+20. **A per-model cache setting in core.** The plugin overrides the multimodal processor cache's
     size unconditionally because core reads no per-model setting for it and records no source for
     the value (REG-ENG-037). Trigger: core gains a per-model default for the size, or records
     whether the operator set it. Shape: the plugin declares its default there, drops the override,
     and an explicit `--mm-processor-cache-gb` takes effect again.
-22. **Carrier embeddings shared across streams.** With the multimodal processor cache off, core
+21. **Carrier embeddings shared across streams.** With the multimodal processor cache off, core
     names each unit that has no explicit `multi_modal_uuids` entry by a per-request identifier, so
     such rows identical across streams no longer share carrier embeddings in core's encoder cache. How often such rows occur and what sharing saved
     are unmeasured. Trigger: a measurement showing that identical rows across streams are frequent

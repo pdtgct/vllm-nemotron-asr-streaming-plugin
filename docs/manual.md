@@ -862,11 +862,17 @@ security settings.
 
 ### Startup log lines
 
-The plugin logs these lines at startup, among core's own lines. vLLM's default logging
-configuration shows the multimodal processor cache line, which goes through a child of the `vllm`
-logger. The plugin's other INFO lines come from its own module loggers, which vLLM's default
-configuration does not handle, so they appear when additional logging configuration (for example
-`VLLM_LOGGING_CONFIG_PATH`) enables and handles those loggers.
+The plugin logs these lines at startup, among core's own lines. The package places its loggers
+under vLLM's `vllm` logger, so vLLM's default logging configuration shows them and
+`VLLM_LOGGING_LEVEL` sets their level. Each record retains the plugin module's logger name; the
+configured formatter determines whether that name appears in the output. A custom configuration in
+`VLLM_LOGGING_CONFIG_PATH` that leaves `disable_existing_loggers` true disables the plugin's
+loggers that exist when it is applied, but not loggers created afterward, so which plugin lines it
+suppresses depends on import order. To avoid that, set `disable_existing_loggers` to false or name
+the `vllm_nemotron_asr_streaming` logger; a level, handler or `propagate` setting the configuration
+gives that logger stays in effect. With
+`VLLM_CONFIGURE_LOGGING=0`, vLLM installs no handler, and the application's own logging
+configuration decides where the plugin's lines go.
 
 | Level | Message begins | When |
 | --- | --- | --- |
@@ -874,7 +880,7 @@ configuration does not handle, so they appear when additional logging configurat
 | INFO | `Nemotron segment graphs: <runner> runner, <capture>; encoder_execution_arm ..., decode_dispatch_arm ...; encoder_capture_sizes ... (<n> sizes, largest <m>); geometry ... (lookahead ...); max_num_seqs ...; retained ..., capture time ... s` | each segment-graph capture |
 | INFO | `Nemotron graphed arms run eagerly on <device>, a platform or device without static graphs` | graphed arms requested on a device that cannot capture graphs |
 | WARNING | `Serving lookahead <r> (<ms>), a geometry the checkpoint does not declare` | lookahead 1 on the published card |
-| INFO | `Multimodal processor cache off for Nemotron3_5AsrStreamingForRNNT (mm_processor_cache_gb 0[; replaced <size>]): ...` | every accepted configuration; `; replaced <size>` appears when the size was not 0. It goes through vLLM's `vllm` logger, so vLLM's logging configuration serves it |
+| INFO | `Multimodal processor cache off for Nemotron3_5AsrStreamingForRNNT (mm_processor_cache_gb 0[; replaced <size>]): ...` | every accepted configuration; `; replaced <size>` appears when the size was not 0 |
 | WARNING | `Nemotron segment graphs were not charged to the budget` | the hook configuration with the extensible KV cache off and either a fixed budget or core's estimate disabled; under the extensible KV cache an INFO line reports the same figures as measured, because core sizes the KV cache from the memory left after the capture |
 | WARNING | `Complete-file requests for language <code> cannot be mapped to a prompt row` | each language that needs a `language_locales` entry |
 | INFO | `Nemotron transaction graphs (...): the <capture> capture captured <n> cells ...` | each transaction-graph capture, with the call and transaction totals, the transient peak and the capture time |
