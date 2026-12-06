@@ -583,9 +583,17 @@ def test_core_engine_arguments_with_chunked_prefill_on_or_unset_construct(
     import os
 
     from vllm.engine.arg_utils import EngineArgs
+    from vllm.platforms import current_platform
 
     from vllm_nemotron_asr_streaming import register
 
+    if not current_platform.device_type:
+        # ``create_engine_config`` builds ``DeviceConfig`` from the platform's
+        # device type. Core run from a source tree without package metadata
+        # resolves no platform on macOS (its CPU check reads the package
+        # version first), so the device string is empty. Use the CPU device
+        # that the other configuration fixtures pass explicitly.
+        monkeypatch.setattr(current_platform, "device_type", "cpu")
     paths = [str(repo_root), *filter(None, [os.environ.get("PYTHONPATH")])]
     monkeypatch.setenv("PYTHONPATH", os.pathsep.join(paths))
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
