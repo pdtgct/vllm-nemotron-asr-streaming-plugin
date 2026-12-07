@@ -416,11 +416,14 @@ def chunk_rows_160(env):
         env.accepted(("chunk", False, True)),
         tx.final_tail(cont, 900, L),
         tx.final_tail(cont, 0, L),
+        # A fresh final tail under one hop commits no mel frame: the zero-frame
+        # row TXG-EQ-009 needs (a continuing final commits at least seven).
+        tx.final_tail(env.accepted(("chunk", True, False)), 100, L),
     ]
     for fixture in rows:
         # Each row is accepted on its own before any frame arithmetic is read.
         assert env.status_of(fixture) == 0, fixture.name
-    for fixture in rows[-2:]:
+    for fixture in rows[-3:]:
         assert int(fixture.embed[tx.H_FINAL]) == 1
         assert int(fixture.embed[tx.H_SAMPLES]) < tx.chunk_samples(L)
     return rows

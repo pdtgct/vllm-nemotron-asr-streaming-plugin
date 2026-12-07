@@ -102,8 +102,8 @@ BOOK_FIELDS: tuple[tuple[str, str], ...] = (
 #: The eight int64 frontend counters, in page-slot order. The LLD's
 #: six named concepts plus the two accounting slots the transition
 #: needs: ``encoded_mel_frames`` (mel frames already consumed by
-#: encoder chunking — the final-tail "at least eight NEW mel frames"
-#: rule is ``committed_mel_frames - encoded_mel_frames >= 8``) and
+#: encoder chunking, equal to ``committed_mel_frames`` after every
+#: transition) and
 #: ``mel_tail_length`` (valid frames in the fixed-width mel tail,
 #: < 9 early in a session). All initialize to zero.
 FRONTEND_COUNTER_FIELDS: tuple[str, ...] = (
