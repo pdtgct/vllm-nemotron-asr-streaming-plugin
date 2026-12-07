@@ -950,7 +950,8 @@ transaction graphs off.
 
 ## Owed
 
-- Tiers 3 and 4 on the target core at the current plugin (tier 1 is met on `61ffe98`). Tier 4 at 320 ms is not met with
+- Tier 3 on the target core at the current plugin (tier 1 is met on `61ffe98`; tier 4 is deferred, see
+  [Future roadmap](#future-roadmap)). Tier 4 at 320 ms is not met with
   chunked prefill off ([Tier 4 at 320 ms on the target core](#tier-4-at-320-ms-on-the-target-core)).
   Tier 2 is met for `--enforce-eager --no-async-scheduling` and the hook configuration with chunked
   prefill off ([Tier 2 on the target core](#tier-2-on-the-target-core)). For the README's serve
@@ -964,6 +965,7 @@ transaction graphs off.
   1120 ms, the comparison with the offline plugin and, on stage 2, `Recognize`. Tier 4 at 320 ms with chunked prefill on stayed
   inconclusive with five blocks: per-block p95 of 200 sessions varies more between repeats than
   the rule's 10 % bound, so a claim needs a rule with lower variance, fixed before the round.
+  Tier 4 is deferred, as of 2026-12-06, until input-driven streams land (Future roadmap).
   The same comparison (chunked prefill unset against `--no-enable-chunked-prefill`, streams and two
   files) for the plain command as written passed on 2026-11-30
   ([Encoder capture sizes on the target core](#encoder-capture-sizes-on-the-target-core)). Served transcript
@@ -1035,6 +1037,14 @@ about the current plugin on the target core or on stage 2.
 
 Owed lists the records due on the target core now. These records wait on a trigger:
 
+- **Tier 4 (mixed load).** Deferred on 2026-12-06. Input-driven streams, a planned mode of
+  core's persistent state layer, change how each step is scheduled, so a tier 4 result now would
+  describe scheduling that the mode replaces and would be rerun. Besides a tier 4 claim itself,
+  only latency parity with NVIDIA's NIM below waits on tier 4. Trigger: input-driven streams
+  land in the plugin. Shape: one tier 4 round at 320 ms under a lower-variance rule fixed before
+  the round, for example the upper bound of a block-bootstrap interval for the pooled p95 ratio
+  at most 1.10, with more blocks than the five of
+  [Tiers 1 to 4 on plugin `61ffe98`](#tiers-1-to-4-on-plugin-61ffe98).
 - **Stage 2 records.** Trigger: the session factory runs on core's automatic admission
   ([high-level design, Future roadmap](high-level-design.md#future-roadmap)). Shape: tier 2 and
   tier 3 entries for the frontend's routes on a recorded stage 2 commit.
