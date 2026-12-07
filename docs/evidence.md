@@ -44,6 +44,7 @@ the record states; the README's current serve command sets neither flag.
 - [Transaction graphs, tier 5](#transaction-graphs-tier-5)
 - [Tiers 1 to 4 on plugin `61ffe98`](#tiers-1-to-4-on-plugin-61ffe98)
 - [Tier 3 at 160, 560 and 1120 ms on plugin `7f77fab`](#tier-3-at-160-560-and-1120-ms-on-plugin-7f77fab)
+- [Tier 3 with the offline plugin on plugin `964867d`](#tier-3-with-the-offline-plugin-on-plugin-964867d)
 - [Owed](#owed)
 - [Historical entries](#historical-entries)
 - [Future roadmap](#future-roadmap)
@@ -56,7 +57,9 @@ the record states; the README's current serve command sets neither flag.
   command's default now, tier 2 is met at 320 ms for `--enforce-eager --no-async-scheduling` and
   tier 3's core-route file and stream equivalence leg at 320 and 80 ms
   ([Tiers 1 to 4 on plugin `61ffe98`](#tiers-1-to-4-on-plugin-61ffe98)) and at 160, 560 and
-  1120 ms ([Tier 3 at 160, 560 and 1120 ms](#tier-3-at-160-560-and-1120-ms-on-plugin-7f77fab)). The served
+  1120 ms ([Tier 3 at 160, 560 and 1120 ms](#tier-3-at-160-560-and-1120-ms-on-plugin-7f77fab)), and
+  again at all five with the offline comparison at lookahead 3
+  ([Tier 3 with the offline plugin](#tier-3-with-the-offline-plugin-on-plugin-964867d)). The served
   accuracy round below ran on its ancestor `cbf13fed4a`; the light round below ran on `de0b0bccdb`,
   the parent of `cbf13fed4a`, which differs only in core's persistent-state detokenizer. Plugin
   revisions before `4dbbc2c` did not declare `persistent_state_chunked_prefill`, so this core kept
@@ -972,9 +975,39 @@ transaction graphs off.
   chunked prefill on and `enforce_eager=False`. The
   160 ms server logged the WARNING that lookahead 1 is a geometry the checkpoint does not declare.
 
+## Tier 3 with the offline plugin on plugin `964867d`
+
+- **Partly achieved, tier 3 (equivalence): the core-route file and stream equivalence leg at all
+  five chunk sizes, and the comparison with the offline plugin at lookahead 3 (320 ms)**, under the
+  README's serve command, on the eight AMI clips of the records above (20.16 to 427.84 s). At 80,
+  160, 320, 560 and 1120 ms, every clip's whole-file transcript equals the final transcript of a
+  `/v1/realtime` session streaming the same audio, by exact string equality; every file request
+  returned HTTP 200 with finish reason `stop`, every session finished, and
+  `vllm:kv_cache_usage_perc` read 0 before and after each pass. The offline plugin
+  (`nemotron-asr-plugin` 0.1.0 at `6773370847`, vLLM 0.33.0, Transformers 5.20.2), serving the
+  checkpoint at its printed effective lookahead 3, returns the same transcript as our 320 ms server
+  for all seven clips within its 399.93 s limit; it rejects the 427.84 s clip with HTTP 400. Not met
+  by this record: the `Recognize` leg (stage 2).
+- Change since `7f77fab`: a stream or file whose length in 160-sample frames is a multiple of the
+  cadence now keeps its last encoder frame, as NeMo's cache-aware buffer walk does. On `7f77fab`
+  three of the seven clips differed from the offline plugin at lookahead 3, each at its end (a final
+  period, or three words).
+- Other lookaheads (information, not a claim): at lookahead 6 (560 ms) and 13 (1120 ms) all seven
+  clips equal the offline plugin's. At lookahead 0 (80 ms) five of seven are equal; the 49.28 s
+  clip differs mid-file (`be. This thing` against `be this thing`) and the 293.44 s clip at its
+  start, as on `7f77fab`.
+- Build: `pdtgct/vllm` `pstate-impl-20261122` @ `9503e3b878`, with precompiled wheel `842f74fa8d`
+  (cu132); plugin `feat/core-graphs-20261123` @ `964867d`; one NVIDIA A40 at FP32; 2026-12-07 UTC.
+  One server at a time on one pod, one pass each. Evidence: `pdtgct/nemotron-omni-port`
+  `experiments/2026-12-07-plugin-final-tail/` (prepared at `9056013`, inputs frozen at `f149669`,
+  results recorded at `7a91662`).
+- Servers: `--max-num-seqs 64` and the manual's `--max-model-len` per chunk size, unprofiled; each
+  engine configuration line shows chunked prefill on and `enforce_eager=False`. The offline server
+  runs eager at FP32 with `--max-num-seqs 4`; its wall times carry no latency claim.
+
 ## Owed
 
-- Tier 3 on the target core at the current plugin: the offline comparison and `Recognize` (tier 1 is
+- Tier 3 on the target core at the current plugin: `Recognize` (tier 1 is
   met on `61ffe98`; tier 4 is deferred, see [Future roadmap](#future-roadmap)). Tier 4 at 320 ms is not met with
   chunked prefill off ([Tier 4 at 320 ms on the target core](#tier-4-at-320-ms-on-the-target-core)).
   Tier 2 is met for `--enforce-eager --no-async-scheduling` and the hook configuration with chunked
@@ -985,9 +1018,10 @@ transaction graphs off.
   `--enforce-eager --no-async-scheduling` with chunked prefill on meets tier 2 at 320 ms only; the
   other chunk sizes are not rerun
   ([Tiers 1 to 4 on plugin `61ffe98`](#tiers-1-to-4-on-plugin-61ffe98)). Tier 3's core-route
-  file and stream equivalence leg is met at all five chunk sizes
-  ([Tier 3 at 160, 560 and 1120 ms](#tier-3-at-160-560-and-1120-ms-on-plugin-7f77fab)); still owed
-  are the comparison with the offline plugin and, on stage 2, `Recognize`. Tier 4 at 320 ms with chunked prefill on stayed
+  file and stream equivalence leg is met at all five chunk sizes and the comparison with the
+  offline plugin at lookahead 3
+  ([Tier 3 with the offline plugin](#tier-3-with-the-offline-plugin-on-plugin-964867d)); still owed
+  is `Recognize`, on stage 2. Tier 4 at 320 ms with chunked prefill on stayed
   inconclusive with five blocks: per-block p95 of 200 sessions varies more between repeats than
   the rule's 10 % bound, so a claim needs a rule with lower variance, fixed before the round.
   Tier 4 is deferred, as of 2026-12-06, until input-driven streams land (Future roadmap).

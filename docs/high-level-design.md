@@ -565,8 +565,10 @@ the leaf designs cite them where they depend on them.
 This plugin and the offline plugin serve the same checkpoint and weights; neither has a
 full-context variant. The encoder is block-causal, which is why equal transcripts are the
 *acceptance target* for a whole-file pass and a stream at the same lookahead under the matched
-conditions in Goals. It is a target, not an established result: equivalence across the two
-implementations (preprocessing, tail handling, numerical execution) is untested. The offline
+conditions in Goals. Across the two implementations (preprocessing, tail handling, numerical
+execution), whole-file transcripts are equal at lookaheads 3, 6 and 13 on seven public AMI clips
+of 20 s to 293 s; at lookahead 0, two of the seven differ away from the file end
+([evidence](evidence.md#tier-3-with-the-offline-plugin-on-plugin-964867d)). The offline
 plugin's vLLM fp32 output equalled the Transformers fp32 reference on the clips measured so far
 (public AMI clips of 20 s to 134 s, one 10.9 s LibriSpeech clip, and a 293 s AMI concatenation
 at `--max-model-len 5000`), which
