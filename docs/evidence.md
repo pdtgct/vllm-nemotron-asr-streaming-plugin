@@ -43,6 +43,7 @@ the record states; the README's current serve command sets neither flag.
 - [The transaction-graph option under the plain serve command](#the-transaction-graph-option-under-the-plain-serve-command)
 - [Transaction graphs, tier 5](#transaction-graphs-tier-5)
 - [Tiers 1 to 4 on plugin `61ffe98`](#tiers-1-to-4-on-plugin-61ffe98)
+- [Tier 3 at 160, 560 and 1120 ms on plugin `7f77fab`](#tier-3-at-160-560-and-1120-ms-on-plugin-7f77fab)
 - [Owed](#owed)
 - [Historical entries](#historical-entries)
 - [Future roadmap](#future-roadmap)
@@ -54,7 +55,8 @@ the record states; the README's current serve command sets neither flag.
   ([Tier 2 on the target core](#tier-2-on-the-target-core)); with chunked prefill on, the README
   command's default now, tier 2 is met at 320 ms for `--enforce-eager --no-async-scheduling` and
   tier 3's core-route file and stream equivalence leg at 320 and 80 ms
-  ([Tiers 1 to 4 on plugin `61ffe98`](#tiers-1-to-4-on-plugin-61ffe98)). The served
+  ([Tiers 1 to 4 on plugin `61ffe98`](#tiers-1-to-4-on-plugin-61ffe98)) and at 160, 560 and
+  1120 ms ([Tier 3 at 160, 560 and 1120 ms](#tier-3-at-160-560-and-1120-ms-on-plugin-7f77fab)). The served
   accuracy round below ran on its ancestor `cbf13fed4a`; the light round below ran on `de0b0bccdb`,
   the parent of `cbf13fed4a`, which differs only in core's persistent-state detokenizer. Plugin
   revisions before `4dbbc2c` did not declare `persistent_state_chunked_prefill`, so this core kept
@@ -917,7 +919,8 @@ transaction graphs off.
   session streaming the same audio on the same server, by exact string equality. Every file
   request returned HTTP 200 with finish reason `stop`, and every session finished. Not met by
   this record: the comparison with the offline plugin at a matched lookahead, and the `Recognize`
-  leg (stage 2). Chunk sizes 160, 560 and 1120 ms were not run.
+  leg (stage 2). Chunk sizes 160, 560 and 1120 ms ran in a later round
+  ([Tier 3 at 160, 560 and 1120 ms](#tier-3-at-160-560-and-1120-ms-on-plugin-7f77fab)).
 - **Achieved, tier 2 (installed-engine cycle), at 320 ms, for `--enforce-eager
   --no-async-scheduling` with chunked prefill on**: the procedure of
   [Tier 2 on the target core](#tier-2-on-the-target-core) (32 sessions over 200 paced utterances,
@@ -948,10 +951,31 @@ transaction graphs off.
   concatenated as the README of the evidence directory lists, each checked against a pinned
   SHA-256.
 
+## Tier 3 at 160, 560 and 1120 ms on plugin `7f77fab`
+
+- **Partly achieved, tier 3 (equivalence): the core-route file and stream equivalence leg, at 160,
+  560 and 1120 ms**, under the README's serve command, by the procedure and rule of
+  [Tiers 1 to 4 on plugin `61ffe98`](#tiers-1-to-4-on-plugin-61ffe98) on the same eight AMI clips
+  (20.16 to 427.84 s). On each of the three servers, every clip's whole-file transcript equals the
+  final transcript of a `/v1/realtime` session streaming the same audio, by exact string equality;
+  every file request returned HTTP 200 with finish reason `stop`, every session finished, and
+  `vllm:kv_cache_usage_perc` read 0 before and after the pass. With the 2026-12-06 record, the leg
+  is met at all five chunk sizes. Not met by this record: the comparison with the offline plugin
+  at a matched lookahead, and the `Recognize` leg (stage 2).
+- Build: `pdtgct/vllm` `pstate-impl-20261122` @ `9503e3b878`, with precompiled wheel `842f74fa8d`
+  (cu132); plugin `feat/core-graphs-20261123` @ `7f77fab`, whose code equals `61ffe98` (it changes
+  only this file); one NVIDIA A40 at FP32; 2026-12-07 UTC. Evidence: `pdtgct/nemotron-omni-port`
+  `experiments/2026-12-06-plugin-tier3-7f77fab/` (prepared at `d3582b8`, inputs frozen at
+  `f19e907`, results recorded at `4cb8b16`).
+- Servers: `--max-num-seqs 64` and the manual's `--max-model-len` (78,773 at 160 ms, 77,000 at 560
+  and 1120 ms), unprofiled; no runner or scheduling flag, and each engine configuration line shows
+  chunked prefill on and `enforce_eager=False`. The
+  160 ms server logged the WARNING that lookahead 1 is a geometry the checkpoint does not declare.
+
 ## Owed
 
-- Tier 3 on the target core at the current plugin (tier 1 is met on `61ffe98`; tier 4 is deferred, see
-  [Future roadmap](#future-roadmap)). Tier 4 at 320 ms is not met with
+- Tier 3 on the target core at the current plugin: the offline comparison and `Recognize` (tier 1 is
+  met on `61ffe98`; tier 4 is deferred, see [Future roadmap](#future-roadmap)). Tier 4 at 320 ms is not met with
   chunked prefill off ([Tier 4 at 320 ms on the target core](#tier-4-at-320-ms-on-the-target-core)).
   Tier 2 is met for `--enforce-eager --no-async-scheduling` and the hook configuration with chunked
   prefill off ([Tier 2 on the target core](#tier-2-on-the-target-core)). For the README's serve
@@ -961,8 +985,9 @@ transaction graphs off.
   `--enforce-eager --no-async-scheduling` with chunked prefill on meets tier 2 at 320 ms only; the
   other chunk sizes are not rerun
   ([Tiers 1 to 4 on plugin `61ffe98`](#tiers-1-to-4-on-plugin-61ffe98)). Tier 3's core-route
-  file and stream equivalence leg is met at 320 and 80 ms; still owed are that leg at 160, 560 and
-  1120 ms, the comparison with the offline plugin and, on stage 2, `Recognize`. Tier 4 at 320 ms with chunked prefill on stayed
+  file and stream equivalence leg is met at all five chunk sizes
+  ([Tier 3 at 160, 560 and 1120 ms](#tier-3-at-160-560-and-1120-ms-on-plugin-7f77fab)); still owed
+  are the comparison with the offline plugin and, on stage 2, `Recognize`. Tier 4 at 320 ms with chunked prefill on stayed
   inconclusive with five blocks: per-block p95 of 200 sessions varies more between repeats than
   the rule's 10 % bound, so a claim needs a rule with lower variance, fixed before the round.
   Tier 4 is deferred, as of 2026-12-06, until input-driven streams land (Future roadmap).
