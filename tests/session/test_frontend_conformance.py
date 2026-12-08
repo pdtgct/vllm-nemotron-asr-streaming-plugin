@@ -12,16 +12,9 @@ adapter the suite drives: ``PluginSeam`` over the factory that
 ``support.fake_engine.SeamEngine``, the repository's double of the target
 core's persistent-state stream.
 
-**Skipped until the counterpart release.** The pinned v0.4.0b3 suite holds
-and fails a retirement wait apart from the generation task, which the target
-core offers no way to arrange (the session design, Compatibility with
-frontends, What the counterpart release states), and one of its cases awaits
-a release that never returns under that design. ``tests/session/conftest.py``
-skips every suite test with that reason until the pin moves to the
-counterpart release; such a run does not meet tier 1. To run a revised suite
-before its release, set ``NEMOTRON_SEAM_SUITE_SRC`` to the ``src`` directory
-of a ``vllm-riva-frontend`` checkout's ``dev`` distribution: conftest puts it
-first on ``sys.path`` and does not mark its tests (a development run only,
+To run a revised suite before its release, set ``NEMOTRON_SEAM_SUITE_SRC``
+to the ``src`` directory of a ``vllm-riva-frontend`` checkout's ``dev``
+distribution: conftest puts it first on ``sys.path`` (a development run only,
 never tier 1).
 
 The adapter arranges each case at the engine boundary (a parked admission, a

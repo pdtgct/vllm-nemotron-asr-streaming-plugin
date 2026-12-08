@@ -18,13 +18,13 @@ test = ["pytest>=8"]
 # The two direct references pin the counterpart frontend release (SESS-FAC-007):
 # vllm-riva-frontend and its seam conformance suite, vllm-riva-frontend-dev (the
 # repository's dev/ subdirectory), both at the commit of the frontend release
-# tag v0.4.0b3. The full commit, not the tag name, keeps the pin immutable.
+# tag v0.4.0b4. The full commit, not the tag name, keeps the pin immutable.
 # A dependency group stays out of the built package metadata.
 [dependency-groups]
 test = [
     "pytest>=8",
-    "vllm-riva-frontend @ git+https://github.com/pdtgct/vllm-riva-frontend.git@125ac198846d27ca17a1aaa9f1e17c009b40c676",
-    "vllm-riva-frontend-dev @ git+https://github.com/pdtgct/vllm-riva-frontend.git@125ac198846d27ca17a1aaa9f1e17c009b40c676#subdirectory=dev",
+    "vllm-riva-frontend @ git+https://github.com/pdtgct/vllm-riva-frontend.git@b62588698939afbcc2d237083aabf9047d78a0c6",
+    "vllm-riva-frontend-dev @ git+https://github.com/pdtgct/vllm-riva-frontend.git@b62588698939afbcc2d237083aabf9047d78a0c6#subdirectory=dev",
 ]
 
 [project.entry-points."vllm.general_plugins"]

@@ -28,33 +28,6 @@ pytest.register_assert_rewrite("vllm_riva_frontend_dev.seam_conformance")
 
 from support.fake_engine import FakeEngine, make_hf_config  # noqa: E402
 
-#: Why the pinned seam conformance suite is not run (SESS-FAC-007).
-PENDING_COUNTERPART = (
-    "the pinned vllm-riva-frontend v0.4.0b3 seam conformance suite holds and "
-    "fails a retirement wait apart from the generation task, which the target "
-    "core offers no way to arrange; tier 1 needs the counterpart release that "
-    "states the session design's ownership (session design, Compatibility "
-    "with frontends, What the counterpart release states), and the pin moves "
-    "to it with that release; skipped rather than xfailed because its "
-    "release-after-cancelled-abort case awaits a release that, under the "
-    "session design, waits for the held engine abort and never returns"
-)
-
-
-def pytest_collection_modifyitems(config, items):
-    """Skip the star-imported seam conformance tests until the pin names the
-    counterpart release (not when a revised suite is run through
-    ``NEMOTRON_SEAM_SUITE_SRC``)."""
-    if SEAM_SUITE_SRC:
-        return
-    for item in items:
-        function = getattr(item, "function", None)
-        if getattr(function, "__module__", "") == (
-            "vllm_riva_frontend_dev.seam_conformance"
-        ):
-            item.add_marker(pytest.mark.skip(reason=PENDING_COUNTERPART))
-
-
 @pytest.fixture
 def build():
     """Return ``build(engine=None, hf=None) -> (engine, factory)``: the
