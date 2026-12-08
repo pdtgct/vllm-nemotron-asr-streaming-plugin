@@ -41,8 +41,8 @@ model code in vLLM itself.
 The plugin registers the model as a vLLM general plugin. The model keeps its encoder caches and
 decoder state in one page of its RFC 1 state group, which core allocates per request, so the same
 transition serves:
-- live streams: core's native `/v1/realtime`, and, once the session factory runs on the target
-  core (section 2), the frontend's gRPC `StreamingRecognize` and NIM WebSocket through it;
+- live streams: core's native `/v1/realtime`, and the frontend's gRPC `StreamingRecognize` and NIM
+  WebSocket through the session factory (section 2);
 - complete files: core's `POST /v1/audio/transcriptions` and the frontend's gRPC `Recognize`, via
   `SupportsTranscription`. A file is walked on its own state page in bounded steps of at most one
   cadence chunk, so no file length is limited by the model and whole-file work per step is
@@ -57,15 +57,15 @@ transcript, abort, and release once the slot has retired. The factory owns every
 task it starts, so a frontend's drain and stop can reason about them. The reference consumer is
 [`pdtgct/vllm-riva-frontend`](https://github.com/pdtgct/vllm-riva-frontend).
 
-The factory is designed for a client path with explicit stream admission
-(`AsyncLLM.generate(..., stream_admission=True)` and `wait_stream_retired`), which reports a
-rejected input without ending the stream and tells the caller when a slot has retired. The target
-core has neither call: `AsyncLLM.generate` admits a persistent-state stream automatically when it
-is given an input generator, refuses admission with `StreamAdmissionError` before it reads any
-input, and ends the stream with an error when it refuses a later input. On the target core
-`create_session_factory` therefore refuses, and the session factory is not available; core's
-`/v1/realtime` and transcription routes serve the model. Porting the factory to automatic
-admission is a separate change (Future roadmap).
+A session is one persistent-state stream of the target core: `AsyncLLM.generate` given an input
+generator, which core admits before it reads any input and refuses with `StreamAdmissionError`. A
+refused later input ends the stream and fails the session. Core offers no retirement signal, so
+the factory decides a session's retirement from how its `generate()` task ended: core frees a
+stream before it publishes the stream's terminal output, `generate()` awaits the stream's abort
+on every other end of a held stream but a dead engine's, and core handles a client's abort before
+that client's later admissions. The factory cannot observe that abort send, so it takes a slot as
+retired only on the outcomes the `session` design lists (Factory ownership, Retirement); on any
+other end it records a cleanup fault and refuses further sessions.
 
 ### 3. One packer for audio
 
@@ -300,7 +300,7 @@ flowchart LR
   FE -- "Recognize: file" --> CORE_TX
   SF --> PK
   CORE_RT -- "buffer_realtime_audio" --> PK
-  SF -. "stream admission:<br/>not on the target core" .-> ENG
+  SF -- "AsyncLLM.generate:<br/>persistent-state stream" --> ENG
   CORE_RT --> ENG
   CORE_TX -- "get_generation_prompt" --> ENG
   ENG --> M
@@ -311,7 +311,7 @@ Components, each a leaf design under `docs/intent/`:
 | Component | Owns |
 | --- | --- |
 | `registration` | the `vllm.general_plugins` entry point, the architecture key, the config parser (`--config-format nemotron_asr_streaming`) and post-override validation, engine-flag refusals, the model's `SupportsPersistentState` declaration and state layer, the model state's request bookkeeping and per-request failure channel, the enumerated model-adapter dependencies |
-| `session` | the session factory and lease on the stream-admission client path (not available on the target core; Future roadmap), the packer and its use by `buffer_realtime_audio`, transcript projection, the error contract |
+| `session` | the session factory and lease over core's persistent-state stream, the packer and its use by `buffer_realtime_audio`, transcript projection, the error contract |
 | `transcription` | `SupportsTranscription`, the request guards in `get_generation_prompt`, and the model seams it adds: whole-file metadata on the stream row roles, the request-owned host buffer and its cleanup when the request ends, the continuation token, at most one chunk per step |
 | `transaction-graph` | the `transaction_graph_populations` option and its configuration checks, the chunk and echo cells and the split of a step between them, capture and release through #67583's model-state capture hook, replay and counted option-off fallback, post-warmup verification, failure containment, graph-memory guards, the replay and fallback counters and the per-worker capture record, and the README's serve command for the option |
 
@@ -352,8 +352,8 @@ the leaf designs cite them where they depend on them.
     transcription route has the limits of a core without them (Completeness; Whole-file
     serving).
   - **Stage 2, with a frontend:** stage 1 plus RFC 2 (#65546 and #67294) and a frontend
-    endpoint plugin such as `vllm-riva-frontend`. A frontend's routes that use the session
-    factory do not run on it (Approach, section 2).
+    endpoint plugin such as `vllm-riva-frontend`. A frontend's routes run on it through the
+    session factory (Approach, section 2).
 
   The plugin refuses to start on a core without #67583's model-state hooks or the state layer,
   naming what is missing, and refuses transaction graphs on a core whose `ModelState` lacks the
@@ -547,7 +547,7 @@ the leaf designs cite them where they depend on them.
 | Relationship to the offline plugin | Independent package now; planned merge with the offline plugin into one package under the card's key, choosing the implementation at startup by whether the engine provides the RFC 1 primitive | Replace the offline implementation outright: breaks released-vLLM users until RFC 1 ships. Keep two packages permanently: users must choose between two packages for one model |
 | Complete files | This model's own stateful path (`SupportsTranscription`), at most one chunk per step | A full-file forward pass: stalls the batch and is bounded by encoder positions. Delegating files to the offline plugin: a second implementation on the same server and the same ~400 s bound |
 | Core API | Only the model API of the target core, RFC 1's state layer at `9503e3b878` with #67583's hooks and the state-group layout accessor; the plugin adapts to it | Stay on the state pool and stream admission of #67374 and #67375: RFC 1 proposes the state layer in their place, so the plugin would serve on API that no proposal carries. Support both the state pool and the state layer: two code paths for one model. Make #67583 optional and detect it at startup: two core APIs to detect and test, and transaction graphs, the default-on goal, absent on one of them. Ask core for compatibility interfaces with an earlier head (#65544, #67374): core would carry API that no proposal needs |
-| Session factory on the target core | Not available: the factory keeps its stream-admission design and `create_session_factory` refuses on the target core; core's routes serve the model; the factory's port is a separate change (Future roadmap) | Port the factory to core's automatic admission in the same change as the model: the session's engine binding, ownership, retirement and error contract all change with it, so one change would redesign two components at once, while the model's port is usable on its own through core's routes |
+| Session factory on the target core | On core's persistent-state stream: a session is one `AsyncLLM.generate` task, refusals pass core's reason through, a refused input fails the session, and retirement is decided from how the task ended | Keep the factory on vllm#67375's stream-admission calls (`stream_admission`, `wait_stream_retired`): no proposal carries them, so the frontend's streaming routes and, through its startup discovery, every frontend route would be unavailable on the target core |
 | Frontend coupling | Structural protocol plus an entry-point group owned by the frontend; neither package imports the other | A shared interface package: a third release to coordinate for a small protocol |
 | Whole-step graph replay | A `transaction-graph` component in this repository, designed against #67583's model-state capture hook; an unpublished whole-transaction prototype on an earlier in-tree copy of the model is its measured evidence base, not its source | Import the prototype's modules from a vLLM build: they are in no core proposal, and core would carry model code. Transplant the prototype's patches: they target an in-tree copy of the model that has diverged from this one, and they carry a model-owned memory admission that the hook makes unnecessary |
 | Graph-memory accounting | Core's own accounting, through the capture hook: its graph-memory estimate (the profiling capture over core's minimal profiling KV cache, then the serving capture into core's graph pool) when it runs, or, under the extensible KV cache, its reading of free memory after the serving capture, from which it sizes the KV cache | A model-owned admission inventory and graph pool, retained through the profiling window and checked against the serving capture: core's estimate, or its reading after capture, already measures the same graphs before it sizes the state pages, and the inventory needs its own fit rule and release check. Extrapolating from one captured cell: unsound, because cells do not share memory predictably |
@@ -579,7 +579,7 @@ implementations differ:
 | --- | --- | --- |
 | Engine | released vLLM; Transformers modules | the stage 1 build (stage 2 for frontends), defined in Constraints; native vLLM implementation |
 | Execution | one encoder pass over the whole file, per-request RNN-T decoder state; no live audio continuation | encoder caches and decoder state carried in a state page from chunk to chunk |
-| Live streaming (`/v1/realtime`, frontends) | no | designed for it (frontends once the session factory runs on the target core) |
+| Live streaming (`/v1/realtime`, frontends) | no | designed for it |
 | Whole-file length | encoder frames ≤ min(5000, `max_model_len`): files above about 164 s are refused at the default `max_model_len` of 2048, above about 400 s at 5000 | no model limit by design; one state page walks the file in bounded steps |
 | Lookahead | accepted by the model per request; its transcription API sets only the language, so the processor default applies | the server's one geometry, fixed at startup, for streams and files alike |
 | Engine settings | Model Runner V2, `--enforce-eager`, TP = PP = 1; no quantization or speculative decoding | no prefix caching, a runner that captures no graph over the forward under any accepted `cudagraph_mode`; asynchronous scheduling accepted with transaction graphs on or off (Constraints) |
@@ -589,10 +589,8 @@ implementations differ:
 Acceptance is tiered; a claim names the tier it has met and the build (stage 1 or stage 2) it was
 met on. Stage 1 can meet every tier on core's routes. The CPU seam conformance suite needs only the frontend and
 its `vllm-riva-frontend-dev` test distribution installed at the pinned release tag; it runs the
-factory's stream-admission design, deferred on the target core, against an engine double. Only
-legs served through a frontend (`Recognize`, a frontend's streaming endpoint) need stage 2, and
-stage 2 makes no acceptance claim until the session factory's port (Future roadmap): the factory
-runs on neither build until then, so no leg that drives it through a real engine is claimed.
+factory against an engine double that models core's persistent-state stream. Only legs served
+through a frontend (`Recognize`, a frontend's streaming endpoint) need stage 2.
 
 1. **CPU conformance.** Unit and contract tests, including the frontend's seam conformance suite run
    against this plugin's real factory, pass without a GPU.
@@ -601,7 +599,7 @@ runs on neither build until then, so no leg that drives it through a real engine
    sessions. The state pages are freed when core's `vllm:kv_cache_usage_perc` gauge, read from
    the server's `/metrics` endpoint after every session of the run has ended, is 0, as it is
    before the first session. On stage 1 the stream is a `/v1/realtime` session; on stage 2 it is
-   also a frontend session through the factory, once the factory runs on the target core. In the default configuration the startup log reports the
+   also a frontend session through the factory. In the default configuration the startup log reports the
    segment graphs' retained memory and capture time; both are measured at each geometry before
    that geometry is claimed.
 3. **Equivalence.** On public clips from 20 s to over 400 s, whole-file transcripts (core
@@ -734,12 +732,3 @@ that retained more graph memory than that profiling capture.
   graphs off and on, and a NIM that serves this checkpoint available for a side-by-side run. Shape:
   the same paced LibriSpeech streams against both servers on one GPU, comparing final latency and
   time to the first transcript, recorded in `docs/evidence.md` with both builds.
-- **Session factory on core's automatic admission.** On the target core the factory is not
-  available (Approach, section 2), so frontends' streaming routes do not run. Trigger: the model
-  meets acceptance tier 2 on stage 1 through core's routes. Shape: the factory opens a session
-  with `AsyncLLM.generate(input_generator, ...)` and no admission argument; it maps
-  `StreamAdmissionError` (from `vllm.v1.engine.exceptions`, reasons `engine_paused` and
-  `active_limit`) to `SessionRefused`; it treats an error output for a refused input as the end
-  of the stream, with no resend; and it takes retirement from the stream's terminal output, which
-  core publishes after it frees the page. The `session` design's discovery, engine binding,
-  factory ownership and error contract change with it (the `session` design, Future roadmap).
