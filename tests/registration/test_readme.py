@@ -26,6 +26,11 @@ def manual(repo_root) -> str:
 
 
 @pytest.fixture
+def quickstart(repo_root) -> str:
+    return (repo_root / "docs" / "quickstart.md").read_text()
+
+
+@pytest.fixture
 def evidence(repo_root) -> str:
     path = repo_root / "docs" / "evidence.md"
     assert path.exists(), "docs/evidence.md does not exist"
@@ -41,6 +46,17 @@ def passages(text: str) -> list[str]:
 def find(text: str, *needles: str) -> list[str]:
     """Passages that contain every needle (case-insensitive)."""
     return [p for p in passages(text) if all(n.lower() in p.lower() for n in needles)]
+
+
+def qualification(text: str, *needles: str) -> list[str]:
+    """Passages that state the factory is qualified (the whole word,
+    never "unqualified") and carry every needle."""
+    return [
+        p
+        for p in find(text, "factory", *needles)
+        if re.search(r"\bqualified\b", p, re.I)
+        and not re.search(r"unqualified|not qualified", p, re.I)
+    ]
 
 
 def section(text: str, title: str) -> str:
@@ -78,18 +94,52 @@ def test_readme_says_stage_1_carries_neither_stt_fix_so_the_limits_apply(readme)
 
 
 # @spec REG-DOC-001
-def test_readme_says_the_session_factory_is_implemented_and_unqualified(readme):
-    assert find(readme, "session factory", "implemented on the target core"), (
-        "no passage states that the session factory is implemented on the target core"
+def test_readme_defines_stage_2_with_its_commit(readme):
+    assert find(readme, "stage 2", "bd06e77e05", "stage 1", "65546", "67294"), (
+        "no passage defines stage 2 as stage 1 plus RFC 2 (#65546, #67294) at "
+        "commit bd06e77e05"
     )
     assert find(
-        readme, "qualification", "tier 1", "after v0.4.0b3", "A40", "stage 2"
-    ), (
-        "no passage states that qualification needs a tier 1 run against the "
-        "release after v0.4.0b3 and an A40 stage 2 round"
+        readme, "bd06e77e05", "65546", "merged upstream", "33d6db79bc", "67294"
+    ), "the stage 2 definition does not state that #65546 is merged upstream"
+    assert find(readme, "bd06e77e05", "without", "/health_generate"), (
+        "the stage 2 definition does not exclude #67294's /health_generate changes"
     )
-    assert find(readme, "no stage 2 build", "qualified"), (
-        "no passage states that no stage 2 build is recorded as qualified"
+
+
+# @spec REG-DOC-001
+def test_readme_says_the_session_factory_is_qualified_by_tier_1_and_stage_2(readme):
+    assert qualification(
+        readme, "tier 1", "v0.4.0b4", "A40", "stage 2", "2026-12-08"
+    ), (
+        "no passage states that the session factory is qualified by a tier 1 run "
+        "against v0.4.0b4 and the A40 stage 2 round of 2026-12-08"
+    )
+
+
+# @spec REG-DOC-001
+def test_readme_states_which_stage_2_routes_have_no_record(readme):
+    covered = [
+        p
+        for p in find(
+            readme,
+            "exercised",
+            "`StreamingRecognize`",
+            "Riva Realtime WebSocket",
+            "file route",
+            "mixed concurrent traffic",
+            "shutdown with open streams",
+            "no stage 2 record",
+        )
+        if re.search(r"`Recognize`", p)
+    ]
+    assert covered, (
+        "no passage states the stage 2 round's coverage (`StreamingRecognize` and "
+        "`Recognize`) and the routes without a stage 2 record (Riva Realtime "
+        "WebSocket, file route, mixed concurrent traffic, shutdown with open streams)"
+    )
+    assert not find(readme, "Riva Realtime WebSocket", "qualified"), (
+        "a passage pairs the Riva Realtime WebSocket with qualification"
     )
 
 
@@ -215,15 +265,19 @@ def test_readme_names_the_complete_audio_work_and_how_this_plugin_differs(readme
 
 
 # @spec REG-DOC-005
-def test_readme_lists_the_rfcs_and_their_prs_as_unmerged(readme):
+def test_readme_lists_the_rfcs_and_their_prs_with_merge_status(readme):
     for number in ("65543", "65545", "9848"):
         assert number in readme, f"RFC issue {number} missing"
     assert "pstate-impl-20261122" in readme, "RFC 1's state-layer implementation"
     for number in ("67583", "65546", "67294", "65549", "9849"):
         assert number in readme, f"PR {number} missing"
-    assert find(readme, "RFC", "under review", "merged"), (
-        "no passage says the RFCs are under review and nothing is merged"
+    assert find(
+        readme, "RFCs", "under review", "65546", "merged upstream", "33d6db79bc"
+    ), "no passage says the RFCs are under review and #65546 is merged upstream"
+    assert find(readme, "every other pull request", "not merged"), (
+        "no passage says the other listed pull requests are not merged"
     )
+    assert not find(readme, "none is merged"), "a blanket 'none is merged' remains"
 
 
 # @spec REG-DOC-005
@@ -289,21 +343,51 @@ def test_manual_builds_section_gives_each_build_with_its_commit(manual):
     )
     rows = [line for line in builds.splitlines() if line.startswith("| Stage 2")]
     assert rows, "the stage 2 build is not given"
-    assert "none recorded" in rows[0] or re.search(r"\b[0-9a-f]{10,40}\b", rows[0]), (
-        rows[0]
-    )
+    assert "bd06e77e058fc7baf019087e119d9a5b37551423" in rows[0], rows[0]
+    assert "33d6db79bc" in rows[0] and "merged upstream" in rows[0], rows[0]
+    assert "/health_generate" in rows[0] and "without" in rows[0], rows[0]
     assert find(builds, "stage 2", "stage 1", "65546", "67294", "frontend"), (
         "the stage 2 build is not defined as stage 1 plus RFC 2 and a frontend"
     )
 
 
 # @spec REG-DOC-006
-def test_manual_builds_section_says_the_session_factory_is_unqualified(manual):
+def test_manual_builds_section_says_the_session_factory_is_qualified(manual):
     builds = section(manual, "Builds and compatibility")
-    assert find(builds, "factory", "implemented on the target core", "unqualified"), (
-        "the builds section does not state that the session factory is implemented "
-        "on the target core and unqualified"
+    assert qualification(
+        builds, "tier 1", "v0.4.0b4", "A40", "stage 2", "2026-12-08"
+    ), (
+        "the builds section does not state that the session factory is qualified "
+        "by tier 1 against v0.4.0b4 and the A40 stage 2 round of 2026-12-08"
     )
+
+
+# @spec REG-DOC-006
+def test_manual_installs_the_plugin_at_the_qualified_commit(manual):
+    commit = "5f1ca15d28b71a159aeef795b9703dca90e4437e"
+    install = section(manual, "Installation")
+    assert f"vllm-nemotron-asr-streaming-plugin.git@{commit}" in install, (
+        "the installation does not pin the plugin at the qualified commit"
+    )
+    assert "plugin.git@main" not in manual, "the manual installs the plugin from main"
+
+
+# @spec REG-DOC-006
+def test_quickstart_installs_the_plugin_at_the_qualified_commit(quickstart):
+    commit = "5f1ca15d28b71a159aeef795b9703dca90e4437e"
+    assert f"vllm-nemotron-asr-streaming-plugin.git@{commit}" in quickstart, (
+        "the quick start's install command does not pin the plugin commit"
+    )
+    assert "plugin.git@main" not in quickstart, "the quick start installs from main"
+    rows = [ln for ln in quickstart.splitlines() if ln.startswith("| This plugin")]
+    assert rows and commit in rows[0], "the revision table does not name the commit"
+
+
+# @spec REG-DOC-006
+def test_manual_opening_names_the_qualified_plugin_commit(manual):
+    opening = manual.split("\n## ", 1)[0]
+    assert "5f1ca15d28b71a159aeef795b9703dca90e4437e" in opening
+    assert "at `main`" not in opening
 
 
 # @spec REG-DOC-006, REG-002

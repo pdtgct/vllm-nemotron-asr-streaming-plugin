@@ -1,6 +1,7 @@
 # User manual
 
-This manual covers `vllm-nemotron-asr-streaming` at `main` on the target core, RFC 1's state
+This manual covers `vllm-nemotron-asr-streaming` at commit
+`5f1ca15d28b71a159aeef795b9703dca90e4437e` (branch `feat/core-graphs-20261123`, unreleased) on the target core, RFC 1's state
 layer (`pdtgct/vllm` at `9503e3b878`). For the shortest path to a running server, use the
 [quick start](quickstart.md).
 
@@ -48,9 +49,8 @@ same model serves:
 - live streams, on core's `/v1/realtime`;
 - complete files, on core's `POST /v1/audio/transcriptions`.
 
-A frontend's streaming routes (Riva gRPC `StreamingRecognize`, the Riva Realtime WebSocket) use the
-session factory, which is implemented on the target core and unqualified
-([The session factory](#the-session-factory)).
+A frontend's streaming routes use the session factory (Riva gRPC `StreamingRecognize` uses it), which is qualified by tier 1 on the target core (CPU) and by an A40 round on stage 2,
+whose coverage [The session factory](#the-session-factory) states.
 
 The distribution `vllm-nemotron-asr-streaming` (import package `vllm_nemotron_asr_streaming`) has
 two entry points:
@@ -92,7 +92,7 @@ on a fork branch of upstream vLLM `main`, which carries changes that upstream ha
 | Build | `pdtgct/vllm` branch | Commit | Carries |
 | --- | --- | --- | --- |
 | Stage 1 (the target core) | `pstate-impl-20261122` | `9503e3b878f3b0c8e2ce4a308721971bbd524a91` | RFC 1's state layer, vllm#67583's model-state hooks and the state-group layout accessor `ModelState.state_group_layouts`, on upstream `main` at `842f74fa8dff2c6792bd68b021c92d8fbf2b93bc` |
-| Stage 2 | none recorded | none recorded | stage 1 plus RFC 2 (#65546 and #67294) and a frontend endpoint plugin |
+| Stage 2 | `stage2-build-20261208` | `bd06e77e058fc7baf019087e119d9a5b37551423` | stage 1 plus RFC 2 (#65546 as merged upstream, `33d6db79bc`, and #67294's own changes, its head `59a263c92b` against its main parent, without its `/health_generate` changes, which need upstream code newer than the base) and a frontend endpoint plugin |
 
 RFC 1's state layer keeps each request's state in one page of a non-recomputable state group:
 core allocates the page when it first schedules the request, never preempts the request, keeps
@@ -102,9 +102,10 @@ model's own graphs. The accessor gives transaction graphs the state pages' addre
 
 Stage 1 carries neither vllm#67144 nor #67151, so core's transcription route has the limits of a
 core without them ([Limits](#limits-and-the-support-boundary)). It changes no compiled code, so it
-installs over vLLM's precompiled wheel of its upstream base. No stage 2 build of the target core is
-recorded as qualified, and the frontend's streaming routes need the session factory, which is
-unqualified on the target core ([The session factory](#the-session-factory)).
+installs over vLLM's precompiled wheel of its upstream base. Stage 2 installs over the same wheel
+(`842f74fa8d`, `cu132`) and carries neither vllm#67144 nor #67151. The frontend's streaming routes
+use the session factory, which is qualified by tier 1 on the target core (CPU) and by an A40 round
+on stage 2 ([The session factory](#the-session-factory)).
 
 ### The session factory
 
@@ -117,15 +118,19 @@ takes a session's slot as retired only on evidence in how the `generate` task en
 end it records a cleanup fault, which the next `drain` returns, and refuses every later open with
 `retirement_failed`.
 
-The factory is implemented on the target core and unqualified. Qualification needs a tier 1 run
-against the `vllm-riva-frontend` release after v0.4.0b3, because that release's seam conformance
-suite cannot pass against this factory, and an A40 stage 2 round
-([session design, Compatibility with frontends](intent/session/session-design.md#compatibility-with-frontends)).
+The factory is qualified by tier 1 against `vllm-riva-frontend` v0.4.0b4, whose seam conformance
+suite follows the session design (the factory determines retirement from how the generation task ends; an end that does not establish retirement records a cleanup fault and closes admission), and by
+an A40 stage 2 round, both of 2026-12-08
+([evidence](evidence.md#tier-1-and-the-stage-2-recognize-round-on-plugin-5f1ca15);
+[session design, Compatibility with frontends](intent/session/session-design.md#compatibility-with-frontends)).
+gRPC `StreamingRecognize` uses the factory; gRPC `Recognize` runs through the frontend's file path
+to core's transcription service. The round exercised gRPC `Recognize` and `StreamingRecognize` only; the Riva Realtime WebSocket, the frontend's file route, mixed concurrent traffic and shutdown with open streams have no stage 2 record.
 
 The factory's `open` takes a locale only. The plugin and the frontend are released and qualified
 as a pair, because their protocol has no version negotiation
 ([README, Install and test](../README.md#install-and-test)). The last released pair, plugin
-`v0.1.0b2` with frontend `v0.4.0b3`, ran on the state-pool build. A frontend that reads the
+`v0.1.0b2` with frontend `v0.4.0b3`, ran on the state-pool build; the qualified pair is plugin
+`5f1ca15` with frontend `v0.4.0b4`. A frontend that reads the
 factory's served cadences at startup, such as `v0.4.0b1`, fails its own startup against this
 plugin.
 
@@ -145,7 +150,8 @@ Use a fresh virtual environment, with Python 3.11 or 3.12. The plugin declares P
 
 1. Install the target core. `setup.py` reads `VLLM_PRECOMPILED_WHEEL_COMMIT` and
    `VLLM_PRECOMPILED_WHEEL_VARIANT`. The commit must be the full 40-character hash of the upstream
-   base in the table above. The variant `cu132` has not been checked against this commit.
+   base in the table above. The A40 rounds ran the variant `cu132` with this commit. No record executes
+   these installation commands verbatim.
 
    ```bash
    git clone --branch pstate-impl-20261122 --single-branch https://github.com/pdtgct/vllm.git
@@ -158,11 +164,14 @@ Use a fresh virtual environment, with Python 3.11 or 3.12. The plugin declares P
    cd ..
    ```
 
-2. Install the plugin from `main`. Release `v0.1.0b2` needs the state-pool build and does not run
-   on the target core.
+2. Install the plugin at commit `5f1ca15d28b71a159aeef795b9703dca90e4437e` (branch `feat/core-graphs-20261123`), the
+   commit the A40 stage 2 round qualified, until a release carries it. `main` is release
+   `v0.1.0b2`, which needs the state-pool build and does not run on the target core.
 
    ```bash
-   pip install "git+https://github.com/pdtgct/vllm-nemotron-asr-streaming-plugin.git@main"
+   pip install "git+https://github.com/pdtgct/vllm-nemotron-asr-streaming-plugin.git@5f1ca15d28b71a159aeef795b9703dca90e4437e"
+   # or uv
+   uv pip install "git+https://github.com/pdtgct/vllm-nemotron-asr-streaming-plugin.git@5f1ca15d28b71a159aeef795b9703dca90e4437e"
    ```
 
    Do not install `vllm-riva-frontend-dev` into a serving environment. It is the frontend's
@@ -698,8 +707,8 @@ each capture took about 70 to 74 s. If startup exceeds `VLLM_ENGINE_READY_TIMEOU
   refused, the compiled `dense-graphed` encoder included.
 - On a core whose `ModelState` lacks the state-group layout accessor `state_group_layouts`, the
   option is refused.
-- No frontend serving with the option is qualified: the session factory is unqualified on the
-  target core, and the server needs a frontend release that opens streams by locale only.
+- No frontend serving with the option is qualified: the stage 2 round ran with the option off.
+  The server needs a frontend release that opens streams by locale only.
 - Tier 4 (mixed load) must be claimed separately with the option on. It has not been run with the
   option on, on any build.
 
@@ -859,11 +868,48 @@ model.
 The [`vllm-riva-frontend`](https://github.com/pdtgct/vllm-riva-frontend) plugin serves Riva gRPC
 `StreamingRecognize` and `Recognize`, the Riva Realtime WebSocket and a file route,
 `POST /plugins/riva/v1/audio/transcriptions`, in the same process as core's routes
-([frontend `docs/deployment.md`](https://github.com/pdtgct/vllm-riva-frontend/blob/v0.4.0b3/docs/deployment.md)).
-Its streaming routes use this plugin's session factory, which is unqualified on the target core,
-and no stage 2 build of the target core is recorded as qualified, so this manual gives no stage 2
-client example. The frontend's deployment guide describes its routes, its drain on shutdown and its
-security settings.
+([frontend `docs/deployment.md`](https://github.com/pdtgct/vllm-riva-frontend/blob/v0.4.0b4/docs/deployment.md)).
+Its streaming routes use this plugin's session factory. The stage 2 build is `bd06e77e05`
+([The builds](#the-builds)).
+
+Install the stage 2 core as stage 1 is installed ([Installation](#installation)), with branch
+`stage2-build-20261208` and commit `bd06e77e058fc7baf019087e119d9a5b37551423`, and the same
+`VLLM_PRECOMPILED_WHEEL_COMMIT` and `VLLM_PRECOMPILED_WHEEL_VARIANT`. Install the plugin at commit
+`5f1ca15d28b71a159aeef795b9703dca90e4437e`, as Installation step 2 gives it. Install the frontend's
+runtime distribution at the commit of release `v0.4.0b4`, never `vllm-riva-frontend-dev`:
+
+```bash
+pip install "git+https://github.com/pdtgct/vllm-riva-frontend.git@b62588698939afbcc2d237083aabf9047d78a0c6"
+```
+
+The following command uses the A40 stage 2 round's serving configuration of 2026-12-08, the plain
+serve command at 320 ms plus the frontend's settings, with default provenance metadata
+(`deployment_image` and `pin` at their defaults):
+
+```bash
+VLLM_PLUGINS=riva_frontend,nemotron_asr_streaming \
+vllm serve nvidia/nemotron-3.5-asr-streaming-0.6b --served-model-name nemotron-asr --port 8000 \
+    --dtype float32 \
+    --config-format nemotron_asr_streaming \
+    --tokenizer-mode nemotron_asr_streaming \
+    --max-num-seqs 64 \
+    --max-model-len 77000 \
+    --shutdown-timeout 60 --endpoint-plugin-drain-timeout 50 \
+    --additional-config '{"riva_frontend": {"grpc_bind": "0.0.0.0:50051"}}'
+```
+
+The round also set `deployment_image` and `pin` under `riva_frontend` in `--additional-config`,
+served the card's snapshot path, and set `VLLM_ENGINE_READY_TIMEOUT_S=1800`; the [round record](evidence.md#tier-1-and-the-stage-2-recognize-round-on-plugin-5f1ca15) names the
+harness commit that holds its exact command. The command sets neither `--enforce-eager` nor
+`--no-async-scheduling`. The frontend's deployment guide at v0.4.0b4 still shows
+`--enforce-eager --no-async-scheduling --no-enable-prefix-caching`; those flags are not this
+plugin's serve command, and the frontend repository owns that guide. The guide describes the
+frontend's routes, its drain on shutdown and its security settings.
+
+This round establishes equivalence at matched `en-US` settings. Core's route with `language=en` and
+`vllm_xargs={"locale": "en-US"}` is the baseline for `Recognize`, which sends the locale `en-US`.
+The `en-US` and no-language whole-file transcripts matched on 1 of 8 clips; the no-language file
+route uses the default locale.
 
 ## Operations
 
@@ -1005,8 +1051,8 @@ which only a client that bypasses the plugin's packer and processor can send.
   admission limit, or `engine_paused`) refuses a stream only after the client's first commit, as an
   `error` event with code `processing_error` whose message names the reason. An input that core
   refuses ends the stream, and core reports a stream done whatever its finish reason.
-- The session factory is unqualified on the target core, so no frontend serving of streams is
-  qualified.
+- The session factory is qualified on stage 2 at 320 ms with the plain serve command, and its
+  qualification states no stage 2 latency figure. The round exercised gRPC `Recognize` and `StreamingRecognize` only; the Riva Realtime WebSocket, the frontend's file route, mixed concurrent traffic and shutdown with open streams have no stage 2 record.
 - A direct engine client's prompt or streaming input of more than one token fails its request;
   every unit the plugin packs is one token.
 - Core's `/v1/audio/transcriptions` serves files directly, with no frontend:
@@ -1021,7 +1067,7 @@ which only a client that bypasses the plugin's packer and processor can send.
     to untrusted clients on such a core.
   - On a core without vllm#67144, a file ending in `error` or `abort` returns partial text with
     HTTP 200. On a core without vllm#67151, so does a file ending in a server-caused `length`.
-  - The target core, and so stage 1 and stage 2, carries neither vllm#67144 nor vllm#67151, so every
+  - The target core and the stage 2 build carry neither vllm#67144 nor vllm#67151, so every
     limit in the three items above applies to it.
 - Whole-file requests slow concurrent streams on the same server. On the target core at 320 ms,
   with chunked prefill off, one 304.5 s file in flight changed the p95 final latency of 32 paced
@@ -1067,10 +1113,13 @@ Each item names a limit this manual states, the trigger that lifts it and what c
   asynchronous, and no latency tier is met with it. Trigger: a served latency run with repeats on
   the target core (`registration`, REG-ENG-007, REG-ENG-014). Change: Serving configurations cites
   that record.
-- **Frontend streaming on the target core.** The session factory is unqualified there. Trigger: a
-  tier 1 run against the `vllm-riva-frontend` release after v0.4.0b3 and an A40 stage 2 round.
-  Change: Builds and compatibility records a stage 2 commit, and Clients gains the frontend's
-  streaming examples.
+- **Frontend streaming at tier 4.** Tier 4 on stage 2 is deferred. Trigger: D4 (input-driven
+  streams) lands. Change: Limits cites a tier 4 record on a stage 2 commit.
+- **Frontend client examples.** Clients gives no example for the frontend's routes. Trigger: a run
+  of the stage 2 client examples. Change: Clients gains an example for each route that run covers.
+- **Stage 2 routes without a record.** The Riva Realtime WebSocket, the frontend's file route,
+  mixed concurrent traffic and shutdown with open streams have no stage 2 record. Trigger: a stage
+  2 round that covers them. Change: Limits drops the statement and cites the round.
 - **The transcription route's guards and terminal forms.** Trigger: a build the plugin targets
   carries vllm#67144 and vllm#67151. Change: Limits and the support boundary drops the
   partial-text and inactive-guard limits for that build.

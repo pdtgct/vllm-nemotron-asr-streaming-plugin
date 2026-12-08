@@ -407,10 +407,10 @@ release whose seam conformance suite and factory obligations state this design's
 - `expired` means the engine ended an idle stream (a pause in abort mode, core's shutdown or an
   operator abort), not an engine deadline.
 
-The `vllm-riva-frontend` v0.4.0b3 suite holds and fails a retirement wait apart from the
-generation task, which the target core offers no way to arrange, so it cannot pass against this
-factory; the pin and the README's compatibility line name the counterpart release that states the
-above.
+The counterpart release is `vllm-riva-frontend` v0.4.0b4, whose suite states the above; the pin
+and the README's compatibility line name it. The suite of v0.4.0b3 holds and fails a retirement
+wait apart from the generation task, which the target core offers no way to arrange, so v0.4.0b3 is
+not a counterpart release.
 
 ## Core `/v1/realtime`
 

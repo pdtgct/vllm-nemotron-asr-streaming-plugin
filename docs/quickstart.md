@@ -6,9 +6,11 @@ from one `vllm serve` process, and checks that the server answers. Stage 1 runs 
 core's `/v1/realtime` and `POST /v1/audio/transcriptions` serve requests directly.
 
 Stage 2 adds the Riva frontend, whose streaming routes use this plugin's session factory. The
-factory is implemented on the target core and unqualified, and no stage 2 build is recorded as
-qualified ([manual, Builds and compatibility](manual.md#builds-and-compatibility)). This page does
-not install the frontend.
+factory is qualified by tier 1 and by an A40 round on stage 2 build `bd06e77e05` through gRPC
+`StreamingRecognize`. The round also exercised gRPC `Recognize`, which uses the frontend's file
+path to core's transcription service
+([manual, Builds and compatibility](manual.md#builds-and-compatibility)). This page does not
+install the frontend.
 
 The [user manual](manual.md) covers every setting, the clients, operations and troubleshooting.
 
@@ -19,8 +21,10 @@ with `--max-num-seqs 64` on one A40 at FP32
 ([evidence](evidence.md#second-round-split-limit-and-plain-default)). The last release, `v0.1.0b2`, ran on the
 earlier state-pool build, where it partly met tier 2, the installed-engine acceptance tier, on one
 NVIDIA A40 at FP32 at 320 ms in the hook configuration
-([evidence](evidence.md#tier-2-on-the-state-pool-build)). That release does not run on the target
-core, and the plugin's `main` requires the target core and no other RFC 1 build
+([evidence](evidence.md#tier-2-on-the-state-pool-build)). `v0.1.0b2` requires the earlier state-pool
+build and does not run on the target core. The plugin at commit
+`5f1ca15d28b71a159aeef795b9703dca90e4437e` (branch `feat/core-graphs-20261123`, unreleased) requires the target core and no other RFC 1
+build
 ([high-level design, Constraints](high-level-design.md#constraints)).
 
 The install and serve commands below have not been run as written. The
@@ -30,7 +34,7 @@ The install and serve commands below have not been run as written. The
 
 | Component | Repository | Revision |
 | --- | --- | --- |
-| This plugin | `pdtgct/vllm-nemotron-asr-streaming-plugin` | `main` (unreleased for the target core) |
+| This plugin | `pdtgct/vllm-nemotron-asr-streaming-plugin` | `5f1ca15d28b71a159aeef795b9703dca90e4437e` (branch `feat/core-graphs-20261123`, unreleased) |
 | vLLM, stage 1 (the target core) | `pdtgct/vllm`, branch `pstate-impl-20261122` | `9503e3b878f3b0c8e2ce4a308721971bbd524a91` |
 
 No released vLLM provides the interfaces the plugin needs. The target core is upstream vLLM `main`
@@ -41,8 +45,8 @@ the precompiled wheel of that upstream commit.
 ## Requirements
 
 - One NVIDIA GPU with a driver that supports CUDA 13.2. The target core pins torch `2.14.0`; the
-  commands below select vLLM's precompiled wheel variant `cu132`, which has not been checked
-  against this commit.
+  commands below select vLLM's precompiled wheel variant `cu132`, which the A40 rounds ran with
+  this commit. No record executes this page's commands verbatim.
 - Python 3.11 or 3.12.
 - Network access to GitHub and Hugging Face.
 
@@ -64,7 +68,7 @@ VLLM_PRECOMPILED_WHEEL_VARIANT=cu132 \
     pip install -e .
 cd ..
 
-pip install "git+https://github.com/pdtgct/vllm-nemotron-asr-streaming-plugin.git@main"
+pip install "git+https://github.com/pdtgct/vllm-nemotron-asr-streaming-plugin.git@5f1ca15d28b71a159aeef795b9703dca90e4437e"
 ```
 
 `VLLM_PRECOMPILED_WHEEL_COMMIT` must be the full 40-character commit. Do not install
@@ -125,7 +129,7 @@ The response is JSON with the transcript in `text`.
 - **A measured quick start.** Tier 2's serving checks ran this page's serve flags on the target core, but no record
   runs the page's install commands as written. Trigger: an evidence record of this page's install
   and serve commands. Shape: the evidence document records them, and this page links it.
-- **Stage 2.** This page installs no frontend. Trigger: a tier 1 run against the `vllm-riva-frontend`
-  release after v0.4.0b3 and an A40 stage 2 round qualify the session factory
-  ([session design, Compatibility with frontends](intent/session/session-design.md#compatibility-with-frontends)).
-  Shape: an optional step installs the RFC 2 build and the frontend and checks a streaming route.
+- **Stage 2.** This page installs no frontend. Trigger: a measured install of the stage 2 build
+  and the frontend, as the [manual's Stage 2 section](manual.md#stage-2-the-frontends-routes)
+  gives it. Shape: an optional step installs the stage 2 build and the frontend and checks a
+  streaming route.

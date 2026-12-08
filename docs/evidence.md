@@ -45,12 +45,20 @@ the record states; the README's current serve command sets neither flag.
 - [Tiers 1 to 4 on plugin `61ffe98`](#tiers-1-to-4-on-plugin-61ffe98)
 - [Tier 3 at 160, 560 and 1120 ms on plugin `7f77fab`](#tier-3-at-160-560-and-1120-ms-on-plugin-7f77fab)
 - [Tier 3 with the offline plugin on plugin `964867d`](#tier-3-with-the-offline-plugin-on-plugin-964867d)
+- [Tier 1 and the stage 2 `Recognize` round on plugin `5f1ca15`](#tier-1-and-the-stage-2-recognize-round-on-plugin-5f1ca15)
 - [Owed](#owed)
 - [Historical entries](#historical-entries)
 - [Future roadmap](#future-roadmap)
 
 ## Builds
 
+- Stage 2: `pdtgct/vllm` `stage2-build-20261208` @ `bd06e77e058fc7baf019087e119d9a5b37551423`
+  (`bd06e77e05`), stage 1 (`9503e3b878`) plus RFC 2 applied without moving the upstream base:
+  vllm#65546 as merged upstream (`33d6db79bc`) and vllm#67294's own changes (its head `59a263c92b`
+  against its main parent). It leaves out #67294's `/health_generate` changes, which need upstream
+  code newer than the base. It installs over the same precompiled wheel as stage 1 (`842f74fa8d`,
+  cu132) and carries neither vllm#67144 nor #67151. The session factory is qualified on it
+  ([Tier 1 and the stage 2 `Recognize` round](#tier-1-and-the-stage-2-recognize-round-on-plugin-5f1ca15)).
 - Stage 1 (target core): `pdtgct/vllm` `pstate-impl-20261122` @ `9503e3b878`, the persistent-state
   layer with the #67583 model-state hooks. Tier 2 is met on it with chunked prefill off
   ([Tier 2 on the target core](#tier-2-on-the-target-core)); with chunked prefill on, the README
@@ -76,7 +84,7 @@ the record states; the README's current serve command sets neither flag.
   and `experiments/2026-11-15-plugin-h1-txg-tier5-b/`. Its core predates the chunked-prefill refusal
   of `9503e3b878` and ran the model with chunked prefill on: the tier 5 calibration record
   (`experiments/2026-11-15-plugin-h1-txg-tier5-a/RESULT.md`) reports `max_num_batched_tokens` 2048.
-- Stage 2 has not been measured with this release; frontend v0.4.0b3 passed CI on CPU only.
+- Stage 2 was not measured on the state-pool build; frontend v0.4.0b3 passed CI on CPU only.
 
 ## Tier 2 on the state-pool build
 
@@ -1005,10 +1013,54 @@ transaction graphs off.
   engine configuration line shows chunked prefill on and `enforce_eager=False`. The offline server
   runs eager at FP32 with `--max-num-seqs 4`; its wall times carry no latency claim.
 
+## Tier 1 and the stage 2 `Recognize` round on plugin `5f1ca15`
+
+Recorded 2026-12-08. The test dependency group pins `vllm-riva-frontend` and
+`vllm-riva-frontend-dev` at `b62588698939afbcc2d237083aabf9047d78a0c6`, the commit of frontend
+release tag `v0.4.0b4`. The `v0.4.0b4` seam conformance suite follows the session design: the factory determines retirement from how the generation task ends; an end that does not establish retirement records a cleanup fault and closes admission. The plugin's conftest does not skip the
+suite.
+
+- **Achieved, tier 1 (CPU conformance, SESS-FAC-007), on plugin `5f1ca15`**, with core
+  `9503e3b878` from its source tree on `PYTHONPATH`, on macOS arm64 with Python 3.11.5, against
+  non-editable VCS installs of both frontend distributions at the pinned commit. The acceptance
+  command (`NEMOTRON_CONFORMANCE_ACCEPTANCE=1`, `tests/session/test_frontend_conformance.py` and
+  `tests/session/test_conformance_pin.py`) reported 76 passed (68 in
+  `test_frontend_conformance.py`, 8 in `test_conformance_pin.py`), with none skipped, failed or
+  expected to fail. `tests/session` and `tests/registration` reported 2,450 passed, 45 skipped. The
+  full suite was not rerun. Evidence: `pdtgct/nemotron-omni-port`
+  `experiments/2026-12-08-plugin-tier1-5f1ca15/cpu-tier1/` (harness commit `c032c99`).
+- **Achieved, tier 3 (equivalence): the `Recognize` leg, on stage 2**, at 320 ms with the
+  README's plain serve command plus the frontend's settings: `VLLM_PLUGINS=riva_frontend,nemotron_asr_streaming`,
+  `--shutdown-timeout 60 --endpoint-plugin-drain-timeout 50` and `--additional-config` with
+  `riva_frontend` and `grpc_bind` `0.0.0.0:50051` (fp32, `--max-num-seqs 64`,
+  `--max-model-len 77000`, no `--enforce-eager`, no `--no-async-scheduling`). On the eight public
+  AMI clips of the records above (20.16 to 427.84 s), gRPC `Recognize` (one request per clip) and
+  eight paced gRPC `StreamingRecognize` sessions returned transcripts equal to core's whole-file
+  transcription route sent with `language=en` and `vllm_xargs={"locale": "en-US"}`, the locale
+  that the Riva clients' `en-US` selects. Eight paced `/v1/realtime` sessions equaled the
+  no-language whole-file transcripts. The plugin's retirement and cleanup fault log lines counted
+  0, an open after all passes succeeded, every finish reason was `stop` and no request was
+  preempted. The locale changes transcripts. This round establishes equivalence at matched `en-US`
+  settings. The `en-US` and no-language whole-file transcripts matched on 1 of 8 clips. An earlier
+  run of the same round that compared different locales is not valid.
+- With the tier 1 run, this round completes the session factory's qualification as the plugin's
+  docs define it: a tier 1 run against the frontend release after `v0.4.0b3` and an A40 stage 2
+  round. gRPC `StreamingRecognize` uses the factory; gRPC `Recognize` runs through the frontend's
+  file path to core's transcription service. The round exercised gRPC `Recognize` and `StreamingRecognize` only; the Riva Realtime WebSocket, the frontend's file route, mixed concurrent traffic and shutdown with open streams have no stage 2 record.
+- Not met by this record: tier 4 on stage 2 (`bd06e77e05`), which stays deferred until input-driven streams land.
+  The record claims no stage 2 latency figure.
+- Build: `pdtgct/vllm` `stage2-build-20261208` @ `bd06e77e05`, precompiled wheel `842f74fa8d`
+  (cu132); plugin `feat/core-graphs-20261123` @ `5f1ca15`; frontend `v0.4.0b4` (runtime
+  distribution only); one NVIDIA A40 at FP32; round `20261208T120630Z`. Evidence:
+  `pdtgct/nemotron-omni-port` `experiments/2026-12-08-plugin-stage2-recognize/` (harness commit
+  `7369821`).
+- Frontend documentation: the frontend's `docs/deployment.md` at `v0.4.0b4` shows
+  `--enforce-eager --no-async-scheduling --no-enable-prefix-caching`. The plugin's serve command
+  is the README's plain serve command, with no runner or scheduling flags, and the frontend repository owns that guide.
+
 ## Owed
 
-- Tier 3 on the target core at the current plugin: `Recognize` (tier 1 is
-  met on `61ffe98`; tier 4 is deferred, see [Future roadmap](#future-roadmap)). Tier 4 at 320 ms is not met with
+- Tier 4 at 320 ms is not met with
   chunked prefill off ([Tier 4 at 320 ms on the target core](#tier-4-at-320-ms-on-the-target-core)).
   Tier 2 is met for `--enforce-eager --no-async-scheduling` and the hook configuration with chunked
   prefill off ([Tier 2 on the target core](#tier-2-on-the-target-core)). For the README's serve
@@ -1020,8 +1072,8 @@ transaction graphs off.
   ([Tiers 1 to 4 on plugin `61ffe98`](#tiers-1-to-4-on-plugin-61ffe98)). Tier 3's core-route
   file and stream equivalence leg is met at all five chunk sizes and the comparison with the
   offline plugin at lookahead 3
-  ([Tier 3 with the offline plugin](#tier-3-with-the-offline-plugin-on-plugin-964867d)); still owed
-  is `Recognize`, on stage 2. Tier 4 at 320 ms with chunked prefill on stayed
+  ([Tier 3 with the offline plugin](#tier-3-with-the-offline-plugin-on-plugin-964867d)), and the
+  `Recognize` leg on stage 2 at 320 ms. Tier 4 at 320 ms with chunked prefill on stayed
   inconclusive with five blocks: per-block p95 of 200 sessions varies more between repeats than
   the rule's 10 % bound, so a claim needs a rule with lower variance, fixed before the round.
   Tier 4 is deferred, as of 2026-12-06, until input-driven streams land (Future roadmap).
@@ -1104,10 +1156,12 @@ Owed lists the records due on the target core now. These records wait on a trigg
   the round, for example the upper bound of a block-bootstrap interval for the pooled p95 ratio
   at most 1.10, with more blocks than the five of
   [Tiers 1 to 4 on plugin `61ffe98`](#tiers-1-to-4-on-plugin-61ffe98).
-- **Stage 2 records.** Trigger: a tier 1 run against the `vllm-riva-frontend` release after
-  v0.4.0b3 and an A40 stage 2 round qualify the session factory
-  ([session design, Compatibility with frontends](intent/session/session-design.md#compatibility-with-frontends)). Shape: tier 2 and
-  tier 3 entries for the frontend's routes on a recorded stage 2 commit.
+- **Stage 2 routes without a record.** The Riva Realtime WebSocket, the frontend's file route,
+  mixed concurrent traffic and shutdown with open streams have no stage 2 record. Trigger: a stage
+  2 round that covers them. Shape: an entry for that round on a recorded stage 2 commit.
+- **Stage 2 records beyond 320 ms.** The stage 2 round ran at 320 ms. Trigger: a deployment serves
+  a frontend at another chunk size, or tier 4 runs on stage 2. Shape: tier 2 and tier 3 entries for
+  the frontend's routes at that chunk size, and a tier 4 entry, on a recorded stage 2 commit.
 - **Latency parity with NVIDIA's NIM.** Trigger: tier 4 met on stage 1 with transaction graphs off
   and on, and a NIM that serves this checkpoint available. Shape: an entry comparing final latency
   and time to the first transcript on one GPU, naming both builds.

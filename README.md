@@ -30,8 +30,9 @@ both plugins together. The [high-level design](docs/high-level-design.md) compar
 
 ## Contribution in progress
 
-Three RFCs propose the interfaces this plugin needs to vLLM. All three RFCs and their pull requests
-are open and under review; none is merged.
+Three RFCs propose the interfaces this plugin needs to vLLM. All three RFCs are open and under
+review. vllm#65546 is merged upstream at `33d6db79bc`; every other pull request listed is open and
+not merged.
 
 | RFC | Proposal | Pull requests |
 | --- | --- | --- |
@@ -52,14 +53,24 @@ without them: the request guards are inactive, and some incomplete files return 
 HTTP 200 ([manual, Limits](docs/manual.md#limits-and-the-support-boundary)).
 
 Stage 2 adds a frontend. It is stage 1 plus RFC 2 (#65546 and #67294, the endpoint plugin
-lifecycle) and a frontend endpoint plugin. The session factory, through which a frontend serves
-streams, runs each session as one `AsyncLLM.generate` task with an input generator on the target
-core's persistent-state stream. It is implemented on the target core; its qualification (a tier 1
-run against the `vllm-riva-frontend` release after v0.4.0b3 and an A40 stage 2 round) is owed, and
-no stage 2 build is recorded as qualified.
+lifecycle) and a frontend endpoint plugin. The stage 2 build is `pdtgct/vllm` at `bd06e77e05`
+(branch `stage2-build-20261208`): stage 1 plus vllm#65546 as merged upstream (`33d6db79bc`) and
+vllm#67294's own changes, without #67294's `/health_generate` changes, which need upstream code
+newer than the base. It installs over the same precompiled wheel as stage 1 and carries neither
+vllm#67144 nor #67151.
 
-The [user manual](docs/manual.md#builds-and-compatibility) gives the stage 1 commit and how to
-install it.
+The session factory, through which a frontend serves streams, runs each session as one
+`AsyncLLM.generate` task with an input generator on the target core's persistent-state stream. It
+is qualified by tier 1 against `vllm-riva-frontend` v0.4.0b4 and by an A40 stage 2 round, both of
+2026-12-08 ([evidence](docs/evidence.md#tier-1-and-the-stage-2-recognize-round-on-plugin-5f1ca15)).
+
+Through the frontend, the round exercised gRPC `StreamingRecognize`, which uses the factory, and
+gRPC `Recognize`, which runs through the frontend's file path to core's transcription service. The
+Riva Realtime WebSocket, the frontend's file route, mixed concurrent traffic and shutdown with
+open streams have no stage 2 record.
+
+The [user manual](docs/manual.md#builds-and-compatibility) gives the stage 1 and stage 2 commits and how to
+install them.
 
 ## What you can serve
 
@@ -69,10 +80,10 @@ complete files on `POST /v1/audio/transcriptions`.
 The [`vllm-riva-frontend`](https://github.com/pdtgct/vllm-riva-frontend) plugin serves Riva gRPC
 `StreamingRecognize` and `Recognize`, the Riva Realtime WebSocket, and a file route,
 `POST /plugins/riva/v1/audio/transcriptions`, in the same `vllm serve` process, so Riva clients can
-send both streaming audio and whole files. Its streaming routes use this plugin's session factory,
-which targets the stage 2 build; no stage 2 build of the target core is recorded as qualified.
+send both streaming audio and whole files. On stage 2, its streaming routes use this plugin's
+session factory.
 
-The [user manual's Clients section](docs/manual.md#clients) gives an example for each route.
+The [user manual's Clients section](docs/manual.md#clients) documents core-route clients and stage 2 setup.
 
 ## Quick start
 
@@ -219,13 +230,11 @@ Install the package with its PEP 735 `test` dependency group. The group pins `vl
 and its conformance suite, `vllm-riva-frontend-dev`, at one commit of the frontend repository. The
 `test` extra installs only pytest.
 
-The pinned commit, `125ac198846d27ca17a1aaa9f1e17c009b40c676`, is the frontend release tag
-v0.4.0b3, which opens streams by locale only. The plugin–frontend protocol has no version
+The pinned commit, `b62588698939afbcc2d237083aabf9047d78a0c6`, is the frontend release tag
+v0.4.0b4, which opens streams by locale only. The plugin–frontend protocol has no version
 negotiation, so the two are released and qualified as a pair. An earlier frontend that reads the
 factory's served cadences at startup, such as v0.4.0b1, fails its own startup against this plugin.
-The pinned release's seam conformance suite cannot pass against the session factory, which opens
-sessions on core's persistent-state stream. Qualifying the factory needs the `vllm-riva-frontend`
-release after v0.4.0b3, and the pin moves to it with that release.
+The pinned release's seam conformance suite follows the session design: the factory determines retirement from how the generation task ends; an end that does not establish retirement records a cleanup fault and closes admission.
 
 ```bash
 # pip 25.1 or later
@@ -253,7 +262,8 @@ NEMOTRON_CONFORMANCE_ACCEPTANCE=1 PYTHONPATH=<stage 1 vLLM tree> \
 ```
 
 The run fails when either frontend distribution is an editable or local install, or came from a
-commit other than the pinned one. Tier 1 is met only by a run in which no test fails or is skipped.
+commit other than the pinned one. Tier 1 is met only by a run in which no test fails, is skipped or is
+expected to fail.
 
 ## Future roadmap
 
@@ -263,11 +273,12 @@ deferred items it carries with their trigger and shape. The items that change th
 - **Measured figures on the target core.** Expected performance cites only the state-pool build.
   Trigger: tiers 4 and 5 met on the target core. Shape: Expected performance cites those
   records.
-- **Frontend streaming qualification.** The session factory is implemented on the target core and
-  unqualified; the [session design](docs/intent/session/session-design.md#compatibility-with-frontends)
-  states what the counterpart release must state. Trigger: a tier 1 run against the
-  `vllm-riva-frontend` release after v0.4.0b3 and an A40 stage 2 round. Shape: Builds and What you can serve name the stage 2 commit that served them,
-  and the dependency pin moves to that release.
+- **Stage 2 routes without a record.** The Riva Realtime WebSocket, the frontend's file route,
+  mixed concurrent traffic and shutdown with open streams have no stage 2 record. Trigger: a stage
+  2 round that covers them. Shape: the evidence records the round, and What you can serve cites it.
+- **Frontend streaming on stage 2 with input-driven streams.** Tier 4 on the stage 2 build is
+  deferred. Trigger: D4 (input-driven streams) lands. Shape: the evidence records a tier 4 run on
+  a recorded stage 2 commit, and What you can serve cites it.
 - **Chunked prefill on and off for the serve command as written.** The file and stream comparison
   of REG-ENG-035 ran with `--enforce-eager --no-async-scheduling`. Trigger: a run of the plain
   command with chunked prefill unset and with `--no-enable-chunked-prefill`. Shape: the evidence
