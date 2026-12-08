@@ -9,12 +9,15 @@ call with an argument other than ``locale``) are caller bugs.
 
 from __future__ import annotations
 
+#: ``active_limit`` and ``engine_paused`` are the reasons core's
+#: ``StreamAdmissionError`` names; ``open`` passes any reason it carries
+#: through unchanged (SESS-OPEN-004).
 REFUSED_REASONS = (
     "capacity",
     "active_limit",
     "engine_paused",
-    "request_id_in_use",
     "locale",
+    "retirement_failed",
 )
 FAILED_REASONS = (
     "rejected_input",

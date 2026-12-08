@@ -35,7 +35,7 @@ lazily.
 | --- | --- |
 | `session` | `create_session_factory(engine_client, model_config)`, `SessionRefused`, `SessionFailed`, `PackerCapacityError` |
 | `session.packer` | `Unit` (`prompt_token_ids`, `row` float32 of width 17,927, `chunk_sequence`, `final_tail`); `Packer(*, right_context, geometry_index, locale_row, carrier_token_id, clock_ms, first_chunk_sequence=0)` with `append(samples) -> list[Unit]`, `close() -> Unit`, `set_locale_row(row)`, `buffered` |
-| `session.factory` | `StreamingSessionFactory(engine_client, hf_config, *, backoff_initial_s=0.05, backoff_max_s=1.0)`; `open(*, locale)`; `sessions` maps caller ID to a record whose `admission` is `pending`, `accepted` or `refused`; `_faults` holds the cleanup faults the next `drain` returns (the seam conformance adapter reads both) |
+| `session.factory` | `StreamingSessionFactory(engine_client, hf_config)`; `open(*, locale)`; `sessions` maps caller ID to a record whose `admission` is `pending`, `accepted` or `refused`; `_faults` holds the cleanup faults the next `drain` returns (the seam conformance adapter reads both) |
 
 ## Model internals (`vllm_nemotron_asr_streaming.nemotron_asr`)
 
@@ -72,10 +72,6 @@ Tests assert the information a spec requires in a log line or error, not its exa
 
 ## Future roadmap
 
-- **Session factory on core's automatic admission.** Trigger: the port in the `session` design's
-  Future roadmap 1. Shape: `session.factory`'s session record loses its `pending`, `accepted` and
-  `refused` admission states and takes retirement from the stream's terminal output; the seam
-  conformance adapter's names change with it.
 - **Page initial values in core.** Trigger: the `registration` design's Future roadmap 11. Shape:
   `state_layer` drops `initialize_pages`, and the forward's call to it goes.
 - **Multi-unit rows.** Trigger: the `registration` design's Future roadmap 14. Shape: the

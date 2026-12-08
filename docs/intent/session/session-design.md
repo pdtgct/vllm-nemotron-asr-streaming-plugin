@@ -76,8 +76,8 @@ task. The behaviour of `open` below, and its closed-factory rule, apply to calls
 bind.
 
 `samples` is a one-dimensional `float32` array of 16 kHz mono audio; other shapes or dtypes and
-non-finite values raise `ValueError` and leave the lease unchanged; an empty array is accepted (`on_accepted(0)`) and sends nothing. A valid
-`feed` appends all its samples, calls `on_accepted` exactly once with their count, sends every unit
+non-finite values raise `ValueError` and leave the lease unchanged, as does an exception from `on_accepted`, which `feed` propagates; an empty array is accepted (`on_accepted(0)`) and sends nothing. A valid
+`feed` calls `on_accepted` exactly once with the samples' count and, once it returns, appends them all and sends every unit
 they complete in order, and returns only after the last of those units' outcomes; it returns the
 cumulative transcript strings, one per unit whose text changed. `flush` returns the final
 cumulative transcript.
@@ -95,14 +95,15 @@ except `abort`, `release`, `finish` and `teardown` raises `SessionFailed(reason=
 | `flushed` | `flush` succeeds | `finish`, `release`, `teardown` |
 | `failed` | any failure, or a cancelled call | `abort`, `finish`, `release`, `teardown` |
 | `aborted` | `abort` is called, even if that call is then cancelled | `finish`, `release`, `teardown` |
-| `released` | `release` ends (returns, or raises `engine_dead`) | `teardown` |
+| `released` | `release` ends (returns, raises `engine_dead`, or raises `cancelled` after waiting while the factory closed) | `teardown` |
 
 A lease call checks, in order:
 1. **Serialization.** A call made while another call on the same lease is running raises
    `RuntimeError` (a caller bug) and changes nothing. `teardown()` is exempt: it is synchronous and
    may be called at any time, including during another call.
 2. **Closed factory.** After `teardown_all()`, every call other than `teardown()` raises
-   `SessionFailed(reason="cancelled")`.
+   `SessionFailed(reason="cancelled")`, and so does a call that was waiting when `teardown_all()` ran,
+   when it resumes, unless its caller cancelled it (it then propagates `CancelledError`).
 3. **State.** A call not allowed in the current state raises `SessionFailed`: in `failed`, with the
    reason of the failure that put the lease there (for example `cancelled` or `expired`); in any
    other state, with `reason="state"`. Two calls are accepted outside the table and return without effect: `finish`
@@ -156,7 +157,7 @@ output, when it refuses.
 | `open(locale)` | Check, in order: the closed factory (`failed`, `cancelled`), the factory's own closed admission (`refused`, `retirement_failed`; Unestablished retirement), then the locale: refuse one not in `locales` (`refused`, `locale`). None of these checks calls the engine, inserts a record or starts a task. Mint the caller ID, insert the session record, start the `generate()` task. Admission is signalled by the input generator's first read, which core makes only after it has admitted the stream. Return the lease on that signal. If the task has ended by the time `open` resumes after that signal (core admitted the stream and then ended it), `open` raises the lease's failure (Engine aborts while idle) and removes the record. If the task ends before the signal: `StreamAdmissionError` → `refused` with its `reason`; `QueueOverflowError` or `MaxQueuedTokensError` (core's request-queue limits, which `generate()` checks before admission) → `refused` with `capacity`; `EngineDeadError` → `failed` (`engine_dead`); another exception (among them `EngineFaultedError`, which core raises at admission while it awaits fault-tolerance recovery) or a normal end → `failed` (`abnormal_end`); in each of these cases `open` removes the record. |
 | cancellation of `open` | Cancel the `generate()` task and hand the session to the factory's cleanup (below), which owns it until the task has ended. The record is removed at once only if the task never started. Once `open` has returned the lease, the caller owns cleanup. |
 | stream end while a unit is outstanding | If the `generate()` task ends while `feed` or `flush` awaits a unit's outcome, the lease fails with `engine_dead` for `EngineDeadError`; with `rejected_input` for a request error (`VLLMValidationError`, `GenerationError` or `RetryableRequestError`), which is how core reports an input it refused; otherwise with `abnormal_end` (a terminal output with finish reason `error`, `abort` or `length`, another exception, or any end without the unit's turn end). |
-| `feed(samples, on_accepted)` | Append to the packer and call `on_accepted(len(samples))`. For each complete unit: send it, await its outcome, project it. Return the cumulative transcript after each unit whose text changed; with no complete unit, return `[]` at once. |
+| `feed(samples, on_accepted)` | Call `on_accepted(len(samples))`; if it returns, append to the packer. For each complete unit: send it, await its outcome, project it. Return the cumulative transcript after each unit whose text changed; with no complete unit, return `[]` at once. |
 | `update_locale(locale)` | Refuse a locale not in `locales` (`refused`, `locale`), leaving the lease open with its current locale; otherwise every unit packed after the call, including one built from samples already buffered and the final tail, uses the new locale. |
 | `flush()` | Pack and send the final-tail unit, await its outcome, end the input generator, and await the stream's end. Success only for a normal close: `finished=True`, finish reason `stop`, observed after our close; returns the final cumulative transcript. Any other end fails the lease: a refused final tail (`rejected_input`, as above); an `error`, `abort` or `length` finish, or any other end (`abnormal_end`); a dead engine (`engine_dead`); cancellation (`cancelled`). |
 | `finish()` | Await the `generate()` task's single end. |
@@ -232,7 +233,8 @@ raises it. An idle end by
   sent. Recording that fault does not change the result of a call running when the task ended:
   `open`, `feed` and `flush` report their session's failure, `abort` returns normally, `finish`
   retrieves the task's exception without raising it, and `release` raises only an unreported
-  `EngineDeadError` (the `release` row). The frontend answers any retained fault by shutting down (it
+  `EngineDeadError` (the `release` row), except a call that raises `cancelled` because the factory
+  closed while it waited (Lease states, closed-factory check). The frontend answers any retained fault by shutting down (it
   escalates every fault `drain` returns). Cancellations by `teardown_all()` close the factory, so
   the ends they cause record no fault.
 - **Ownership until the task ends.** The factory keeps a record until its `generate()` task has
@@ -244,20 +246,27 @@ raises it. An idle end by
   owner's `abort` or `teardown`, the cancelled `open` or the lease's failure (Ending the stream)
   already requested it, or the stream is ending.
 - **Cleanup faults.** A cleanup fault is an exception no caller can receive, logged and kept until
-  one `drain` returns it, even after its session record is removed. There are three kinds: a
-  `generate()` task ending with an exception other than `CancelledError` that establishes
-  retirement and that no caller receives, after its session was handed to a cleanup task or after
-  a cancellation other than `teardown_all()`'s (an `abort` awaiting it then returns normally); a task end that does not establish
-  retirement (Unestablished retirement); and an exception of a cleanup task itself. A task end
-  yields at most one fault, whichever kind applies. A refusal `open` raises, a generation failure
-  raised to a lease caller, and the ends of tasks `teardown_all` cancels are not faults. This
-  matches the frontend's fault contract, which the seam conformance suite (SESS-FAC-007) checks.
+  one `drain` returns it, even after its session record is removed. There are three kinds:
+  1. A `generate()` task ending with an exception other than `CancelledError` that establishes
+     retirement and that no caller receives, when `teardown_all()` did not cause the end. No caller
+     receives it when, for example, the task ended after its session was handed to a cleanup task
+     or after a cancellation the session requested (`abort`, a cancelled call, or a lease
+     failure), or the call waiting for that end returned, was cancelled or
+     raised another result. A call converted to `cancelled` by the closed factory does not deliver
+     the exception. An `abort` awaiting such an end returns normally.
+  2. A task end that does not establish retirement (Unestablished retirement).
+  3. An exception of a cleanup task itself.
+
+  A task end yields at most one fault, whichever kind applies. An admission refusal (it ends the
+  task before the first read, whether or not `open` raises it), a generation failure raised to a
+  lease caller, and the ends of tasks `teardown_all` cancels are not faults. This matches the
+  frontend's fault contract, which the seam conformance suite (SESS-FAC-007) checks.
 - **`drain(deadline)`** awaits the cleanup tasks until `deadline`, an absolute time on
   `time.monotonic()`, and returns the cleanup faults recorded since the previous `drain`, clearing
   them; tasks still running stay owned by the factory.
 - **`teardown_all()`** is terminal: it sets `closed` synchronously, cancels every task it owns and
-  returns them. After it, `open` raises (`failed`, `cancelled`), pending-open cancellation paths
-  only cancel and drop (never start cleanup), and lease calls other than `teardown()` raise. Every
+  returns them. After it, `open` raises (`failed`, `cancelled`), as does an `open` that was waiting for admission (it removes its record first), cancellation paths start no cleanup
+  task (a pending `open` cancels and drops its record; a cancelled `release` leaves it in place), and lease calls other than `teardown()` raise. Every
   cancelled task carries a done-callback that retrieves its exception.
 
 ## Error contract
@@ -389,7 +398,7 @@ release whose seam conformance suite and factory obligations state this design's
   (`slow_engine_abort`) and failed by making that handler raise (`fail_engine_abort`); there is no
   retirement wait separate from the generation task, and no fault kind for one;
 - `release` suspends only while the generation task is running, so a cancelled `release` hands
-  the session over only then;
+  the session over only then, and only while the factory is open (SESS-OWN-006);
 - a lease that fails while its stream is open has its generation task cancelled at the failure;
 - the retained faults include a generation task's exception that no caller receives, and a fault
   stating that a stream's abort may not have been sent when the task's end does not establish

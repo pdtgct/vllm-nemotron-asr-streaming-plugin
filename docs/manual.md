@@ -49,7 +49,7 @@ same model serves:
 - complete files, on core's `POST /v1/audio/transcriptions`.
 
 A frontend's streaming routes (Riva gRPC `StreamingRecognize`, the Riva Realtime WebSocket) use the
-session factory, which is not available on the target core
+session factory, which is implemented on the target core and unqualified
 ([The session factory](#the-session-factory)).
 
 The distribution `vllm-nemotron-asr-streaming` (import package `vllm_nemotron_asr_streaming`) has
@@ -78,8 +78,8 @@ environment. When `VLLM_PLUGINS` is an allowlist, include `nemotron_asr_streamin
 configuration hook refuses a core whose `ModelState` lacks any of #67583's model-state hooks,
 and names each missing hook.
 
-Frontends load the session factory through the second entry point. On the target core
-`create_session_factory` refuses ([The session factory](#the-session-factory)).
+Frontends load the session factory through the second entry point
+([The session factory](#the-session-factory)).
 
 ## Builds and compatibility
 
@@ -103,17 +103,24 @@ model's own graphs. The accessor gives transaction graphs the state pages' addre
 Stage 1 carries neither vllm#67144 nor #67151, so core's transcription route has the limits of a
 core without them ([Limits](#limits-and-the-support-boundary)). It changes no compiled code, so it
 installs over vLLM's precompiled wheel of its upstream base. No stage 2 build of the target core is
-recorded, and the frontend's streaming routes need the session factory, which is not available on
-the target core.
+recorded as qualified, and the frontend's streaming routes need the session factory, which is
+unqualified on the target core ([The session factory](#the-session-factory)).
 
 ### The session factory
 
-The session factory serves a frontend's streams. Its design binds a session to a stream-admission
-client path (`generate(..., stream_admission=True)` and `wait_stream_retired`) that the target core
-does not have: core admits a state stream itself when `AsyncLLM.generate` is given an input
-generator. On the target core `create_session_factory` therefore refuses, so a frontend's routes
-that use it do not run. Porting the factory to core's admission is planned
-([high-level design, Future roadmap](high-level-design.md#future-roadmap)).
+The session factory serves a frontend's streams. It runs each session as one `AsyncLLM.generate`
+task given an input generator, and core admits the stream before the task reads its first input.
+A refused open raises `SessionRefused` with core's `StreamAdmissionError` reason (`engine_paused`
+or `active_limit`), or with `capacity` for a queue limit. A later input that core refuses ends the
+stream and fails the session with `rejected_input`. Core offers no retirement signal, so the factory
+takes a session's slot as retired only on evidence in how the `generate` task ended. On any other
+end it records a cleanup fault, which the next `drain` returns, and refuses every later open with
+`retirement_failed`.
+
+The factory is implemented on the target core and unqualified. Qualification needs a tier 1 run
+against the `vllm-riva-frontend` release after v0.4.0b3, because that release's seam conformance
+suite cannot pass against this factory, and an A40 stage 2 round
+([session design, Compatibility with frontends](intent/session/session-design.md#compatibility-with-frontends)).
 
 The factory's `open` takes a locale only. The plugin and the frontend are released and qualified
 as a pair, because their protocol has no version negotiation
@@ -691,8 +698,8 @@ each capture took about 70 to 74 s. If startup exceeds `VLLM_ENGINE_READY_TIMEOU
   refused, the compiled `dense-graphed` encoder included.
 - On a core whose `ModelState` lacks the state-group layout accessor `state_group_layouts`, the
   option is refused.
-- The session factory is not available on the target core, so no frontend serves streams with
-  the option; once it is, the server needs a frontend release that opens streams by locale only.
+- No frontend serving with the option is qualified: the session factory is unqualified on the
+  target core, and the server needs a frontend release that opens streams by locale only.
 - Tier 4 (mixed load) must be claimed separately with the option on. It has not been run with the
   option on, on any build.
 
@@ -853,9 +860,9 @@ The [`vllm-riva-frontend`](https://github.com/pdtgct/vllm-riva-frontend) plugin 
 `StreamingRecognize` and `Recognize`, the Riva Realtime WebSocket and a file route,
 `POST /plugins/riva/v1/audio/transcriptions`, in the same process as core's routes
 ([frontend `docs/deployment.md`](https://github.com/pdtgct/vllm-riva-frontend/blob/v0.4.0b3/docs/deployment.md)).
-Its streaming routes use this plugin's session factory, which is not available on the target core,
-and no stage 2 build of the target core is recorded, so this manual gives no stage 2 client
-example. The frontend's deployment guide describes its routes, its drain on shutdown and its
+Its streaming routes use this plugin's session factory, which is unqualified on the target core,
+and no stage 2 build of the target core is recorded as qualified, so this manual gives no stage 2
+client example. The frontend's deployment guide describes its routes, its drain on shutdown and its
 security settings.
 
 ## Operations
@@ -998,7 +1005,8 @@ which only a client that bypasses the plugin's packer and processor can send.
   admission limit, or `engine_paused`) refuses a stream only after the client's first commit, as an
   `error` event with code `processing_error` whose message names the reason. An input that core
   refuses ends the stream, and core reports a stream done whatever its finish reason.
-- The session factory is not available on the target core, so no frontend serves streams.
+- The session factory is unqualified on the target core, so no frontend serving of streams is
+  qualified.
 - A direct engine client's prompt or streaming input of more than one token fails its request;
   every unit the plugin packs is one token.
 - Core's `/v1/audio/transcriptions` serves files directly, with no frontend:
@@ -1052,15 +1060,17 @@ The design is in [`docs/high-level-design.md`](high-level-design.md) and [`docs/
 ## Future roadmap
 
 Each item names a limit this manual states, the trigger that lifts it and what changes here. The
-[high-level design's Future roadmap](high-level-design.md#future-roadmap) owns the design of each.
+[high-level design's Future roadmap](high-level-design.md#future-roadmap) owns the design of the items it carries; the
+[session design](intent/session/session-design.md#compatibility-with-frontends) owns the factory's qualification.
 
 - **A latency tier for the serve command.** The serve command leaves scheduling at core's default,
   asynchronous, and no latency tier is met with it. Trigger: a served latency run with repeats on
   the target core (`registration`, REG-ENG-007, REG-ENG-014). Change: Serving configurations cites
   that record.
-- **Frontend streaming on the target core.** The session factory is not available there. Trigger:
-  the session factory runs on core's automatic admission. Change: Builds and compatibility records
-  a stage 2 commit, and Clients gains the frontend's streaming examples.
+- **Frontend streaming on the target core.** The session factory is unqualified there. Trigger: a
+  tier 1 run against the `vllm-riva-frontend` release after v0.4.0b3 and an A40 stage 2 round.
+  Change: Builds and compatibility records a stage 2 commit, and Clients gains the frontend's
+  streaming examples.
 - **The transcription route's guards and terminal forms.** Trigger: a build the plugin targets
   carries vllm#67144 and vllm#67151. Change: Limits and the support boundary drops the
   partial-text and inactive-guard limits for that build.

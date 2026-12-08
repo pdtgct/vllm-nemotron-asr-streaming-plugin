@@ -1,11 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Session factory over vLLM's admitted-stream client path.
+"""Session factory over the target core's persistent-state stream.
 
-A session is one ``generate(..., stream_admission=True)`` task on the engine
-client, owned by the factory's session table from before it starts until its
-slot has retired, or until the factory is torn down. The factory and its leases
-satisfy the ``SessionFactory`` and ``SessionLease`` protocols structurally; this
-package never imports a frontend.
+A session is one ``generate(input_generator, sampling_params, caller_id)``
+task on an engine client that admits persistent-state streams. Core admits the
+stream before it first reads the input generator, so that read is the
+session's admission. The task belongs to the factory's session table from
+before it starts until it has ended, or until the factory is torn down; how it
+ended decides whether the stream's slot has retired (the session design,
+Factory ownership, Retirement). The factory and its leases satisfy the
+``SessionFactory`` and ``SessionLease`` protocols structurally; this package
+never imports a frontend.
 
 Importing this module imports vLLM, which ``vllm_nemotron_asr_streaming.session``
 does not do until a factory is created.
@@ -15,17 +19,27 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import inspect
 import logging
 import time
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from typing import Any
 
 import numpy as np
 from vllm.engine.protocol import StreamingInput
+from vllm.exceptions import (
+    EngineFaultedError,
+    GenerationError,
+    MaxQueuedTokensError,
+    QueueOverflowError,
+    VLLMValidationError,
+)
 from vllm.sampling_params import RequestOutputKind, SamplingParams
-from vllm.v1.engine.exceptions import EngineDeadError, StreamAdmissionError
+from vllm.v1.engine.exceptions import (
+    EngineDeadError,
+    EngineGenerateError,
+    StreamAdmissionError,
+)
 
 from vllm_nemotron_asr_streaming.identity import ARCHITECTURE
 from vllm_nemotron_asr_streaming.locales import default_locale
@@ -59,6 +73,18 @@ ALLOWED: dict[str, frozenset[str]] = {
 
 PENDING, ACCEPTED, REFUSED = "pending", "accepted", "refused"
 
+#: Errors the task raises before the first read that ``open`` reports as
+#: ``SessionRefused`` (SESS-OPEN-004).
+ADMISSION_REFUSALS = (StreamAdmissionError, QueueOverflowError, MaxQueuedTokensError)
+#: Request errors: core refused an input (SESS-ENG-009).
+REQUEST_ERRORS = (VLLMValidationError, GenerationError)
+
+
+class RetirementUnestablishedError(Exception):
+    """The cleanup fault recorded when a session's ``generate()`` task ended
+    without evidence that its stream retired, and its own exception is a
+    cancellation or reached a caller (SESS-OWN-012)."""
+
 
 # @spec SESS-ENG-001
 def _sampling_params() -> SamplingParams:
@@ -75,7 +101,8 @@ def _sampling_params() -> SamplingParams:
     )
 
 
-def _retrieve(task: asyncio.Task) -> None:
+# @spec SESS-OWN-007
+def _retrieve(task: asyncio.Future) -> None:
     """Done-callback: retrieve a task's exception so it is never reported
     as unretrieved."""
     if not task.cancelled():
@@ -100,139 +127,239 @@ class SessionLease:
         self.state = OPEN
         self.failure: str | None = None
         self.task: asyncio.Task | None = None
+        #: The task's coroutine ran (a task cancelled first never starts).
         self.started = False
         self.cleanup_task: asyncio.Task | None = None
-        self.holder_task: asyncio.Task | None = None
-        #: An ``abort`` call that has not been cancelled awaits the task.
-        self.abort_waiting = False
-        #: The cleanup faults recorded for this session, by identity.
-        self.recorded_faults: list[BaseException] = []
         self.locale = locale
         self._packer = packer
         self._loop = asyncio.get_running_loop()
-        self._admitted: asyncio.Future[bool] = self._loop.create_future()
+        #: Resolved at the input generator's first read or the task's end.
+        self._ready: asyncio.Future[None] = self._loop.create_future()
         self._units: asyncio.Queue[Unit | None] = asyncio.Queue()
-        self._yielded = 0
-        self._position = -1
-        self._outcome: asyncio.Future[tuple[str, str]] | None = None
+        self._outcome: asyncio.Future[str | None] | None = None
         self._busy = False
+        #: A feed or flush is running.
         self._active = False
-        self._input_closed = False
+        self._open_waiting = False
+        self._returned = False
+        self._first_read = False
+        self._input_exhausted = False
+        #: The session requested the task's cancellation (SESS-LEASE-009).
+        self._cancel_requested = False
         self._text = ""
         self._text_bytes = 0
         self._finished = False
-        self._input_exhausted = False
         #: The terminal output was observed after the input generator ended.
         self._finished_after_close = False
         self._finish_reason: str | None = None
+        #: What ``generate()`` raised, and that exception's context, as the
+        #: task's own coroutine read them.
+        self._end_error: BaseException | None = None
+        self._end_context: BaseException | None = None
+        #: The lease took the task's end as its failure, or a call reported it.
+        self._end_taken = False
+        #: The task's exception was waiting for a running ``open``, ``feed`` or
+        #: ``flush`` to raise it when the task ended; the call settles it
+        #: (SESS-OWN-009).
+        self._delivery_pending = False
+        self._delivery_established = True
+        #: ``teardown_all`` cancelled the task (SESS-OWN-011).
+        self._shutdown_cancelled = False
+        self._reported: set[str] = set()
+        self._fault: BaseException | None = None
 
     # ------------------------------------------------------------ the task
 
-    # @spec SESS-ENG-008
-    async def _inputs(self):
-        """The input generator: one unit at a time, only on request."""
-        self.admission = ACCEPTED
-        if not self._admitted.done():
-            self._admitted.set_result(True)
+    # @spec SESS-ENG-002, SESS-ENG-008, SESS-OWN-001
+    async def _inputs(self) -> AsyncIterator[StreamingInput]:
+        """The input generator: its first read is the admission; then one
+        unit at a time, only once the previous unit's outcome has arrived.
+        It runs in core's input task, so it touches no factory state."""
+        if not self._first_read:
+            self._first_read = True
+            self.admission = ACCEPTED
+            if not self._ready.done():
+                self._ready.set_result(None)
         while True:
             unit = await self._units.get()
             if unit is None:
                 self._input_exhausted = True
                 return
-            self._position = self._yielded
-            self._yielded += 1
             yield StreamingInput(prompt=unit.prompt)
 
+    # @spec SESS-ENG-010, SESS-OWN-012
     async def _run(self) -> None:
+        """The ``generate()`` task. It reads its own end: what ``generate()``
+        raised and that exception's context, which an awaiter of the task
+        does not see for a cancellation."""
         self.started = True
         try:
-            async for output in self._factory._engine.generate(
-                self._inputs(),
-                _sampling_params(),
-                self.caller_id,
-                stream_admission=True,
-            ):
-                self._on_output(output)
-        except StreamAdmissionError:
-            self.admission = REFUSED
-            self._factory._drop(self)
+            async with contextlib.aclosing(
+                self._factory._engine.generate(
+                    self._inputs(), _sampling_params(), self.caller_id
+                )
+            ) as stream:
+                async for output in stream:
+                    self._on_output(output)
+        except BaseException as error:
+            self._end_error = error
+            self._end_context = error.__context__
+            if isinstance(error, ADMISSION_REFUSALS) and not self._first_read:
+                self.admission = REFUSED
+                self._factory._drop(self)
             raise
+        finally:
+            # Synchronously with the end: no other coroutine runs between the
+            # coroutine's end and this decision, so an ``open`` cannot see
+            # the factory's admission before the retirement is decided.
+            self._on_end()
 
-    def _on_task_done(self, task: asyncio.Task) -> None:
-        _retrieve(task)
-        if not self._admitted.done():
-            self._admitted.set_result(False)
-        self._on_stream_end()
-        self._factory._on_generation_end(self, task)
-
-    # @spec SESS-TXT-003
+    # @spec SESS-ENG-003, SESS-TXT-001, SESS-TXT-003, SESS-TXT-004
     def _on_output(self, output: Any) -> None:
-        rejection = getattr(output, "stream_rejection", None)
-        if rejection is not None:
-            if rejection.input_index == self._position:
-                self._resolve(("rejected", rejection.reason))
-            return
+        """Handle one engine output without awaiting."""
         completion = output.outputs[0] if output.outputs else None
-        if completion is not None:
-            if completion.text and not self._append_text(completion.text):
-                return
-            ids = completion.token_ids
-            if ids and ids[-1] == self._factory._park_token_id:
-                self._resolve(("parked", ""))
+        if completion is not None and completion.text and self.state == OPEN:
+            size = len(completion.text.encode())
+            if self._text_bytes + size > TRANSCRIPT_LIMIT_BYTES:
+                self._fail_and_cancel("output_capacity")
+                self._resolve("output_capacity")
+            else:
+                self._text_bytes += size
+                self._text += completion.text
         if output.finished:
             self._finished = True
             self._finished_after_close = self._input_exhausted
             self._finish_reason = completion.finish_reason if completion else None
+            return
+        if completion is None or completion.finish_reason is None:
+            return
+        # The end of the unit's turn: a park, or the lease fails.
+        if completion.finish_reason == "stop":
+            self._resolve(None)
+        else:
+            self._fail_and_cancel("abnormal_end")
+            self._resolve("abnormal_end")
 
-    def _resolve(self, outcome: tuple[str, str]) -> None:
+    def _resolve(self, failure: str | None) -> None:
         if self._outcome is not None and not self._outcome.done():
-            self._outcome.set_result(outcome)
+            self._outcome.set_result(failure)
 
-    # @spec SESS-TXT-001, SESS-TXT-004
-    def _append_text(self, text: str) -> bool:
-        size = len(text.encode())
-        if self._text_bytes + size > TRANSCRIPT_LIMIT_BYTES:
-            self._fail("output_capacity")
-            self._resolve(("overflow", ""))
+    # @spec SESS-EXP-001, SESS-OWN-012
+    def _on_end(self) -> None:
+        """The task's coroutine has ended (called from its own ``finally``)."""
+        if (
+            self.state == OPEN
+            and self._returned
+            and not self._active
+            and not self._cancel_requested
+        ):
+            # The engine ended the stream while the lease was idle.
+            self._fail(self._idle_reason())
+            self._end_taken = True
+        self._factory._on_generation_end(self)
+
+    def _on_task_done(self, task: asyncio.Task) -> None:
+        _retrieve(task)
+        if self.cleanup_task is not None and self.cleanup_task.done():
+            self._factory._drop(self)
+        if not self._ready.done():
+            self._ready.set_result(None)
+
+    # ----------------------------------------------------- reading the end
+
+    def _idle_reason(self) -> str:
+        """SESS-EXP-001's reason for the task's end."""
+        error = self._end_error
+        if error is None:
+            return "expired" if self._finish_reason == "abort" else "abnormal_end"
+        if isinstance(error, EngineDeadError):
+            return "engine_dead"
+        return "abnormal_end"
+
+    # @spec SESS-ENG-009, SESS-FLUSH-003
+    def _unit_end_reason(self) -> str:
+        """The reason for a task end while a unit is outstanding."""
+        error = self._end_error
+        if isinstance(error, EngineDeadError):
+            return "engine_dead"
+        if isinstance(error, REQUEST_ERRORS):
+            return "rejected_input"
+        return "abnormal_end"
+
+    # @spec SESS-OWN-012
+    def _retirement_established(self) -> bool:
+        """Whether the task's end is evidence that core retired the stream."""
+        if not self.started or self._finished:
+            return True
+        error = self._end_error
+        if error is None:
             return False
-        self._text_bytes += size
-        self._text += text
-        return True
+        if not self._first_read and isinstance(
+            error, (*ADMISSION_REFUSALS, EngineFaultedError)
+        ):
+            return True
+        if isinstance(error, (EngineDeadError, *REQUEST_ERRORS)):
+            return True
+        if isinstance(error, EngineGenerateError):
+            return self._first_read
+        if isinstance(error, asyncio.CancelledError):
+            return self._end_context is None
+        return False
+
+    def _awaiting_delivery(self) -> bool:
+        """A running ``open``, ``feed`` or ``flush`` will report the task's
+        end when it resumes."""
+        return self._open_waiting or (self._active and not self._cancel_requested)
+
+    # @spec SESS-OWN-009, SESS-OWN-012
+    def _settle(self, delivered: bool) -> None:
+        """The waiting call has finished: it raised the task's exception
+        (``delivered``) or it was cancelled, closed or returned without
+        raising it. Records the fault the end owes (once)."""
+        if not self._delivery_pending:
+            return
+        self._delivery_pending = False
+        self._factory._settle_end(self, self._delivery_established, delivered)
 
     # ------------------------------------------------------------- failure
 
-    # @spec SESS-LEASE-004, SESS-LEASE-005, SESS-LEASE-007
+    # @spec SESS-LEASE-004, SESS-LEASE-005
     def _fail(self, reason: str) -> None:
         if self.state == OPEN:
             self.state = FAILED
             self.failure = reason
 
-    def _failed(self, reason: str) -> SessionFailed:
+    # @spec SESS-LEASE-008, SESS-LEASE-009
+    def _request_cancel(self) -> None:
+        """Request the task's cancellation, once: the session's only path for
+        it (``abort``, a cancelled ``open``, a lease failure); ``teardown`` and
+        ``teardown_all`` cancel the task directly."""
+        task = self.task
+        if task is not None and not task.done() and not self._cancel_requested:
+            self._cancel_requested = True
+            task.cancel()
+
+    def _fail_and_cancel(self, reason: str) -> None:
         self._fail(reason)
+        self._request_cancel()
+
+    def _failure(self, reason: str | None = None) -> SessionFailed:
+        """The ``SessionFailed`` a call raises, noted as reported."""
+        reason = reason or self.failure or "abnormal_end"
+        self._reported.add(reason)
         return SessionFailed(reason)
 
-    def _end_reason(self, *, idle: bool) -> str:
-        task = self.task
-        assert task is not None and task.done()
-        if task.cancelled():
-            return "cancelled"
-        error = task.exception()
-        if isinstance(error, EngineDeadError):
-            return "engine_dead"
-        if error is None and idle and self._finish_reason == "abort":
-            return "expired"
-        return "abnormal_end"
-
-    # @spec SESS-EXP-001
-    def _on_stream_end(self) -> None:
-        """The task ended: fail an idle open lease; a running call reports it."""
-        if self.state == OPEN and not self._active and not self._input_closed:
-            self._fail(self._end_reason(idle=True))
+    def _take_unit_end(self) -> SessionFailed:
+        """The task ended while a unit was outstanding (SESS-ENG-009)."""
+        self._end_taken = True
+        self._fail(self._unit_end_reason())
+        return self._failure()
 
     # -------------------------------------------------------- call checking
 
     @contextlib.contextmanager
     # @spec SESS-LEASE-001, SESS-LEASE-002, SESS-LEASE-003, SESS-LEASE-006
+    # @spec SESS-LEASE-007
     def _call(self, name: str) -> Iterator[None]:
         """Serialization, closed factory, then state (SESS-LEASE-006)."""
         if self._busy:
@@ -241,68 +368,78 @@ class SessionLease:
             raise SessionFailed("cancelled", "the session factory is closed")
         if name not in ALLOWED[self.state]:
             if self.state == FAILED:
-                raise SessionFailed(self.failure or "abnormal_end")
+                raise self._failure()
             raise SessionFailed("state", f"{name} is not allowed in state {self.state}")
         self._busy = True
+        converted = False
         try:
-            yield
+            try:
+                yield
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                if not self._factory.closed:
+                    raise
+                converted = True
+                raise SessionFailed("cancelled", "the session factory is closed")
+            if self._factory.closed:
+                # The call was waiting when the factory closed (SESS-OWN-006).
+                converted = True
+                raise SessionFailed("cancelled", "the session factory is closed")
         finally:
             self._busy = False
+            self._settle(self._end_taken and not converted)
 
     @contextlib.contextmanager
+    # @spec SESS-LEASE-004, SESS-LEASE-008
     def _io(self) -> Iterator[None]:
-        """A feed or flush: a cancellation breaks the lease (SESS-LEASE-004)."""
+        """A feed or flush: a cancellation breaks the lease and requests the
+        task's cancellation."""
         self._active = True
         try:
             yield
         except asyncio.CancelledError:
-            self._fail("cancelled")
+            self._fail_and_cancel("cancelled")
             raise
         finally:
             self._active = False
-            assert self.task is not None
-            if self.task.done():
-                self._on_stream_end()
+            task = self.task
+            assert task is not None
+            if task.done() and self.state == OPEN and not self._cancel_requested:
+                self._fail(self._idle_reason())
+                self._end_taken = True
 
     # --------------------------------------------------------- unit sending
 
-    # @spec SESS-ENG-002, SESS-ENG-003, SESS-ENG-004, SESS-ENG-005
-    # @spec SESS-ENG-006, SESS-ENG-007, SESS-ENG-009
+    # @spec SESS-ENG-002, SESS-ENG-003, SESS-ENG-008, SESS-ENG-009
     async def _send(self, unit: Unit) -> None:
-        """Send one unit and await its outcome, resending as the rejection
-        reason allows."""
+        """Send one unit and await its outcome; nothing is resent."""
         task = self.task
         assert task is not None
-        pause = self._factory._backoff_initial_s
-        cache_misses = 0
-        while True:
-            if task.done():
-                raise self._failed(self._end_reason(idle=False))
-            self._outcome = self._loop.create_future()
-            self._units.put_nowait(unit)
-            await asyncio.wait(
-                {self._outcome, task}, return_when=asyncio.FIRST_COMPLETED
-            )
-            if not self._outcome.done():
-                raise self._failed(self._end_reason(idle=False))
-            kind, reason = self._outcome.result()
-            self._outcome = None
-            if kind == "parked":
-                return
-            if kind == "overflow":
-                raise SessionFailed("output_capacity")
-            if reason == "engine_paused":
-                await asyncio.sleep(pause)
-                pause = min(pause * 2, self._factory._backoff_max_s)
-            elif reason == "mm_cache_miss" and cache_misses == 0:
-                cache_misses = 1
-            else:
-                raise self._failed("rejected_input")
+        if task.done():
+            raise self._take_unit_end()
+        outcome = self._outcome = self._loop.create_future()
+        self._units.put_nowait(unit)
+        await asyncio.wait({outcome, task}, return_when=asyncio.FIRST_COMPLETED)
+        self._outcome = None
+        if not outcome.done():
+            raise self._take_unit_end()
+        failure = outcome.result()
+        if failure is not None:
+            raise self._failure(failure)
+
+    def _capacity_failure(self, error: PackerCapacityError) -> SessionFailed:
+        self._fail_and_cancel("input_capacity")
+        failure = self._failure()
+        failure.__cause__ = error
+        return failure
 
     # ----------------------------------------------------------- lease API
 
     # @spec SESS-IN-001, SESS-IN-002, SESS-IN-003, SESS-IN-004
-    async def feed(self, samples: np.ndarray, *, on_accepted: Callable[[int], Any]):
+    async def feed(
+        self, samples: np.ndarray, *, on_accepted: Callable[[int], Any]
+    ) -> list[str]:
         with self._call("feed"):
             if (
                 not isinstance(samples, np.ndarray)
@@ -313,13 +450,14 @@ class SessionLease:
                 raise ValueError(
                     "samples must be a finite one-dimensional float32 array"
                 )
+            # The caller accepts the audio first: if it raises, nothing was
+            # packed or sent and the lease is unchanged (SESS-IN-003).
+            on_accepted(len(samples))
             with self._io():
                 try:
                     units = self._packer.append(samples)
                 except PackerCapacityError as error:
-                    self._fail("input_capacity")
-                    raise SessionFailed("input_capacity", str(error)) from error
-                on_accepted(len(samples))
+                    raise self._capacity_failure(error) from error
                 texts = []
                 for unit in units:
                     before = self._text_bytes
@@ -343,106 +481,88 @@ class SessionLease:
             try:
                 tail = self._packer.close()
             except PackerCapacityError as error:
-                self._fail("input_capacity")
-                raise SessionFailed("input_capacity", str(error)) from error
+                raise self._capacity_failure(error) from error
             await self._send(tail)
-            self._input_closed = True
+            # Exhausting the input generator is the close (SESS-ENG-008).
             self._units.put_nowait(None)
             task = self.task
             assert task is not None
             await asyncio.wait({task})
             if (
-                not task.cancelled()
-                and task.exception() is None
+                self.state == OPEN
+                and self._end_error is None
                 and self._finished
                 and self._finished_after_close
                 and self._finish_reason == "stop"
             ):
                 self.state = FLUSHED
                 return self._text
-            raise self._failed(self._end_reason(idle=False))
+            self._end_taken = True
+            self._fail(
+                "abnormal_end" if self._end_error is None else self._unit_end_reason()
+            )
+            raise self._failure()
 
-    # @spec SESS-FIN-001
+    # @spec SESS-FIN-001, SESS-LEASE-010
     async def finish(self) -> None:
         with self._call("finish"):
             if self.state == RELEASED:
                 return
-            # In ``aborted`` the cancelled task may still be ending.
+            # In ``aborted`` the cancelled task may still be ending. The wait
+            # retrieves the task's exception without raising it, and
+            # cancelling it does not cancel the task.
             assert self.task is not None
             await asyncio.wait({self.task})
 
-    # @spec SESS-ABORT-001, SESS-ABORT-002
+    # @spec SESS-ABORT-001, SESS-ABORT-002, SESS-LEASE-009, SESS-LEASE-010
     async def abort(self) -> None:
         with self._call("abort"):
             assert self.task is not None
-            self._input_closed = True
-            self.task.cancel()
+            self._request_cancel()
             # The cancellation stands even if this call is cancelled while it
-            # waits, so the lease is aborted before the wait and `release` stays
-            # allowed; `release` keeps the task owned until it has ended.
+            # waits, so the lease is aborted before the wait and ``release``
+            # stays allowed; ``release`` keeps the session owned until the
+            # task has ended.
             self.state = ABORTED
-            # An exception the task's cancellation handler raises while this
-            # call awaits it is a cleanup fault, not this call's error
-            # (SESS-OWN-009): the wait retrieves it without raising it.
-            self.abort_waiting = True
-            try:
-                await asyncio.wait({self.task})
-            finally:
-                self.abort_waiting = False
+            await asyncio.wait({self.task})
 
-    # @spec SESS-REL-001, SESS-REL-002, SESS-REL-003
+    # @spec SESS-REL-001, SESS-REL-002, SESS-REL-003, SESS-LEASE-010
     async def release(self) -> None:
         with self._call("release"):
             if self.state == RELEASED:
                 return
-            factory = self._factory
-            try:
-                await factory._engine.wait_stream_retired(self.caller_id)
-            except asyncio.CancelledError:
-                factory._start_cleanup(self)
-                raise
-            except EngineDeadError:
-                factory._hold_until_ended(self)
-                if self.failure == "engine_dead":
-                    self.state = RELEASED
-                    return
-                raise SessionFailed("engine_dead") from None
-            except (StreamAdmissionError, ValueError):
-                pass
-            except Exception:
-                factory._hold_until_ended(self)
-                raise
-            # The retirement wait has its terminal result; the record goes
-            # once the generate task has ended too (SESS-OWN-002), and one
-            # tracked task keeps it until then.
-            factory._hold_until_ended(self)
+            task = self.task
+            assert task is not None
+            if not task.done():
+                try:
+                    await asyncio.wait({task})
+                except asyncio.CancelledError:
+                    self._factory._start_cleanup(self)
+                    raise
+            self._factory._drop(self)
             self.state = RELEASED
+            if (
+                isinstance(self._end_error, EngineDeadError)
+                and "engine_dead" not in self._reported
+                and self._fault is None
+            ):
+                raise self._failure("engine_dead")
 
-    # @spec SESS-TEAR-001
+    # @spec SESS-TEAR-001, SESS-LEASE-009
     def teardown(self) -> None:
-        if self.task is not None and not self.task.done():
-            self.task.cancel()
+        task = self.task
+        if task is not None and not task.done():
+            task.cancel()
 
 
 class StreamingSessionFactory:
-    """Opens sessions on an engine client and owns them until retirement."""
+    """Opens sessions on an engine client and owns them until their
+    ``generate()`` tasks have ended."""
 
-    # @spec SESS-FAC-004, SESS-OWN-001, SESS-OWN-005
-    # @spec SESS-GEOM-001, SESS-GEOM-002
-    def __init__(
-        self,
-        engine_client: Any,
-        hf_config: Any,
-        *,
-        backoff_initial_s: float = 0.05,
-        backoff_max_s: float = 1.0,
-    ) -> None:
+    # @spec SESS-FAC-004, SESS-OWN-001, SESS-GEOM-001, SESS-GEOM-002
+    def __init__(self, engine_client: Any, hf_config: Any) -> None:
         self._engine = engine_client
-        self._hf = hf_config
-        self._backoff_initial_s = backoff_initial_s
-        self._backoff_max_s = backoff_max_s
         self._locale_table: dict[str, int] = dict(hf_config.prompt_dictionary)
-        self._park_token_id: int = hf_config.eos_token_id
         self._carrier_token_id: int = hf_config.audio_chunk_token_id
         # The server's geometry, read once: every session packs at it.
         self._right_context: int = served_lookahead(hf_config)
@@ -451,17 +571,25 @@ class StreamingSessionFactory:
         self.default_locale: str | None = default_locale(self._locale_table)
         self.sessions: dict[str, SessionLease] = {}
         self.closed = False
+        #: An unestablished retirement closed admission (SESS-OWN-012).
+        self._admission_closed = False
         self._cleanup_tasks: set[asyncio.Task] = set()
         self._faults: list[BaseException] = []
 
     # @spec SESS-FAC-006, SESS-OPEN-001, SESS-OPEN-002, SESS-OPEN-003
     # @spec SESS-OPEN-004, SESS-OPEN-005, SESS-OPEN-006, SESS-OPEN-008
-    # @spec SESS-OWN-006
+    # @spec SESS-OWN-006, SESS-OWN-012
     async def open(self, *, locale: str) -> SessionLease:
         # Python binds the arguments before this body runs: a call with any
         # other argument, or without ``locale``, raises ``TypeError`` first.
         if self.closed:
             raise SessionFailed("cancelled", "the session factory is closed")
+        if self._admission_closed:
+            raise SessionRefused(
+                "retirement_failed",
+                "a stream's retirement was not established; the factory "
+                "opens no session until it is torn down",
+            )
         if locale not in self._locale_table:
             raise SessionRefused("locale", f"locale {locale!r} is not served")
         caller_id = str(uuid.uuid4())
@@ -477,142 +605,167 @@ class StreamingSessionFactory:
             ),
             locale,
         )
-        self.sessions.setdefault(caller_id, lease)
+        self.sessions[caller_id] = lease
         task = asyncio.ensure_future(lease._run())
         lease.task = task
         task.add_done_callback(lease._on_task_done)
+        lease._open_waiting = True
         try:
-            await asyncio.wait({lease._admitted})
+            await asyncio.wait({lease._ready})
         except asyncio.CancelledError:
-            task.cancel()
-            self._abandon(lease)
+            lease._open_waiting = False
+            lease._request_cancel()
+            if self.closed or not lease.started:
+                self._drop(lease)
+            else:
+                self._start_cleanup(lease)
+            lease._settle(False)
             raise
-        if lease._admitted.result():
+        lease._open_waiting = False
+        if self.closed:
+            # The factory closed while this open waited (SESS-OWN-006).
+            self._drop(lease)
+            lease._settle(False)
+            raise SessionFailed("cancelled", "the session factory is closed")
+        if not task.done():
+            lease._returned = True
             return lease
-        # The task ended before the input generator was first read.
-        if lease.admission == REFUSED:
-            error = task.exception()
-            assert isinstance(error, StreamAdmissionError)
-            raise SessionRefused(error.result.reason, str(error)) from error
-        self._abandon(lease)
-        reason = lease._end_reason(idle=False)
+        self._drop(lease)
+        lease._end_taken = True
+        lease._settle(True)
+        if lease._first_read:
+            # Core admitted the stream and then ended it (SESS-EXP-001).
+            raise lease._failure(lease._idle_reason())
+        error = lease._end_error
+        if isinstance(error, StreamAdmissionError):
+            raise SessionRefused(error.reason, str(error)) from error
+        if isinstance(error, (QueueOverflowError, MaxQueuedTokensError)):
+            raise SessionRefused("capacity", str(error)) from error
+        reason = "engine_dead" if isinstance(error, EngineDeadError) else "abnormal_end"
         raise SessionFailed(reason, f"the stream ended before admission: {reason}")
 
     def _drop(self, lease: SessionLease) -> None:
         if self.sessions.get(lease.caller_id) is lease:
             del self.sessions[lease.caller_id]
 
-    # @spec SESS-ABORT-002
-    def _hold_until_ended(self, lease: SessionLease) -> None:
-        """Remove the record now if the task has ended; otherwise keep the record
-        and a tracked task until the generate task ends, so ``teardown_all`` still
-        finds it."""
-        task = lease.task
-        # A closed factory has already taken the task in ``teardown_all``.
-        if task is None or task.done() or self.closed:
-            self._drop(lease)
-            return
-        if self._covered(lease):
-            return
-
-        async def hold() -> None:
-            await asyncio.wait({task})
-            self._drop(lease)
-
-        holder = asyncio.ensure_future(hold())
-        lease.holder_task = holder
-        self._track(lease, holder)
-
-    def _abandon(self, lease: SessionLease) -> None:
-        """The owner is gone: cancel the task and hand the session to cleanup,
-        unless the task never started or the factory is closed."""
-        if lease.task is not None and not lease.task.done():
-            lease.task.cancel()
-        if self.closed or not lease.started:
-            self._drop(lease)
-        else:
-            self._start_cleanup(lease)
-
-    # @spec SESS-OWN-002, SESS-OWN-003
+    # @spec SESS-OWN-002, SESS-OWN-003, SESS-REL-003
     def _start_cleanup(self, lease: SessionLease) -> None:
-        if lease.admission == REFUSED:
+        """The owner is gone: one tracked task owns the session until its
+        ``generate()`` task ends."""
+        if self.closed:
+            # No cleanup after the close: ``teardown_all`` returned the tasks
+            # it owns, and a cancelled ``release`` leaves the record in place
+            # (SESS-OWN-006).
+            return
+        task = lease.task
+        if task is None or task.done():
             self._drop(lease)
             return
-        if self.closed or lease.cleanup_task is not None:
+        if lease.cleanup_task is not None:
             return
-        task = asyncio.ensure_future(self._cleanup(lease))
-        lease.cleanup_task = task
-        self._track(lease, task)
+        cleanup = asyncio.ensure_future(self._cleanup(lease, task))
+        lease.cleanup_task = cleanup
+        self._cleanup_tasks.add(cleanup)
+        cleanup.add_done_callback(self._cleanup_tasks.discard)
+        cleanup.add_done_callback(_retrieve)
+        cleanup.add_done_callback(lambda done: self._on_cleanup_end(lease, done))
 
-    # @spec SESS-OWN-002, SESS-OWN-008
-    async def _cleanup(self, lease: SessionLease) -> None:
-        try:
-            await self._engine.wait_stream_retired(lease.caller_id)
-        except (StreamAdmissionError, ValueError):
-            pass
-        except Exception as error:
-            self._record_fault(lease, error, "the cleanup retirement wait failed")
-        task = lease.task
-        if task is not None and not task.done():
-            # Ownership lasts until the generate task has ended too.
-            await asyncio.wait({task})
+    # @spec SESS-OWN-003, SESS-LEASE-010
+    async def _cleanup(self, lease: SessionLease, task: asyncio.Task) -> None:
+        # No deadline of its own and no cancellation: the owner's ``abort``
+        # or ``teardown``, the cancelled ``open`` or the lease's failure
+        # already requested the task's cancellation, or the stream is ending.
+        await asyncio.wait({task})
         self._drop(lease)
 
-    def _track(self, lease: SessionLease, task: asyncio.Task) -> None:
-        """Own a cleanup or holding task until it ends."""
-        self._cleanup_tasks.add(task)
-        task.add_done_callback(self._cleanup_tasks.discard)
-        task.add_done_callback(_retrieve)
-        task.add_done_callback(lambda done: self._on_cover_end(lease, done))
+    # @spec SESS-OWN-010, SESS-OWN-011
+    def _on_cleanup_end(self, lease: SessionLease, cleanup: asyncio.Task) -> None:
+        if cleanup.cancelled():
+            return
+        error = cleanup.exception()
+        if error is None:
+            return
+        if error is not lease._fault:
+            self._record_fault(lease, error, "a cleanup task ended with an error")
+        # The record goes once the generate() task has ended (SESS-OWN-002).
+        if lease.task is None or lease.task.done():
+            self._drop(lease)
 
-    def _covered(self, lease: SessionLease) -> bool:
-        """A cleanup or holding task owns the session."""
-        return any(
-            task is not None and not task.done()
-            for task in (lease.cleanup_task, lease.holder_task)
-        )
-
-    # @spec SESS-OWN-008, SESS-OWN-009, SESS-OWN-010
     def _record_fault(
         self, lease: SessionLease, error: BaseException, what: str
     ) -> None:
-        """Log ``error`` and keep it for the next ``drain``, once per session
-        even when a task re-raises it."""
-        if any(error is recorded for recorded in lease.recorded_faults):
-            return
-        lease.recorded_faults.append(error)
+        """Log ``error`` and keep it for the next ``drain``."""
+        if lease._fault is None:
+            lease._fault = error
         logger.warning(
             "session %s: %s: %r", lease.caller_id, what, error, exc_info=error
         )
         self._faults.append(error)
 
-    # @spec SESS-OWN-009, SESS-OWN-011
-    def _on_generation_end(self, lease: SessionLease, task: asyncio.Task) -> None:
-        """A generate task's exception is a cleanup fault when no caller can
-        receive it: the session was handed to a cleanup or holding task, or
-        an uncancelled ``abort`` awaits the task. A refusal, a failure a lease
-        call reports, and an end after ``teardown_all`` are not faults."""
-        if task.cancelled() or self.closed:
+    # @spec SESS-OWN-009, SESS-OWN-011, SESS-OWN-012
+    def _on_generation_end(self, lease: SessionLease) -> None:
+        """Decide the session's retirement from how its task ended, at the
+        end itself, and close admission when it is not established. The one
+        cleanup fault the end owes is recorded now, or by the waiting call
+        that settles it. Ends ``teardown_all`` caused, admission refusals
+        before the first read, and tasks that never started, record
+        nothing."""
+        if not lease.started or lease._shutdown_cancelled:
             return
-        error = task.exception()
-        if error is None or isinstance(error, StreamAdmissionError):
+        error = lease._end_error
+        if isinstance(error, ADMISSION_REFUSALS) and not lease._first_read:
+            # A refusal is the opener's, never a cleanup fault, whether or not
+            # ``open`` raises it (SESS-OWN-011); it establishes retirement.
             return
-        if lease.abort_waiting or self._covered(lease):
-            self._record_fault(lease, error, "the generate task ended with an error")
+        given = (
+            error
+            if error is not None and not isinstance(error, asyncio.CancelledError)
+            else None
+        )
+        established = lease._retirement_established()
+        if not established:
+            self._admission_closed = True
+        if given is not None and lease._awaiting_delivery():
+            lease._delivery_pending = True
+            lease._delivery_established = established
+            return
+        self._settle_end(lease, established, lease._end_taken)
 
-    # @spec SESS-OWN-010, SESS-OWN-011
-    def _on_cover_end(self, lease: SessionLease, task: asyncio.Task) -> None:
-        """A cleanup or holding task that ends with an exception is a cleanup
-        fault; the session stays owned until its generate task has ended."""
-        if task.cancelled():
-            return
-        error = task.exception()
-        if error is None:
-            return
-        self._record_fault(lease, error, "a cleanup task ended with an error")
-        if lease.holder_task is task:
-            lease.holder_task = None
-        self._hold_until_ended(lease)
+    def _settle_end(
+        self,
+        lease: SessionLease,
+        established: bool,
+        delivered: bool,
+    ) -> None:
+        """Record the fault a task end owes, at most one. ``delivered``: a
+        caller received the task's exception (a call raised it, or the lease
+        took it as its failure reason)."""
+        error = lease._end_error
+        undelivered = (
+            error
+            if error is not None
+            and not isinstance(error, asyncio.CancelledError)
+            and not delivered
+            else None
+        )
+        if not established:
+            fault = (
+                undelivered
+                if undelivered is not None
+                else RetirementUnestablishedError(
+                    f"session {lease.caller_id}: the generate() task ended "
+                    "without evidence of retirement; the stream's abort may "
+                    "not have been sent"
+                )
+            )
+            self._record_fault(lease, fault, "retirement not established")
+        elif undelivered is not None:
+            # Whenever no caller receives an established, non-cancellation
+            # exception and ``teardown_all`` did not cause the end
+            # (SESS-OWN-009); that cause was filtered at the end itself.
+            self._record_fault(
+                lease, undelivered, "the generate() task ended with an error"
+            )
 
     # @spec SESS-OWN-004
     async def drain(self, deadline: float) -> list[BaseException]:
@@ -629,8 +782,14 @@ class StreamingSessionFactory:
         for lease in self.sessions.values():
             if lease.task is not None:
                 tasks.add(lease.task)
+        leases = {
+            lease.task: lease
+            for lease in self.sessions.values()
+            if lease.task is not None
+        }
         for task in tasks:
-            task.cancel()
+            if task.cancel() and task in leases:
+                leases[task]._shutdown_cancelled = True
             if task.done():
                 _retrieve(task)
             else:
@@ -647,13 +806,11 @@ def create_session_factory(engine_client: Any, model_config: Any):
     )
     if architecture != ARCHITECTURE:
         return None
-    generate = getattr(engine_client, "generate", None)
-    if not callable(generate):
-        raise TypeError("the engine client has no generate()")
-    if "stream_admission" not in inspect.signature(generate).parameters:
+    if not callable(getattr(engine_client, "generate", None)):
+        raise TypeError("the engine client has no callable generate()")
+    if getattr(engine_client, "persistent_state", None) is not True:
         raise TypeError(
-            "the engine client's generate() does not accept stream_admission"
+            "the engine client's persistent_state is not True: it does not "
+            "admit persistent-state streams"
         )
-    if not callable(getattr(engine_client, "wait_stream_retired", None)):
-        raise TypeError("the engine client has no wait_stream_retired()")
     return StreamingSessionFactory(engine_client, model_config.hf_config)

@@ -78,12 +78,18 @@ def test_readme_says_stage_1_carries_neither_stt_fix_so_the_limits_apply(readme)
 
 
 # @spec REG-DOC-001
-def test_readme_says_the_session_factory_is_on_neither_build(readme):
-    assert find(readme, "session factory", "not available", "either build"), (
-        "no passage states that the session factory is not available on either build"
+def test_readme_says_the_session_factory_is_implemented_and_unqualified(readme):
+    assert find(readme, "session factory", "implemented on the target core"), (
+        "no passage states that the session factory is implemented on the target core"
     )
-    assert find(readme, "session factory", "routes", "do not run"), (
-        "no passage states that a frontend's routes that use the factory do not run"
+    assert find(
+        readme, "qualification", "tier 1", "after v0.4.0b3", "A40", "stage 2"
+    ), (
+        "no passage states that qualification needs a tier 1 run against the "
+        "release after v0.4.0b3 and an A40 stage 2 round"
+    )
+    assert find(readme, "no stage 2 build", "qualified"), (
+        "no passage states that no stage 2 build is recorded as qualified"
     )
 
 
@@ -292,10 +298,11 @@ def test_manual_builds_section_gives_each_build_with_its_commit(manual):
 
 
 # @spec REG-DOC-006
-def test_manual_builds_section_says_the_session_factory_is_on_neither(manual):
+def test_manual_builds_section_says_the_session_factory_is_unqualified(manual):
     builds = section(manual, "Builds and compatibility")
-    assert find(builds, "session factory", "not available", "target core"), (
-        "the builds section does not state that the session factory is not available"
+    assert find(builds, "factory", "implemented on the target core", "unqualified"), (
+        "the builds section does not state that the session factory is implemented "
+        "on the target core and unqualified"
     )
 
 

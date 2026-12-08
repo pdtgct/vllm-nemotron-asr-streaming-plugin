@@ -2,21 +2,16 @@
 """Lease behaviour (SESS-IN, SESS-LEASE, SESS-LOC, SESS-FLUSH, SESS-FIN,
 SESS-ABORT, SESS-REL, SESS-TEAR, SESS-EXP, SESS-ERR, SESS-TXT, SESS-EP).
 
-Every test here drives a lease through ``support.fake_engine.FakeEngine``,
-which imports vLLM, so all of them are ``engine`` tier.
-
-Scope: the session factory on the stream-admission client path, which the
-session specs' scope separates from the target core's obligations (its port to
-core's admission is the session design's Future roadmap 1). The target core
-provides no such path (``create_session_factory`` refuses there, SESS-FAC-003),
-so these tests run the factory against ``support.fake_engine`` and a pass makes
-no claim for the target core.
+Every test here drives a lease through ``support.fake_engine.FakeEngine``, the
+repository's double of the target core's persistent-state stream, which
+imports vLLM, so all of them are ``engine`` tier.
 """
 
 from __future__ import annotations
 
 import asyncio
 import inspect
+import time
 
 import numpy as np
 import pytest
@@ -27,11 +22,11 @@ from support.fake_engine import (
     FakeEngine,
     Finish,
     Park,
-    Reject,
+    RequestError,
     Silent,
     Text,
+    TurnEnd,
     contains_key,
-    refused,
     run,
     unit_of,
     wait_until,
@@ -47,6 +42,12 @@ def audio(n: int, start: int = 0) -> np.ndarray:
     return ((np.arange(start, start + n, dtype=np.float32) + 1.0) / 1e6).astype(
         np.float32
     )
+
+
+def validation_error(message: str = "the engine refused the input"):
+    from vllm.exceptions import VLLMValidationError
+
+    return VLLMValidationError(message)
 
 
 async def opened(build, engine=None, *, locale=LOCALE, **kw):
@@ -73,6 +74,23 @@ def failure(error, reason):
     assert error is not None, f"expected SessionFailed({reason!r})"
     assert getattr(error, "session_error", None) == "failed", repr(error)
     assert error.reason == reason, repr(error)
+
+
+async def drained(factory) -> list:
+    return await factory.drain(time.monotonic() + 1)
+
+
+async def broken_by_cancelled_feed(build, *, hold=True):
+    """A lease whose ``feed`` was cancelled with its unit outstanding; the
+    abort send of its ``generate()`` task is held when ``hold``."""
+    engine, factory, lease = await opened(build, FakeEngine(default=Silent()))
+    gate = engine.hold_abort(lease.caller_id) if hold else None
+    call = asyncio.ensure_future(feed(lease, audio(UNIT)))
+    await wait_until(lambda: engine.inputs)
+    call.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await call
+    return engine, factory, lease, gate
 
 
 CALLS = {
@@ -173,7 +191,7 @@ def test_feed_accepts_then_sends_every_completed_unit_in_order(build):
     np.testing.assert_array_equal(
         np.concatenate([u.samples for u in units]), samples[: UNIT * 2]
     )
-    assert sum(1 for e in engine.events if e[0] == "emit") == 2, (
+    assert sum(1 for e in engine.events if e[0] == "turn_end") == 2, (
         "feed returned only after both outcomes"
     )
 
@@ -285,27 +303,36 @@ def test_teardown_is_allowed_in_every_state(build, state):
 
 
 # @spec SESS-LEASE-002
-@pytest.mark.parametrize("state", ["aborted", "released"])
-def test_finish_after_the_task_ended_returns_without_effect(build, state):
+@pytest.mark.parametrize("from_state", ["flushed", "aborted"])
+def test_finish_and_release_in_released_return_without_effect(build, from_state):
     async def scenario():
-        _, _, lease = await lease_in_state(build, state)
-        first = await lease.finish()
-        second = await lease.finish()
-        return first, second
+        engine, factory, lease = await lease_in_state(build, from_state)
+        await lease.release()
+        events = list(engine.events)
+        results = [
+            await raised(lease.finish()),
+            await raised(lease.release()),
+            await raised(lease.finish()),
+        ]
+        return engine, factory, lease, events, results
 
-    assert run(scenario()) == (None, None)
+    engine, factory, lease, events, results = run(scenario())
+    assert results == [None, None, None]
+    assert lease.state == "released"
+    assert engine.events == events, "no engine effect"
+    assert lease.caller_id not in factory.sessions
 
 
 # @spec SESS-LEASE-002
-def test_release_after_release_returns_without_effect(build):
+def test_a_failed_lease_raises_its_failure_reason_for_disallowed_calls(build):
     async def scenario():
-        engine, _, lease = await lease_in_state(build, "released")
-        before = list(engine.wait_calls)
-        assert await lease.release() is None
-        return before, engine.wait_calls
+        engine, _, lease = await opened(build)
+        engine.abort_idle()
+        await asyncio.sleep(0.01)
+        return [await raised(CALLS[name](lease)) for name in ("feed", "flush")]
 
-    before, after = run(scenario())
-    assert before == after, "no second retirement wait"
+    for error in run(scenario()):
+        failure(error, "expired")
 
 
 # @spec SESS-LEASE-003
@@ -364,8 +391,6 @@ def test_cancelled_call_breaks_the_lease(build, which):
             name: await raised(CALLS[name](lease))
             for name in ("feed", "update_locale", "flush")
         }
-        # End the stream so the cleanup calls can complete.
-        engine.end_request(Finish("abort"))
         cleanup = [await raised(lease.abort()), await raised(lease.finish())]
         cleanup.append(await raised(lease.release()))
         lease.teardown()
@@ -377,23 +402,7 @@ def test_cancelled_call_breaks_the_lease(build, which):
     assert cleanup == [None, None, None]
 
 
-# @spec SESS-LEASE-004
-def test_cancelled_call_cleanup_calls_do_not_raise_cancelled(build):
-    async def scenario():
-        engine = FakeEngine(outcomes=[Silent()])
-        _, _, lease = await opened(build, engine)
-        call = asyncio.ensure_future(feed(lease, audio(UNIT)))
-        await wait_until(lambda: engine.inputs)
-        call.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await call
-        engine.end_request(Finish("abort"))
-        return await raised(lease.finish())
-
-    assert run(scenario()) is None
-
-
-async def trigger_input_capacity(build, monkeypatch):
+async def trigger_input_capacity(build, monkeypatch, engine=None):
     from vllm_nemotron_asr_streaming.session import PackerCapacityError
     from vllm_nemotron_asr_streaming.session.packer import Packer
 
@@ -401,38 +410,58 @@ async def trigger_input_capacity(build, monkeypatch):
         raise PackerCapacityError("sequence space exhausted")
 
     monkeypatch.setattr(Packer, "append", exhausted)
-    _, _, lease = await opened(build)
-    return lease, await raised(feed(lease, audio(UNIT)))
+    engine, factory, lease = await opened(build, engine)
+    return engine, factory, lease, await raised(feed(lease, audio(UNIT)))
 
 
-FAILURES = {
-    "rejected_input": (FakeEngine, dict(outcomes=[Reject("unsupported_update")])),
-    "abnormal_end": (FakeEngine, dict(outcomes=[Finish("error")])),
-    "engine_dead": (FakeEngine, dict(outcomes=[Die()])),
-    "output_capacity": (FakeEngine, dict(outcomes=[Park((), "a" * ((1 << 20) + 1))])),
-}
+def failures():
+    """A unit failure of each lease reason: (engine, the reason)."""
+    from vllm.exceptions import GenerationError, RetryableRequestError
+
+    return {
+        "rejected_input": FakeEngine(outcomes=[RequestError(validation_error())]),
+        "rejected_input-generation": FakeEngine(
+            outcomes=[RequestError(GenerationError())]
+        ),
+        "rejected_input-retryable": FakeEngine(
+            outcomes=[RequestError(RetryableRequestError())]
+        ),
+        "rejected_input-frontend": FakeEngine(refuse_input_at=0),
+        "abnormal_end": FakeEngine(outcomes=[Finish("error")]),
+        "abnormal_end-turn": FakeEngine(outcomes=[TurnEnd("length")]),
+        "engine_dead": FakeEngine(outcomes=[Die()]),
+        "output_capacity": FakeEngine(outcomes=[Park((), "a" * ((1 << 20) + 1))]),
+    }
+
+
+FAILURE_KINDS = list(failures())
+
+
+def reason_of_kind(kind: str) -> str:
+    return kind.split("-")[0]
 
 
 # @spec SESS-LEASE-005
-@pytest.mark.parametrize("reason", list(FAILURES))
-def test_failure_fails_the_lease_with_its_reason(build, reason):
+@pytest.mark.parametrize("kind", FAILURE_KINDS)
+def test_failure_fails_the_lease_with_its_reason(build, kind):
     async def scenario():
-        cls, kw = FAILURES[reason]
-        _, _, lease = await opened(build, cls(**kw))
+        _, _, lease = await opened(build, failures()[kind])
         observed = await raised(feed(lease, audio(UNIT)))
         again = await raised(CALLS["feed"](lease))
         flush = await raised(lease.flush())
         update = await raised(lease.update_locale(LOCALE))
-        return observed, again, flush, update
+        return lease, observed, again, flush, update
 
-    for error in run(scenario()):
-        failure(error, reason)
+    lease, *errors = run(scenario())
+    assert lease.state == "failed"
+    for error in errors:
+        failure(error, reason_of_kind(kind))
 
 
 # @spec SESS-LEASE-005
 def test_input_capacity_fails_the_lease(build, monkeypatch):
     async def scenario():
-        lease, observed = await trigger_input_capacity(build, monkeypatch)
+        _, _, lease, observed = await trigger_input_capacity(build, monkeypatch)
         return observed, await raised(CALLS["feed"](lease))
 
     for error in run(scenario()):
@@ -479,11 +508,10 @@ def test_closed_factory_is_checked_before_state(build):
 
 
 # @spec SESS-LEASE-007
-@pytest.mark.parametrize("reason", list(FAILURES))
-def test_cleanup_calls_do_not_raise_the_reported_failure(build, reason):
+@pytest.mark.parametrize("kind", FAILURE_KINDS)
+def test_cleanup_calls_do_not_raise_the_failure_raised_to_a_caller(build, kind):
     async def scenario():
-        cls, kw = FAILURES[reason]
-        _, _, lease = await opened(build, cls(**kw))
+        _, factory, lease = await opened(build, failures()[kind])
         reported = await raised(feed(lease, audio(UNIT)))
         results = [
             await raised(lease.abort()),
@@ -491,25 +519,170 @@ def test_cleanup_calls_do_not_raise_the_reported_failure(build, reason):
             await raised(lease.release()),
         ]
         lease.teardown()
-        return reported, results
+        return reported, results, await drained(factory)
 
-    reported, results = run(scenario())
-    failure(reported, reason)
+    reported, results, faults = run(scenario())
+    failure(reported, reason_of_kind(kind))
     assert results == [None, None, None]
+    assert faults == [], "a failure raised to a caller is no cleanup fault"
 
 
 # @spec SESS-LEASE-007
-@pytest.mark.parametrize("reason", ["abnormal_end", "engine_dead"])
-def test_finish_and_release_alone_do_not_raise_a_ended_task_failure(build, reason):
+@pytest.mark.parametrize("kind", ["abnormal_end", "engine_dead", "rejected_input"])
+def test_finish_and_release_alone_do_not_raise_a_reported_failure(build, kind):
     async def scenario():
-        cls, kw = FAILURES[reason]
-        _, _, lease = await opened(build, cls(**kw))
+        _, _, lease = await opened(build, failures()[kind])
         reported = await raised(feed(lease, audio(UNIT)))
         return reported, await raised(lease.finish()), await raised(lease.release())
 
     reported, finish, release = run(scenario())
-    failure(reported, reason)
+    failure(reported, kind)
     assert finish is None and release is None
+
+
+# @spec SESS-LEASE-008
+@pytest.mark.parametrize(
+    "kind,reason",
+    [
+        ("output_capacity", "output_capacity"),
+        ("abnormal_end-turn", "abnormal_end"),
+    ],
+)
+def test_a_failure_while_the_task_runs_requests_its_cancellation_once(
+    build, kind, reason
+):
+    """The stream is still held when the lease fails (an over-long transcript,
+    a turn end other than a park): the session cancels its task, whose handler
+    sends the abort, and the lease keeps the failure's reason."""
+
+    async def scenario():
+        engine, factory, lease = await opened(build, failures()[kind])
+        reported = await raised(feed(lease, audio(UNIT)))
+        await asyncio.wait_for(lease.finish(), 1)
+        again = await raised(CALLS["feed"](lease))
+        return engine, factory, lease, reported, again
+
+    engine, factory, lease, reported, again = run(scenario())
+    failure(reported, reason)
+    failure(again, reason)
+    assert engine.aborted == [lease.caller_id], "one cancellation, one abort"
+    assert engine.held == set()
+    assert engine.interrupted_aborts == []
+
+
+# @spec SESS-LEASE-008, SESS-LEASE-004
+def test_a_cancelled_feed_requests_the_tasks_cancellation(build):
+    async def scenario():
+        engine, factory, lease, gate = await broken_by_cancelled_feed(build)
+        await wait_until(gate.entered.is_set)
+        sent = list(engine.aborted)
+        running = not lease.task.done()
+        gate.release()
+        await asyncio.wait_for(lease.finish(), 1)
+        return engine, lease, sent, running, await raised(CALLS["feed"](lease))
+
+    engine, lease, sent, running, again = run(scenario())
+    assert sent == [lease.caller_id], "the cancellation landed in generate()"
+    assert running, "the task was still ending in its handler"
+    failure(again, "cancelled")
+    assert engine.held == set()
+
+
+# @spec SESS-LEASE-008
+def test_input_capacity_requests_the_tasks_cancellation(build, monkeypatch):
+    async def scenario():
+        engine, factory, lease, error = await trigger_input_capacity(build, monkeypatch)
+        await asyncio.wait_for(lease.finish(), 1)
+        return engine, lease, error
+
+    engine, lease, error = run(scenario())
+    failure(error, "input_capacity")
+    assert engine.aborted == [lease.caller_id]
+    assert engine.held == set()
+
+
+# @spec SESS-LEASE-008
+def test_no_cancellation_is_requested_for_a_task_that_already_ended(build):
+    async def scenario():
+        engine, factory, lease = await opened(build, failures()["abnormal_end"])
+        reported = await raised(feed(lease, audio(UNIT)))
+        await lease.abort()
+        return engine, reported
+
+    engine, reported = run(scenario())
+    failure(reported, "abnormal_end")
+    assert engine.aborted == [], "the terminal output ended the stream"
+
+
+# @spec SESS-LEASE-009, SESS-ABORT-001
+@pytest.mark.parametrize("failed_by", ["cancelled-feed", "output_capacity"])
+def test_abort_after_a_requested_cancellation_does_not_cancel_again(build, failed_by):
+    """A second cancellation would interrupt the abort the task's handler is
+    sending, which leaves retirement unestablished; ``abort`` only awaits."""
+
+    async def scenario():
+        if failed_by == "cancelled-feed":
+            engine, factory, lease, gate = await broken_by_cancelled_feed(build)
+        else:
+            engine, factory = build(failures()["output_capacity"])
+            gate = engine.hold_abort()
+            lease = await factory.open(locale=LOCALE)
+            failure(await raised(feed(lease, audio(UNIT))), "output_capacity")
+        await wait_until(gate.entered.is_set)
+        aborting = asyncio.ensure_future(lease.abort())
+        await asyncio.sleep(0.05)
+        waited = not aborting.done()
+        running = not lease.task.done()
+        gate.release()
+        result = await asyncio.wait_for(aborting, 1)
+        faults = await drained(factory)
+        sent = list(engine.aborted)
+        after = await factory.open(locale=LOCALE)
+        return engine, lease, waited, running, result, faults, after, sent
+
+    engine, lease, waited, running, result, faults, after, sent = run(scenario())
+    assert waited and running and result is None
+    assert lease.state == "aborted"
+    assert engine.interrupted_aborts == []
+    assert sent == [lease.caller_id]
+    assert faults == [] and after is not None
+
+
+# @spec SESS-LEASE-010, SESS-ABORT-002
+@pytest.mark.parametrize("call", ["abort", "finish", "release"])
+def test_cancelling_a_wait_on_the_task_does_not_cancel_the_task(build, call):
+    async def scenario():
+        engine, factory, lease = await opened(build)
+        gate = engine.hold_abort(lease.caller_id)
+        if call == "abort":
+            waiting = asyncio.ensure_future(lease.abort())
+        else:
+            first = asyncio.ensure_future(lease.abort())
+            await wait_until(gate.entered.is_set)
+            first.cancel()
+            await asyncio.gather(first, return_exceptions=True)
+            waiting = asyncio.ensure_future(getattr(lease, call)())
+        await wait_until(gate.entered.is_set)
+        await asyncio.sleep(0.02)
+        waiting.cancel()
+        await asyncio.gather(waiting, return_exceptions=True)
+        await asyncio.sleep(0.02)
+        running = not lease.task.done()
+        gate.release()
+        await asyncio.wait_for(
+            lease.finish() if call != "release" else _ended(lease), 1
+        )
+        faults = await drained(factory)
+        return engine, running, faults, await raised(factory.open(locale=LOCALE))
+
+    engine, running, faults, reopened = run(scenario())
+    assert running, "the generate() task was not cancelled again"
+    assert engine.interrupted_aborts == []
+    assert faults == [] and reopened is None
+
+
+async def _ended(lease) -> None:
+    await wait_until(lambda: lease.task.done())
 
 
 # ----------------------------------------------------------------- locale
@@ -575,12 +748,13 @@ def test_flush_sends_the_final_tail_then_closes_the_input(build):
     units = [unit_of(i) for i in engine.inputs]
     assert [u.final_tail for u in units] == [0, 1]
     assert units[1].valid_samples == 100
-    emit_tail = next(
-        i for i, e in enumerate(engine.events) if e[0] == "emit" and e[2] == 1
+    tail_end = next(
+        i for i, e in enumerate(engine.events) if e[0] == "turn_end" and e[2] == 1
     )
     close = [e[0] for e in engine.events].index("close")
-    assert emit_tail < close, "the tail's outcome is awaited before closing"
-    assert engine.only().input_exhausted and engine.only().ended
+    assert tail_end < close, "the tail's outcome is awaited before closing"
+    assert engine.only().input_exhausted
+    assert engine.held == set() and engine.aborted == []
 
 
 # @spec SESS-FLUSH-001
@@ -606,111 +780,146 @@ def test_flush_returns_the_final_transcript_and_flushes_the_lease(build):
         await feed(lease, audio(UNIT))
         transcript = await lease.flush()
         after = await raised(CALLS["feed"](lease))
-        return transcript, after, await lease.finish(), await lease.release()
+        return lease, transcript, after, await lease.finish(), await lease.release()
 
-    transcript, after, finish, release = run(scenario())
+    lease, transcript, after, finish, release = run(scenario())
     assert transcript == "good day"
     failure(after, "state")
     assert finish is None and release is None
+    assert lease.state == "released"
 
 
-FLUSH_FAILURES = [
-    pytest.param(dict(close_outcome=Finish("error")), "abnormal_end", id="error"),
-    pytest.param(dict(close_outcome=Finish("abort")), "abnormal_end", id="abort"),
-    pytest.param(dict(close_outcome=Finish("length")), "abnormal_end", id="other"),
-    pytest.param(
-        dict(close_outcome=Reject("input_closed")), "abnormal_end", id="rejected-close"
-    ),
-    pytest.param(dict(close_outcome=Die()), "engine_dead", id="dead"),
-    pytest.param(
-        dict(close_outcome=Fail(RuntimeError("x"))), "abnormal_end", id="exception"
-    ),
-    pytest.param(
-        dict(outcomes=[Reject("unsupported_update")]), "rejected_input", id="rejected"
-    ),
-    pytest.param(dict(outcomes=[Finish("abort")]), "abnormal_end", id="tail-abort"),
-]
+def flush_failures():
+    from vllm.exceptions import GenerationError, RetryableRequestError
+
+    return {
+        "close-error": (dict(close_outcome=Finish("error")), "abnormal_end"),
+        "close-abort": (dict(close_outcome=Finish("abort")), "abnormal_end"),
+        "close-length": (dict(close_outcome=Finish("length")), "abnormal_end"),
+        "close-dead": (dict(close_outcome=Die()), "engine_dead"),
+        "close-exception": (
+            dict(close_outcome=Fail(RuntimeError("x"))),
+            "abnormal_end",
+        ),
+        "close-silent-then-idle-abort": (
+            dict(close_outcome=Silent()),
+            "abnormal_end",
+        ),
+        "tail-refused": (
+            dict(outcomes=[RequestError(validation_error())]),
+            "rejected_input",
+        ),
+        "tail-generation-error": (
+            dict(outcomes=[RequestError(GenerationError())]),
+            "rejected_input",
+        ),
+        "tail-retryable": (
+            dict(outcomes=[RequestError(RetryableRequestError())]),
+            "rejected_input",
+        ),
+        "tail-refused-by-frontend": (dict(refuse_input_at=0), "rejected_input"),
+        "tail-abort-finish": (dict(outcomes=[Finish("abort")]), "abnormal_end"),
+        "tail-error-finish": (dict(outcomes=[Finish("error")]), "abnormal_end"),
+        "tail-length-finish": (dict(outcomes=[Finish("length")]), "abnormal_end"),
+        "tail-length-turn": (dict(outcomes=[TurnEnd("length")]), "abnormal_end"),
+        "tail-dead": (dict(outcomes=[Die()]), "engine_dead"),
+    }
 
 
 # @spec SESS-FLUSH-003
-@pytest.mark.parametrize("kw,reason", FLUSH_FAILURES)
-def test_flush_fails_unless_the_close_is_a_normal_stop(build, kw, reason):
+@pytest.mark.parametrize("kind", list(flush_failures()))
+def test_flush_fails_unless_the_close_is_a_normal_stop(build, kind):
     async def scenario():
-        _, _, lease = await opened(build, FakeEngine(**kw))
-        flush = await raised(lease.flush())
+        kw, reason = flush_failures()[kind]
+        engine, _, lease = await opened(build, FakeEngine(**kw))
+        flushing = asyncio.ensure_future(raised(lease.flush()))
+        if kind == "close-silent-then-idle-abort":
+            await wait_until(lambda: engine.only().input_exhausted)
+            engine.abort_idle()
+        flush = await asyncio.wait_for(flushing, 2)
         later = await raised(CALLS["feed"](lease))
-        return flush, later
+        return reason, flush, later
 
-    flush, later = run(scenario())
+    reason, flush, later = run(scenario())
     failure(flush, reason)
     failure(later, reason)
 
 
-# @spec SESS-FLUSH-003
-def test_flush_resends_a_paused_final_tail(build):
-    async def scenario():
-        engine = FakeEngine(outcomes=[Reject("engine_paused"), Park((), "ok")])
-        _, _, lease = await opened(build, engine)
-        await feed(lease, audio(30))
-        return engine, await lease.flush()
-
-    engine, transcript = run(scenario())
-    assert transcript == "ok" and len(engine.inputs) == 2
-    assert all(unit_of(i).final_tail == 1 for i in engine.inputs)
-
-
 # @spec SESS-FIN-001
 def test_finish_awaits_the_task_and_returns_none(build):
-    async def failed_but_running():
-        engine = FakeEngine(outcomes=[Reject("unsupported_update")])
-        _, _, lease = await opened(build, engine)
-        failure(await raised(feed(lease, audio(UNIT))), "rejected_input")
+    async def scenario():
+        engine, factory, lease, gate = await broken_by_cancelled_feed(build)
         task = asyncio.ensure_future(lease.finish())
         await asyncio.sleep(0.03)
         waiting = not task.done()
-        engine.end_request(Fail(RuntimeError("late failure")))
-        return waiting, await asyncio.wait_for(task, 1)
+        gate.release()
+        return waiting, await asyncio.wait_for(task, 1), lease.task.done()
 
-    waiting, result = run(failed_but_running())
-    assert waiting is True and result is None
+    waiting, result, ended = run(scenario())
+    assert waiting is True and result is None and ended
 
 
 # @spec SESS-FIN-001
-def test_finish_does_not_reraise_the_tasks_exception(build):
+@pytest.mark.parametrize(
+    "close", [Fail(RuntimeError("task failed")), Die()], ids=["exception", "dead"]
+)
+def test_finish_does_not_reraise_the_tasks_exception(build, close):
     async def scenario():
-        engine = FakeEngine(close_outcome=Fail(RuntimeError("task failed")))
+        engine = FakeEngine(close_outcome=close)
         _, _, lease = await opened(build, engine)
         flush = await raised(lease.flush())
-        return flush, await lease.finish()
+        return flush, await raised(lease.finish())
 
     flush, finish = run(scenario())
-    failure(flush, "abnormal_end")
+    assert getattr(flush, "session_error", None) == "failed"
     assert finish is None
 
 
 # @spec SESS-ABORT-001
 def test_abort_cancels_the_task_awaits_it_and_aborts_the_lease(build):
     async def scenario():
-        engine, _, lease = await opened(build)
-        await asyncio.wait_for(lease.abort(), 1)
+        engine, factory, lease = await opened(build)
+        result = await asyncio.wait_for(lease.abort(), 1)
+        ended = lease.task.done()
         after = await raised(CALLS["feed"](lease))
         release = await raised(lease.release())
-        return engine, after, release
+        return engine, factory, lease, result, ended, after, release
 
-    engine, after, release = run(scenario())
-    assert engine.aborted == [engine.generate_calls[0].request_id]
-    assert engine.only().ended
+    engine, factory, lease, result, ended, after, release = run(scenario())
+    assert result is None and ended
+    assert engine.aborted == [lease.caller_id]
+    assert engine.held == set()
     failure(after, "state")
     assert release is None
+    assert lease.caller_id not in factory.sessions
+
+
+# @spec SESS-ABORT-001, SESS-REL-002
+def test_abort_returns_none_and_release_raises_an_unreported_engine_death(build):
+    async def scenario():
+        engine, factory, lease = await opened(build)
+        engine.kill()
+        await asyncio.sleep(0.01)
+        aborted = await raised(lease.abort())
+        state = lease.state
+        released = await raised(lease.release())
+        return factory, lease, aborted, state, released, await drained(factory)
+
+    factory, lease, aborted, state, released, faults = run(scenario())
+    assert aborted is None
+    failure(released, "engine_dead")
+    assert lease.state == "released"
+    assert lease.caller_id not in factory.sessions
+    assert faults == [], "raised to a caller, so no cleanup fault"
 
 
 # @spec SESS-ABORT-002
 def test_cancelled_abort_still_aborts_the_lease_and_allows_release(build):
     async def scenario():
         engine, factory, lease = await opened(build)
+        gate = engine.hold_abort(lease.caller_id)
         call = asyncio.ensure_future(lease.abort())
-        await asyncio.sleep(0)  # abort has cancelled the task and awaits its end
-        assert not call.done()
+        await wait_until(gate.entered.is_set)
         call.cancel()
         try:
             await call
@@ -719,60 +928,37 @@ def test_cancelled_abort_still_aborts_the_lease_and_allows_release(build):
         else:
             cancelled = None
         state = lease.state
-        release = await raised(asyncio.wait_for(lease.release(), 1))
-        return engine, factory, lease, cancelled, state, release
+        release = asyncio.ensure_future(raised(lease.release()))
+        await asyncio.sleep(0.03)
+        waited = not release.done()
+        owned = lease.caller_id in factory.sessions
+        gate.release()
+        released = await asyncio.wait_for(release, 1)
+        return engine, factory, lease, cancelled, state, waited, owned, released
 
-    engine, factory, lease, cancelled, state, release = run(scenario())
+    engine, factory, lease, cancelled, state, waited, owned, released = run(scenario())
     assert isinstance(cancelled, asyncio.CancelledError)
     assert state == "aborted"
-    assert release is None
-    assert lease.state == "released"
-    assert engine.aborted == [engine.generate_calls[0].request_id]
-
-
-def slow_cancel(engine) -> asyncio.Event:
-    """Make the session's generate() task end only after the returned event is
-    set once it has been cancelled."""
-    gate = asyncio.Event()
-    original = engine.generate
-
-    async def generate(*args, **kwargs):
-        stream = original(*args, **kwargs)
-        try:
-            async for item in stream:
-                yield item
-        except asyncio.CancelledError:
-            await gate.wait()
-            raise
-        finally:
-            await stream.aclose()
-
-    engine.generate = generate
-    return gate
-
-
-async def cancel_abort(lease) -> None:
-    call = asyncio.ensure_future(lease.abort())
-    await asyncio.sleep(0)
-    assert not call.done()
-    call.cancel()
-    try:
-        await call
-    except asyncio.CancelledError:
-        pass
+    assert waited and owned, "release awaits the task; the factory owns it"
+    assert released is None and lease.state == "released"
+    assert lease.caller_id not in factory.sessions
+    assert engine.aborted == [lease.caller_id]
+    assert engine.interrupted_aborts == []
 
 
 # @spec SESS-ABORT-002, SESS-FIN-001
 def test_finish_after_a_cancelled_abort_awaits_the_task(build):
     async def scenario():
-        engine = FakeEngine()
-        gate = slow_cancel(engine)
-        engine, _, lease = await opened(build, engine)
-        await cancel_abort(lease)
+        engine, _, lease = await opened(build)
+        gate = engine.hold_abort(lease.caller_id)
+        call = asyncio.ensure_future(lease.abort())
+        await wait_until(gate.entered.is_set)
+        call.cancel()
+        await asyncio.gather(call, return_exceptions=True)
         finish = asyncio.ensure_future(lease.finish())
         await asyncio.sleep(0.05)
         waited = not finish.done()
-        gate.set()
+        gate.release()
         await asyncio.wait_for(finish, 1)
         return waited, lease
 
@@ -782,165 +968,106 @@ def test_finish_after_a_cancelled_abort_awaits_the_task(build):
     assert lease.state == "aborted"
 
 
-# @spec SESS-ABORT-002, SESS-REL-002
-@pytest.mark.parametrize("error", ["engine_dead", "other"])
-def test_failed_release_after_a_cancelled_abort_keeps_the_task_owned(build, error):
-    from vllm.v1.engine.exceptions import EngineDeadError
-
-    async def scenario():
-        raised_by_wait = (
-            EngineDeadError() if error == "engine_dead" else RuntimeError("x")
-        )
-        engine = FakeEngine(retire=[raised_by_wait])
-        gate = slow_cancel(engine)
-        engine, factory, lease = await opened(build, engine)
-        await cancel_abort(lease)
-        release = await raised(lease.release())
-        # The record stays while the task runs, so teardown_all() still finds it.
-        kept = lease.caller_id in factory.sessions and not lease.task.done()
-        gate.set()
-        await wait_until(lambda: lease.caller_id not in factory.sessions)
-        return release, kept, lease.task.done()
-
-    release, kept, ended = run(scenario())
-    if error == "engine_dead":
-        failure(release, "engine_dead")
-    else:
-        assert isinstance(release, RuntimeError)
-    assert kept
-    assert ended
-
-
-# @spec SESS-ABORT-002
-def test_repeated_failed_releases_keep_one_holder(build):
-    async def scenario():
-        engine = FakeEngine(retire=[RuntimeError("x") for _ in range(3)])
-        gate = slow_cancel(engine)
-        engine, factory, lease = await opened(build, engine)
-        await cancel_abort(lease)
-        for _ in range(3):
-            assert isinstance(await raised(lease.release()), RuntimeError)
-        holders = len(factory._cleanup_tasks)
-        gate.set()
-        await wait_until(lambda: lease.caller_id not in factory.sessions)
-        return holders
-
-    assert run(scenario()) == 1
-
-
-# @spec SESS-REL-001, SESS-OWN-002
-@pytest.mark.parametrize("kind", ["returns", "value-error", "admission-error"])
-def test_release_with_the_task_still_ending_keeps_the_session_owned(build, kind):
-    """``release`` resolves the retirement result as the factory's cleanup
-    does: a terminal result reached while the cancelled generate() task is
-    still ending moves the lease to ``released`` but keeps the record and one
-    tracked task, which ``teardown_all`` would cancel, until the task ends."""
-    result = {
-        "returns": None,
-        "value-error": ValueError("no longer tracked"),
-        "admission-error": refused("x", "capacity"),
-    }[kind]
-
-    async def scenario():
-        engine = FakeEngine(retire=[result])
-        gate = slow_cancel(engine)
-        engine, factory, lease = await opened(build, engine)
-        await cancel_abort(lease)
-        outcome = await raised(lease.release())
-        state = lease.state
-        kept = lease.caller_id in factory.sessions and not lease.task.done()
-        keepers = {t for t in factory._cleanup_tasks if not t.done()}
-        gate.set()
-        await wait_until(lambda: lease.caller_id not in factory.sessions)
-        return outcome, state, kept, keepers
-
-    outcome, state, kept, keepers = run(scenario())
-    assert outcome is None and state == "released"
-    assert kept, "record removed before the generate task ended"
-    assert len(keepers) == 1, "exactly one tracked task keeps the session"
-
-
 # @spec SESS-REL-001
-def test_release_waits_for_retirement_of_its_caller_id(build):
+def test_release_after_the_task_ended_returns_without_suspending(build):
     async def scenario():
         engine, factory, lease = await opened(build)
         await lease.flush()
-        assert await lease.release() is None
-        after = await raised(CALLS["feed"](lease))
-        return engine, factory, after
+        await asyncio.sleep(0.01)
+        assert lease.task.done()
+        coro = lease.release()
+        with pytest.raises(StopIteration):
+            coro.send(None)
+        return engine, factory, lease, await raised(CALLS["feed"](lease))
 
-    engine, factory, after = run(scenario())
-    caller_id = engine.generate_calls[0].request_id
-    assert engine.wait_calls == [caller_id]
-    assert caller_id not in factory.sessions
+    engine, factory, lease, after = run(scenario())
+    assert lease.state == "released"
+    assert lease.caller_id not in factory.sessions
     failure(after, "state")
 
 
 # @spec SESS-REL-001
-@pytest.mark.parametrize("kind", ["value-error", "admission-error"])
-def test_release_resolves_terminal_wait_results_like_cleanup(build, kind):
-    result = (
-        ValueError("no longer tracked")
-        if kind == "value-error"
-        else refused("x", "capacity")
-    )
-
+def test_release_awaits_the_end_of_the_task_then_removes_the_record(build):
     async def scenario():
-        engine, factory, lease = await opened(build, FakeEngine(retire=[result]))
-        await lease.flush()
-        outcome = await raised(lease.release())
-        return engine, factory, outcome
+        engine, factory, lease, gate = await broken_by_cancelled_feed(build)
+        release = asyncio.ensure_future(lease.release())
+        await asyncio.sleep(0.03)
+        waiting = not release.done()
+        kept = lease.caller_id in factory.sessions
+        gate.release()
+        result = await asyncio.wait_for(release, 1)
+        return factory, lease, waiting, kept, result
 
-    engine, factory, outcome = run(scenario())
-    assert outcome is None
-    assert engine.generate_calls[0].request_id not in factory.sessions
+    factory, lease, waiting, kept, result = run(scenario())
+    assert waiting and kept
+    assert result is None and lease.state == "released"
+    assert lease.caller_id not in factory.sessions
 
 
 # @spec SESS-REL-002
-def test_release_engine_dead_fails_release_and_removes_the_record(build):
-    from vllm.v1.engine.exceptions import EngineDeadError
-
+@pytest.mark.parametrize("first", ["release", "finish"])
+def test_release_raises_an_idle_engine_death_no_caller_received(build, first):
     async def scenario():
-        engine, factory, lease = await opened(
-            build, FakeEngine(retire=[EngineDeadError()])
-        )
-        await lease.flush()
-        error = await raised(lease.release())
-        return engine, factory, error
+        engine, factory, lease = await opened(build)
+        engine.kill()
+        await asyncio.sleep(0.01)
+        early = await raised(lease.finish()) if first == "finish" else None
+        released = await raised(lease.release())
+        state = lease.state
+        again = await raised(lease.release())
+        return factory, lease, early, released, state, again, await drained(factory)
 
-    engine, factory, error = run(scenario())
-    failure(error, "engine_dead")
-    assert engine.generate_calls[0].request_id not in factory.sessions
+    factory, lease, early, released, state, again, faults = run(scenario())
+    assert early is None
+    failure(released, "engine_dead")
+    assert state == "released" and again is None
+    assert lease.caller_id not in factory.sessions
+    assert faults == []
 
 
-# @spec SESS-REL-002
-def test_release_after_an_engine_dead_failure_removes_the_record_and_returns(build):
+# @spec SESS-REL-002, SESS-LEASE-007
+def test_release_does_not_raise_an_engine_death_already_raised(build):
     async def scenario():
         engine, factory, lease = await opened(build, FakeEngine(outcomes=[Die()]))
         reported = await raised(feed(lease, audio(UNIT)))
-        return engine, factory, reported, await raised(lease.release())
+        return factory, reported, await raised(lease.release()), await drained(factory)
 
-    engine, factory, reported, release = run(scenario())
+    factory, reported, release, faults = run(scenario())
     failure(reported, "engine_dead")
-    assert release is None
-    assert engine.generate_calls[0].request_id not in factory.sessions
+    assert release is None and faults == []
+    assert factory.sessions == {}
+
+
+# @spec SESS-REL-002
+def test_release_after_a_normal_close_raises_nothing_even_if_the_engine_dies(build):
+    async def scenario():
+        engine, factory, lease = await opened(build)
+        await lease.flush()
+        engine.kill()
+        return factory, await raised(lease.release())
+
+    factory, error = run(scenario())
+    assert error is None and factory.sessions == {}
 
 
 # @spec SESS-REL-003
 def test_cancelled_release_leaves_the_session_with_the_factory(build):
     async def scenario():
-        engine, factory, lease = await opened(build, FakeEngine(retire=["hang", None]))
-        await lease.flush()
+        engine, factory, lease, gate = await broken_by_cancelled_feed(build)
         release = asyncio.ensure_future(lease.release())
-        await wait_until(lambda: engine.wait_calls)
+        await asyncio.sleep(0.02)
         release.cancel()
         with pytest.raises(asyncio.CancelledError):
             await release
-        await wait_until(lambda: len(engine.wait_calls) == 2)
-        return engine
+        owned = lease.caller_id in factory.sessions
+        gate.release()
+        faults = await drained(factory)
+        return engine, factory, lease, owned, faults
 
-    engine = run(scenario())
-    assert len(set(engine.wait_calls)) == 1
+    engine, factory, lease, owned, faults = run(scenario())
+    assert owned, "the factory's cleanup owns the session until its task ends"
+    assert lease.caller_id not in factory.sessions
+    assert faults == [] and engine.interrupted_aborts == []
 
 
 # @spec SESS-TEAR-001
@@ -949,66 +1076,102 @@ def test_teardown_cancels_the_task_without_awaiting_or_engine_calls(build):
         engine, _, lease = await opened(build)
         assert not inspect.iscoroutinefunction(lease.teardown)
         events_before = list(engine.events)
-        waits_before = list(engine.wait_calls)
         result = lease.teardown()
         # No engine call happened synchronously.
         assert engine.events == events_before
-        assert engine.wait_calls == waits_before
-        await wait_until(lambda: engine.only().ended)
-        return engine, result
+        await wait_until(lambda: lease.task.done())
+        return engine, lease, result
 
-    engine, result = run(scenario())
+    engine, lease, result = run(scenario())
     assert result is None
-    assert engine.wait_calls == []
+    assert engine.aborted == [lease.caller_id], "generate()'s handler sent it"
     assert engine.unexpected == []
+    assert engine.held == set()
+
+
+IDLE_ABORTS = ["pause", "shutdown", "operator"]
+
+
+def end_idle(engine, how: str) -> None:
+    if how == "pause":
+        engine.pause_generation(mode="abort")
+    elif how == "shutdown":
+        engine.shutdown()
+    else:
+        engine.operator_abort()
 
 
 # @spec SESS-EXP-001
-def test_idle_abort_expires_the_lease(build):
+@pytest.mark.parametrize("how", IDLE_ABORTS)
+@pytest.mark.parametrize("fed", [False, True], ids=["never-fed", "parked"])
+def test_an_engine_abort_of_an_idle_stream_expires_the_lease(build, how, fed):
     async def scenario():
-        engine, _, lease = await opened(build)
-        engine.abort_idle()
+        engine, factory, lease = await opened(build)
+        if fed:
+            await feed(lease, audio(UNIT))
+        end_idle(engine, how)
         await asyncio.sleep(0.01)
-        return await raised(CALLS["feed"](lease)), await raised(lease.finish())
+        expired = await raised(CALLS["feed"](lease))
+        return (
+            engine,
+            factory,
+            expired,
+            await raised(lease.finish()),
+            await drained(factory),
+        )
 
-    expired, finish = run(scenario())
+    engine, factory, expired, finish, faults = run(scenario())
     failure(expired, "expired")
-    assert finish is None
+    assert finish is None and faults == []
+    assert engine.aborted == [], "the session sent no abort of its own"
+
+
+def idle_ends():
+    from vllm.v1.engine.exceptions import EngineDeadError
+
+    return {
+        "engine-dead": ("kill", "engine_dead"),
+        "engine-dead-one-stream": (EngineDeadError(), "engine_dead"),
+        "error-finish": (Finish("error"), "abnormal_end"),
+        "length-finish": (Finish("length"), "abnormal_end"),
+        "stop-finish": (Finish("stop"), "abnormal_end"),
+        "propagated-exception": (Fail(RuntimeError("x")), "abnormal_end"),
+        "request-error": (RequestError(validation_error()), "abnormal_end"),
+    }
 
 
 # @spec SESS-EXP-001
-def test_abort_while_parked_idle_expires_the_lease(build):
+@pytest.mark.parametrize("kind", list(idle_ends()))
+def test_other_idle_ends_are_not_expired(build, kind):
     async def scenario():
-        engine, _, lease = await opened(build)
-        await feed(lease, audio(UNIT))
-        engine.abort_idle()
-        await asyncio.sleep(0.01)
-        return await raised(CALLS["update_locale"](lease))
-
-    failure(run(scenario()), "expired")
-
-
-IDLE_ENDS = [
-    pytest.param("kill", "engine_dead", id="engine-dead"),
-    pytest.param(Finish("error"), "abnormal_end", id="error-finish"),
-    pytest.param(Finish("stop"), "abnormal_end", id="stop-finish"),
-    pytest.param(Fail(RuntimeError("x")), "abnormal_end", id="exception"),
-]
-
-
-# @spec SESS-EXP-001
-@pytest.mark.parametrize("ending,reason", IDLE_ENDS)
-def test_other_idle_ends_are_not_expired(build, ending, reason):
-    async def scenario():
+        ending, reason = idle_ends()[kind]
         engine, _, lease = await opened(build)
         if ending == "kill":
             engine.kill()
         else:
-            engine.end_request(ending)
+            engine.end_stream(ending)
         await asyncio.sleep(0.01)
-        return await raised(CALLS["feed"](lease))
+        return reason, await raised(CALLS["feed"](lease))
 
-    failure(run(scenario()), reason)
+    reason, error = run(scenario())
+    failure(error, reason)
+
+
+# @spec SESS-EXP-001
+def test_an_end_after_the_session_requested_cancellation_is_not_expired(build):
+    async def scenario():
+        engine, _, lease = await opened(build)
+        gate = engine.hold_abort(lease.caller_id)
+        aborting = asyncio.ensure_future(lease.abort())
+        await wait_until(gate.entered.is_set)
+        engine.abort_idle()  # dropped: the output processor no longer has it
+        gate.release()
+        await aborting
+        return lease, await raised(CALLS["feed"](lease))
+
+    lease, error = run(scenario())
+    assert lease.state == "aborted"
+    failure(error, "state")
 
 
 # @spec SESS-EXP-001
@@ -1025,35 +1188,39 @@ def test_end_after_the_input_closed_is_not_an_idle_failure(build):
 # --------------------------------------------------------------- errors
 
 
-async def refusals(build):
-    from vllm_nemotron_asr_streaming.session import SessionRefused  # noqa: F401
-
-    got = {}
-    for reason in ("capacity", "active_limit", "engine_paused", "request_id_in_use"):
-        _, factory = build(FakeEngine(admission=reason))
-        got[reason] = await raised(factory.open(locale=LOCALE))
-    _, factory = build()
-    got["locale"] = await raised(factory.open(locale="xx-XX"))
-    return got
-
-
 # @spec SESS-ERR-001
-def test_session_refused_carries_attribute_and_reason(build):
-    from vllm_nemotron_asr_streaming.session import SessionRefused
-    from vllm_nemotron_asr_streaming.session.errors import REFUSED_REASONS
+def test_session_refused_carries_attribute_and_each_reason(build):
+    from vllm.exceptions import QueueOverflowError
 
-    reasons = {
-        "capacity",
-        "active_limit",
+    from vllm_nemotron_asr_streaming.session import SessionRefused
+
+    async def scenario():
+        got = {}
+        for reason in ("engine_paused", "active_limit"):
+            _, factory = build(FakeEngine(admission=reason))
+            got[reason] = await raised(factory.open(locale=LOCALE))
+        _, factory = build(FakeEngine(admission=QueueOverflowError()))
+        got["capacity"] = await raised(factory.open(locale=LOCALE))
+        _, factory = build()
+        got["locale"] = await raised(factory.open(locale="xx-XX"))
+        engine, factory = build()
+        lease = await factory.open(locale=LOCALE)
+        engine.fail_abort(RuntimeError("abort send failed"), lease.caller_id)
+        await lease.abort()
+        await drained(factory)
+        got["retirement_failed"] = await raised(factory.open(locale=LOCALE))
+        return got
+
+    got = run(scenario())
+    assert set(got) == {
         "engine_paused",
-        "request_id_in_use",
+        "active_limit",
+        "capacity",
         "locale",
+        "retirement_failed",
     }
-    assert set(REFUSED_REASONS) == reasons, "cadence is no refusal reason"
-    got = run(refusals(build))
-    assert set(got) == reasons
     for reason, error in got.items():
-        assert isinstance(error, SessionRefused)
+        assert isinstance(error, SessionRefused), (reason, error)
         assert getattr(error, "session_error", None) == "refused"
         assert getattr(error, "reason", None) == reason
 
@@ -1064,9 +1231,14 @@ def test_session_failed_carries_attribute_and_each_reason(build, monkeypatch):
 
     async def scenario():
         got = {}
-        for reason, (cls, kw) in FAILURES.items():
-            _, _, lease = await opened(build, cls(**kw))
-            got[reason] = await raised(feed(lease, audio(UNIT)))
+        for kind in (
+            "rejected_input",
+            "abnormal_end",
+            "engine_dead",
+            "output_capacity",
+        ):
+            _, _, lease = await opened(build, failures()[kind])
+            got[kind] = await raised(feed(lease, audio(UNIT)))
         engine, _, lease = await opened(build)
         engine.abort_idle()
         await asyncio.sleep(0.01)
@@ -1082,7 +1254,7 @@ def test_session_failed_carries_attribute_and_each_reason(build, monkeypatch):
     got = run(scenario())
 
     async def capacity():
-        lease, error = await trigger_input_capacity(build, monkeypatch)
+        *_, error = await trigger_input_capacity(build, monkeypatch)
         return error
 
     got["input_capacity"] = run(capacity())
@@ -1146,20 +1318,26 @@ def test_transcript_appends_each_outputs_delta_text_verbatim(build):
 
 
 # @spec SESS-TXT-003
-def test_park_token_ends_a_unit_and_adds_no_text(build):
+def test_the_park_adds_no_text_and_each_turn_end_ends_its_unit(build):
     async def scenario():
-        engine = FakeEngine(outcomes=[Park((1,), "ab"), Park((), ""), Park((2,), "cd")])
+        engine = FakeEngine(
+            outcomes=[
+                Park((1,), "ab"),
+                Park((), ""),
+                Park((2,), "cd", park_token=False),
+            ]
+        )
         _, _, lease = await opened(build, engine)
         result, _ = await feed(lease, audio(UNIT * 3))
         return engine, result
 
     engine, result = run(scenario())
     assert result == ["ab", "abcd"], "a park-only unit adds nothing"
-    assert len(engine.inputs) == 3, "each park ended its unit"
+    assert len(engine.inputs) == 3, "each turn end ended its unit"
 
 
 # @spec SESS-TXT-003
-def test_unit_text_split_across_outputs_completes_at_the_park(build):
+def test_unit_text_split_across_outputs_completes_at_the_turn_end(build):
     async def scenario():
         engine = FakeEngine(
             outcomes=[Park((1,), "ab", split=True), Park((2,), "cd", split=True)],
@@ -1228,131 +1406,3 @@ def test_session_requests_set_no_endpoint_policy(build):
         assert not contains_key(streaming_input.prompt, "endpoint")
         params = getattr(streaming_input, "sampling_params", None)
         assert params is None or not getattr(params, "extra_args", None)
-
-
-# ------------------------------------------- retirement is its own event
-
-
-# @spec SESS-OWN-002, SESS-OWN-003
-def test_cancelled_open_with_a_late_acceptance_needs_abort_and_retirement(build):
-    async def scenario():
-        engine = FakeEngine(admission_delay=0.15)
-        engine, factory = build(engine)
-        task = asyncio.ensure_future(factory.open(locale=LOCALE))
-        await wait_until(lambda: engine.generate_calls)
-        await asyncio.sleep(0.02)
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-        caller_id = engine.generate_calls[0].request_id
-        await asyncio.sleep(0.05)
-        early = (list(engine.aborted), caller_id in factory.sessions)
-        import time
-
-        await factory.drain(time.monotonic() + 2)
-        return engine, factory, caller_id, early
-
-    engine, factory, caller_id, early = run(scenario())
-    assert early == ([caller_id], True), "aborted, but the slot has not retired"
-    assert engine.wait_calls == [caller_id]
-    assert caller_id not in factory.sessions
-
-
-# @spec SESS-OWN-002, SESS-REL-001
-def test_successful_flush_leaves_cleanup_pending_until_retirement(build):
-    async def scenario():
-        import time
-
-        engine = FakeEngine(retire_mode="manual")
-        engine, factory, lease = await opened(build, engine)
-        await lease.flush()
-        release = asyncio.ensure_future(lease.release())
-        await asyncio.sleep(0.05)
-        pending = not release.done()
-        release.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await release
-        await factory.drain(time.monotonic() + 0.05)
-        still_owned = engine.generate_calls[0].request_id in factory.sessions
-        engine.retire_now()
-        await factory.drain(time.monotonic() + 2)
-        return pending, still_owned, factory, engine
-
-    pending, still_owned, factory, engine = run(scenario())
-    assert pending and still_owned
-    assert len(factory.sessions) == 0
-
-
-# @spec SESS-REL-001
-def test_release_waits_for_an_explicit_retirement(build):
-    async def scenario():
-        engine = FakeEngine(retire_mode="manual")
-        engine, _, lease = await opened(build, engine)
-        await lease.flush()
-        release = asyncio.ensure_future(lease.release())
-        await asyncio.sleep(0.05)
-        waiting = not release.done()
-        engine.retire_now()
-        await asyncio.wait_for(release, 1)
-        return waiting
-
-    assert run(scenario()) is True
-
-
-# @spec SESS-REL-002
-def test_engine_death_between_completion_and_retirement_fails_release(build):
-    async def scenario():
-        engine = FakeEngine(retire_mode="manual")
-        engine, factory, lease = await opened(build, engine)
-        await lease.flush()
-        engine.kill()
-        error = await raised(lease.release())
-        return engine, factory, error
-
-    engine, factory, error = run(scenario())
-    failure(error, "engine_dead")
-    assert engine.generate_calls[0].request_id not in factory.sessions
-
-
-# @spec SESS-OWN-002, SESS-OWN-008
-def test_engine_death_before_retirement_is_a_cleanup_fault(build):
-    from vllm.v1.engine.exceptions import EngineDeadError
-
-    async def scenario():
-        import time
-
-        engine = FakeEngine(retire_mode="manual")
-        engine, factory, lease = await opened(build, engine)
-        await lease.flush()
-        release = asyncio.ensure_future(lease.release())
-        await wait_until(lambda: engine.wait_calls)
-        release.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await release
-        engine.kill()
-        faults = await factory.drain(time.monotonic() + 2)
-        return factory, faults
-
-    factory, faults = run(scenario())
-    assert [type(f) for f in faults] == [EngineDeadError]
-    assert len(factory.sessions) == 0
-
-
-# @spec SESS-REL-002
-@pytest.mark.parametrize("order", ["death-then-retire", "retire-then-death"])
-def test_death_is_checked_before_and_after_the_retirement_wait(build, order):
-    async def scenario():
-        engine = FakeEngine(retire_mode="manual")
-        engine, factory, lease = await opened(build, engine)
-        await lease.flush()
-        if order == "death-then-retire":
-            engine.kill()
-            engine.retire_now()
-        else:
-            engine.retire_now()
-            engine.kill()
-        return engine, factory, await raised(lease.release())
-
-    engine, factory, error = run(scenario())
-    failure(error, "engine_dead")
-    assert engine.generate_calls[0].request_id not in factory.sessions

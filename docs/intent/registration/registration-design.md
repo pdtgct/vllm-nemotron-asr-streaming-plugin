@@ -1449,8 +1449,10 @@ parser, tokenizer and renderer registries, model configuration hooks (`VerifyAnd
 `MODELS_CONFIG_MAP`), speech-to-text configuration, multimodal processing, `SupportsTranscription`,
 logging and Hub file helpers, which out-of-tree models use, are outside this table, as is the public
 client surface that the session and `register()` use (`AsyncLLM`, `StreamingInput`, `SamplingParams`,
-`RequestOutputKind`, and `StreamAdmissionError` and `EngineDeadError` from
-`vllm.v1.engine.exceptions`; see the HLD's Engine surface constraint). Adding a dependency means
+`RequestOutputKind`; `StreamAdmissionError`, `EngineDeadError` and `EngineGenerateError` from
+`vllm.v1.engine.exceptions`; and `EngineFaultedError`, `GenerationError`, `MaxQueuedTokensError`,
+`QueueOverflowError` and `VLLMValidationError` from `vllm.exceptions`, by which the session reads
+how a stream's `generate()` task ended; see the HLD's Engine surface constraint). Adding a dependency means
 adding it here and to the import-time check.
 
 ## Implementation notes
@@ -1639,10 +1641,7 @@ Each item names what is deferred, the trigger that reopens it and the shape of t
     `encoder_capture_sizes` when graphed execution is configured and
     `transaction_graph_populations` while transaction graphs are on; core names them in a failure
     of profiling, capture or capacity planning.
-13. **Session factory on the target core.** The session factory is not available on the target
-    core (HLD, Approach, section 2). Trigger and shape: the HLD's and the `session` design's Future
-    roadmap. Registration's part: `register()` keeps checking no client call, and the
-    `StreamAdmissionError` import stays on `vllm.v1.engine.exceptions`.
+13. (Unused. The numbers of this list are cited by other documents, so item 14 keeps its number.)
 14. **Multi-unit rows.** A row that schedules `k > 1` tokens fails its request (REG-STATE-014).
     The alternative, not built: run the row's tokens in order as `k` stream units, as vLLM and
     SGLang scan a multi-token prefill row from the request's state and write its final state once.

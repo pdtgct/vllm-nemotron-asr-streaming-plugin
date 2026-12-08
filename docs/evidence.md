@@ -1104,8 +1104,9 @@ Owed lists the records due on the target core now. These records wait on a trigg
   the round, for example the upper bound of a block-bootstrap interval for the pooled p95 ratio
   at most 1.10, with more blocks than the five of
   [Tiers 1 to 4 on plugin `61ffe98`](#tiers-1-to-4-on-plugin-61ffe98).
-- **Stage 2 records.** Trigger: the session factory runs on core's automatic admission
-  ([high-level design, Future roadmap](high-level-design.md#future-roadmap)). Shape: tier 2 and
+- **Stage 2 records.** Trigger: a tier 1 run against the `vllm-riva-frontend` release after
+  v0.4.0b3 and an A40 stage 2 round qualify the session factory
+  ([session design, Compatibility with frontends](intent/session/session-design.md#compatibility-with-frontends)). Shape: tier 2 and
   tier 3 entries for the frontend's routes on a recorded stage 2 commit.
 - **Latency parity with NVIDIA's NIM.** Trigger: tier 4 met on stage 1 with transaction graphs off
   and on, and a NIM that serves this checkpoint available. Shape: an entry comparing final latency

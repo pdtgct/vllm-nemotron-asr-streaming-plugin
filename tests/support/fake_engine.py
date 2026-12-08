@@ -1,44 +1,60 @@
 # SPDX-License-Identifier: Apache-2.0
-"""An in-process fake of the engine client path a streaming session uses.
+"""An in-process double of the target core's persistent-state stream.
 
-It models the stream-admission client path the session factory is designed
-over (the ``session`` design: ``AsyncLLM.generate(..., stream_admission=True)``,
-rejection outputs and ``AsyncLLM.wait_stream_retired``, vllm#67375). The
-target core (``pdtgct/vllm`` at ``9503e3b878``) provides none of that path:
-its ``generate`` admits a persistent-state stream automatically, so
-``create_session_factory`` refuses there (SESS-FAC-003) and a pass of the
-tests that use this double makes no claim for the target core (the session
-specs' scope; SESS-FAC-007).
+It models what the ``session`` design states about the target core
+(``pdtgct/vllm`` at ``9503e3b878``): ``AsyncLLM.generate(input_generator,
+sampling_params, request_id)`` on an engine client whose ``persistent_state``
+is ``True``. Line references are to that core: ``AL``
+``vllm/v1/engine/async_llm.py``, ``OP`` ``vllm/v1/engine/output_processor.py``.
 
-Where the target core defines a type the session reads, the double uses it
-(``RequestOutput``, ``CompletionOutput``, ``StreamingInput``,
-``EngineDeadError``, and ``StreamAdmissionError`` from
-``vllm.v1.engine.exceptions``, the public surface the registration design
-names). The path's own types, which the target core does not define, are
-modelled here: ``StreamAdmissionResult`` (exactly ``accepted``,
-``request_id`` and ``reason``; SESS-OPEN-007), carried by the refusal error as
-``result`` (``admission_error``), and ``StreamRejection``, carried by a
-rejection output as ``stream_rejection``. Line references below (``AL``
-``vllm/v1/engine/async_llm.py``, ``OP`` ``vllm/v1/engine/output_processor.py``)
-are to the stream-admission build the path was specified on.
+* **Validation and admission before the first read** (AL 670-870): refused
+  sampling parameters raise ``VLLMValidationError``; a dead engine raises
+  ``EngineDeadError``; ``check_admission`` raises ``EngineFaultedError``,
+  ``QueueOverflowError`` or ``MaxQueuedTokensError`` before the stream is
+  registered; then the stream is registered and core's admission call runs.
+  If that call raises (or is cancelled) the admission awaits a compensating
+  abort and re-raises (AL 856-864); a refusal raises
+  ``StreamAdmissionError(reason)``. Only then does core's input task start
+  reading the input generator.
+* **Read-ahead.** The input task advances the generator only with a credit in
+  hand, up to ``credits`` (``max_pending_stream_inputs``, default 8); a credit
+  returns when the consumer takes a turn end (AL 114-126, OP 115-173).
+* **Outputs.** A turn end is an output with ``finished=False`` whose completion
+  has a finish reason; a terminal output has ``finished=True``. Core frees a
+  stream's slot before it publishes a terminal output, and an error discards
+  undelivered outputs (OP 140-142).
+* **``generate()``'s handlers** (AL 1001-1052): cancellation awaits the abort
+  send, then re-raises; ``EngineDeadError`` re-raises without an abort; a
+  request error (``VLLMClientError``, ``GracefulHTTPError``,
+  ``GenerationError``) awaits the abort when the stream was registered, then
+  re-raises; an input-stream error awaits the abort, then raises its cause;
+  anything else awaits the abort, then raises ``EngineGenerateError`` from it.
+  ``finally`` cancels the input task (``q.close()``), which core may resume
+  inside the session's generator with ``CancelledError``.
 
-A test scripts the engine with *outcomes*:
+A test scripts the engine with *outcomes*, one entry per input read, in read
+order (an entry may be a list emitted in order; ``default`` applies after the
+list; ``close_outcome`` answers the close):
 
-* ``Park(label_ids, text)``: the unit's labels, then the park token that ends
-  the unit (a ``stop`` finish on a request that is not finished: a chunk
-  boundary, OP ``_is_chunk_boundary``).
-* ``Text(label_ids, text)``: labels and text without the park token.
-* ``Reject(reason)``: a rejection output; ``input_index`` is the 0-based yield
-  position of the input (OP ``_process_stream_rejection``: ``update_seq - 1``).
-* ``Finish(finish_reason, text)``: the request ends (``finished=True``).
-* ``Die()``: the engine dies; ``generate`` raises ``EngineDeadError``.
-* ``Fail(exception)``: ``generate`` raises that exception.
+* ``Park(label_ids, text)``: the unit's labels and text, then its turn end with
+  finish reason ``stop`` (the park token, the configuration's EOS, ends it).
+* ``TurnEnd(finish_reason, text)``: a turn end with another finish reason.
+* ``Text(label_ids, text)``: output without a finish reason.
+* ``Finish(finish_reason, text)``: the terminal output (``finished=True``).
+* ``RequestError(exception)``: core refuses the input: the slot is freed and
+  ``generate()`` raises the request error after its abort.
+* ``Fail(exception)``: the output handler propagates ``exception``; the slot is
+  still held, and ``generate()`` raises ``EngineGenerateError`` after its abort.
+* ``Die()``: the engine dies; every stream gets ``EngineDeadError``.
 * ``Silent()``: no output (the unit stays outstanding).
 
-``outcomes`` is consumed one entry per input read, in yield order; an entry
-may be a list of outcomes emitted in order. ``default`` applies when the list
-is exhausted. ``close_outcome`` is what the close (generator exhaustion)
-produces.
+Controls for tests: ``hold_abort`` / ``fail_abort`` (and the per-request
+``abort_gates``, the seam's ``slow_engine_abort`` / ``fail_engine_abort``)
+hold or fail the abort send ``generate()`` awaits; ``pause_generation``,
+``shutdown``, ``operator_abort`` and ``abort_idle`` end held streams with an
+``abort`` finish; ``kill`` kills the engine. ``held`` is the set of caller IDs
+whose stream core still holds; ``engine_calls`` and ``events`` record what the
+engine did.
 """
 
 from __future__ import annotations
@@ -46,8 +62,10 @@ from __future__ import annotations
 import asyncio
 import time
 import uuid
+from collections import deque
 from collections.abc import AsyncGenerator, Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -64,27 +82,33 @@ ROW_WIDTH = 17_927
 DEFAULT_BLANK = BLANK
 
 
-# ------------------------------------------- stream-admission client path
+def vx() -> SimpleNamespace:
+    """The target core's types the double uses, imported on first use so this
+    module imports without vLLM."""
+    from vllm import exceptions as ve
+    from vllm.engine.protocol import StreamingInput
+    from vllm.outputs import CompletionOutput, RequestOutput
+    from vllm.sampling_params import RequestOutputKind, SamplingParams
+    from vllm.v1.engine import exceptions as ee
 
-
-@dataclass(frozen=True)
-class StreamAdmissionResult:
-    """An admission result of the stream-admission client path (the
-    ``session`` design, Factory ownership, Refusal result): exactly the three
-    fields ``accepted``, ``request_id`` and ``reason`` (SESS-OPEN-007)."""
-
-    accepted: bool
-    request_id: str
-    reason: str | None
-
-
-@dataclass(frozen=True)
-class StreamRejection:
-    """A rejection output's record on the stream-admission client path: the
-    0-based yield position of the refused input and the reason."""
-
-    input_index: int
-    reason: str
+    return SimpleNamespace(
+        VLLMClientError=ve.VLLMClientError,
+        VLLMValidationError=ve.VLLMValidationError,
+        GracefulHTTPError=ve.GracefulHTTPError,
+        GenerationError=ve.GenerationError,
+        RetryableRequestError=ve.RetryableRequestError,
+        QueueOverflowError=ve.QueueOverflowError,
+        MaxQueuedTokensError=ve.MaxQueuedTokensError,
+        EngineFaultedError=ve.EngineFaultedError,
+        EngineDeadError=ee.EngineDeadError,
+        EngineGenerateError=ee.EngineGenerateError,
+        StreamAdmissionError=ee.StreamAdmissionError,
+        StreamingInput=StreamingInput,
+        CompletionOutput=CompletionOutput,
+        RequestOutput=RequestOutput,
+        RequestOutputKind=RequestOutputKind,
+        SamplingParams=SamplingParams,
+    )
 
 
 # ---------------------------------------------------------------- outcomes
@@ -92,16 +116,29 @@ class StreamRejection:
 
 @dataclass
 class Park:
+    """A unit's labels and text, then its turn end (``stop``: the park)."""
+
     label_ids: tuple[int, ...] = ()
     text: str = ""
     delay: float = 0.0
-    #: Emit the labels and the park token as two outputs, not one.
+    #: Emit the labels and text, then the turn end, as two outputs.
     split: bool = False
+    #: Put the park token (EOS) at the end of the turn end's token IDs.
+    park_token: bool = True
+
+
+@dataclass
+class TurnEnd:
+    """A turn end (``finished=False``) with ``finish_reason``."""
+
+    finish_reason: str = "length"
+    text: str = ""
+    delay: float = 0.0
 
 
 @dataclass
 class Text:
-    """Label tokens and delta text of a unit, without the park token."""
+    """Label tokens and delta text without a finish reason."""
 
     label_ids: tuple[int, ...] = ()
     text: str = ""
@@ -109,17 +146,29 @@ class Text:
 
 
 @dataclass
-class Reject:
-    reason: str
+class Finish:
+    """The terminal output (``finished=True``)."""
+
+    finish_reason: str = "stop"
+    text: str = ""
     delay: float = 0.0
-    #: Override the reported input_index (default: the yield position).
-    input_index: int | None = None
 
 
 @dataclass
-class Finish:
-    finish_reason: str = "stop"
-    text: str = ""
+class RequestError:
+    """Core refuses the input: it frees the stream and ``generate()`` raises
+    ``exception`` (a request error) after its abort."""
+
+    exception: BaseException
+    delay: float = 0.0
+
+
+@dataclass
+class Fail:
+    """The output handler propagates ``exception`` to the stream; core still
+    holds it until ``generate()``'s abort."""
+
+    exception: BaseException
     delay: float = 0.0
 
 
@@ -129,21 +178,8 @@ class Die:
 
 
 @dataclass
-class Fail:
-    exception: BaseException
-    delay: float = 0.0
-
-
-@dataclass
 class Silent:
     pass
-
-
-@dataclass
-class Delay:
-    """A retirement result: wait ``seconds``, then return."""
-
-    seconds: float
 
 
 # --------------------------------------------------------------- recording
@@ -154,452 +190,76 @@ class GenerateCall:
     request_id: str
     prompt: Any
     sampling_params: Any
-    stream_admission: bool
     kwargs: dict[str, Any]
 
 
+class _InputStreamError(Exception):
+    """Core's ``InputStreamError`` (AL 129-138): wraps an exception from the
+    input task so ``generate()`` raises its cause."""
+
+    def __init__(self, cause: Exception) -> None:
+        self.cause = cause
+        super().__init__(str(cause))
+
+
+class _Collector:
+    """Core's ``StreamingInputOutputCollector``, reduced: an exception
+    discards undelivered outputs; taking a turn end returns a credit."""
+
+    def __init__(self) -> None:
+        self.items: deque[Any] = deque()
+        self.ready = asyncio.Event()
+        self.credits: asyncio.Semaphore | None = None
+
+    def put(self, item: Any) -> None:
+        if isinstance(item, BaseException):
+            self.items.clear()
+        self.items.append(item)
+        self.ready.set()
+
+    async def get(self) -> Any:
+        while not self.items:
+            self.ready.clear()
+            await self.ready.wait()
+        item = self.items.popleft()
+        if isinstance(item, BaseException):
+            raise item
+        if self.credits is not None and is_turn_end(item):
+            self.credits.release()
+        return item
+
+
 @dataclass
-class FakeRequest:
+class FakeStream:
     request_id: str
+    collector: _Collector = field(default_factory=_Collector)
     inputs: list[Any] = field(default_factory=list)
-    reserved: bool = True
-    ended: bool = False
-    #: The input generator was exhausted: the close was sent (AL 897-902).
+    #: The output processor tracks the stream (AL ``has_request``).
+    registered: bool = False
+    #: Core holds the stream's slot (counts against its active limit).
+    held: bool = False
+    admitted: bool = False
     input_exhausted: bool = False
-    retired: bool = False
-    cancelled_by_client: bool = False
-    queue: asyncio.Queue = field(default_factory=asyncio.Queue)
-    ended_event: asyncio.Event = field(default_factory=asyncio.Event)
-    #: Admission reply, output completion and retirement are independent.
-    reply_arrived: asyncio.Event = field(default_factory=asyncio.Event)
-    slot_free: asyncio.Event = field(default_factory=asyncio.Event)
-    reply_task: asyncio.Task | None = None
+    first_read: bool = False
     input_task: asyncio.Task | None = None
+    #: The ``generate()`` body has exited.
+    generator_exited: bool = False
 
 
-class FakeEngine:
-    """The fake engine client. See the module docstring."""
-
-    def __init__(
-        self,
-        *,
-        blank: int | None = None,
-        retire_mode: str = "auto",
-        outcomes: list[Any] | None = None,
-        default: Any = None,
-        close_outcome: Any = None,
-        admission: Any = None,
-        admission_delay: float = 0.0,
-        first_read_delay: float = 0.0,
-        retire: list[Any] | None = None,
-        cancel_raises: BaseException | None = None,
-    ) -> None:
-        blank = DEFAULT_BLANK if blank is None else blank
-        self.blank = blank
-        #: "auto": the slot retires once the stream has ended and the
-        #: admission reply has arrived. "manual": only ``retire_now()`` frees it
-        #: (core releases the reservation through the retirement callback
-        #: after the worker fence, not when output ends: core_client.py
-        #: ~1075, state_scheduler.py ~279).
-        self.retire_mode = retire_mode
-        self._dead = asyncio.Event()
-        self.park_id = blank + 1
-        self.outcomes = list(outcomes or [])
-        self.default = default if default is not None else Park()
-        self.close_outcome = close_outcome if close_outcome is not None else Finish()
-        #: None (accept), a StreamAdmissionReason string (refuse), "hang",
-        #: "end" (generate ends without reading), or an exception instance.
-        self.admission = admission
-        self.admission_delay = admission_delay
-        self.first_read_delay = first_read_delay
-        #: One entry per wait_stream_retired call: None (return), an exception
-        #: instance (raise), a Delay, "hang"; absent entries mean "natural".
-        self.retire = list(retire or [])
-        self.cancel_raises = cancel_raises
-        self.errored = False
-
-        self.generate_calls: list[GenerateCall] = []
-        self.requests: dict[str, FakeRequest] = {}
-        self.inputs: list[Any] = []
-        self.sampling_params: list[Any] = []
-        self.aborted: list[str] = []
-        self.wait_calls: list[str] = []
-        self.events: list[tuple] = []
-        self.unexpected: list[str] = []
-        #: Called with the GenerateCall when the generate body starts running.
-        self.on_generate_started: Callable[[GenerateCall], None] | None = None
-        self._hang = asyncio.Event()  # never set
-
-    # ------------------------------------------------------------ plumbing
-
-    def __getattr__(self, name: str) -> Any:
-        # Only generate / wait_stream_retired are part of the client path the
-        # session is allowed to use (no engine_core, add_request, abort ...).
-        if name.startswith("__") or name in {"_hang"}:
-            raise AttributeError(name)
-        self.unexpected.append(name)
-        raise AttributeError(name)
-
-    def only(self) -> FakeRequest:
-        assert len(self.requests) == 1, list(self.requests)
-        return next(iter(self.requests.values()))
-
-    def _log(self, *event: Any) -> None:
-        self.events.append(event)
-
-    # ------------------------------------------------------------- outputs
-
-    def _output(
-        self,
-        request_id: str,
-        *,
-        text: str = "",
-        token_ids: tuple[int, ...] = (),
-        finish_reason: str | None = None,
-        finished: bool = False,
-        rejection: Any = None,
-    ):
-        from vllm.outputs import CompletionOutput, RequestOutput
-
-        completion = CompletionOutput(
-            index=0,
-            text=text,
-            token_ids=list(token_ids),
-            cumulative_logprob=None,
-            logprobs=None,
-            finish_reason=finish_reason,
-        )
-        output = RequestOutput(
-            request_id=request_id,
-            prompt=None,
-            prompt_token_ids=None,
-            prompt_logprobs=None,
-            outputs=[completion],
-            finished=finished,
-        )
-        # The stream-admission path's rejection record; the target core's
-        # RequestOutput has no such field, so it is set as an attribute.
-        output.stream_rejection = rejection
-        return output
-
-    def _outputs_for(self, req: FakeRequest, position: int, outcome: Any) -> list:
-        rid = req.request_id
-        if isinstance(outcome, Park):
-            ids = tuple(outcome.label_ids)
-            if outcome.split:
-                return [
-                    self._output(rid, text=outcome.text, token_ids=ids),
-                    self._output(rid, token_ids=(self.park_id,), finish_reason="stop"),
-                ]
-            # OP 1010-1031: a unit ends at a chunk boundary (finish_reason on
-            # a request that has not finished); the park token ends it.
-            return [
-                self._output(
-                    rid,
-                    text=outcome.text,
-                    token_ids=ids + (self.park_id,),
-                    finish_reason="stop",
-                )
-            ]
-        if isinstance(outcome, Text):
-            return [
-                self._output(rid, text=outcome.text, token_ids=tuple(outcome.label_ids))
-            ]
-        if isinstance(outcome, Reject):
-            index = position if outcome.input_index is None else outcome.input_index
-            # OP 1029: StreamRejection(update_seq - 1, ...) == yield position.
-            return [self._output(rid, rejection=StreamRejection(index, outcome.reason))]
-        if isinstance(outcome, Finish):
-            return [
-                self._output(
-                    rid,
-                    text=outcome.text,
-                    finish_reason=outcome.finish_reason,
-                    finished=True,
-                )
-            ]
-        raise AssertionError(f"not an output outcome: {outcome!r}")
-
-    async def _emit(self, req: FakeRequest, position: int, outcome: Any) -> None:
-        items = outcome if isinstance(outcome, list) else [outcome]
-        for item in items:
-            if isinstance(item, Silent):
-                continue
-            await asyncio.sleep(getattr(item, "delay", 0.0))
-            # OP 140-175 first_end_wins: nothing after the first end counts.
-            if req.ended:
-                return
-            if isinstance(item, Die):
-                self.kill()
-                return
-            if isinstance(item, Fail):
-                self._end(req, item.exception)
-                return
-            for out in self._outputs_for(req, position, item):
-                self._log("emit", req.request_id, position, type(item).__name__)
-                req.queue.put_nowait(out)
-                if out.finished:
-                    self._end(req, None, queue_done=True)
-
-    def _end(
-        self,
-        req: FakeRequest,
-        error: BaseException | None,
-        *,
-        queue_done: bool = False,
-    ) -> None:
-        if error is not None and not req.ended:
-            req.queue.put_nowait(error)
-        if req.ended:
-            return
-        req.ended = True
-        req.ended_event.set()
-        self._log("ended", req.request_id)
-        self._maybe_free(req)
-
-    def _maybe_free(self, req: FakeRequest) -> None:
-        if (
-            self.retire_mode == "auto"
-            and req.ended
-            and req.reply_arrived.is_set()
-            and not self.errored
-            and not req.slot_free.is_set()
-        ):
-            req.slot_free.set()
-            req.reserved = False  # AL 800-803 ``release`` callback.
-
-    def retire_now(self, request_id: str | None = None) -> None:
-        """Retire a stream explicitly (``retire_mode="manual"``)."""
-        req = self.requests[request_id] if request_id else self.only()
-        req.slot_free.set()
-        req.reserved = False
-        self._log("retire", req.request_id)
-
-    # ------------------------------------------------------------- control
-
-    def end_request(self, outcome: Any, request_id: str | None = None) -> None:
-        """End a live request from the engine side (deadline, operator abort,
-        error). ``Finish("abort")`` is an idle abort."""
-        req = self.requests[request_id] if request_id else self.only()
-        self._log("engine_end", req.request_id)
-        if isinstance(outcome, Fail):
-            self._end(req, outcome.exception)
-            return
-        for out in self._outputs_for(req, -1, outcome):
-            req.queue.put_nowait(out)
-        self._end(req, None)
-
-    def abort_idle(self, request_id: str | None = None) -> None:
-        self.end_request(Finish("abort"), request_id)
-
-    def kill(self) -> None:
-        """The engine dies (AL 478: ``if self.errored: raise EngineDeadError``)."""
-        from vllm.v1.engine.exceptions import EngineDeadError
-
-        self.errored = True
-        self._dead.set()
-        for req in self.requests.values():
-            if not req.ended:
-                self._end(req, EngineDeadError())
-
-    # ------------------------------------------------------------ generate
-
-    async def generate(
-        self,
-        prompt: AsyncGenerator,
-        sampling_params: Any,
-        request_id: str,
-        *,
-        stream_admission: bool = False,
-        **kwargs: Any,
-    ):
-        from vllm.v1.engine.exceptions import EngineDeadError
-
-        call = GenerateCall(
-            request_id, prompt, sampling_params, stream_admission, dict(kwargs)
-        )
-        self.generate_calls.append(call)
-        self.sampling_params.append(sampling_params)
-        if self.on_generate_started is not None:
-            self.on_generate_started(call)
-        self._log("generate", request_id)
-        req: FakeRequest | None = None
-        try:
-            # AL 475-480 / 928-935: invalid sampling parameters are refused
-            # before admission.
-            if stream_admission:
-                _validate_sampling_params(sampling_params)
-            if self.errored:  # AL 478
-                raise EngineDeadError()
-            if not stream_admission:
-                raise AssertionError("session must use stream_admission=True")
-            # AL 786-790: a reserved caller ID is refused.
-            earlier = self.requests.get(request_id)
-            if earlier is not None and earlier.reserved:
-                raise refused(request_id, "request_id_in_use")
-            req = FakeRequest(request_id)
-            self.requests[request_id] = req
-
-            async def reply(req=req):
-                await asyncio.sleep(self.admission_delay)
-                if self.admission != "hang":
-                    req.reply_arrived.set()
-                    self._maybe_free(req)
-
-            req.reply_task = asyncio.ensure_future(reply())
-            # The reply is independent of this call: a cancelled generate
-            # still has to wait for it before the slot can retire.
-            await asyncio.shield(req.reply_arrived.wait())
-            admission = self.admission
-            if admission == "end":
-                self._end(req, None)
-                return
-            if isinstance(admission, BaseException):
-                self._end(req, None)
-                raise admission
-            if isinstance(admission, str):
-                # AL 861-863: ``raise StreamAdmissionError(result)``.
-                self._end(req, None)
-                raise refused(request_id, admission)
-            self._log("admitted", request_id)
-            req.input_task = asyncio.ensure_future(self._handle_inputs(req, prompt))
-            while True:
-                item = await req.queue.get()
-                if isinstance(item, BaseException):
-                    raise item
-                yield item
-                if item.finished:
-                    return
-        except (asyncio.CancelledError, GeneratorExit):
-            # AL 1070-1078: a cancelled generate aborts the request.
-            if req is not None and not req.ended:
-                self.aborted.append(request_id)
-                self._log("aborted", request_id)
-                if self.admission == "hang":
-                    # An abort releases a hung admission.
-                    req.reply_arrived.set()
-                self._end(req, None)
-            if self.cancel_raises is not None:
-                raise self.cancel_raises from None
-            raise
-        finally:
-            if req is not None:
-                req.ended_event.set()
-                if req.input_task is not None and not req.input_task.done():
-                    req.input_task.cancel()
-
-    async def _handle_inputs(self, req: FakeRequest, input_stream: Any) -> None:
-        """Mirrors AL 866-910 ``handle_inputs``."""
-        from vllm.engine.protocol import StreamingInput
-
-        await asyncio.sleep(self.first_read_delay)
-        position = 0
-        try:
-            async for chunk in input_stream:
-                # AL 869: stop once the session has ended.
-                if req.ended:
-                    return
-                # AL 877-895: process_inputs / extract_prompt_components run
-                # on every input; a failure aborts the session.
-                if not isinstance(chunk, StreamingInput):
-                    raise TypeError("input is not a StreamingInput")
-                _validate_prompt(chunk.prompt)
-                if chunk.sampling_params:
-                    _validate_sampling_params(chunk.sampling_params)
-                req.inputs.append(chunk)
-                self.inputs.append(chunk)
-                self._log("read", req.request_id, position, time.monotonic())
-                if position < len(self.outcomes):
-                    outcome = self.outcomes[position]
-                else:
-                    outcome = self.default
-                asyncio.ensure_future(self._emit(req, position, outcome))
-                position += 1
-            if not req.ended:
-                # AL 897-902: the close, numbered update_seq + 1.
-                req.input_exhausted = True
-                self._log("close", req.request_id)
-                close = self.close_outcome
-                if isinstance(close, Reject):
-                    # OP 1020-1023: a rejected close aborts the session.
-                    close = Finish("abort", delay=close.delay)
-                asyncio.ensure_future(self._emit(req, position, close))
-        except (asyncio.CancelledError, GeneratorExit):
-            pass
-        except Exception as error:
-            # AL 908-925: the input task aborts the session; generate raises
-            # the cause.
-            if not req.ended:
-                self.aborted.append(req.request_id)
-                self._end(req, error)
-
-    # ------------------------------------------------------ retirement wait
-
-    async def wait_stream_retired(self, request_id: str) -> None:
-        """Mirrors AL 937-956."""
-        from vllm.v1.engine.exceptions import EngineDeadError
-
-        self.wait_calls.append(request_id)
-        self._log("wait", request_id)
-        req = self.requests.get(request_id)
-        if req is None:
-            raise ValueError(f"No stream was admitted under {request_id!r}")
-        script = self.retire.pop(0) if self.retire else "natural"
-        if isinstance(script, BaseException):
-            raise script
-        if isinstance(script, Delay):
-            await asyncio.sleep(script.seconds)
-            return
-        if script == "hang":
-            await self._hang.wait()
-        if script is None:
-            return
-        # Natural: core checks for death before waiting and again after
-        # waking (core_client.py ~1095-1112), so a death after the slot
-        # freed still fails the wait.
-        if self.errored:
-            raise EngineDeadError()
-        if not req.slot_free.is_set():
-            waiters = [
-                asyncio.ensure_future(req.slot_free.wait()),
-                asyncio.ensure_future(self._dead.wait()),
-            ]
-            try:
-                await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
-            finally:
-                for w in waiters:
-                    w.cancel()
-        if self.errored:
-            raise EngineDeadError()
-        if req.retired:
-            # The retirement is no longer tracked (AL 951-956).
-            raise ValueError(f"Stream {request_id!r} already retired")
-        if self.admission is not None and isinstance(self.admission, str):
-            if self.admission not in ("hang", "end"):
-                raise refused(request_id, self.admission)
-        req.retired = True
-        self._log("retired", request_id)
+def is_turn_end(output: Any) -> bool:
+    """OP ``_is_chunk_boundary``: a finish reason on an unfinished output."""
+    return not getattr(output, "finished", True) and any(
+        c.finish_reason is not None for c in output.outputs
+    )
 
 
-# --------------------------------------------- seam conformance arrangements
-
-
-async def perform(block: Any) -> Any:
-    """Park on ``block`` (a ``vllm_riva_frontend_dev.Block``, duck-typed so
-    this module imports no frontend), then do what it says: raise the
-    exception of a ``Raise``, else return the value of a ``Return``."""
-    await block.park()
-    then = getattr(block, "then", None)
-    exc = getattr(then, "exc", None)
-    if exc is not None:
-        raise exc
-    return getattr(then, "value", None)
+# ------------------------------------------------------------------- gates
 
 
 @dataclass
 class Gate:
-    """A parked call for ``SeamEngine``'s arrangements, without the frontend:
-    ``park`` waits for ``release()``; ``exc`` then makes the call raise."""
+    """A parked call: ``park`` waits for ``release()``; ``exc`` then makes the
+    call raise. Duck-compatible with ``vllm_riva_frontend_dev.Block``."""
 
     exc: BaseException | None = None
     entered: asyncio.Event = field(default_factory=asyncio.Event)
@@ -617,184 +277,737 @@ class Gate:
         self.released.set()
 
 
-class SeamEngine(FakeEngine):
-    """The fake engine with the arrangements the frontend's seam conformance
-    suite asks for, each an effect at the engine boundary a real engine client
-    can show:
+async def perform(block: Any) -> Any:
+    """Park on ``block`` (a ``Gate`` or a ``vllm_riva_frontend_dev.Block``,
+    duck-typed so this module imports no frontend), then do what it says:
+    raise the exception of a ``Raise``, else return the value of a
+    ``Return``."""
+    await block.park()
+    then = getattr(block, "then", None)
+    exc = getattr(then, "exc", None)
+    if exc is not None:
+        raise exc
+    return getattr(then, "value", None)
 
-    * ``open_gates``: the next ``generate`` call parks before admission (its
-      task has taken its first step: the call is recorded) until the gate is
-      released.
-    * ``refusals``: the next ``generate`` call is refused with that reason.
-    * ``abort_gates[caller_id]`` / ``next_abort_gates``: once the request's
-      ``generate`` is cancelled (the client aborted the request and the stream
-      ended in the engine), the cancellation handler awaits the gate before it
-      ends, as ``AsyncLLM``'s handler awaits the engine abort; a ``Raise`` makes
-      the handler raise.
-    * ``outcome_gates[caller_id]``: the next unit outcome of that request (or
-      its close) waits for the gate; a ``Raise`` ends the request with it.
-    * ``release_gates[caller_id]``: the next retirement wait for that caller ID
-      from outside the factory's own tasks parks on the gate.
-    * ``cleanup_gates``: the next retirement wait made by a factory task
-      parks on the gate.
-    * ``fail_request(caller_id, exc)``: ``generate`` for that request raises
-      ``exc``.
 
-    ``engine_calls[caller_id]`` lists what that request's ``generate`` did:
-    ``"generate"``, then ``"abort"`` when it was cancelled. ``in_handler``
-    holds the tasks currently inside the cancellation handler.
-    ``is_factory_task`` tells whether the current task is one the factory
-    created (set by the adapter)."""
+_GENERATE_KEYWORDS = frozenset(
+    {
+        "prompt_text",
+        "lora_request",
+        "tokenization_kwargs",
+        "trace_headers",
+        "priority",
+        "data_parallel_rank",
+        "session_id",
+        "kv_hints",
+        "reasoning_ended",
+        "reasoning_parser_kwargs",
+    }
+)
 
-    def __init__(self, **kw: Any) -> None:
-        super().__init__(**kw)
+
+class FakeEngine:
+    """The engine double. See the module docstring."""
+
+    def __init__(
+        self,
+        *,
+        blank: int | None = None,
+        persistent_state: bool = True,
+        outcomes: list[Any] | None = None,
+        default: Any = None,
+        close_outcome: Any = None,
+        admission: Any = None,
+        admission_delay: float = 0.0,
+        first_read_delay: float = 0.0,
+        credits: int = 8,
+        max_active: int | None = None,
+        refuse_input_at: int | None = None,
+        end_at_first_read: Any = None,
+    ) -> None:
+        blank = DEFAULT_BLANK if blank is None else blank
+        self.blank = blank
+        self.park_id = blank + 1
+        self.persistent_state = persistent_state
+        self.outcomes = list(outcomes or [])
+        self.default = default if default is not None else Park()
+        self.close_outcome = close_outcome if close_outcome is not None else Finish()
+        #: None (admit), "hang" (the admission call never returns), "end"
+        #: (admitted, then a terminal ``abort`` before the first read), a
+        #: refusal reason, or an exception instance. ``EngineFaultedError``,
+        #: ``QueueOverflowError``, ``MaxQueuedTokensError``,
+        #: ``VLLMValidationError`` and ``EngineDeadError`` are raised before the
+        #: stream is registered; any other exception by the admission call.
+        self.admission = admission
+        self.admission_delay = admission_delay
+        self.first_read_delay = first_read_delay
+        self.credit_limit = credits
+        #: ``--max-num-active-seqs``: refuse with ``active_limit`` at this many
+        #: held streams.
+        self.max_active = max_active
+        #: Core's frontend refuses the input at this read position
+        #: (``VLLMValidationError`` from the input task).
+        self.refuse_input_at = refuse_input_at
+        #: Published just before the first read (the open race, SESS-OPEN-003).
+        self.end_at_first_read = end_at_first_read
+        self.paused = False
+        self.errored = False
+        self._dead: asyncio.Event | None = None
+
+        self.generate_calls: list[GenerateCall] = []
+        self.streams: dict[str, FakeStream] = {}
+        self.inputs: list[Any] = []
+        self.sampling_params: list[Any] = []
+        #: Caller IDs, once per abort send ``generate()`` or admission began.
+        self.aborted: list[str] = []
+        #: Abort sends that were interrupted by a cancellation.
+        self.interrupted_aborts: list[str] = []
         self.engine_calls: dict[str, list[str]] = {}
-        self.open_gates: list[Any] = []
-        self.refusals: list[str] = []
+        self.events: list[tuple] = []
+        self.unexpected: list[str] = []
+        #: Gates on the abort send of one request's ``generate()``, and on the
+        #: next ones whatever their request.
         self.abort_gates: dict[str, Any] = {}
         self.next_abort_gates: list[Any] = []
+        #: Gates on the next admission call (parked while core admits).
+        self.open_gates: list[Any] = []
+        #: Refusal reasons for the next admissions.
+        self.refusals: list[str] = []
+        #: Gates on the next unit outcome of one request.
         self.outcome_gates: dict[str, Any] = {}
-        self.release_gates: dict[str, Any] = {}
-        self.cleanup_gates: list[Any] = []
+        #: Tasks currently parked in an abort send.
         self.in_handler: set[asyncio.Task] = set()
-        self.is_factory_task: Callable[[], bool] = lambda: False
+        #: Called with the GenerateCall when the generate body starts running.
+        self.on_generate_started: Callable[[GenerateCall], None] | None = None
 
-    async def generate(
+    # ------------------------------------------------------------ plumbing
+
+    def __getattr__(self, name: str) -> Any:
+        # The session uses only ``generate`` and ``persistent_state``.
+        if name.startswith("__"):
+            raise AttributeError(name)
+        self.unexpected.append(name)
+        raise AttributeError(name)
+
+    @property
+    def dead(self) -> asyncio.Event:
+        if self._dead is None:
+            self._dead = asyncio.Event()
+            if self.errored:
+                self._dead.set()
+        return self._dead
+
+    @property
+    def held(self) -> set[str]:
+        return {rid for rid, s in self.streams.items() if s.held}
+
+    def only(self) -> FakeStream:
+        assert len(self.streams) == 1, list(self.streams)
+        return next(iter(self.streams.values()))
+
+    def stream(self, request_id: str | None = None) -> FakeStream:
+        return self.streams[request_id] if request_id else self.only()
+
+    def last_id(self) -> str:
+        return self.generate_calls[-1].request_id
+
+    def admitting(self) -> bool:
+        """The latest stream's admission call is in flight or done."""
+        return bool(self.generate_calls) and ("admit", self.last_id()) in self.events
+
+    def _log(self, *event: Any) -> None:
+        self.events.append(event)
+
+    def _call(self, request_id: str, what: str) -> None:
+        self.engine_calls.setdefault(request_id, []).append(what)
+
+    # ------------------------------------------------------------- outputs
+
+    def _output(
         self,
-        prompt: AsyncGenerator,
-        sampling_params: Any,
         request_id: str,
         *,
-        stream_admission: bool = False,
-        **kwargs: Any,
-    ):
-        self.engine_calls.setdefault(request_id, []).append("generate")
-        if self.next_abort_gates:
-            self.abort_gates[request_id] = self.next_abort_gates.pop(0)
-        open_gate = self.open_gates.pop(0) if self.open_gates else None
-        refusal_reason = self.refusals.pop(0) if self.refusals else None
-        try:
-            if open_gate is not None:
-                await perform(open_gate)
-            if refusal_reason is not None:
-                self.generate_calls.append(
-                    GenerateCall(
-                        request_id, prompt, sampling_params, stream_admission, kwargs
-                    )
-                )
-                raise refused(request_id, refusal_reason)
-            stream = super().generate(
-                prompt,
-                sampling_params,
-                request_id,
-                stream_admission=stream_admission,
-                **kwargs,
-            )
-            try:
-                async for item in stream:
-                    yield item
-            finally:
-                await stream.aclose()
-        except asyncio.CancelledError:
-            # The request was aborted (the inner generate ended it in the
-            # engine); the handler now awaits the abort's completion.
-            self.engine_calls[request_id].append("abort")
-            task = asyncio.current_task()
-            gate = self.abort_gates.pop(request_id, None)
-            if gate is not None and task is not None:
-                self.in_handler.add(task)
-                try:
-                    await perform(gate)
-                finally:
-                    self.in_handler.discard(task)
-            raise
+        text: str = "",
+        token_ids: tuple[int, ...] = (),
+        finish_reason: str | None = None,
+        finished: bool = False,
+    ) -> Any:
+        v = vx()
+        completion = v.CompletionOutput(
+            index=0,
+            text=text,
+            token_ids=list(token_ids),
+            cumulative_logprob=None,
+            logprobs=None,
+            finish_reason=finish_reason,
+        )
+        return v.RequestOutput(
+            request_id=request_id,
+            prompt=None,
+            prompt_token_ids=None,
+            prompt_logprobs=None,
+            outputs=[completion],
+            finished=finished,
+        )
 
-    async def _emit(self, req: FakeRequest, position: int, outcome: Any) -> None:
-        gate = self.outcome_gates.pop(req.request_id, None)
+    def _outputs_for(self, rid: str, outcome: Any) -> list[Any]:
+        if isinstance(outcome, Park):
+            ids = tuple(outcome.label_ids)
+            park = (self.park_id,) if outcome.park_token else ()
+            if outcome.split:
+                return [
+                    self._output(rid, text=outcome.text, token_ids=ids),
+                    self._output(rid, token_ids=park, finish_reason="stop"),
+                ]
+            return [
+                self._output(
+                    rid, text=outcome.text, token_ids=ids + park, finish_reason="stop"
+                )
+            ]
+        if isinstance(outcome, TurnEnd):
+            return [
+                self._output(
+                    rid, text=outcome.text, finish_reason=outcome.finish_reason
+                )
+            ]
+        if isinstance(outcome, Text):
+            return [
+                self._output(rid, text=outcome.text, token_ids=tuple(outcome.label_ids))
+            ]
+        if isinstance(outcome, Finish):
+            return [
+                self._output(
+                    rid,
+                    text=outcome.text,
+                    finish_reason=outcome.finish_reason,
+                    finished=True,
+                )
+            ]
+        raise AssertionError(f"not an output outcome: {outcome!r}")
+
+    def _free(self, s: FakeStream, why: str) -> None:
+        if s.held:
+            s.held = False
+            self._log("freed", s.request_id, why)
+
+    def _publish(self, s: FakeStream, output: Any, position: int, kind: str) -> None:
+        """Hand an output to the stream's consumer; a terminal output frees
+        the slot first and ends the output processor's tracking."""
+        if not s.registered:
+            return
+        if output.finished:
+            self._free(s, "terminal")
+            s.registered = False
+        self._log("emit", s.request_id, position, kind)
+        if is_turn_end(output):
+            self._log(
+                "turn_end", s.request_id, position, output.outputs[0].finish_reason
+            )
+        s.collector.put(output)
+
+    def _apply(self, s: FakeStream, position: int, item: Any) -> None:
+        v = vx()
+        if isinstance(item, Silent):
+            return
+        if isinstance(item, Die):
+            self.kill()
+            return
+        if isinstance(item, RequestError):
+            # Core finishes the request with an error (freeing it) and the
+            # output processor raises the request error (OP 812-820).
+            if s.registered:
+                self._free(s, "request_error")
+                s.registered = False
+                self._log("request_error", s.request_id, position)
+                s.collector.put(item.exception)
+            return
+        if isinstance(item, Fail):
+            if s.registered:
+                self._log("fail", s.request_id, position)
+                s.collector.put(item.exception)
+            return
+        if isinstance(item, v.EngineDeadError):
+            if s.registered:
+                s.registered = False
+                self._free(s, "engine_dead")
+                s.collector.put(item)
+            return
+        for out in self._outputs_for(s.request_id, item):
+            self._publish(s, out, position, type(item).__name__)
+
+    async def _emit(self, s: FakeStream, position: int, outcome: Any) -> None:
+        items = outcome if isinstance(outcome, list) else [outcome]
+        gate = self.outcome_gates.pop(s.request_id, None)
         if gate is not None:
             try:
                 await perform(gate)
             except asyncio.CancelledError:
                 raise
-            except BaseException as error:
-                self._end(req, error)
+            except BaseException as error:  # noqa: BLE001
+                self.fail_request(s.request_id, error)
                 return
-        await super()._emit(req, position, outcome)
+        for item in items:
+            await asyncio.sleep(getattr(item, "delay", 0.0))
+            if not s.registered:
+                return
+            self._apply(s, position, item)
+
+    # ------------------------------------------------------------- control
+
+    def kill(self) -> None:
+        """The engine dies: every tracked stream gets one ``EngineDeadError``
+        (the output handler's ``propagate_error``) and nothing stays held."""
+        v = vx()
+        self.errored = True
+        self.dead.set()
+        error = v.EngineDeadError()
+        for s in self.streams.values():
+            self._free(s, "engine_dead")
+            if s.registered:
+                s.registered = False
+                s.collector.put(error)
+        self._log("dead")
+
+    def end_stream(self, outcome: Any, request_id: str | None = None) -> None:
+        """End a stream from the engine side with ``outcome`` (``Finish``,
+        ``RequestError``, ``Fail`` or an ``EngineDeadError`` instance)."""
+        s = self.stream(request_id)
+        self._log("engine_end", s.request_id, type(outcome).__name__)
+        self._apply(s, -1, outcome)
+
+    def abort_idle(self, request_id: str | None = None) -> None:
+        """Core ends a held stream with an ``abort`` finish."""
+        self.end_stream(Finish("abort"), request_id)
+
+    def operator_abort(self, request_id: str | None = None) -> None:
+        self.abort_idle(request_id)
+
+    def pause_generation(self, mode: str = "abort") -> None:
+        """``pause_generation``: refuse admissions with ``engine_paused``; in
+        ``abort`` mode, end every held stream with an ``abort`` finish."""
+        self.paused = True
+        if mode == "abort":
+            for s in list(self.streams.values()):
+                if s.registered:
+                    self._apply(s, -1, Finish("abort"))
+
+    def resume_generation(self) -> None:
+        self.paused = False
+
+    def shutdown(self) -> None:
+        """Core's default shutdown aborts every held stream."""
+        for s in list(self.streams.values()):
+            if s.registered:
+                self._apply(s, -1, Finish("abort"))
 
     def fail_request(self, request_id: str, error: BaseException) -> None:
-        req = self.requests[request_id]
-        if not req.ended:
-            self._end(req, error)
-
-    async def wait_stream_retired(self, request_id: str) -> None:
-        if self.is_factory_task():
-            gate = self.cleanup_gates.pop(0) if self.cleanup_gates else None
+        """End one request with ``error``: a request error or
+        ``EngineDeadError`` as core reports them, anything else as the output
+        handler propagates it."""
+        v = vx()
+        s = self.streams[request_id]
+        if isinstance(error, (v.VLLMClientError, v.GenerationError)):
+            self._apply(s, -1, RequestError(error))
+        elif isinstance(error, v.EngineDeadError):
+            self._apply(s, -1, error)
         else:
-            gate = self.release_gates.pop(request_id, None)
+            self._apply(s, -1, Fail(error))
+
+    def hold_abort(self, request_id: str | None = None) -> Gate:
+        """Hold the abort send of ``request_id``'s ``generate()`` (else of the
+        next one) until the returned gate is released."""
+        gate = Gate()
+        if request_id is None:
+            self.next_abort_gates.append(gate)
+        else:
+            self.abort_gates[request_id] = gate
+        return gate
+
+    def fail_abort(self, exc: BaseException, request_id: str | None = None) -> Gate:
+        """Make that abort send raise ``exc`` once the gate is released
+        (released already unless ``hold``)."""
+        gate = Gate(exc=exc)
+        gate.release()
+        if request_id is None:
+            self.next_abort_gates.append(gate)
+        else:
+            self.abort_gates[request_id] = gate
+        return gate
+
+    # ---------------------------------------------------------- abort send
+
+    async def _abort_send(self, s: FakeStream, origin: str) -> None:
+        """``engine_core.abort_requests_async`` for one stream: parked or
+        failed by its gate, then core frees the stream. A send that raised
+        leaves the stream held: nobody knows whether it arrived."""
+        v = vx()
+        rid = s.request_id
+        s.registered = False
+        self._log("abort", rid, origin)
+        if origin != "input":
+            self.aborted.append(rid)
+            self._call(rid, "abort")
+        if self.errored:
+            self._log("abort_skipped", rid, origin)
+            return
+        gate = None
+        if origin != "input":
+            gate = self.abort_gates.pop(rid, None)
+            if gate is None and self.next_abort_gates:
+                gate = self.next_abort_gates.pop(0)
         if gate is not None:
-            await perform(gate)
-        return await super().wait_stream_retired(request_id)
+            task = asyncio.current_task()
+            if task is not None:
+                self.in_handler.add(task)
+            parked = asyncio.ensure_future(gate.park())
+            dead = asyncio.ensure_future(self.dead.wait())
+            try:
+                await asyncio.wait({parked, dead}, return_when=asyncio.FIRST_COMPLETED)
+            except asyncio.CancelledError:
+                self.interrupted_aborts.append(rid)
+                self._log("abort_interrupted", rid, origin)
+                raise
+            finally:
+                parked.cancel()
+                dead.cancel()
+                if task is not None:
+                    self.in_handler.discard(task)
+            if self.errored:
+                self._log("abort_failed", rid, origin, "EngineDeadError")
+                raise v.EngineDeadError()
+            exc = getattr(getattr(gate, "then", None), "exc", None)
+            if exc is not None:
+                self._log("abort_failed", rid, origin, type(exc).__name__)
+                raise exc
+        self._free(s, "abort")
+        self._log("abort_sent", rid, origin)
+
+    # ------------------------------------------------------------ admission
+
+    def _validate(self, params: Any) -> None:
+        """AL 871-895 and 903-918: parameters a persistent-state stream
+        refuses."""
+        v = vx()
+        if not isinstance(params, v.SamplingParams):
+            raise v.VLLMValidationError("pooling is not supported for this model")
+        refused = (
+            ("n", params.n > 1),
+            ("output_kind", params.output_kind != v.RequestOutputKind.DELTA),
+            ("stop", bool(params.stop)),
+            ("presence_penalty", params.presence_penalty != 0),
+            ("frequency_penalty", params.frequency_penalty != 0),
+            ("repetition_penalty", params.repetition_penalty != 1),
+            ("bad_words", bool(params.bad_words)),
+            ("prompt_logprobs", params.prompt_logprobs is not None),
+        )
+        for parameter, is_refused in refused:
+            if is_refused:
+                raise v.VLLMValidationError(
+                    f"{parameter} is not supported for this model",
+                    parameter=parameter,
+                )
+
+    async def _admit(self, inputs: Any, params: Any, rid: str) -> FakeStream:
+        """AL ``add_request`` for a persistent-state stream, up to the start
+        of the input task."""
+        v = vx()
+        if self.errored:
+            raise v.EngineDeadError()
+        self._validate(params)
+        admission = self.admission
+        pre_registration = (
+            v.EngineFaultedError,
+            v.QueueOverflowError,
+            v.MaxQueuedTokensError,
+            v.VLLMValidationError,
+            v.EngineDeadError,
+        )
+        if isinstance(admission, pre_registration):
+            # ``check_admission`` (AL 856) and earlier checks.
+            raise admission
+        s = FakeStream(rid)
+        self.streams[rid] = s
+        s.registered = True
+        # Core may hold the stream from the moment its admission is sent.
+        s.held = True
+        self._log("admit", rid)
+        try:
+            await self._admission_call(s, admission)
+        except BaseException:
+            # AL 858-864: the engine core may hold the stream already.
+            await self._abort_send(s, "admission")
+            raise
+        reason = self._refusal(s, admission)
+        if reason is not None:
+            s.registered = False
+            self._free(s, "refused")
+            self._log("refused", rid, reason)
+            raise v.StreamAdmissionError(reason)
+        s.admitted = True
+        self._log("admitted", rid)
+        s.collector.credits = asyncio.Semaphore(self.credit_limit)
+        if admission == "end":
+            self._apply(s, -1, Finish("abort"))
+        s.input_task = asyncio.ensure_future(self._handle_inputs(s, inputs))
+        return s
+
+    async def _admission_call(self, s: FakeStream, admission: Any) -> None:
+        if self.open_gates:
+            await perform(self.open_gates.pop(0))
+        if self.admission_delay:
+            await asyncio.sleep(self.admission_delay)
+        if admission == "hang":
+            # Core never replies; an engine death ends the call.
+            await self.dead.wait()
+        if isinstance(admission, BaseException):
+            raise admission
+        if self.errored:
+            raise vx().EngineDeadError()
+
+    def _refusal(self, s: FakeStream, admission: Any) -> str | None:
+        if self.refusals:
+            return self.refusals.pop(0)
+        if isinstance(admission, str) and admission not in ("hang", "end"):
+            return admission
+        if self.paused:
+            return "engine_paused"
+        if self.max_active is not None:
+            others = len(self.held - {s.request_id})
+            if others >= self.max_active:
+                return "active_limit"
+        return None
+
+    # --------------------------------------------------------- input task
+
+    async def _with_credits(
+        self, s: FakeStream, inputs: Any
+    ) -> AsyncGenerator[Any, None]:
+        """AL 114-126: advance ``inputs`` only with a credit in hand."""
+        position = 0
+        while True:
+            await s.collector.credits.acquire()
+            if position == 0 and self.end_at_first_read is not None:
+                self._apply(s, -1, self.end_at_first_read)
+            self._log("read_wait", s.request_id, position)
+            if position == 0:
+                s.first_read = True
+            try:
+                item = await anext(inputs)
+            except StopAsyncIteration:
+                s.collector.credits.release()
+                return
+            position += 1
+            yield item
+
+    async def _handle_inputs(self, s: FakeStream, inputs: Any) -> None:
+        """AL 757-843 ``handle_inputs``."""
+        v = vx()
+        if self.first_read_delay:
+            await asyncio.sleep(self.first_read_delay)
+        cancelled = errored = False
+        position = 0
+        try:
+            async for chunk in self._with_credits(s, inputs):
+                if not s.registered:
+                    break
+                if not isinstance(chunk, v.StreamingInput):
+                    raise v.VLLMValidationError("input is not a StreamingInput")
+                _validate_prompt(chunk.prompt)
+                if chunk.sampling_params:
+                    self._validate(chunk.sampling_params)
+                if self.refuse_input_at == position:
+                    raise v.VLLMValidationError(
+                        "the engine refused this input", parameter="prompt"
+                    )
+                s.inputs.append(chunk)
+                self.inputs.append(chunk)
+                self._log("read", s.request_id, position, time.monotonic())
+                outcome = (
+                    self.outcomes[position]
+                    if position < len(self.outcomes)
+                    else self.default
+                )
+                asyncio.ensure_future(self._emit(s, position, outcome))
+                position += 1
+        except (asyncio.CancelledError, GeneratorExit):
+            cancelled = True
+        except Exception as error:  # noqa: BLE001
+            s.collector.put(_InputStreamError(error))
+            errored = True
+        finally:
+            if cancelled or errored:
+                if s.registered:
+                    await self._abort_send(s, "input")
+            elif s.registered:
+                # The close (AL 836-841): the stream's last input.
+                s.input_exhausted = True
+                self._log("close", s.request_id)
+                asyncio.ensure_future(self._emit(s, position, self.close_outcome))
+
+    # ------------------------------------------------------------ generate
+
+    async def generate(
+        self,
+        prompt: Any,
+        sampling_params: Any,
+        request_id: str,
+        **kwargs: Any,
+    ):
+        """AL 925-1055 ``generate`` for a persistent-state stream."""
+        v = vx()
+        unknown = set(kwargs) - _GENERATE_KEYWORDS
+        if unknown:
+            # The target core's generate takes no such keyword.
+            raise TypeError(f"generate() got unexpected keyword(s) {sorted(unknown)}")
+        call = GenerateCall(request_id, prompt, sampling_params, dict(kwargs))
+        self.generate_calls.append(call)
+        self.sampling_params.append(sampling_params)
+        self._call(request_id, "generate")
+        self._log("generate", request_id)
+        if self.on_generate_started is not None:
+            self.on_generate_started(call)
+        s: FakeStream | None = None
+        how = "return"
+        try:
+            if not self.persistent_state or not isinstance(prompt, AsyncGenerator):
+                raise AssertionError("the double models persistent-state streams only")
+            s = await self._admit(prompt, sampling_params, request_id)
+            finished = False
+            while not finished:
+                out = await s.collector.get()
+                finished = out.finished
+                yield out
+        except (asyncio.CancelledError, GeneratorExit) as error:
+            how = type(error).__name__
+            if s is not None:
+                await self._abort_send(s, "generate")
+            raise
+        except v.EngineDeadError:
+            how = "EngineDeadError"
+            raise
+        except (v.VLLMClientError, v.GracefulHTTPError, v.GenerationError) as error:
+            how = type(error).__name__
+            if s is not None:
+                await self._abort_send(s, "generate")
+            raise
+        except _InputStreamError as error:
+            how = f"input:{type(error.cause).__name__}"
+            if s is not None:
+                await self._abort_send(s, "generate")
+            raise error.cause from error
+        except Exception as error:
+            how = f"EngineGenerateError:{type(error).__name__}"
+            if s is not None:
+                await self._abort_send(s, "generate")
+            raise v.EngineGenerateError() from error
+        finally:
+            if s is not None:
+                s.generator_exited = True
+                if s.input_task is not None and not s.input_task.done():
+                    s.input_task.cancel()
+            self._log("gen_exit", request_id, how)
 
 
-# ------------------------------------------------------ admission results
+class SeamEngine(FakeEngine):
+    """The double the frontend's seam conformance adapter drives (the same
+    engine; kept as a name for the adapter)."""
 
 
-def refusal(request_id: str, reason: str) -> StreamAdmissionResult:
-    """A refused admission as the stream-admission client path builds it: the
-    three-field ``StreamAdmissionResult(accepted, request_id, reason)``."""
-    return StreamAdmissionResult(accepted=False, request_id=request_id, reason=reason)
+# ------------------------------------------------- tasks the plugin creates
 
 
-def admission_error(result: StreamAdmissionResult) -> Exception:
-    """The refusal error of the stream-admission client path: the target
-    core's public ``StreamAdmissionError`` (``vllm.v1.engine.exceptions``),
-    whose ``reason`` is the result's, carrying the result as ``result``."""
-    from vllm.v1.engine.exceptions import StreamAdmissionError
-
-    error = StreamAdmissionError(result.reason)
-    error.result = result
-    return error
+ASYNCIO_DIR = str(Path(asyncio.__file__).resolve().parent)
 
 
-def refused(request_id: str, reason: str) -> Exception:
-    """``admission_error(refusal(request_id, reason))``."""
-    return admission_error(refusal(request_id, reason))
+def package_dir() -> str:
+    import vllm_nemotron_asr_streaming
+
+    return str(Path(vllm_nemotron_asr_streaming.__file__).resolve().parent)
+
+
+async def _held(coro: Any, gate: Any) -> Any:
+    """A task held before its first step until ``gate`` is released;
+    cancelled while held, its coroutine never runs."""
+    try:
+        await gate.park()
+    except BaseException:
+        coro.close()
+        raise
+    return await coro
+
+
+async def _then_raise(coro: Any, exc: BaseException) -> Any:
+    await coro
+    raise exc
+
+
+class PluginTasks:
+    """Records every task the plugin's code creates on the running loop (the
+    first frame outside asyncio that asks for the task is the plugin's).
+    ``hold_next(gate)`` holds the next such task before its first step;
+    ``raise_after_next(exc)`` makes the next such task raise ``exc`` after its
+    coroutine returns. ``settled`` waits until each recorded task has ended."""
+
+    def __init__(self) -> None:
+        import sys
+
+        self.tasks: list[asyncio.Task] = []
+        self._hold: list[Any] = []
+        self._raise: list[BaseException] = []
+        self._package = package_dir()
+        loop = asyncio.get_running_loop()
+        previous = loop.get_task_factory()
+
+        def factory(loop: Any, coro: Any, **kwargs: Any) -> asyncio.Task:
+            frame = sys._getframe(1)
+            while frame is not None and str(
+                Path(frame.f_code.co_filename).resolve()
+            ).startswith(ASYNCIO_DIR):
+                frame = frame.f_back
+            ours = frame is not None and str(
+                Path(frame.f_code.co_filename).resolve()
+            ).startswith(self._package)
+            if ours and self._hold:
+                coro = _held(coro, self._hold.pop(0))
+            elif ours and self._raise:
+                coro = _then_raise(coro, self._raise.pop(0))
+            if previous is not None:
+                task = previous(loop, coro, **kwargs)
+            else:
+                task = asyncio.Task(coro, loop=loop, **kwargs)
+            if ours:
+                self.tasks.append(task)
+            return task
+
+        loop.set_task_factory(factory)
+
+    def hold_next(self, gate: Any) -> None:
+        self._hold.append(gate)
+
+    def raise_after_next(self, exc: BaseException) -> None:
+        self._raise.append(exc)
+
+    async def settled(self, timeout: float = 2.0) -> None:
+        pending = [t for t in self.tasks if not t.done()]
+        if pending:
+            _, running = await asyncio.wait(pending, timeout=timeout)
+            assert not running, f"tasks of the plugin did not end: {running}"
+        # Done callbacks run in the order they were added; let them run.
+        await asyncio.sleep(0)
 
 
 # -------------------------------------------------------- unit extraction
 
 
-def _validate_sampling_params(params: Any) -> None:
-    """AL 966-979 ``_validate_admitted_stream_sampling_params``."""
-    from vllm.exceptions import VLLMValidationError
-    from vllm.sampling_params import RequestOutputKind, SamplingParams
-
-    if (
-        not isinstance(params, SamplingParams)
-        or params.n > 1
-        or params.output_kind == RequestOutputKind.FINAL_ONLY
-        or params.stop
-    ):
-        raise VLLMValidationError(
-            "Input streaming not currently supported for pooling models, "
-            "n > 1, request_kind = FINAL_ONLY or with stop strings."
-        )
-    if params.structured_outputs is not None:
-        raise VLLMValidationError(
-            "Stream admission does not support structured outputs."
-        )
-
-
 def _validate_prompt(prompt: Any) -> None:
     """The one prompt shape the model's processor parses: a token prompt of
     one carrier token plus ``multi_modal_data["audio"]``, one float32 row of
-    width 17,927 (the processor reads the ``audio`` field; with
-    ``process_inputs(..., resumable=True)`` and ``extract_prompt_components``
-    an unparseable prompt raises here, as in core)."""
-    from vllm.exceptions import VLLMValidationError
+    width 17,927. An unparseable prompt is refused by core's frontend (the
+    input task raises; ``generate()`` raises the cause)."""
+    v = vx()
 
     def bad(why: str):
-        raise VLLMValidationError(f"unparseable streaming prompt: {why}")
+        raise v.VLLMValidationError(f"unparseable streaming prompt: {why}")
 
     if not isinstance(prompt, dict):
         bad("not a dict")

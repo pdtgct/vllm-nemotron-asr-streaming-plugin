@@ -143,15 +143,28 @@ EXCLUDED = {
 
 #: The public client surface the session and ``register()`` use (design:
 #: ``AsyncLLM``, ``StreamingInput``, ``SamplingParams``, ``RequestOutputKind``,
-#: and ``StreamAdmissionError`` and ``EngineDeadError`` from
-#: ``vllm.v1.engine.exceptions``); outside the adapter, so only these files
-#: may use it.
+#: and the errors by which the session design reads how a stream's
+#: ``generate()`` task ended: ``StreamAdmissionError``, ``EngineDeadError`` and
+#: ``EngineGenerateError`` from ``vllm.v1.engine.exceptions``, and the request
+#: and queue-limit errors and ``EngineFaultedError`` from ``vllm.exceptions``);
+#: outside the adapter, so only these files may use it.
 CLIENT_SURFACE_FILES = ("plugin.py", "session/")
 CLIENT_SURFACE = {
     "vllm.v1.engine.async_llm": {"AsyncLLM"},
     "vllm.engine.protocol": {"StreamingInput"},
     "vllm.sampling_params": {"RequestOutputKind", "SamplingParams"},
-    "vllm.v1.engine.exceptions": {"StreamAdmissionError", "EngineDeadError"},
+    "vllm.v1.engine.exceptions": {
+        "StreamAdmissionError",
+        "EngineDeadError",
+        "EngineGenerateError",
+    },
+    "vllm.exceptions": {
+        "EngineFaultedError",
+        "GenerationError",
+        "MaxQueuedTokensError",
+        "QueueOverflowError",
+        "VLLMValidationError",
+    },
 }
 
 

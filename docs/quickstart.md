@@ -5,10 +5,10 @@ This page installs `vllm-nemotron-asr-streaming` on the stage 1 build, the targe
 from one `vllm serve` process, and checks that the server answers. Stage 1 runs the plugin alone:
 core's `/v1/realtime` and `POST /v1/audio/transcriptions` serve requests directly.
 
-Stage 2, which adds the Riva frontend, does not serve streams on the target core: the frontend's
-streaming routes use this plugin's session factory, which is not available on the target core
-([manual, Builds and compatibility](manual.md#builds-and-compatibility)). This page does not
-install it.
+Stage 2 adds the Riva frontend, whose streaming routes use this plugin's session factory. The
+factory is implemented on the target core and unqualified, and no stage 2 build is recorded as
+qualified ([manual, Builds and compatibility](manual.md#builds-and-compatibility)). This page does
+not install the frontend.
 
 The [user manual](manual.md) covers every setting, the clients, operations and troubleshooting.
 
@@ -125,6 +125,7 @@ The response is JSON with the transcript in `text`.
 - **A measured quick start.** Tier 2's serving checks ran this page's serve flags on the target core, but no record
   runs the page's install commands as written. Trigger: an evidence record of this page's install
   and serve commands. Shape: the evidence document records them, and this page links it.
-- **Stage 2.** This page installs no frontend. Trigger: the session factory runs on core's
-  automatic admission ([high-level design, Future roadmap](high-level-design.md#future-roadmap)).
+- **Stage 2.** This page installs no frontend. Trigger: a tier 1 run against the `vllm-riva-frontend`
+  release after v0.4.0b3 and an A40 stage 2 round qualify the session factory
+  ([session design, Compatibility with frontends](intent/session/session-design.md#compatibility-with-frontends)).
   Shape: an optional step installs the RFC 2 build and the frontend and checks a streaming route.

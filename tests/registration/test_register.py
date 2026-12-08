@@ -176,30 +176,31 @@ def test_every_missing_core_item_is_named_in_one_refusal(run_fresh):
 @pytest.mark.engine
 @pytest.mark.parametrize(
     "missing",
-    [
-        ["stream_admission"],
-        ["wait_stream_retired"],
-        ["stream_admission", "wait_stream_retired"],
-    ],
-    ids=["no-stream_admission", "no-wait_stream_retired", "neither"],
+    [["generate"], ["abort"], ["generate", "abort"]],
+    ids=["no-generate", "no-abort", "neither"],
 )
 # @spec REG-002
 def test_register_checks_no_client_call(run_fresh, missing):
-    """``register()`` checks no ``AsyncLLM`` call: the target core admits a
-    persistent-state stream without an admission argument, and an engine
-    client without ``wait_stream_retired`` registers as one with it."""
+    """``register()`` checks no ``AsyncLLM`` call: the core check names only
+    the model-state hooks, the state layer's members and
+    ``SupportsPersistentState``, so an engine client without a call the target
+    core has registers all the same (``create_session_factory`` checks the
+    client it is given)."""
     code = (
         _SNAPSHOT
         + """
 import vllm_nemotron_asr_streaming as plugin
 from vllm.v1.engine.async_llm import AsyncLLM
 MISSING = json.loads('__MISSING__')
-if "stream_admission" in MISSING:
-    async def generate(self, prompt, sampling_params, request_id):
-        yield None
-    AsyncLLM.generate = generate
-if "wait_stream_retired" in MISSING and hasattr(AsyncLLM, "wait_stream_retired"):
-    del AsyncLLM.wait_stream_retired
+for name in MISSING:
+    assert hasattr(AsyncLLM, name), name
+    # ``generate`` and ``abort`` are also defined by ``EngineClient``: remove
+    # each from every class of the MRO that defines it, or the inherited one
+    # stays callable and the check could not be told from a wrong one.
+    for klass in AsyncLLM.__mro__:
+        if name in vars(klass):
+            delattr(klass, name)
+    assert not hasattr(AsyncLLM, name), name
 raised = None
 try:
     plugin.register()

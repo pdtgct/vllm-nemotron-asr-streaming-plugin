@@ -53,9 +53,10 @@ HTTP 200 ([manual, Limits](docs/manual.md#limits-and-the-support-boundary)).
 
 Stage 2 adds a frontend. It is stage 1 plus RFC 2 (#65546 and #67294, the endpoint plugin
 lifecycle) and a frontend endpoint plugin. The session factory, through which a frontend serves
-streams, is not available on either build: on the target core `create_session_factory` refuses,
-so a frontend's routes that use it do not run. Porting the factory to the target core is planned
-([high-level design, Future roadmap](docs/high-level-design.md#future-roadmap)).
+streams, runs each session as one `AsyncLLM.generate` task with an input generator on the target
+core's persistent-state stream. It is implemented on the target core; its qualification (a tier 1
+run against the `vllm-riva-frontend` release after v0.4.0b3 and an A40 stage 2 round) is owed, and
+no stage 2 build is recorded as qualified.
 
 The [user manual](docs/manual.md#builds-and-compatibility) gives the stage 1 commit and how to
 install it.
@@ -69,8 +70,7 @@ The [`vllm-riva-frontend`](https://github.com/pdtgct/vllm-riva-frontend) plugin 
 `StreamingRecognize` and `Recognize`, the Riva Realtime WebSocket, and a file route,
 `POST /plugins/riva/v1/audio/transcriptions`, in the same `vllm serve` process, so Riva clients can
 send both streaming audio and whole files. Its streaming routes use this plugin's session factory,
-which is not available on the target core, so they do not run on stage 2 until the factory is
-ported. No stage 2 build of the target core is recorded.
+which targets the stage 2 build; no stage 2 build of the target core is recorded as qualified.
 
 The [user manual's Clients section](docs/manual.md#clients) gives an example for each route.
 
@@ -223,9 +223,9 @@ The pinned commit, `125ac198846d27ca17a1aaa9f1e17c009b40c676`, is the frontend r
 v0.4.0b3, which opens streams by locale only. The plugin–frontend protocol has no version
 negotiation, so the two are released and qualified as a pair. An earlier frontend that reads the
 factory's served cadences at startup, such as v0.4.0b1, fails its own startup against this plugin.
-The conformance suite runs the session factory against this repository's engine double, which
-models the stream-admission client path; the factory is not available on the target core, so a
-pass makes no claim for it.
+The pinned release's seam conformance suite cannot pass against the session factory, which opens
+sessions on core's persistent-state stream. Qualifying the factory needs the `vllm-riva-frontend`
+release after v0.4.0b3, and the pin moves to it with that release.
 
 ```bash
 # pip 25.1 or later
@@ -257,15 +257,17 @@ commit other than the pinned one. Tier 1 is met only by a run in which no test f
 
 ## Future roadmap
 
-The [high-level design's Future roadmap](docs/high-level-design.md#future-roadmap) gives each
-deferred item with its trigger and shape. The items that change this README:
+The [high-level design's Future roadmap](docs/high-level-design.md#future-roadmap) gives the
+deferred items it carries with their trigger and shape. The items that change this README:
 
 - **Measured figures on the target core.** Expected performance cites only the state-pool build.
   Trigger: tiers 4 and 5 met on the target core. Shape: Expected performance cites those
   records.
-- **Frontend streaming.** A frontend's streaming routes do not run on either build. Trigger: the
-  session factory runs on core's automatic admission. Shape: Builds and What you can serve name a
-  stage 2 commit that serves them.
+- **Frontend streaming qualification.** The session factory is implemented on the target core and
+  unqualified; the [session design](docs/intent/session/session-design.md#compatibility-with-frontends)
+  states what the counterpart release must state. Trigger: a tier 1 run against the
+  `vllm-riva-frontend` release after v0.4.0b3 and an A40 stage 2 round. Shape: Builds and What you can serve name the stage 2 commit that served them,
+  and the dependency pin moves to that release.
 - **Chunked prefill on and off for the serve command as written.** The file and stream comparison
   of REG-ENG-035 ran with `--enforce-eager --no-async-scheduling`. Trigger: a run of the plain
   command with chunked prefill unset and with `--no-enable-chunked-prefill`. Shape: the evidence
