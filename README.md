@@ -38,7 +38,7 @@ not merged.
 | --- | --- | --- |
 | RFC 1, [vllm#65543](https://github.com/vllm-project/vllm/issues/65543) | persistent state as a state layer | the state-layer implementation, `pdtgct/vllm` branch `pstate-impl-20261122`; [#67583](https://github.com/vllm-project/vllm/pull/67583) (model-state hooks); the drafts the state layer replaces, [vllm#67374](https://github.com/vllm-project/vllm/pull/67374) and [#67375](https://github.com/vllm-project/vllm/pull/67375), which this plugin does not support. Speech-to-text fixes [#67144](https://github.com/vllm-project/vllm/pull/67144) and [#67151](https://github.com/vllm-project/vllm/pull/67151), in neither build |
 | RFC 2, [vllm#65545](https://github.com/vllm-project/vllm/issues/65545) | endpoint plugin lifecycle | [vllm#65546](https://github.com/vllm-project/vllm/pull/65546), [#67294](https://github.com/vllm-project/vllm/pull/67294) |
-| RFC 3, [vllm-omni#9848](https://github.com/vllm-project/vllm-omni/issues/9848) | vLLM-Omni on Model Runner V2 | [vllm#65549](https://github.com/vllm-project/vllm/pull/65549), [vllm-omni#9849](https://github.com/vllm-project/vllm-omni/pull/9849) (both drafts) |
+| RFC 3, [vllm-omni#9848](https://github.com/vllm-project/vllm-omni/issues/9848) | vLLM-Omni on Model Runner V2 | [vllm#65549](https://github.com/vllm-project/vllm/pull/65549), [vllm-omni#9849](https://github.com/vllm-project/vllm-omni/pull/9849) |
 
 The builds below are defined on `pdtgct/vllm`. Neither includes RFC 3.
 
