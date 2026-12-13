@@ -50,7 +50,6 @@ POOL_ARGUMENTS = (
     "frontend_raw_pool",
     "frontend_mel_pool",
     "frontend_counter_pool",
-    "endpoint_history_pool",
     "endpoint_book_pool",
 )
 

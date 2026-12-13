@@ -17,6 +17,9 @@ from typing import Any
 
 import torch
 
+from vllm_nemotron_asr_streaming.nemotron_asr.endpointing import (
+    ENDPOINT_BOOK_FIELDS,
+)
 from vllm_nemotron_asr_streaming.nemotron_asr.manifests import (
     author_state_manifest,
 )
@@ -212,7 +215,6 @@ class NemotronStatePools:
     frontend_raw: torch.Tensor
     frontend_mel: torch.Tensor
     frontend_counters: torch.Tensor
-    endpoint_history: torch.Tensor
     endpoint_book: torch.Tensor
 
 
@@ -268,14 +270,7 @@ def project_nemotron_state_pools(
     endpoint_book = _adjacent_matrix(
         views,
         spec,
-        (
-            "endpoint.book.history_length",
-            "endpoint.book.history_head",
-            "endpoint.book.endpoint_armed",
-            "endpoint.book.segment_generation",
-            "endpoint.book.segment_has_output",
-            "endpoint.book.pending_forced_generation",
-        ),
+        tuple(f"endpoint.book.{name}" for name in ENDPOINT_BOOK_FIELDS),
     )
     return NemotronStatePools(
         channel=channels,
@@ -288,7 +283,6 @@ def project_nemotron_state_pools(
         frontend_raw=views["frontend.raw_tail"],
         frontend_mel=views["frontend.mel_tail"],
         frontend_counters=frontend_counters,
-        endpoint_history=views["endpoint.history"],
         endpoint_book=endpoint_book,
     )
 

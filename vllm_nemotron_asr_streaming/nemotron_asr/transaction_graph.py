@@ -1174,8 +1174,6 @@ class TransactionGraphBinding:
         kind: str,
         *,
         endpoint_enabled: bool,
-        endpoint_policy: bool,
-        forced_eou: bool,
         capture: bool,
         tokens: tuple[Any, ...],
         carrier: tuple[Any, ...],
@@ -1186,16 +1184,13 @@ class TransactionGraphBinding:
         encoder_transition: Any,
     ) -> tuple[tuple[str, Any], ...]:
         """Every structural input a cell's body bakes in, beyond its key
-        (geometry, kind, count), and the two row classes the cells exclude:
-        whether any of the cell's rows carries an endpoint policy
-        (``endpoint_policy``) and whether any is a forced-EOU candidate
-        (``forced_eou``), both false at capture. ``null_page`` is the row
+        (geometry, kind, count). A row's endpoint policy and its
+        label-confidence opt-in are per-row device inputs, so a cell covers
+        every policy and opt-in it was not captured with. ``null_page`` is the row
         plan's null block ID, the page a fresh row's zero-initial state is
         gathered from (TXG-MASK-001)."""
         fields: list[tuple[str, Any]] = [
             ("endpoint_enabled", bool(endpoint_enabled)),
-            ("endpoint_policy", bool(endpoint_policy)),
-            ("forced_eou", bool(forced_eou)),
             ("capture", bool(capture)),
             ("tokens", tokens),
             ("carrier", carrier),
@@ -1338,7 +1333,6 @@ class TransactionGraphBinding:
             "frontend_raw_pool": roles.frontend_raw,
             "frontend_mel_pool": roles.frontend_mel,
             "frontend_counter_pool": roles.frontend_counters,
-            "endpoint_history_pool": roles.endpoint_history,
             "endpoint_book_pool": roles.endpoint_book,
         }
         work.resident = advance.resident_layout(**work.pool_kwargs)
@@ -1418,8 +1412,6 @@ class TransactionGraphBinding:
         signature = self._signature(
             kind,
             endpoint_enabled=prepared.endpoint_enabled,
-            endpoint_policy=False,
-            forced_eou=False,
             capture=False,
             tokens=self._tokens,
             carrier=(self.hidden, CARRIER_DTYPE),
@@ -2180,12 +2172,6 @@ class TransactionGraphBinding:
         latches the binding and cancels the reservation, which a stage that
         raised before publishing leaves cancellable. It issues every device
         operation on the current stream and reads no memory statistic.
-
-        A step with a row that carries an endpoint policy, or with a
-        forced-EOU candidate (``plan.forced_eou_candidate``, marked on the
-        host), is a ``signature`` fallback with field ``endpoint_policy`` or
-        ``forced_eou``: the cells run the policy-free endpoint bookkeeping
-        only.
         """
         if self.failed:
             raise RuntimeError(LATCHED)
@@ -2234,7 +2220,6 @@ class TransactionGraphBinding:
         # The endpoint arguments: the forward passes them on every real step
         # (TXG-COV-012); a caller that omits them gets a transaction with
         # ``endpoint_enabled`` false, which no cell's signature matches.
-        pool_kwargs["endpoint_history_pool"] = transaction.get("endpoint_history_pool")
         pool_kwargs["endpoint_book_pool"] = transaction.get("endpoint_book_pool")
         prepared = advance.prepare_model_rows(
             core,
@@ -2261,11 +2246,8 @@ class TransactionGraphBinding:
                 f"population {self.p_max} the transaction graphs were built for"
             )
         chunk_positions, echo_positions = _section_positions(plan)
-        # The signature of each needed cell, before any upload. The two
-        # excluded row classes are read per kind from the CPU row plan.
+        # The signature of each needed cell, before any upload.
         section_rows = {CHUNK: chunk_positions, ECHO: echo_positions}
-        policy_rows = prepared.endpoint_mode != 0
-        candidates = plan.forced_eou_candidate
         tokens = (
             transaction.get("placeholder_id"),
             transaction.get("park_id"),
@@ -2279,14 +2261,9 @@ class TransactionGraphBinding:
         bucket = prepared.buckets[0] if len(prepared.buckets) == 1 else None
         cells = [self.cells[key] for key in step.cells]
         for cell in cells:
-            positions = section_rows[cell.kind]
             signature = self._signature(
                 cell.kind,
                 endpoint_enabled=prepared.endpoint_enabled,
-                endpoint_policy=bool(policy_rows.index_select(0, positions).any()),
-                forced_eou=bool(
-                    candidates.numel() and candidates.index_select(0, positions).any()
-                ),
                 capture=bool(transaction.get("capture", False)),
                 tokens=tokens,
                 carrier=carrier,

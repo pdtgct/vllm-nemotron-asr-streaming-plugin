@@ -243,8 +243,8 @@ def eou_request(env: Any, req_id: str) -> Any:
     """A new request with no audio whose scheduled token is the EOU token, as
     only a direct engine stream client schedules it, for a stream the worker
     already serves (the planner refuses a non-CHUNK row of a request it never
-    saw a CHUNK of): a non-CHUNK row that is a forced-EOU candidate
-    (TXG-COV-012)."""
+    saw a CHUNK of). The model has no forced-EOU path: the row fails alone
+    (PORT-SEG-004)."""
     return h.new_request(req_id, int(env.config.eou_token_id))
 
 
@@ -256,10 +256,11 @@ def fallback_reasons(env: Any) -> dict[tuple[Any, ...], int]:
 def run_fallback_classes(env: Any, core: Any, *, first_slot: int = 1) -> list[str]:
     """After startup at ``N = 2`` and ``max_num_seqs >= 3``, run one covered
     step and one step of every reachable fallback class (TXG-CAP-013,
-    TXG-CAP-014): ``chunk-uncovered``, ``echo-uncovered`` and ``signature``
-    with the fields ``endpoint_policy`` and ``forced_eou``. Every request
-    takes a slot of its own, from ``first_slot`` (five slots). Returns the
-    classes run; fails unless the counters show each one."""
+    TXG-CAP-014): ``chunk-uncovered`` and ``echo-uncovered``. A step with an
+    endpoint-policy row and a step with a bare EOU row replay their cells
+    (TXG-COV-012). Every request takes a slot of its own, from
+    ``first_slot`` (five slots). Returns the classes run; fails unless the
+    counters show each one and nothing else."""
     assert env.n == 2, "the scenario is written for N = 2"
     slots: dict[str, int] = {}
 
@@ -283,11 +284,9 @@ def run_fallback_classes(env: Any, core: Any, *, first_slot: int = 1) -> list[st
     expected = {
         ("chunk-uncovered", txg_api.CHUNK, 3),
         ("echo-uncovered", txg_api.ECHO, 3),
-        ("signature", txg_api.CHUNK, 1),
-        ("signature", txg_api.ECHO, 1),
     }
     assert grown == expected, (grown, after)
-    return ["chunk-uncovered", "echo-uncovered", "endpoint_policy", "forced_eou"]
+    return ["chunk-uncovered", "echo-uncovered"]
 
 
 # ---------------------------------------------------------------------------

@@ -93,7 +93,6 @@ def test_advance_model_rows_keeps_its_interface():
     }
     false_default = {"capture", "graph_covers_decode", "memory_profile"}
     none_default = {
-        "endpoint_history_pool",
         "endpoint_book_pool",
         "eou_token_id",
         "encoder_transition",

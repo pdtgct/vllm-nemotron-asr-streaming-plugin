@@ -106,7 +106,6 @@ class NemotronASRConfig(PreTrainedConfig):
         file_carrier_token_id: int | None = None,
         continuation_token_id: int | None = None,
         card_num_lookahead_tokens: list[int] | None = None,
-        endpoint_history_capacity_frames: int = 12,
         encoder_execution_arm: str | None = None,
         encoder_capture_sizes: str = "vllm",
         decode_dispatch_arm: str | None = None,
@@ -151,7 +150,6 @@ class NemotronASRConfig(PreTrainedConfig):
             if card_num_lookahead_tokens is None
             else list(card_num_lookahead_tokens)
         )
-        self.endpoint_history_capacity_frames = endpoint_history_capacity_frames
         controls = (
             eos_token_id,
             audio_chunk_token_id,
@@ -176,8 +174,6 @@ class NemotronASRConfig(PreTrainedConfig):
                 )
             if vocab_size <= max(typed_controls):
                 raise ValueError("vocab_size must cover every control token id")
-        if endpoint_history_capacity_frames <= 0:
-            raise ValueError("endpoint history capacity must be positive")
         # The encoder execution gate is an analysis-only startup choice.
         # Absence retains the compatibility eager baseline; an experiment
         # stamps the resolved value into its evidence fingerprint.

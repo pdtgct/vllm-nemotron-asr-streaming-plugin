@@ -355,16 +355,16 @@ def test_a_covered_step_stores_its_endpoint_pages(covered):
     # The continuing row keeps a valid page; only its endpoint pages are
     # scrambled, so a stored endpoint page is visible as a change.
     step.pools.write_page(2, cont.page)
-    for name in ("endpoint_history_pool", "endpoint_book_pool"):
+    for name in ("endpoint_book_pool",):
         step.pools.tensors[name][2].fill_(0)
     before = step.pools.clone()
     assert not steps.compare(step)
     after = steps.run(step)
     assert [int(s) for s in after.status.tolist()] == [0, 0]
     changed = set(after.pools.differences(before, blocks=[1]))
-    assert {"endpoint_history_pool", "endpoint_book_pool"} <= changed, changed
+    assert "endpoint_book_pool" in changed, changed
     off = env.run(step)
-    for name in ("endpoint_history_pool", "endpoint_book_pool"):
+    for name in ("endpoint_book_pool",):
         assert tx.same_bits(after.pools.tensors[name], off.pools.tensors[name]), name
 
 

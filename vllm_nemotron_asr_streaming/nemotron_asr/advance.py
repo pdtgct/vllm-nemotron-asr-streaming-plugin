@@ -48,6 +48,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Protocol
 
 import torch
 
+from vllm_nemotron_asr_streaming.nemotron_asr.endpointing import ENDPOINT_BOOK_FIELDS
 from vllm_nemotron_asr_streaming.nemotron_asr.profiling import phase
 from vllm_nemotron_asr_streaming.nemotron_asr.state_scatter import (
     execute_masked_page_scatter_,
@@ -292,6 +293,11 @@ class AdvanceResult:
     inside the transition.
     ``captures``: :class:`PreparedCaptures` or ``None`` when capture
     is disabled.
+    ``token_values``: ``(B, K, 2)`` float32 beside ``token_ids`` or
+    ``None`` when the decode arm exposes none: per label, column 0 the
+    entropy confidence of the step that emitted it (every row, before the
+    ``label_confidence`` select) and column 1 the in-unit encoder frame;
+    the EOU token's row is ``(0.0, -1.0)``.
 
     The result carries no MRV1/runner projection: the selected
     emission adapter turns it into runner rows via an explicit
@@ -306,6 +312,7 @@ class AdvanceResult:
     frame_emission_counts: torch.Tensor | None = None
     frame_final_labels: torch.Tensor | None = None
     frame_valid_lengths: torch.Tensor | None = None
+    token_values: torch.Tensor | None = None
 
     @property
     def row_valid(self) -> torch.Tensor | None:
@@ -421,14 +428,6 @@ class RowPlan:
     the body gives it a nonzero status whatever its kind, freshness, file bit
     or token, so its masked scatter stores nothing (TXG-MASK-006).
 
-    ``forced_eou_candidate``: empty (no candidate) or
-    ``(num_decodes + num_prefills,)`` bool, the HOST marking of rows that may
-    take the forced-EOU path (TXG-COV-012): every non-CHUNK row whose
-    host-recorded scheduled token is the EOU token
-    (:func:`forced_eou_candidates`). The transaction itself never reads it;
-    it decides the path on the device. Transaction graphs read it to decline
-    a step that holds a candidate.
-
     ``multi_token``: whether a row of the plan scheduled more than one token
     (a multi-token row, which planning fails, REG-STATE-014). The rows are
     then placed by their token positions before the transaction (TXG-TXN-010);
@@ -476,9 +475,6 @@ class RowPlan:
     planned_rejection: torch.Tensor = field(
         default_factory=lambda: torch.zeros(0, dtype=torch.bool)
     )
-    forced_eou_candidate: torch.Tensor = field(
-        default_factory=lambda: torch.zeros(0, dtype=torch.bool)
-    )
     multi_token: bool = False
 
     @property
@@ -489,33 +485,6 @@ class RowPlan:
         fresh = torch.zeros(self.num_decodes + self.num_prefills, dtype=torch.bool)
         fresh[self.num_decodes :] = ~self.has_initial_states_p
         return fresh
-
-
-# @spec TXG-COV-012
-def forced_eou_candidates(
-    scheduled_token_ids: Sequence[int],
-    is_chunk: Sequence[bool],
-    eou_token_id: int | None,
-) -> list[bool]:
-    """Mark the rows that may take the forced-EOU path, from host values
-    alone: every non-CHUNK row whose host-recorded scheduled token is the EOU
-    token.
-
-    The body forces EOU for such a row only when its book has no pending
-    echo, an empty queue and an unfinished stream, which live on the device,
-    so this is a superset of the rows the body forces. A row whose scheduled
-    token the host does not record (a position past the request's recorded
-    prompt, which holds a sampled token) is no candidate: a row without an
-    endpoint policy samples the EOU token only as the decision of a forced
-    EOU, which arms its echo, so that token comes back on a REPLAY row.
-    """
-    if eou_token_id is None:
-        return [False] * len(scheduled_token_ids)
-    eou = int(eou_token_id)
-    return [
-        (not bool(chunk)) and int(token) == eou
-        for token, chunk in zip(scheduled_token_ids, is_chunk, strict=True)
-    ]
 
 
 @dataclass
@@ -1476,10 +1445,18 @@ def advance_session(
             decode_out = decoded.state
             frame_emission_counts = decoded.frame_emission_counts
             frame_final_labels = decoded.frame_final_labels
+            token_values = (
+                None
+                if decoded.token_confidence is None or decoded.token_frames is None
+                else torch.stack(
+                    (decoded.token_confidence, decoded.token_frames.float()), dim=-1
+                )
+            )
         else:
             token_ids, token_lengths, decode_out = decoded
             frame_emission_counts = None
             frame_final_labels = None
+            token_values = None
     if (
         token_ids.device != device
         or token_ids.dtype != torch.int32
@@ -1581,6 +1558,7 @@ def advance_session(
             frame_emission_counts=frame_emission_counts,
             frame_final_labels=frame_final_labels,
             frame_valid_lengths=enc_lengths,
+            token_values=token_values,
         )
     # Capture lengths come from logical lengths (PORT-HOOK-001): a
     # zero-commit row stages all three tensors at zero length — its
@@ -1605,6 +1583,7 @@ def advance_session(
         frame_emission_counts=frame_emission_counts,
         frame_final_labels=frame_final_labels,
         frame_valid_lengths=enc_lengths,
+        token_values=token_values,
     )
 
 
@@ -2044,15 +2023,6 @@ def _structural_preflight(
         raise ValueError(
             f"plan.planned_rejection must be empty or CPU bool shaped ({n_real},)"
         )
-    if plan.forced_eou_candidate.numel() and (
-        plan.forced_eou_candidate.device.type != "cpu"
-        or plan.forced_eou_candidate.dtype != torch.bool
-        or plan.forced_eou_candidate.dim() != 1
-        or plan.forced_eou_candidate.shape[0] != n_real
-    ):
-        raise ValueError(
-            f"plan.forced_eou_candidate must be empty or CPU bool shaped ({n_real},)"
-        )
     live = plan.live_block_ids
     if live.device.type != "cpu" or live.dtype != torch.int64 or live.dim() != 1:
         raise ValueError("plan.live_block_ids must be rank-one CPU int64")
@@ -2445,6 +2415,7 @@ def _validated_result(
         frame_emission_counts=result.frame_emission_counts,
         frame_final_labels=result.frame_final_labels,
         frame_valid_lengths=result.frame_valid_lengths,
+        token_values=result.token_values,
     )
 
 
@@ -2651,7 +2622,6 @@ def resident_pool_sequence(
     frontend_raw_pool: torch.Tensor,
     frontend_mel_pool: torch.Tensor,
     frontend_counter_pool: torch.Tensor,
-    endpoint_history_pool: torch.Tensor | None = None,
     endpoint_book_pool: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, ...]:
     """Return the complete resident-pool inventory in commit order."""
@@ -2667,8 +2637,6 @@ def resident_pool_sequence(
         frontend_mel_pool,
         frontend_counter_pool,
     )
-    if endpoint_history_pool is not None:
-        pools += (endpoint_history_pool,)
     if endpoint_book_pool is not None:
         pools += (endpoint_book_pool,)
     return pools
@@ -2687,7 +2655,6 @@ def warmup_advance_model_rows_scatter(
     frontend_raw_pool: torch.Tensor,
     frontend_mel_pool: torch.Tensor,
     frontend_counter_pool: torch.Tensor,
-    endpoint_history_pool: torch.Tensor | None = None,
     endpoint_book_pool: torch.Tensor | None = None,
 ) -> None:
     """Warm every fixed-shape commit specialization before admission.
@@ -2709,7 +2676,6 @@ def warmup_advance_model_rows_scatter(
         frontend_raw_pool=frontend_raw_pool,
         frontend_mel_pool=frontend_mel_pool,
         frontend_counter_pool=frontend_counter_pool,
-        endpoint_history_pool=endpoint_history_pool,
         endpoint_book_pool=endpoint_book_pool,
     )
     for pool in pools:
@@ -2802,7 +2768,6 @@ class ResidentLayout:
     frontend_raw: PoolLayout
     frontend_mel: PoolLayout
     frontend_counter: PoolLayout
-    endpoint_history: PoolLayout | None = None
     endpoint_book: PoolLayout | None = None
 
     def sequence(self) -> tuple[PoolLayout, ...]:
@@ -2819,8 +2784,6 @@ class ResidentLayout:
             self.frontend_mel,
             self.frontend_counter,
         )
-        if self.endpoint_history is not None:
-            layouts += (self.endpoint_history,)
         if self.endpoint_book is not None:
             layouts += (self.endpoint_book,)
         return layouts
@@ -2838,7 +2801,6 @@ def resident_layout(
     frontend_raw_pool: torch.Tensor,
     frontend_mel_pool: torch.Tensor,
     frontend_counter_pool: torch.Tensor,
-    endpoint_history_pool: torch.Tensor | None = None,
     endpoint_book_pool: torch.Tensor | None = None,
 ) -> ResidentLayout:
     """The host metadata of the resident pools (no tensor is retained)."""
@@ -2853,11 +2815,6 @@ def resident_layout(
         frontend_raw=PoolLayout.of(frontend_raw_pool),
         frontend_mel=PoolLayout.of(frontend_mel_pool),
         frontend_counter=PoolLayout.of(frontend_counter_pool),
-        endpoint_history=(
-            None
-            if endpoint_history_pool is None
-            else PoolLayout.of(endpoint_history_pool)
-        ),
         endpoint_book=(
             None if endpoint_book_pool is None else PoolLayout.of(endpoint_book_pool)
         ),
@@ -3109,24 +3066,17 @@ def prepare_model_rows(
     endpoint_enabled = any(
         value is not None
         for value in (
-            resident.endpoint_history,
             resident.endpoint_book,
             eou_token_id,
         )
     )
     if endpoint_enabled:
+        if resident.endpoint_book is None or eou_token_id is None:
+            raise ValueError("endpoint execution requires a book and the EOU id")
         if (
-            resident.endpoint_history is None
-            or resident.endpoint_book is None
-            or eou_token_id is None
-        ):
-            raise ValueError("endpoint execution requires history, book, and EOU id")
-        if (
-            resident.endpoint_history.dtype != torch.int32
-            or resident.endpoint_history.dim != 2
-            or resident.endpoint_book.dtype != torch.int32
+            resident.endpoint_book.dtype != torch.int32
             or resident.endpoint_book.dim != 2
-            or resident.endpoint_book.shape[1] != 6
+            or resident.endpoint_book.shape[1] != len(ENDPOINT_BOOK_FIELDS)
         ):
             raise ValueError("endpoint resident pools disagree with the manifest")
     if any(pool.dim < 1 for pool in pools):
@@ -3325,7 +3275,6 @@ def model_rows_body(
     frontend_raw_pool: torch.Tensor,
     frontend_mel_pool: torch.Tensor,
     frontend_counter_pool: torch.Tensor,
-    endpoint_history_pool: torch.Tensor | None = None,
     endpoint_book_pool: torch.Tensor | None = None,
     eou_token_id: int | None = None,
     adapter: EmissionAdapter,
@@ -3398,12 +3347,9 @@ def model_rows_body(
     )
     queue = queue_pool.index_select(0, gidx)
     counters_small = frontend_counter_pool.index_select(0, gidx)
-    endpoint_history: torch.Tensor | None = None
     endpoint_book: torch.Tensor | None = None
     if endpoint_enabled:
-        assert endpoint_history_pool is not None
         assert endpoint_book_pool is not None
-        endpoint_history = endpoint_history_pool.index_select(0, gidx)
         endpoint_book = endpoint_book_pool.index_select(0, gidx)
 
     # ---- device role/protocol/invariant composition ----
@@ -3517,22 +3463,8 @@ def model_rows_body(
         & (~finalized)
         & (ids_dev == park_id)
     )
-    forced_eou = torch.zeros_like(park_echo)
-    if endpoint_enabled:
-        assert eou_token_id is not None
-        forced_eou = (
-            (~is_chunk_dev)
-            & (~pending)
-            & (remaining == 0)
-            & (~finalized)
-            & (ids_dev == int(eou_token_id))
-        )
     status |= (
-        (~is_chunk_dev)
-        & (~pending)
-        & ((remaining > 0) | (~finalized))
-        & (~park_echo)
-        & (~forced_eou)
+        (~is_chunk_dev) & (~pending) & ((remaining > 0) | (~finalized)) & (~park_echo)
     ).to(torch.int32) * ROW_STATUS_SESSION_PROTOCOL
     status |= (book[:, BOOK_GEOMETRY].long() != plan_geom_dev).to(
         torch.int32
@@ -3552,11 +3484,6 @@ def model_rows_body(
     roles = torch.where(
         (~is_chunk_dev) & pending,
         torch.full_like(roles, ROLE_REPLAY),
-        roles,
-    )
-    roles = torch.where(
-        forced_eou,
-        torch.full_like(roles, ROLE_EOU),
         roles,
     )
     roles = torch.where(is_chunk_dev, torch.full_like(roles, ROLE_CHUNK), roles)
@@ -3659,23 +3586,20 @@ def model_rows_body(
                 raise ValueError(
                     "selected decode arm does not expose frame-aligned endpoint symbols"
                 )
-            assert endpoint_history is not None
             assert endpoint_book is not None
             assert eou_token_id is not None
             assert vectors.endpoint_mode is not None
             assert vectors.endpoint_threshold is not None
-            assert vectors.endpoint_residue is not None
             endpoint_transition = observe_chunk_tensors(
-                history=endpoint_history.index_select(0, rows_dev),
                 book=endpoint_book.index_select(0, rows_dev),
                 frame_emission_counts=result.frame_emission_counts,
                 valid_frame_lengths=result.frame_valid_lengths,
                 token_ids=result.token_ids,
                 token_lengths=result.token_lengths,
+                token_values=result.token_values,
                 final_tail=batch.final_tail.to(device),
                 mode=vectors.endpoint_mode.index_select(0, rows_dev),
                 threshold_frames=vectors.endpoint_threshold.index_select(0, rows_dev),
-                residue_frames=vectors.endpoint_residue.index_select(0, rows_dev),
                 eou_token_id=int(eou_token_id),
                 row_clean=result.row_status == 0,
             )
@@ -3696,11 +3620,7 @@ def model_rows_body(
                 frame_emission_counts=result.frame_emission_counts,
                 frame_final_labels=result.frame_final_labels,
                 frame_valid_lengths=result.frame_valid_lengths,
-            )
-            endpoint_history.index_copy_(
-                0,
-                rows_dev,
-                endpoint_transition.history,
+                token_values=endpoint_transition.token_values,
             )
             endpoint_book.index_copy_(
                 0,
@@ -3724,6 +3644,7 @@ def model_rows_body(
             ),
             row_status=rs,
             captures=result.captures,
+            token_values=result.token_values,
         )
         status.index_copy_(0, rows_dev, rs)
         # The transition's advanced last_label goes into the book
@@ -3755,17 +3676,31 @@ def model_rows_body(
     )
     merged_ids = torch.zeros(b_total, k_max, dtype=torch.int32, device=device)
     merged_len = torch.zeros(b_total, dtype=torch.int32, device=device)
+    # Per-label values beside the labels (TOKEN_VALUE_NAMES), when every
+    # executed bucket's decode arm exposes them.
+    with_values = bool(executed) and all(
+        ex["result"].token_values is not None for ex in executed
+    )
+    merged_values = (
+        torch.zeros(b_total, k_max, 2, dtype=torch.float32, device=device)
+        if with_values
+        else None
+    )
     row0 = 0
     for ex in executed:
         nb = int(ex["pos"].numel())
         ids_b = ex["result"].token_ids
         merged_ids[row0 : row0 + nb, : ids_b.shape[1]] = ids_b
         merged_len[row0 : row0 + nb] = ex["result"].token_lengths
+        if merged_values is not None:
+            values_b = ex["result"].token_values
+            merged_values[row0 : row0 + nb, : values_b.shape[1]] = values_b
         row0 += nb
     merged = AdvanceResult(
         token_ids=merged_ids,
         token_lengths=merged_len,
         row_status=status.index_select(0, chunk_all_dev),
+        token_values=merged_values,
     )
     context = EmissionContext(
         roles=roles,
@@ -3797,81 +3732,6 @@ def model_rows_body(
         file_rows=context.file_rows.clone() if context.file_rows is not None else None,
     )
     projection = adapter(adapter_result, adapter_context)
-
-    # Forced endpoint is a model control, not an acoustic CHUNK and not a
-    # final FLUSH.  It is admitted only on a drained live session above.
-    # Resolve its endpoint book and one-token replay transaction here so
-    # both books join the outer transaction's single atomic scatter.
-    if endpoint_enabled:
-        from vllm_nemotron_asr_streaming.nemotron_asr.endpointing import (
-            apply_forced_eou_tensors,
-        )
-
-        assert endpoint_book is not None
-        assert eou_token_id is not None
-        forced_clean = (roles == ROLE_EOU) & (projection.row_status == 0)
-        forced_transition = apply_forced_eou_tensors(
-            book=endpoint_book,
-            selected_rows=forced_clean,
-        )
-        endpoint_book = forced_transition.book
-        emit_eou = forced_transition.is_eou
-        if cap <= 0:
-            raise ValueError("forced endpoint requires a replay queue slot")
-
-        forced_queue = torch.zeros_like(projection.queue)
-        forced_queue[:, 0] = torch.where(
-            emit_eou,
-            torch.full_like(forced_queue[:, 0], int(eou_token_id)),
-            forced_queue[:, 0],
-        )
-        queue_out = torch.where(
-            forced_clean.unsqueeze(1),
-            forced_queue,
-            projection.queue,
-        )
-        book_out = projection.book.clone()
-        book_out[:, QUEUE_HEAD] = torch.where(
-            forced_clean,
-            emit_eou.to(book_out.dtype),
-            book_out[:, QUEUE_HEAD],
-        )
-        book_out[:, QUEUE_LEN] = torch.where(
-            forced_clean,
-            emit_eou.to(book_out.dtype),
-            book_out[:, QUEUE_LEN],
-        )
-        book_out[:, BOOK_PENDING_ECHO] = torch.where(
-            forced_clean,
-            emit_eou.to(book_out.dtype),
-            book_out[:, BOOK_PENDING_ECHO],
-        )
-        book_out[:, BOOK_EXPECTED_LABEL] = torch.where(
-            forced_clean,
-            torch.where(
-                emit_eou,
-                torch.full_like(book_out[:, BOOK_EXPECTED_LABEL], int(eou_token_id)),
-                torch.zeros_like(book_out[:, BOOK_EXPECTED_LABEL]),
-            ),
-            book_out[:, BOOK_EXPECTED_LABEL],
-        )
-        rows_out = projection.rows.clone()
-        if hidden:
-            rows_out[:, 0] = torch.where(
-                forced_clean,
-                torch.where(
-                    emit_eou,
-                    torch.full_like(rows_out[:, 0], int(eou_token_id)),
-                    torch.full_like(rows_out[:, 0], park_id),
-                ),
-                rows_out[:, 0],
-            )
-        projection = EmissionProjection(
-            rows=rows_out,
-            queue=queue_out,
-            book=book_out,
-            row_status=projection.row_status,
-        )
 
     # ---- every conversion + shape/dtype validation, pre-commit ----
     if (
@@ -4057,25 +3917,10 @@ def model_rows_body(
         )
     )
     if endpoint_enabled:
-        assert endpoint_history_pool is not None
         assert endpoint_book_pool is not None
-        assert endpoint_history is not None
         assert endpoint_book is not None
-        scatter_ops.extend(
-            (
-                _ScatterDescriptor(
-                    endpoint_history_pool,
-                    endpoint_history,
-                    didx,
-                    status,
-                ),
-                _ScatterDescriptor(
-                    endpoint_book_pool,
-                    endpoint_book,
-                    didx,
-                    status,
-                ),
-            )
+        scatter_ops.append(
+            _ScatterDescriptor(endpoint_book_pool, endpoint_book, didx, status)
         )
     # Complete-plan validation is intentionally a separate pass: no
     # descriptor may launch before every later descriptor is known good.
@@ -4141,7 +3986,6 @@ def model_rows_body(
         )
     progress_phase = torch.where(projection.book[:, BOOK_PENDING_ECHO] == 0, 2, 1)
     progress_phase = torch.where((roles == ROLE_FLUSH) & ~park_echo, 3, progress_phase)
-    progress_phase = torch.where(roles == ROLE_EOU, progress_phase + 3, progress_phase)
     terminal_park_echo = (roles == ROLE_FLUSH) & (ids_dev == park_id)
     progress_phase = torch.where(park_echo | terminal_park_echo, 0, progress_phase)
     progress = torch.stack(
@@ -4260,7 +4104,6 @@ def advance_model_rows(
     frontend_raw_pool: torch.Tensor,
     frontend_mel_pool: torch.Tensor,
     frontend_counter_pool: torch.Tensor,
-    endpoint_history_pool: torch.Tensor | None = None,
     endpoint_book_pool: torch.Tensor | None = None,
     eou_token_id: int | None = None,
     adapter: EmissionAdapter,
@@ -4393,7 +4236,6 @@ def advance_model_rows(
             frontend_raw_pool=frontend_raw_pool,
             frontend_mel_pool=frontend_mel_pool,
             frontend_counter_pool=frontend_counter_pool,
-            endpoint_history_pool=endpoint_history_pool,
             endpoint_book_pool=endpoint_book_pool,
         ),
         decode_resolver=decode_resolver,
@@ -4474,7 +4316,6 @@ def advance_model_rows(
         frontend_raw_pool=frontend_raw_pool,
         frontend_mel_pool=frontend_mel_pool,
         frontend_counter_pool=frontend_counter_pool,
-        endpoint_history_pool=endpoint_history_pool,
         endpoint_book_pool=endpoint_book_pool,
         eou_token_id=eou_token_id,
         adapter=adapter,

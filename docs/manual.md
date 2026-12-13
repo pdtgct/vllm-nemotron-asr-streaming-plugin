@@ -695,8 +695,9 @@ each capture took about 70 to 74 s. If startup exceeds `VLLM_ENGINE_READY_TIMEOU
 - Steps with more than `N` CHUNK rows (`chunk-uncovered`) or more than `N` other rows
   (`echo-uncovered`) run without transaction graphs and are counted.
 - A step whose structural inputs differ from its cells' (`signature`) also runs without transaction
-  graphs and is counted. A direct engine stream client that sets an endpoint policy causes such a
-  step. On plugin-packed input, a nonzero `signature` count is a defect.
+  graphs and is counted. On plugin-packed input, a nonzero `signature` count is a defect. A step
+  whose rows carry an endpoint policy, which only a direct engine stream client sets, replays its
+  cells like any other step.
 - A step that holds a row of more than one token (`multi-token`) runs without transaction graphs and
   is counted; that row's request fails. Only a direct engine client sends such a row.
 - `transaction_graph_counters` reads the counters, including the `(K, E)` histogram. Under a

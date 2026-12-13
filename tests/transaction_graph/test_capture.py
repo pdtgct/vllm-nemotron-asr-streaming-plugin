@@ -971,9 +971,9 @@ def run_fallback_classes_at_any_n(env, core, *, first_slot: int = 1) -> list[str
     """``t.run_fallback_classes`` at any ``N``, with ``max_num_seqs >= N + 1``
     and ``N + 3`` slots from ``first_slot``: one covered step and one step of
     every reachable fallback class (``chunk-uncovered`` and
-    ``echo-uncovered`` at ``N + 1`` rows, ``signature`` with the fields
-    ``endpoint_policy`` and ``forced_eou``). Fails unless the counters show
-    each one."""
+    ``echo-uncovered`` at ``N + 1`` rows); a step with an endpoint-policy row
+    and a step with a bare EOU row replay their cells. Fails unless the
+    counters show each class and nothing else."""
     from support import txg_api
 
     n = env.n
@@ -999,11 +999,9 @@ def run_fallback_classes_at_any_n(env, core, *, first_slot: int = 1) -> list[str
     expected = {
         ("chunk-uncovered", txg_api.CHUNK, n + 1),
         ("echo-uncovered", txg_api.ECHO, n + 1),
-        ("signature", txg_api.CHUNK, 1),
-        ("signature", txg_api.ECHO, 1),
     }
     assert grown == expected, (grown, after)
-    return ["chunk-uncovered", "echo-uncovered", "endpoint_policy", "forced_eou"]
+    return ["chunk-uncovered", "echo-uncovered"]
 
 
 def assert_scatter_arguments_were_launched_at_startup(

@@ -413,7 +413,7 @@ step. A step that is not covered runs wholly as the graphs-off transaction and i
 | --- | --- |
 | `multi-token` | the step holds a multi-token row, which planning failed; assigned before every other reason. The cells address rows by step position, which equals the token position only in a one-token step. Only a direct engine client produces such a step |
 | `chunk-uncovered` | `K > S(N)`; reachable only with `N` below the admission limit |
-| `signature` | the cell's structural inputs differ from the captured ones (named field); a step with a row that carries an endpoint policy falls back here with field `endpoint_policy` (Endpoint arguments) |
+| `signature` | the cell's structural inputs differ from the captured ones (named field) |
 | `uncaptured`, `empty`, `memory-profile` | a needed cell with no graph, no real rows, or the profile transaction; defensive and unreachable: startup captures every cell, the model state runs no transaction for a cleanup-only or all-failed step, and the profile transaction runs on a profiling dummy step, which never calls `execute` |
 
 `execute` counts each declined step once; the caller that then runs the graphs-off transaction
@@ -425,16 +425,17 @@ the field.
 
 ### Endpoint arguments
 
-The forward gives every transaction it runs on a real step the endpoint history and book pools
-and the EOU token ID, with the option on or off, so the transaction always runs with
-`endpoint_enabled` true, as in `B_hook`. Every cell is captured that way and runs the *policy-free
-endpoint bookkeeping* exactly as the graphs-off transaction does: each CHUNK row's endpoint-book
-`armed` and `has_output` flags follow its observed output, and each fresh row's endpoint pages are
-initialized and stored. A row whose request sets an endpoint policy (`extra_args["endpoint_policy"]`,
-REG-STATE-020) stays outside the cells, because no plugin path sets a policy and no qualification
-run exercises its evaluation: its step falls back with reason `signature` and field
-`endpoint_policy`. A row whose scheduled token is the bare EOU token fails at planning
-(`registration`, Error boundary), so the cells need no forced-EOU exclusion.
+The forward gives every transaction it runs on a real step the endpoint book pool and the EOU
+token ID, with the option on or off, so the transaction always runs with `endpoint_enabled` true,
+as in `B_hook`. Every cell is captured that way and runs the *endpoint bookkeeping* exactly as the
+graphs-off transaction does: each clean regular CHUNK row's endpoint book (`run`, the saturating
+count of trailing blank frames, and `has_label`; PORT-SEG-002) follows its observed output, and
+each fresh row's endpoint pages are initialized and stored. A row's endpoint policy
+(`extra_args["endpoint_policy"]`, REG-STATE-020) and its `label_confidence` bit are per-row inputs
+in the step arena, so a step whose rows carry a policy or opt into confidence replays its cell: the
+cell runs the decision, appends the EOU token and writes each label's values (`registration`,
+Output ring) with no fallback. The model has no forced-EOU path; a row whose scheduled token is the
+bare EOU token fails at planning (`registration`, Error boundary).
 
 ## Asynchronous scheduling
 
@@ -565,8 +566,7 @@ only the failure mark.
 ### Signature
 
 A cell's signature covers every structural input its graphs bake in: the geometry, `S`, `t(S)`,
-the control token IDs, `endpoint_enabled`, whether any row carries an endpoint policy
-(`endpoint_policy`, false at capture), the evidence-capture flag, the emission adapter's callable
+the control token IDs, `endpoint_enabled`, the evidence-capture flag, the emission adapter's callable
 identity, the identities and buffer addresses of the segment graph entries `E(S)` and `D(t(S))`,
 the resident pool layouts (address, shape, strides, dtype), the null page's block ID, the carrier
 width, `B`, and the layouts of the step arena, static inputs, inter-launch buffers and output ring.
@@ -702,8 +702,7 @@ compiles nothing those monitors observe, for these warmed domains:
 - **Segment graphs.** The encoder at each capture size and the decoder at its tiers
   (`registration`).
 
-A test runs each reachable fallback class (`chunk-uncovered`, and `signature` with field
-`endpoint_policy`) after startup under `jit_monitor_mode` `error` and requires no monitored
+A test runs the reachable fallback class (`chunk-uncovered`) after startup under `jit_monitor_mode` `error` and requires no monitored
 compilation.
 
 ### A second serving capture
@@ -1028,8 +1027,7 @@ figure comes from a run with that headroom.
 - **(ii) Exactness on `M`.** The same, with files in flight.
 - **(iii) Uncovered steps.** On a server with `max_num_seqs` 64 and `N` preregistered as 48
   (`S(48) = 48` under `"vllm"` sizes, so `K` from 49 to 64 is uncovered), steps with `K > S(N)`
-  fall back with `chunk-uncovered`, and steps with a row that carries an endpoint policy fall back
-  with `signature`, field `endpoint_policy`; each has its expected fallback count and outputs equal
+  fall back with `chunk-uncovered`, with the expected fallback count and outputs equal
   to the graphs-off transaction's. These steps hold only CHUNK rows.
 - **(iv) Memory and installed-engine checks** under three engine configurations: a fixed
   `--num-gpu-blocks-override` with core's estimate enabled (core's logged graph-memory estimate
@@ -1148,8 +1146,9 @@ This component owns the option's sections of the user manual (`docs/manual.md`) 
 `--max-num-seqs` and `N` that geometry's tier 5 run used. It states that a fixed budget must leave
 room for the graphs, which the startup log reports, and that under core's default sizing the KV
 cache is sized after the captures; the limits (one geometry per server; `N` bounded by
-`max_num_seqs` and the admission limit; steps above `S(N)` CHUNK rows, steps with an endpoint
-policy and steps with a multi-token row run graphs-off and are counted; refused under
+`max_num_seqs` and the admission limit; steps above `S(N)` CHUNK rows and steps with a
+multi-token row run graphs-off and are counted, while steps with an endpoint policy replay their
+cells; refused under
 `--enforce-eager` and with an eager segment arm); that the option is opt-in at every geometry; and
 the tier each claim met, with its build and geometry. The evidence section states the measured
 graph memory, transient peaks, capture time and KV blocks with the build, device, geometry and `N`.
@@ -1237,8 +1236,8 @@ engine.
   - keyword, the resident pools by role, as the model's projection forms them over the component
     pools: `channel_pools`, `time_pools`, `len_pools`, `h_pool`, `c_pool`, `queue_pool`,
     `book_pool`, `frontend_raw_pool`, `frontend_mel_pool` and `frontend_counter_pool`;
-  - keyword, the endpoint arguments: `endpoint_history_pool`, `endpoint_book_pool` and
-    `eou_token_id`, all given or all `None` (Endpoint arguments);
+  - keyword, the endpoint arguments: `endpoint_book_pool` and `eou_token_id`, both given or
+    both `None` (Endpoint arguments);
   - keyword: `adapter`, the emission adapter; `decode_resolver`; `encoder_transition`;
     `placeholder_id`, the carrier placeholder token; `staging`, the host staging ring
     (`registration`, Execution memory, Host staging); `capture`, the evidence-capture flag, off on every
@@ -1287,7 +1286,7 @@ engine.
 | Block count | At least the admission limit plus one, checked in the configuration hook under an override and at the serving capture's pool access otherwise | Leave every check to core's scheduler | Core builds its scheduler after the captures, so a short count would capture every cell, twice when the estimate runs, and then fail |
 | Qualification adapter | The input-driven core's lifecycle: one `add_request` per stream, later inputs through `CachedRequestData`, up to `B` steps in flight, no commit wait | A removal and addition per input; one step at a time | The driver must exercise the lifecycle and the ring the served engine uses |
 | Exactness copy extent | Block 0 and one page per request the run can hold; every other committed page digested | Copy every committed page | Under the extensible KV cache a whole-cache copy would shrink the cache under test; a digest still catches a write to an unassigned page |
-| Endpoint-policy rows | Fall back with reason `signature` | Cells that evaluate policies | No plugin path sets a policy and no qualification run exercises it |
+| Endpoint-policy rows | Replay their cells: the policy and the `label_confidence` bit are per-row arena inputs, and the cell runs the decision | A `signature` fallback for every policy row | The run-length detector is loop-free and shape-independent of the policy, so a cell runs it exactly as the graphs-off transaction does, and a direct client's policy keeps the step on graphs |
 | `--enforce-eager` | Explicit request refused; once default-on at a geometry, the default resolves off with a log line | Silently off | An explicit request is never ignored |
 | Second serving capture | Refused at entry once attempted; worker-fatal; recovery by restart | Recapture over live pools | Recapture would bake new addresses while streams hold slots |
 | Failure recovery | Worker-fatal latch from the first launch on; engine restart | Roll back pages; fall back after a launch error | `Post` may already have scattered, so partial mutation is unknowable |
@@ -1310,8 +1309,8 @@ engine.
    reuse of largest-first capture (Fit analysis).
 4. **Startup time.** Whether to refuse a declaration whose projected capture time for both
    captures exceeds part of `VLLM_ENGINE_READY_TIMEOUT_S`.
-5. **Endpoint policies.** Whether steps with an endpoint-policy row get cells, with exactness
-   evidence for policy evaluation, once a policy binding exists.
+5. **Endpoint policies.** Settled 2026-12-13: steps with an endpoint-policy row replay their
+   cells (TXG-COV-012); the `gpu` tier checks policy rows against the graphs-off transaction.
 6. **Lazily bound encoder buffers.** Whether a long stream rebinds them after warm-up, causing a
    permanent `signature` fallback; to be probed on long streams.
 7. **Scatter alignment padding.** Whether padding the resident-pool views to 16-byte alignment

@@ -916,6 +916,7 @@ class NemotronASRModelState(ModelState):
         # The carrier row's width: a stream envelope fits it (REG-STATE-015).
         carrier_width = int(config.hidden_size)
         endpoint_controls = getattr(self.model, "_endpoint_controls", None)
+        label_confidence = getattr(self.model, "_label_confidence", None)
         token_rows: list[tuple[int, ...]] = []
         failed: set[str] = set()
         headers: dict[str, tuple[float, ...]] = {}
@@ -951,6 +952,9 @@ class NemotronASRModelState(ModelState):
                     # file's too, though a file runs with endpointing
                     # disabled (REG-STATE-020, FILE-ENG-002).
                     endpoint_controls(record.metadata)
+                if label_confidence is not None:
+                    # A malformed opt-in fails its request alone.
+                    label_confidence(record.metadata)
                 if record.is_file:
                     # A file whose item add_request could not take.
                     if req_id in self._failed_files:

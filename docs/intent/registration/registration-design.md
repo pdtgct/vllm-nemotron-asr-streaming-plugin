@@ -1400,6 +1400,22 @@ request's own fault: it fails that request alone (REG-STATE-015). The plugin's o
 policy (the session factory, `buffer_realtime_audio` and the chunk prompts; SESS-EP-001), so only a
 direct engine client sets one.
 
+The detector is NeMo's greedy-blank endpointing on `stop_history` (public NVIDIA-NeMo/Speech,
+`inference/streaming/endpointing/greedy`), restated for one unit at a time (PORT-SEG-002). The page's endpoint book holds `run`,
+the number of trailing blank encoder frames since the stream's last label (saturating at
+`threshold_frames + 2`), and `has_label`, set by a label and cleared by an EOU. A frame is blank
+when its decode trip emitted no label. At the end of each clean regular unit with at least one
+valid frame, the row emits the EOU token after its labels when the policy's mode is
+`greedy_blank`, `has_label` is set and `run >= threshold_frames + 2`; the two extra frames are the
+trailing-blank margin, so a pause is declared only after the newest frames are blank too. A final
+tail never fires. `residue_frames` is validated and not read by the detector. Two integers replace
+a frame history, so the state layout and its fingerprint change. A forced end of utterance is a
+session signal: the model has no forced-EOU path.
+
+The `label_confidence` key of `extra_args`, a `bool`, opts a stream into per-label confidence
+(Output ring, Per-label values); it is read and kept like the policy, and a value that is not a
+`bool` fails that request alone.
+
 ## Supported tasks
 
 The model class declares `supports_realtime` with `realtime_feeds_output_tokens = False`,
@@ -1453,8 +1469,8 @@ yields in its own report (Row bound), so the page holds no label queue.
 **Page layout.** The state manifest (`nemotron_asr/manifests.py`) lays out each page in this order:
 the encoder layer caches (`encoder.layers.*`), `frontend.raw_tail`, `frontend.mel_tail`, a
 three-field `int32` book, `int32` padding when it is not empty, nine `int64` frontend counters,
-the predictor's `h` and `c` (`predictor.layers.0.lstm_state.*`), `endpoint.history` and the
-six-field `int32` endpoint book (`endpoint.book.*`):
+the predictor's `h` and `c` (`predictor.layers.0.lstm_state.*`) and the two-field `int32` endpoint
+book `endpoint.book.{run, has_label}` (Endpoint policy):
 - **Book.** `decode.layers.0.replay.book.{last_label, prompt, geometry}` at book indices 0, 1
   and 2: `last_label` is predictor state, initialized to the blank label; `prompt` is the admitted
   prompt row and `geometry` the admitted geometry, which the transition reads. The page holds no
@@ -1491,7 +1507,21 @@ the stream with `row_bound_exceeded` (PSTATE-FAIL-011 to PSTATE-FAIL-014).
 The model's sampler (`custom_sampler`) returns, for each row:
 - `sampled_token_ids`, width the row bound, holding the row's labels in emission order, then pad;
 - `num_sampled`, the number of labels, 0 to the bound, or a count above the bound (Row bound);
-- a per-row failure flag (PSTATE-FAIL-009).
+- a per-row failure flag (PSTATE-FAIL-009);
+- `token_values`, `float32` `[rows, row bound, 2]`, the per-label values named by the model class's
+  `token_value_names = ("confidence", "frame")`.
+
+**Per-label values.** Row `i` of a request row's values belongs to its token `i`. For a label,
+`frame` is the index within the unit of the encoder frame whose decode trip emitted it, and
+`confidence` is NeMo's Tsallis entropy confidence with exponential normalization
+(`entropy_tsallis_exp` in `nemo/collections/asr/parts/utils/asr_confidence_utils.py`, α 0.5,
+`N = V + 1` classes with blank) of that trip's distribution, written only for a stream that set
+`label_confidence` and 0.0 otherwise. The EOU token's row is `(0.0, −1)`. The decode step computes
+the confidence for every trip of every row from the logits cast to `float32`, reducing each row in
+an order that depends only on `N` (one Triton program per row on CUDA, the pairwise tree of
+`bi_ops` on CPU), so a row's value is independent of the batch and a step has one shape whatever
+its rows' opt-ins (`nemotron_asr/label_values.py`). The values share each ring slot and its
+device-to-host copy with `sampled_token_ids`; the page holds none of them.
 
 Core publishes one completion report per row that did not fail, carrying its `num_sampled` labels,
 possibly none (PSTATE-REPORT-002, PSTATE-REPORT-006). The model emits only labels and, under an
@@ -1507,8 +1537,8 @@ positions than rows.
 
 The step writes its outputs into an **output ring** on the device, which this design owns:
 - **Shape.** `B = max_concurrent_batches` slots (PSTATE-FAIL-006, PSTATE-FAIL-007), each holding,
-  for rows `0..P_max-1`, the label payload, `num_sampled` (a count above the row bound marks a
-  row over the bound), the failure flag and the row status, plus one scratch row at index
+  for rows `0..P_max-1`, the label payload, the per-label values, `num_sampled` (a count above
+  the row bound marks a row over the bound), the failure flag and the row status, plus one scratch row at index
   `P_max`.
 - **Slot order.** Every real step takes the next slot, round-robin, at its `prepare_inputs`, and
   nothing else advances the slot counter: a graphs-off step, a step a transaction-graph cell

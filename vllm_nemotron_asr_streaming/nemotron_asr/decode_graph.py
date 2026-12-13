@@ -152,6 +152,8 @@ class _GraphEntry:
     out_last_label: torch.Tensor
     frame_emission_counts: torch.Tensor
     frame_final_labels: torch.Tensor
+    token_confidence: torch.Tensor
+    token_frames: torch.Tensor
     descriptor: Any
     wrapper: Any
 
@@ -164,6 +166,8 @@ class _GraphEntry:
             self.out_last_label,
             self.frame_emission_counts,
             self.frame_final_labels,
+            self.token_confidence,
+            self.token_frames,
         )
 
 
@@ -345,6 +349,13 @@ class DenseGraphBinding:
             device=device,
         )
         frame_final_labels = torch.zeros_like(frame_emission_counts)
+        token_confidence = torch.zeros(
+            tier,
+            frames * MAX_SYMBOLS_PER_STEP,
+            dtype=torch.float32,
+            device=device,
+        )
+        token_frames = torch.zeros_like(token_ids)
         entry: _GraphEntry
 
         def run() -> tuple[torch.Tensor, ...]:
@@ -364,6 +375,10 @@ class DenseGraphBinding:
             out_last_label.copy_(decoded.state.last_label)
             frame_emission_counts.copy_(decoded.frame_emission_counts)
             frame_final_labels.copy_(decoded.frame_final_labels)
+            if decoded.token_confidence is None or decoded.token_frames is None:
+                raise TypeError("dense graph decoder must return per-label values")
+            token_confidence.copy_(decoded.token_confidence)
+            token_frames.copy_(decoded.token_frames)
             return entry.output_tuple()
 
         descriptor = runtime.descriptor_factory(tier)
@@ -387,6 +402,8 @@ class DenseGraphBinding:
             out_last_label=out_last_label,
             frame_emission_counts=frame_emission_counts,
             frame_final_labels=frame_final_labels,
+            token_confidence=token_confidence,
+            token_frames=token_frames,
             descriptor=descriptor,
             wrapper=wrapper,
         )
@@ -405,7 +422,7 @@ class DenseGraphBinding:
             batch_descriptor=entry.descriptor,
         ):
             output = entry.wrapper()
-        if not isinstance(output, tuple) or len(output) != 7:
+        if not isinstance(output, tuple) or len(output) != 9:
             raise TypeError("dense graph wrapper returned malformed output")
         return output
 
@@ -552,6 +569,8 @@ class DenseGraphBinding:
                 out_last_label,
                 frame_emission_counts,
                 frame_final_labels,
+                token_confidence,
+                token_frames,
             ) = output
             return FrameAlignedDecode(
                 token_ids=token_ids[:live],
@@ -563,6 +582,8 @@ class DenseGraphBinding:
                 ),
                 frame_emission_counts=frame_emission_counts[:live],
                 frame_final_labels=frame_final_labels[:live],
+                token_confidence=token_confidence[:live],
+                token_frames=token_frames[:live],
             )
 
         return decode

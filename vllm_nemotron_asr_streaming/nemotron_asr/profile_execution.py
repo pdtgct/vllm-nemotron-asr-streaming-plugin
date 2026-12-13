@@ -266,7 +266,6 @@ def run_persistent_state_profile(
                 frontend_raw_pool=pools.frontend_raw,
                 frontend_mel_pool=pools.frontend_mel,
                 frontend_counter_pool=pools.frontend_counters,
-                endpoint_history_pool=pools.endpoint_history,
                 endpoint_book_pool=pools.endpoint_book,
             )
 
@@ -295,7 +294,6 @@ def run_persistent_state_profile(
                 frontend_raw_pool=pools.frontend_raw,
                 frontend_mel_pool=pools.frontend_mel,
                 frontend_counter_pool=pools.frontend_counters,
-                endpoint_history_pool=pools.endpoint_history,
                 endpoint_book_pool=pools.endpoint_book,
                 eou_token_id=_required_control(model.config, "eou_token_id"),
                 adapter=model._emission_adapter,

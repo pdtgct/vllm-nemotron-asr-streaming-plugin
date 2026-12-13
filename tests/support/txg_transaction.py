@@ -54,7 +54,6 @@ POOL_TENSORS = (
     "frontend_raw_pool",
     "frontend_mel_pool",
     "frontend_counter_pool",
-    "endpoint_history_pool",
     "endpoint_book_pool",
 )
 POOL_LISTS = ("channel_pools", "time_pools", "len_pools")

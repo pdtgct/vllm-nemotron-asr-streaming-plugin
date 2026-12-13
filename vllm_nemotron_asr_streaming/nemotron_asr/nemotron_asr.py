@@ -740,17 +740,40 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
         audio_stream: Any,
         input_stream: Any,
         model_config: Any,
+        language: str | None = None,
+        request_prompt: str | None = "",
         *,
         observer: Any = None,
         accepted_audio_budget_s: float | None = None,
         session_key: str | None = None,
     ) -> Any:
         """Pack core's realtime audio with the session packer (SESS-RT-001
-        to SESS-RT-003)."""
+        to SESS-RT-003).
+
+        ``language`` and ``request_prompt`` are the ``language`` and
+        ``prompt`` of the realtime ``session.update``. ``language`` selects
+        the stream's locale by the served locale table's rule (a locale name
+        is used as is; a language selects its locale); ``None`` keeps the
+        default locale. The model takes no text prompt, so a non-empty
+        ``request_prompt`` is refused before any audio is packed.
+        """
+        from vllm_nemotron_asr_streaming.locales import resolve_file_locale
         from vllm_nemotron_asr_streaming.session.packer import pack_realtime
 
+        if request_prompt:
+            raise ValueError("prompt is not supported for this model")
+        hf_config = model_config.hf_config
+        # The packer takes the default locale unless the client named one.
+        packing: dict[str, Any] = {}
+        if language:
+            packing["locale"] = resolve_file_locale(
+                hf_config.prompt_dictionary,
+                language=language,
+                exact_locale=None,
+                language_locales=getattr(hf_config, "language_locales", None),
+            )
         async for prompt in pack_realtime(
-            audio_stream, input_stream, model_config.hf_config
+            audio_stream, input_stream, hf_config, **packing
         ):
             yield prompt
 
@@ -817,6 +840,7 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
                     endpoint_mode=endpoint_mode,
                     endpoint_threshold_frames=endpoint_threshold,
                     endpoint_residue_frames=endpoint_residue,
+                    label_confidence=self._label_confidence(request),
                 )
             )
         self._stage_plan(
@@ -844,11 +868,6 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
             now_ns=time.time_ns(),
             step=self._plan_step,
             server_geometry=_server_geometry(self.config),
-            eou_token_id=(
-                None
-                if getattr(self.config, "eou_token_id", None) is None
-                else int(self.config.eou_token_id)
-            ),
         )
         self._plan_slot.stage(context)
         return context
@@ -895,6 +914,25 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
                 )
             counts.append(value)
         return ENDPOINT_MODES[mode_name], counts[0], counts[1]
+
+    # @spec REG-STATE-020
+    @staticmethod
+    def _label_confidence(request: Any) -> bool:
+        """The request's ``extra_args["label_confidence"]``: ``False`` without
+        ``extra_args`` or without the key. A value that is not a ``bool`` is
+        the request's own fault (:class:`RequestRowFault`, REG-STATE-015)."""
+        from vllm_nemotron_asr_streaming.nemotron_asr.label_values import (
+            resolve_label_confidence,
+        )
+
+        params = getattr(request, "sampling_params", None)
+        extra_args = getattr(params, "extra_args", None)
+        if isinstance(extra_args, Mapping):
+            extra_args = dict(extra_args)
+        try:
+            return resolve_label_confidence(extra_args)
+        except ValueError as error:
+            raise RequestRowFault(f"request's {error}") from None
 
     # @spec REG-STATE-014, REG-STATE-015, TXG-COV-010, FILE-ENG-002
     def _stage_v2_projection(self, projection: Any) -> Any:
@@ -968,6 +1006,7 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
                     endpoint_mode=endpoint_mode,
                     endpoint_threshold_frames=endpoint_threshold,
                     endpoint_residue_frames=endpoint_residue,
+                    label_confidence=self._label_confidence(request),
                 )
             )
         return self._stage_plan(
@@ -1970,7 +2009,6 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
             frontend_raw_pool=pools.frontend_raw,
             frontend_mel_pool=pools.frontend_mel,
             frontend_counter_pool=pools.frontend_counters,
-            endpoint_history_pool=pools.endpoint_history,
             endpoint_book_pool=pools.endpoint_book,
             eou_token_id=int(self.config.eou_token_id),
             adapter=self._emission_adapter,

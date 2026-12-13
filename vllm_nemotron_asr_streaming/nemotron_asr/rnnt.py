@@ -23,6 +23,10 @@ from typing import Any
 import torch
 from torch import nn
 
+from vllm_nemotron_asr_streaming.nemotron_asr.label_values import (
+    CONFIDENCE_ALPHA,
+    entropy_confidence,
+)
 from vllm_nemotron_asr_streaming.nemotron_asr.rnnt_cell import (
     ManualLSTM,
 )
@@ -50,13 +54,22 @@ class DecodeState:
 
 @dataclass
 class FrameAlignedDecode:
-    """Dense decode output with one endpoint symbol source per frame."""
+    """Dense decode output with one endpoint symbol source per frame.
+
+    ``token_confidence`` ``(B, K)`` float32 and ``token_frames`` ``(B, K)``
+    int32 sit beside ``token_ids``: for label ``i`` of row ``b``, the entropy
+    confidence of the decode trip that emitted it (computed for every row,
+    whatever its opt-in) and the index, within the unit, of the encoder
+    frame that trip decoded. Positions at or past ``token_lengths`` hold 0.
+    """
 
     token_ids: torch.Tensor
     token_lengths: torch.Tensor
     state: DecodeState
     frame_emission_counts: torch.Tensor
     frame_final_labels: torch.Tensor
+    token_confidence: torch.Tensor | None = None
+    token_frames: torch.Tensor | None = None
 
 
 class Predictor(nn.Module):
@@ -302,6 +315,12 @@ def decode_compact_active_frames(
         batch, t_pad * max_symbols, dtype=torch.int32, device=device
     )
     token_lengths = torch.zeros(batch, dtype=torch.long, device=device)
+    token_confidence = torch.zeros(
+        batch, t_pad * max_symbols, dtype=torch.float32, device=device
+    )
+    token_frames = torch.zeros(
+        batch, t_pad * max_symbols, dtype=torch.int32, device=device
+    )
     frame_emission_counts = torch.zeros(batch, t_pad, dtype=torch.int32, device=device)
     frame_final_labels = torch.full(
         (batch, t_pad), blank, dtype=torch.int32, device=device
@@ -317,9 +336,12 @@ def decode_compact_active_frames(
                 pred_out.index_select(0, rows),
             )
             labels = logits.argmax(dim=-1)
+            confidence = entropy_confidence(logits, CONFIDENCE_ALPHA)
             emit = labels != blank
             erows = rows[emit]
             elabels = labels[emit]
+            token_confidence[erows, token_lengths[erows]] = confidence[emit]
+            token_frames[erows, token_lengths[erows]] = t
             token_ids[erows, token_lengths[erows]] = elabels.to(torch.int32)
             token_lengths[erows] += 1
             frame_emission_counts[erows, t] += 1
@@ -343,6 +365,8 @@ def decode_compact_active_frames(
         state=DecodeState(h=h, c=c, last_label=last_label),
         frame_emission_counts=frame_emission_counts,
         frame_final_labels=frame_final_labels,
+        token_confidence=token_confidence,
+        token_frames=token_frames,
     )
 
 
@@ -425,6 +449,12 @@ def decode_dense_masked_frames(
         batch, t_pad * max_symbols, dtype=torch.int32, device=device
     )
     token_lengths = torch.zeros(batch, dtype=torch.long, device=device)
+    token_confidence = torch.zeros(
+        batch, t_pad * max_symbols, dtype=torch.float32, device=device
+    )
+    token_frames = torch.zeros(
+        batch, t_pad * max_symbols, dtype=torch.int32, device=device
+    )
     frame_emission_counts = torch.zeros(
         batch,
         t_pad,
@@ -456,8 +486,29 @@ def decode_dense_masked_frames(
                     projected_frame + joint.pred(pred_out.to(joint.enc.weight.dtype))
                 )
             labels = logits.argmax(dim=-1)
+            # Every row's value on every trip: one shape for every step;
+            # the opt-in select happens where the values leave the model.
+            confidence = entropy_confidence(logits, CONFIDENCE_ALPHA)
             emit = active & (labels != blank)
             idx = token_lengths.clamp(max=capacity - 1).unsqueeze(1)
+            token_confidence.scatter_(
+                1,
+                idx,
+                torch.where(
+                    emit.unsqueeze(1),
+                    confidence.unsqueeze(1),
+                    token_confidence.gather(1, idx),
+                ),
+            )
+            token_frames.scatter_(
+                1,
+                idx,
+                torch.where(
+                    emit.unsqueeze(1),
+                    torch.full_like(idx, t, dtype=torch.int32),
+                    token_frames.gather(1, idx),
+                ),
+            )
             token_ids.scatter_(
                 1,
                 idx,
@@ -491,6 +542,8 @@ def decode_dense_masked_frames(
         state=DecodeState(h=h, c=c, last_label=last_label),
         frame_emission_counts=frame_emission_counts,
         frame_final_labels=frame_final_labels,
+        token_confidence=token_confidence,
+        token_frames=token_frames,
     )
 
 

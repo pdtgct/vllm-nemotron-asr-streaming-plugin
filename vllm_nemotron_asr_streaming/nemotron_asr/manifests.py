@@ -30,6 +30,11 @@ from typing import Any
 
 import regex as re
 
+from vllm_nemotron_asr_streaming.nemotron_asr.endpointing import (
+    ENDPOINT_BOOK_FIELDS,
+    TRAILING_BLANK_MARGIN,
+)
+
 #: The five published att-context (left, right) pairs, by nominal
 #: cadence label — PORT-EVAL's five-cadence contract (port-design.md).
 CADENCES: dict[str, tuple[int, int]] = {
@@ -332,22 +337,8 @@ def author_state_manifest(config: Any) -> dict[str, Any]:
                 "init": "zeros",
             }
         )
-    entries.append(
-        {
-            "name": "endpoint.history",
-            "shape": [config.endpoint_history_capacity_frames],
-            "dtype": "int32",
-            "init": "zeros",
-        }
-    )
-    for name in (
-        "history_length",
-        "history_head",
-        "endpoint_armed",
-        "segment_generation",
-        "segment_has_output",
-        "pending_forced_generation",
-    ):
+    # PORT-SEG-002: the run-length detector keeps two integers per row.
+    for name in ENDPOINT_BOOK_FIELDS:
         entries.append(
             {
                 "name": f"endpoint.book.{name}",
@@ -412,10 +403,10 @@ def author_geometry_manifest(config: Any) -> dict[str, Any]:
         "carrier_width": config.hidden_size,
         "frontend": FRONTEND_CONSTANTS,
         "endpoint": {
-            "algorithm": "cache-aware-greedy-blank-v1",
+            "algorithm": "cache-aware-greedy-blank-run-length-v2",
             "installed_modes": ["disabled", "greedy_blank"],
             "frame_stride_ms": 80,
-            "history_capacity_frames": config.endpoint_history_capacity_frames,
+            "trailing_blank_margin": TRAILING_BLANK_MARGIN,
         },
     }
 

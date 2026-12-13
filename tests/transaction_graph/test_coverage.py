@@ -412,8 +412,8 @@ def test_a_one_token_step_within_n_is_covered(on_cpu):
 # @spec TXG-COV-014, TXG-COV-012
 def test_multi_token_takes_precedence_over_an_endpoint_signature(on_cpu):
     """A step with a multi-token row and an endpoint-policy row falls back
-    once, by ``multi-token``: the reason classification assigns first takes
-    precedence over the signature comparison's ``endpoint_policy``."""
+    once, by ``multi-token``: the reason classification assigns first, and
+    the endpoint policy alone would not decline the step."""
     from support import txg_steps as steps
     from support import txgcap_harness as t
 

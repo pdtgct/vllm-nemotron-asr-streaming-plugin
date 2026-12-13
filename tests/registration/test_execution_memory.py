@@ -3163,6 +3163,35 @@ def test_a_malformed_endpoint_policy_fails_that_request_alone(build, policy, row
     assert statuses.get("s1") == 0
 
 
+@pytest.mark.parametrize("value", [1, "yes", None, {"on": True}])
+# @spec REG-STATE-020, REG-STATE-015
+def test_a_malformed_label_confidence_fails_that_request_alone(build, value):
+    """``extra_args["label_confidence"]`` must be a ``bool``: any other value
+    fails its request at planning; the step does not raise and its clean
+    stream row commits."""
+    env = build()
+    env.runner.profile_run(core_embeds=False)
+    pool(env)
+    bad = h.with_extra_args(stream(env, "bad"), {"label_confidence": value})
+    error = _step_with_a_clean_row(env, bad, {"bad": [0]})
+    assert error is None, repr(error)
+    assert env.runner.failed_log == [{"bad"}]
+    statuses, _ = env.runner.commit_log[-1]
+    assert statuses.get("s1") == 0
+
+
+@pytest.mark.parametrize("value", [True, False])
+# @spec REG-STATE-020
+def test_a_bool_label_confidence_is_accepted(build, value):
+    env = build()
+    env.runner.profile_run(core_embeds=False)
+    pool(env)
+    good = h.with_extra_args(stream(env, "p"), {"label_confidence": value})
+    error = _step_with_a_clean_row(env, good, {"p": [0]})
+    assert error is None, repr(error)
+    assert env.runner.failed_log == [None]
+
+
 # ===========================================================================
 # Graph runtime
 # ===========================================================================
