@@ -32,7 +32,10 @@ def test_terminal_stop_before_the_input_closed_is_an_abnormal_end(build):
         engine = FakeEngine(outcomes=[[Park((), "x"), Finish("stop")]])
         _, factory = build(engine)
         lease = await factory.open(locale="en-US")
+        # A unit's report then the stream's end, while the input is open.
         try:
+            await lease.feed(np.zeros(UNIT, np.float32), on_accepted=lambda n: None)
+            await asyncio.sleep(0.02)
             await lease.flush()
         except Exception as error:  # noqa: BLE001
             return error

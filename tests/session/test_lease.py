@@ -709,7 +709,7 @@ def test_update_locale_returns_none(build):
 # @spec SESS-FLUSH-001
 def test_flush_sends_the_final_tail_then_closes_the_input(build):
     async def scenario():
-        engine, _, lease = await opened(build)
+        engine, _, lease = await opened(build, FakeEngine(default=Park(delay=0.02)))
         await feed(lease, audio(UNIT + 100))
         transcript = await lease.flush()
         return engine, transcript
@@ -722,7 +722,7 @@ def test_flush_sends_the_final_tail_then_closes_the_input(build):
         i for i, e in enumerate(engine.events) if e[0] == "turn_end" and e[2] == 1
     )
     close = [e[0] for e in engine.events].index("close")
-    assert tail_end < close, "the tail's outcome is awaited before closing"
+    assert close < tail_end, "the close follows the tail, not its report"
     assert engine.only().input_exhausted
     assert engine.held == set() and engine.aborted == []
 

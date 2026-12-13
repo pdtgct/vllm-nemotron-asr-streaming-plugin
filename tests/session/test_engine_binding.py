@@ -166,8 +166,8 @@ def test_a_report_with_no_unit_outstanding_fails_the_lease(build):
     async def scenario():
         engine = FakeEngine(outcomes=[[Park(ids("▁good")), Park(ids("▁day"))]])
         _, _, lease = await opened(build, engine)
-        await feed(lease, audio(UNIT))
-        await asyncio.sleep(0.02)
+        # The second report arrives before the feed resumes: the feed that
+        # sent the unit fails, and returns no report (SESS-LEASE-005).
         return lease, await raised(feed(lease, audio(UNIT)))
 
     lease, error = run(scenario())
@@ -406,6 +406,45 @@ def test_every_outstanding_unit_fails_with_the_lease_when_the_engine_dies(build)
     assert (error.session_error, error.reason) == ("failed", "engine_dead")
     assert lease.state == "failed"
     assert len(engine.inputs) == 3, "all three units were sent, once each"
+    assert not lease._outstanding, "every pending unit failed with the lease"
+
+
+# @spec SESS-ENG-012, SESS-LEASE-004
+def test_a_cancelled_feed_fails_every_pending_unit(build):
+    async def scenario():
+        engine = FakeEngine(default=Silent())
+        _, _, lease = await opened(build, engine)
+        call = asyncio.ensure_future(feed(lease, audio(UNIT * 3)))
+        await wait_until(lambda: len(engine.inputs) == 3)
+        call.cancel()
+        await asyncio.gather(call, return_exceptions=True)
+        return lease
+
+    lease = run(scenario())
+    assert lease.state == "failed"
+    assert not lease._outstanding
+
+
+# @spec SESS-ENG-003, SESS-LEASE-005
+def test_a_feed_whose_lease_fails_after_its_reports_returns_no_report(build):
+    """Three reports arrive, then an output that is not a report, before the
+    feed resumes: the feed fails instead of returning the three units'
+    reports."""
+
+    async def scenario():
+        engine = FakeEngine(
+            outcomes=[
+                Park(ids("▁good"), "x"),
+                Park(ids("▁day"), "x"),
+                [Park(ids("▁good"), "x"), Text(ids("▁day"), "x")],
+            ]
+        )
+        _, _, lease = await opened(build, engine)
+        return lease, await raised(feed(lease, audio(UNIT * 3)))
+
+    lease, error = run(scenario())
+    assert lease.state == "failed"
+    assert (error.session_error, error.reason) == ("failed", "abnormal_end")
 
 
 # @spec SESS-ENG-002, SESS-EP-003

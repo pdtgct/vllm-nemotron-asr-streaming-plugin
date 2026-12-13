@@ -193,7 +193,9 @@ class Die:
 
 @dataclass
 class Silent:
-    pass
+    """The unit's report never arrives; core publishes in input order, so
+    nothing scripted after it (later reports, the close's end) arrives
+    either."""
 
 
 # --------------------------------------------------------------- recording
@@ -217,8 +219,10 @@ class _InputStreamError(Exception):
 
 
 class _Collector:
-    """Core's ``StreamingInputOutputCollector``, reduced: an exception
-    discards undelivered outputs; taking a turn end returns a credit."""
+    """Core's ``StreamingInputOutputCollector`` for an input-driven stream,
+    reduced: an exception ends the stream behind the outputs it holds
+    (PSTATE-END-011), and nothing is put after it; taking a completion
+    report returns a credit."""
 
     def __init__(self) -> None:
         self.items: deque[Any] = deque()
@@ -226,8 +230,8 @@ class _Collector:
         self.credits: asyncio.Semaphore | None = None
 
     def put(self, item: Any) -> None:
-        if isinstance(item, BaseException):
-            self.items.clear()
+        if self.items and isinstance(self.items[-1], BaseException):
+            return
         self.items.append(item)
         self.ready.set()
 
@@ -261,6 +265,8 @@ class FakeStream:
     #: The latest emission: core publishes a stream's reports in input
     #: order (PSTATE-REPORT-004), so each emission waits for the one before.
     emit_tail: asyncio.Future | None = None
+    #: A ``Silent`` outcome was emitted: later emissions are held.
+    stuck: bool = False
 
 
 def is_turn_end(output: Any) -> bool:
@@ -554,6 +560,7 @@ class FakeEngine:
     def _apply(self, s: FakeStream, position: int, item: Any) -> None:
         v = vx()
         if isinstance(item, Silent):
+            s.stuck = True
             return
         if isinstance(item, Die):
             self.kill()
@@ -604,7 +611,7 @@ class FakeEngine:
                 return
         for item in items:
             await asyncio.sleep(getattr(item, "delay", 0.0))
-            if not s.registered:
+            if not s.registered or s.stuck:
                 return
             self._apply(s, position, item)
 
@@ -862,6 +869,7 @@ class FakeEngine:
             await asyncio.sleep(self.first_read_delay)
         cancelled = errored = False
         position = 0
+        close_outcome = self.close_outcome
         try:
             async for chunk in self._with_credits(s, inputs):
                 if not s.registered:
@@ -890,8 +898,16 @@ class FakeEngine:
         except (asyncio.CancelledError, GeneratorExit):
             cancelled = True
         except Exception as error:  # noqa: BLE001
-            s.collector.put(_InputStreamError(error))
-            errored = True
+            if position:
+                # AL ``fail_at_close`` (PSTATE-END-013): the read that failed
+                # sends nothing and returns its credit; the close follows the
+                # inputs sent, and the error takes the place of its terminal
+                # output, behind every earlier report.
+                s.collector.credits.release()
+                close_outcome = Fail(_InputStreamError(error))
+            else:
+                s.collector.put(_InputStreamError(error))
+                errored = True
         finally:
             if cancelled or errored:
                 if s.registered:
@@ -900,7 +916,7 @@ class FakeEngine:
                 # The close (AL 836-841): the stream's last input.
                 s.input_exhausted = True
                 self._log("close", s.request_id)
-                self._emit_in_order(s, position, self.close_outcome)
+                self._emit_in_order(s, position, close_outcome)
 
     # ------------------------------------------------------------ generate
 

@@ -61,8 +61,8 @@ def wall_clock_ms() -> int:
 class Packer:
     """Turns appended samples into units of ``1280 * (right_context + 1)``."""
 
-    # @spec SESS-PACK-001, SESS-PACK-002, SESS-PACK-003, SESS-PACK-004
-    # @spec SESS-PACK-005, SESS-PACK-006, SESS-PACK-007, SESS-PACK-008
+    # @spec SESS-PACK-001, SESS-PACK-002, SESS-PACK-004, SESS-PACK-005
+    # @spec SESS-PACK-006, SESS-PACK-007
     # @spec SESS-PACK-009, SESS-PACK-010
     def __init__(
         self,
@@ -172,7 +172,7 @@ async def _drain(queue: asyncio.Queue) -> None:
         await queue.get()
 
 
-# @spec SESS-RT-001, SESS-RT-002, SESS-RT-003, SESS-PACK-008, SESS-EP-001
+# @spec SESS-RT-001, SESS-RT-002, SESS-RT-003, SESS-EP-001
 # @spec SESS-GEOM-001, SESS-GEOM-002
 async def pack_realtime(
     audio_stream: AsyncIterator[Any],

@@ -105,7 +105,6 @@ class RetirementUnestablishedError(Exception):
 
 
 # @spec SESS-ENG-001, SESS-ENG-013
-# @spec SESS-ENG-001
 def _sampling_params(extra_args: dict[str, Any] | None = None) -> SamplingParams:
     # No ``max_tokens``: an input-driven stream ignores it, and each row's
     # count is bounded by the model's row bound.
@@ -296,9 +295,6 @@ class SessionLease:
         """Fail the lease, and every outstanding unit, with ``reason``."""
         logger.warning("session %s: %s", self.caller_id, why)
         self._fail_and_cancel(reason)
-        while self._outstanding:
-            _, outcome = self._outstanding.popleft()
-            outcome.set_result(reason)
 
     # @spec SESS-EXP-001, SESS-OWN-012
     def _on_end(self) -> None:
@@ -384,6 +380,15 @@ class SessionLease:
         if self.state == OPEN:
             self.state = FAILED
             self.failure = reason
+        self._fail_outstanding(self.failure or reason)
+
+    # @spec SESS-ENG-012
+    def _fail_outstanding(self, reason: str) -> None:
+        """Fail every unit whose report has not arrived with ``reason``."""
+        while self._outstanding:
+            _, outcome = self._outstanding.popleft()
+            if not outcome.done():
+                outcome.set_result(reason)
 
     # @spec SESS-LEASE-008, SESS-LEASE-009
     def _request_cancel(self) -> None:
@@ -468,9 +473,13 @@ class SessionLease:
     # --------------------------------------------------------- unit sending
 
     # @spec SESS-ENG-002, SESS-ENG-003, SESS-ENG-008, SESS-ENG-009
-    async def _send(self, units: list[tuple[Unit, UnitFrames]]) -> None:
-        """Queue ``units`` at once, then await their outcomes in order;
-        nothing is resent."""
+    async def _send(
+        self, units: list[tuple[Unit, UnitFrames]], *, close: bool = False
+    ) -> None:
+        """Queue ``units`` at once (and, with ``close``, the end of the input
+        generator after them), then await their outcomes in order; nothing is
+        resent. A lease that fails meanwhile raises, whatever outcomes
+        arrived first."""
         task = self.task
         assert task is not None
         if task.done():
@@ -481,9 +490,14 @@ class SessionLease:
             self._outstanding.append((frames, outcome))
             outcomes.append(outcome)
             self._units.put_nowait(unit)
+        if close:
+            # Exhausting the input generator is the close (SESS-ENG-008).
+            self._units.put_nowait(None)
         for outcome in outcomes:
             if not outcome.done():
                 await asyncio.wait({outcome, task}, return_when=asyncio.FIRST_COMPLETED)
+            if self.state != OPEN:
+                raise self._failure()
             if not outcome.done():
                 raise self._take_unit_end()
             failure = outcome.result()
@@ -563,11 +577,10 @@ class SessionLease:
                 real_samples=valid,
                 final_tail=True,
             )
-            # The final tail is the stream's last input.
-            await self._send([(tail, frames)])
+            # The final tail is the stream's last input; the close follows it
+            # at once (SESS-FLUSH-001).
+            await self._send([(tail, frames)], close=True)
             self._take_reports()
-            # Exhausting the input generator is the close (SESS-ENG-008).
-            self._units.put_nowait(None)
             task = self.task
             assert task is not None
             await asyncio.wait({task})
@@ -607,6 +620,7 @@ class SessionLease:
             # stays allowed; ``release`` keeps the session owned until the
             # task has ended.
             self.state = ABORTED
+            self._fail_outstanding("cancelled")
             await asyncio.wait({self.task})
 
     # @spec SESS-REL-001, SESS-REL-002, SESS-REL-003, SESS-LEASE-010
