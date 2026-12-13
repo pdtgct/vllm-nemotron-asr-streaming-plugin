@@ -25,8 +25,8 @@ from .vocabulary import CONTENT, PUNCT, SPACE, SPECIAL, Vocabulary
 SEGMENT_TEXT_LIMIT_BYTES = 1 << 20
 #: Stored labels per segment, text and special-token labels together.
 SEGMENT_LABEL_LIMIT = 1 << 20
-#: The smallest positive normal float32: a reported word confidence is never
-#: 0.0, which Riva uses as "not computed".
+#: The smallest positive normal float32, the lower clamp of a word confidence
+#: (the utterance finals design, 4.4): a reported word confidence is never 0.0.
 MIN_CONFIDENCE = 1.17549435e-38
 
 #: Which label of an adjacent punctuation run cleanup keeps (4.3). Pending
