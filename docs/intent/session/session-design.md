@@ -542,7 +542,9 @@ labels. A forced EOU (`feed(..., force_segment=True)`) pads the `m > 0` buffered
 to one ordinary unit, keeps that unit's labels with `frame < b`, ignores its EOU token, and closes
 the segment with `reason="forced"`; nothing reaches the engine but an ordinary unit, and no model
 state is reset. `flush` closes the open segment with `reason="terminal"`. An empty forced or
-terminal report has text `""` and still advances `generation`; the frontend sends nothing for it.
+terminal report has text `""` and still advances `generation`. The frontend sends nothing for an
+empty forced report; it maps an empty terminal report as the utterance finals design's 3.6
+requires (Realtime still sends its terminal completion).
 
 **Cleanup (provisional, pending T6).** With `punctuation_cleanup`, no report begins with
 punctuation (C-LEAD) and a run of adjacent marks keeps one label (C-RUN, the first unless

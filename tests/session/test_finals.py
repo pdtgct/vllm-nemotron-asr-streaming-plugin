@@ -464,3 +464,101 @@ def test_the_vocabulary_reader_reads_the_served_tokenizer(monkeypatch):
     assert read.blank == SERVED_BLANK
     assert read.kinds == vocab.kinds and read.lead == vocab.lead
     assert read.follow == vocab.follow
+
+
+# --------------------------------------------------------- review fixes
+
+
+# @spec SESS-EP-005
+@pytest.mark.parametrize("field", ["stop_threshold", "start_threshold"])
+def test_build_default_thresholds_survive_float32(build, field):
+    """Riva carries thresholds as float32: 0.98 arrives as 0.9800000190734863."""
+    default = {"stop_threshold": 0.98, "start_threshold": 0.2}[field]
+    wire = float(np.float32(default))
+    assert wire != default
+
+    async def scenario():
+        engine = FakeEngine()
+        _, lease = await opened(
+            build, engine, endpointing=EndpointingOptions(**{field: wire})
+        )
+        await lease.flush()
+        return engine
+
+    assert sampling(run(scenario())).extra_args[ENDPOINT_POLICY_KEY]
+
+
+def failed_feed(build, outcomes, samples=FRAME):
+    async def scenario():
+        engine = FakeEngine(outcomes=outcomes)
+        _, lease = await opened(build, engine)
+        try:
+            await feed(lease, audio(samples))
+        except Exception as error:  # noqa: BLE001
+            return engine, lease, error
+        return engine, lease, None
+
+    return run(scenario())
+
+
+# @spec SESS-SEG-003
+def test_an_output_with_rows_and_no_tokens_fails_the_stream(build):
+    from support.fake_engine import Text
+
+    engine, lease, error = failed_feed(
+        build, [[Text((), values=((0.5, 0.0),)), Park(ids("▁hello"))]]
+    )
+    assert getattr(error, "reason", None) == "abnormal_end", repr(error)
+    assert lease.state == "failed"
+
+
+# @spec SESS-SEG-003
+def test_split_outputs_with_opposite_row_errors_fail_the_stream(build):
+    """One row too many on the first output and one too few on the second add
+    up; each output is checked on its own, so no row moves to another label."""
+    from support.fake_engine import Text
+
+    engine, lease, error = failed_feed(
+        build,
+        [
+            [
+                Text(ids("▁hello"), values=((0.5, 0.0), (0.5, 0.0))),
+                Park(ids("▁world"), misaligned=True),
+            ]
+        ],
+    )
+    assert getattr(error, "reason", None) == "abnormal_end", repr(error)
+
+
+# @spec SESS-SEG-003, SESS-SEG-005
+def test_a_label_after_the_eou_token_fails_the_stream(build):
+    async def scenario():
+        engine = FakeEngine()
+        engine.outcomes = [Park(ids("▁hello") + (eou(engine),) + ids("▁world"))]
+        _, lease = await opened(build, engine)
+        try:
+            await feed(lease, audio(FRAME))
+        except Exception as error:  # noqa: BLE001
+            return error
+        return None
+
+    error = run(scenario())
+    assert getattr(error, "reason", None) == "abnormal_end", repr(error)
+
+
+# @spec SESS-SEG-004, SESS-SEG-008
+@pytest.mark.parametrize("tail", [5119, 1120, 960, 100])
+def test_a_later_final_tail_accepts_labels_on_every_frame_it_commits(build, tail):
+    """320 ms: after one unit, the final tail of ``tail`` samples commits
+    ``n_u`` frames (4, 2, 2, 1); a label on its last frame is valid."""
+    n_u = {5119: 4, 1120: 2, 960: 2, 100: 1}[tail]
+
+    async def scenario():
+        engine = FakeEngine(outcomes=[Park(), labelled(("▁hello",), (n_u - 1,))])
+        _, lease = await opened(build, engine, lookahead=3, word_time_offsets=True)
+        await feed(lease, audio(5120 + tail))
+        return await lease.flush()
+
+    final = run(scenario())
+    assert final.text == "hello"
+    assert final.words[0].start_ms == (4 + n_u - 1) * D

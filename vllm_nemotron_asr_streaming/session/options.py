@@ -105,7 +105,9 @@ def resolve_stop_history(
             )
     for name, default in BUILD_DEFAULTS.items():
         value = _value(options, name)
-        if value is not None and not math.isclose(value, default, abs_tol=1e-9):
+        # Riva carries these fields as float32: 0.98 arrives as
+        # 0.9800000190734863, so compare at float32 precision.
+        if value is not None and not math.isclose(value, default, rel_tol=1e-6):
             raise EndpointingRefused(
                 name,
                 UNSUPPORTED,

@@ -49,12 +49,14 @@ from __future__ import annotations
 import asyncio
 import sys
 import types
+from collections import deque
 from pathlib import Path
 from typing import Any
 
 import pytest
 import pytest_asyncio
-from support.fake_engine import SeamEngine, make_hf_config, make_model_config
+from support.fake_engine import Park, SeamEngine, make_hf_config, make_model_config
+from support.vocab import ID
 from vllm_riva_frontend_dev import Block, Raise, SeamError
 from vllm_riva_frontend_dev.seam_conformance import *  # noqa: F403
 
@@ -64,6 +66,12 @@ pytestmark = pytest.mark.engine
 
 #: Code of this directory is the factory's.
 PACKAGE_DIR = str(Path(vllm_nemotron_asr_streaming.__file__).resolve().parent)
+
+#: The seam's server lookahead: 80 ms units, so the suite's 1,600-sample
+#: pieces complete one unit. A unit then holds one frame, so a suite case that
+#: scripts a label on frame 1 or 2 of a unit, or leaves one frame of a unit
+#: over for a forced EOU, needs a longer unit (320 ms, lookahead 3).
+SEAM_LOOKAHEAD = 0
 
 #: Cancellations that are unconditional by contract (ING-CORE-027).
 UNCONDITIONAL = frozenset({"teardown_all", "teardown"})
@@ -212,6 +220,30 @@ class PluginSeam:
         self._register_new_sessions()
         return self._caller.get(id(lease)) or lease.caller_id
 
+    # ---------------------------------------------------- segment reports
+
+    #: The served model's frame: 80 ms (1,280 samples).
+    frame_ms = 80
+
+    def unit_samples(self, lease: Any) -> int:
+        return lease._packer.unit_samples
+
+    def _script(self, lease: Any, outcome: Park) -> None:
+        caller = self._caller_of(lease)
+        self.engine.scripted.setdefault(caller, deque()).append(outcome)
+
+    def script_unit(
+        self, lease: Any, labels: list[tuple[str, int, float]], *, eou: bool = False
+    ) -> None:
+        label_ids = tuple(ID[piece] for piece, _, _ in labels)
+        values = tuple((float(c), float(f)) for _, f, c in labels)
+        if eou:
+            label_ids += (self.engine.blank + 3,)
+        self._script(lease, Park(label_ids, values=values))
+
+    def script_misaligned_unit(self, lease: Any) -> None:
+        self._script(lease, Park((ID["▁we"],), misaligned=True))
+
     # -------------------------------------------------------- arrangement
 
     def inject_fault(self, fault: BaseException) -> None:
@@ -334,7 +366,7 @@ async def seam():
 
     engine = SeamEngine()
     factory = create_session_factory(
-        engine, make_model_config(make_hf_config(lookahead=0))
+        engine, make_model_config(make_hf_config(lookahead=SEAM_LOOKAHEAD))
     )
     assert factory is not None
     adapter = PluginSeam(factory, engine, RealClock())

@@ -47,6 +47,15 @@ PIECES: list[str] = [
     "é",  # 27
     "▁s",  # 28
     "ギ",  # 29
+    # The pieces of the frontend's seam conformance suite (served vocabulary).
+    "▁we",  # 30
+    "▁go",  # 31
+    "▁to",  # 32
+    "▁work",  # 33
+    "ing",  # 34
+    "▁it",  # 35
+    "▁is",  # 36
+    "▁time",  # 37
 ]
 SPECIAL_IDS = (0, 1, 25)
 

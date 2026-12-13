@@ -178,6 +178,9 @@ class SessionLease:
         self._unit_frames: UnitFrames | None = None
         self._pending_ids: list[int] = []
         self._pending_values: list[Any] = []
+        #: An output of the awaited unit whose ``token_values`` rows do not
+        #: match its tokens: the unit's report is rejected.
+        self._pending_misaligned: str | None = None
         #: Reports built from completion reports, not yet returned.
         self._reports: list[SegmentReport] = []
         self._finished = False
@@ -252,9 +255,18 @@ class SessionLease:
         completion = output.outputs[0] if output.outputs else None
         if completion is not None and self.state == OPEN and not output.finished:
             ids = completion.token_ids
+            values = getattr(completion, "token_values", None)
+            # Each output's rows must match its own tokens, so a row never
+            # moves to another output's label.
+            rows = None if values is None else len(values)
+            if (rows is None and ids) or (rows is not None and rows != len(ids)):
+                self._pending_misaligned = (
+                    f"an output has {len(ids)} tokens and "
+                    f"{'no' if rows is None else rows} token_values rows"
+                )
             if ids:
                 self._pending_ids.extend(ids)
-                self._pending_values.append(getattr(completion, "token_values", None))
+                self._pending_values.append(values)
             if completion.finish_reason == "stop":
                 self._take_report()
         if output.finished:
@@ -277,6 +289,7 @@ class SessionLease:
         ids, self._pending_ids = self._pending_ids, []
         chunks, self._pending_values = self._pending_values, []
         unit, self._unit_frames = self._unit_frames, None
+        misaligned, self._pending_misaligned = self._pending_misaligned, None
         if unit is None:
             # A report with no unit awaiting it is a contract break of the
             # stream, which ``_resolve`` and the end of the task report.
@@ -289,6 +302,8 @@ class SessionLease:
         else:
             values = chunks[0] if len(chunks) == 1 else np.concatenate(chunks)
         try:
+            if misaligned is not None:
+                raise ReportRejected("abnormal_end", misaligned)
             self._reports.extend(self._segmenter.take(ids, values, unit))
         except ReportRejected as error:
             logger.warning("session %s: %s", self.caller_id, error)

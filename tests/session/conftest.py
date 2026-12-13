@@ -67,8 +67,13 @@ def synthetic_tokenizer(monkeypatch):
     """``create_session_factory`` reads the served tokenizer through core;
     the engine double's model configuration has none, so the session tests
     give the factory the synthetic vocabulary. ``test_segments`` checks the
-    real reader on the served tokenizer."""
-    from vllm_nemotron_asr_streaming.session import factory
+    real reader on the served tokenizer. The factory module imports vLLM;
+    without vLLM no test can build a factory, and the tests that need none
+    (the segment rules) run without this fixture's import."""
+    try:
+        from vllm_nemotron_asr_streaming.session import factory
+    except ImportError:
+        return
 
     monkeypatch.setattr(
         factory,

@@ -191,9 +191,11 @@ class Segmenter:
     ) -> list[SegmentReport]:
         """Apply one completion report; return the report it causes, if any.
 
-        A report whose tokens end in the EOU token closes the open segment,
-        unless the segment is empty (the boundary is then dropped) or the
-        unit is padded or the final tail (the token is ignored).
+        A report whose last label-or-EOU token is the EOU token closes the
+        open segment, unless the segment is empty (the boundary is then
+        dropped) or the unit is padded or the final tail (the token is
+        ignored). Control tokens after it (the park) do not count; a label
+        after it breaks the report contract.
         """
         ids = [int(t) for t in token_ids]
         rows = self._rows(ids, token_values)
@@ -205,6 +207,11 @@ class Segmenter:
                 if token == self._eou:
                     boundary = True
                 continue
+            if boundary:
+                raise ReportRejected(
+                    "abnormal_end",
+                    f"label {token} follows the end-of-utterance token",
+                )
             confidence, frame = rows[position]
             if kind != SPECIAL:
                 if not (

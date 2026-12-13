@@ -133,6 +133,8 @@ class Park:
     #: ``token_values`` rows ``(confidence, frame)`` for ``label_ids``;
     #: ``None``: ``DEFAULT_VALUE`` for each label.
     values: tuple[tuple[float, float], ...] | None = None
+    #: Give one ``token_values`` row fewer than ``token_ids``.
+    misaligned: bool = False
 
 
 @dataclass
@@ -384,6 +386,9 @@ class FakeEngine:
         self.refusals: list[str] = []
         #: Gates on the next unit outcome of one request.
         self.outcome_gates: dict[str, Any] = {}
+        #: Outcomes for the next unit reads of one request, before
+        #: ``outcomes`` and ``default`` (the seam's ``script_unit``).
+        self.scripted: dict[str, deque[Any]] = {}
         #: Tasks currently parked in an abort send.
         self.in_handler: set[asyncio.Task] = set()
         #: Called with the GenerateCall when the generate body starts running.
@@ -441,6 +446,7 @@ class FakeEngine:
         finish_reason: str | None = None,
         finished: bool = False,
         values: tuple[tuple[float, float], ...] | None = None,
+        misaligned: bool = False,
     ) -> Any:
         v = vx()
         completion = v.CompletionOutput(
@@ -456,6 +462,8 @@ class FakeEngine:
         rows = list(values) if values is not None else []
         for token in token_ids[len(rows) :]:
             rows.append(CONTROL_VALUE if token >= self.blank else DEFAULT_VALUE)
+        if misaligned:
+            rows = rows[:-1]
         completion.token_values = np.asarray(rows, dtype=np.float32).reshape(-1, 2)
         return v.RequestOutput(
             request_id=request_id,
@@ -473,7 +481,11 @@ class FakeEngine:
             if outcome.split:
                 return [
                     self._output(
-                        rid, text=outcome.text, token_ids=ids, values=outcome.values
+                        rid,
+                        text=outcome.text,
+                        token_ids=ids,
+                        values=outcome.values,
+                        misaligned=outcome.misaligned,
                     ),
                     self._output(rid, token_ids=park, finish_reason="stop"),
                 ]
@@ -484,6 +496,7 @@ class FakeEngine:
                     token_ids=ids + park,
                     finish_reason="stop",
                     values=outcome.values,
+                    misaligned=outcome.misaligned,
                 )
             ]
         if isinstance(outcome, TurnEnd):
@@ -849,11 +862,13 @@ class FakeEngine:
                 s.inputs.append(chunk)
                 self.inputs.append(chunk)
                 self._log("read", s.request_id, position, time.monotonic())
-                outcome = (
-                    self.outcomes[position]
-                    if position < len(self.outcomes)
-                    else self.default
-                )
+                scripted = self.scripted.get(s.request_id)
+                if scripted:
+                    outcome = scripted.popleft()
+                elif position < len(self.outcomes):
+                    outcome = self.outcomes[position]
+                else:
+                    outcome = self.default
                 asyncio.ensure_future(self._emit(s, position, outcome))
                 position += 1
         except (asyncio.CancelledError, GeneratorExit):

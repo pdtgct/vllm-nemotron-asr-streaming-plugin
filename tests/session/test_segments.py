@@ -648,3 +648,14 @@ def test_retained_segment_state_reaches_a_plateau_over_many_segments():
     second, _ = tracemalloc.get_traced_memory()
     tracemalloc.stop()
     assert second - first < 4096, (first, second)
+
+
+# @spec SESS-SEG-005
+def test_control_tokens_after_the_eou_do_not_move_the_boundary():
+    seg = segmenter()
+    ids, values = rows(L("▁we"), eou=True)
+    park = SERVED_BLANK + 1
+    ids.append(park)
+    values = np.vstack([values, np.array([[0.0, -1.0]], np.float32)])
+    (closed,) = seg.take(ids, values, UnitFrames(n_u=1, real_samples=0))
+    assert (closed.reason, closed.text) == ("model", "we")
