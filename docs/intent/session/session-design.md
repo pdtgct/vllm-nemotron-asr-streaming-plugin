@@ -11,9 +11,10 @@ A session is one live audio stream on one RFC 1 state slot. This component gives
 frontends a session API (open, feed, flush, abort, release) over the target core's persistent-state
 stream: `AsyncLLM.generate` given an input generator, which core admits before it reads any input. It owns the packer that turns 16 kHz audio into the model's input units, and the projection
 from the engine's outputs to transcript text. The same packer serves core's native `/v1/realtime`
-through the model's `buffer_realtime_audio` hook, so every streaming path segments audio
-identically. Every session, every core realtime stream and every whole file runs at the server's
-one geometry, fixed at startup; neither a frontend nor a session chooses it.
+through the model's `buffer_realtime_audio` hook and the chunk prompts of core's transcription
+route (the `transcription` design), so every path segments audio identically. Every session,
+every core realtime stream and every file runs at the server's one geometry, fixed at startup;
+neither a frontend nor a session chooses it.
 
 Guiding principles:
 - **No unowned engine work.** Every task that talks to the engine belongs to the factory's session
@@ -21,8 +22,9 @@ Guiding principles:
   retired), or until the factory is torn down.
 - **A transcript is final only after a normal close.** Any other end of a stream fails the session;
   a truncated transcript is never returned as final.
-- **One input in flight per session.** Concurrency comes from many sessions, not from pipelining
-  one, which makes each output belong to the one unit in flight.
+- **Ordered read-ahead within a feed.** A `feed` sends every unit it completes without waiting for
+  earlier outcomes, up to core's credits, and core reports each input's completion in order, so
+  the k-th completion report is the outcome of the k-th unit sent.
 
 ## Discovery and construction
 
@@ -79,11 +81,11 @@ bind.
 non-finite values raise `ValueError` and leave the lease unchanged, as does an exception from `on_accepted`, which `feed` propagates; an empty array is accepted (`on_accepted(0)`) and sends nothing. A valid
 `feed` calls `on_accepted` exactly once with the samples' count and, once it returns, appends them all and sends every unit
 they complete in order, and returns only after the last of those units' outcomes; it returns the
-cumulative transcript strings, one per unit whose text changed. `flush` returns the final
-cumulative transcript.
+cumulative transcript strings, one per unit whose text changed, in unit order. `flush` returns the
+final cumulative transcript.
 
 **Time bounds.** Calls take no deadline argument; the caller bounds them by cancellation (for
-example `asyncio.timeout`). Cancelling `feed` or `flush` while a unit may be in
+example `asyncio.timeout`). Cancelling `feed` or `flush` while units may be in
 flight leaves the session's position unknown, so the lease becomes **broken**: every later call
 except `abort`, `release`, `finish` and `teardown` raises `SessionFailed(reason="cancelled")`.
 
@@ -123,32 +125,48 @@ output, when it refuses.
 
 - **Caller ID.** A fresh `uuid4` per session, never reused. Core keys the stream on an internal ID
   it derives from the caller ID, so the caller ID is only the stream's external name.
-- **Sampling.** `n=1`, `temperature=0`, `max_tokens = realtime_max_tokens` (the largest per-unit
-  emission bound over all geometries: frames per chunk × symbols per frame + 2 for the EOU and park
-  tokens, 142 for the implemented geometries), delta output, special tokens skipped, and no stop
-  strings or stop token IDs. Core refuses a stream whose parameters set, among others, `n > 1`,
-  another output kind, stop strings, penalties, `bad_words` or `prompt_logprobs`. The park token is
-  the configuration's EOS token. Core parks a stream only on EOS with no stop reason (the model
-  declares only `eos` resumable); an emitted non-EOS token in `stop_token_ids` sets a stop reason and ends the
-  stream, so the session sets none. The stream ends on any turn end other than a park, so a smaller
-  token bound would end the session.
+- **Sampling.** `n=1`, `temperature=0`, delta output, special tokens skipped, and no stop strings
+  or stop token IDs, the same on every input (PSTATE-DECL-028 fixes them at admission). The
+  session sets no `max_tokens`: core applies no token limit to an input-driven stream
+  (PSTATE-DECL-027), and the model's row bound governs each row. Core refuses a stream whose
+  parameters set, among others, `n > 1`, another output kind, stop strings, penalties, `bad_words`
+  or `prompt_logprobs`. The model emits only labels and, under an endpoint policy, the EOU token;
+  it emits no EOS and no stop token, so core's per-token stop test never ends a session's stream
+  (PSTATE-END-008).
 - **Inputs.** The input generator yields one `StreamingInput` (prompt only, no per-input sampling
-  parameters) per packed unit, and only after the previous unit's outcome has arrived. Core may
-  read the generator ahead of its outputs (up to its `max_pending_stream_inputs` credits); the
-  session's generator holds each read until it has a unit, so at most one unit is in flight.
-  Exhausting the generator is the close. The generator runs in core's input task, which core may
-  resume with `CancelledError` after the session has ended, so on that path it touches no factory
-  state.
+  parameters) per packed unit, in order, as soon as the unit is packed. Core reads the generator
+  only while it holds a free credit of `max_pending_stream_inputs` (`vllm/config/scheduler.py:290`,
+  default 8), and releases a credit when the consumer receives that input's completion report
+  (PSTATE-HIST-006), so core bounds how far the session reads ahead. Rows not yet read stay in the
+  session's queue, so a session holds at most the units of one `feed` beyond core's credits; the
+  producer bounds that by the size of the pieces it feeds, and the factory sets no cap of its own
+  on a `feed`. Exhausting the generator is the close. The generator runs in core's input task, which may end it after the session has
+  ended in two ways: by cancelling the task, which raises `CancelledError` where the generator
+  awaits its queue's `get()`, or by closing the generator, which raises `GeneratorExit` at its
+  `yield` (the target core closes a streaming input generator when the stream ends, including while it
+  waits for a credit; HLD Approach, section 3). On either exception the generator touches no factory state, and no `finally`
+  block of it does. A unit test cancels the input task while the generator awaits `get()`, and
+  closes the generator while it is suspended at `yield`, and checks that the factory's state is
+  unchanged.
 - **Task shape.** The task iterates `generate()` under `contextlib.aclosing` and handles each
   output without awaiting, so every cancellation of the task lands inside `generate()` and the task
   ends only after the generator's cancellation handler has run.
-- **Outcome of a unit.** Core marks the end of each input's turn: an output with `finished=False`
-  whose completion has a finish reason. A unit's outcome is that turn end: finish reason `stop`
-  (the park, whose token carries no text) parks the unit; any other finish reason fails the lease
-  with `abnormal_end`. A later input that core refuses ends the stream,
-  either by raising a request error from `generate()` (`VLLMValidationError`, `GenerationError`
-  or its subclass `RetryableRequestError`, all from `vllm.exceptions`) or by a terminal output
-  (`finished=True`) with finish reason `error`, `abort` or `length`. Nothing is resent.
+- **Outcome of a unit.** Core publishes one completion report per applied input, in order
+  (PSTATE-REPORT-001 to PSTATE-REPORT-005): an output with `finished=False` whose completion has
+  finish reason `FinishReason.INPUT_COMPLETE`, public string `"stop"`
+  (`vllm/v1/engine/__init__.py:91-96`), carrying the labels that input's row emitted, possibly
+  none. The k-th report of a stream is the outcome of the k-th unit the session yielded. A
+  non-finished output with any other finish reason fails the lease with `abnormal_end`. A normal
+  close ends with one terminal output, `finished=True`, finish reason `"stop"`, with no tokens
+  (PSTATE-END-007; `vllm/v1/engine/output_processor.py:129-141`). Core ends a stream early by
+  raising from `generate()` or by a terminal output with finish reason `error`, `abort` or
+  `length` (Lease calls). Nothing is resent.
+- **Per-unit accounting.** When the session queues a unit, it appends a future for that unit to an
+  ordered deque. Each completion report pops the head future and resolves it with a snapshot: the
+  cumulative transcript after the report's text, and whether the text changed. An empty report
+  resolves its future with the text unchanged. When the stream ends, or the lease fails, every
+  pending future fails with the lease's reason; reports that arrived first have already resolved
+  theirs, and their text stays in the cumulative transcript.
 
 ## Lease calls
 
@@ -156,10 +174,10 @@ output, when it refuses.
 | --- | --- |
 | `open(locale)` | Check, in order: the closed factory (`failed`, `cancelled`), the factory's own closed admission (`refused`, `retirement_failed`; Unestablished retirement), then the locale: refuse one not in `locales` (`refused`, `locale`). None of these checks calls the engine, inserts a record or starts a task. Mint the caller ID, insert the session record, start the `generate()` task. Admission is signalled by the input generator's first read, which core makes only after it has admitted the stream. Return the lease on that signal. If the task has ended by the time `open` resumes after that signal (core admitted the stream and then ended it), `open` raises the lease's failure (Engine aborts while idle) and removes the record. If the task ends before the signal: `StreamAdmissionError` → `refused` with its `reason`; `QueueOverflowError` or `MaxQueuedTokensError` (core's request-queue limits, which `generate()` checks before admission) → `refused` with `capacity`; `EngineDeadError` → `failed` (`engine_dead`); another exception (among them `EngineFaultedError`, which core raises at admission while it awaits fault-tolerance recovery) or a normal end → `failed` (`abnormal_end`); in each of these cases `open` removes the record. |
 | cancellation of `open` | Cancel the `generate()` task and hand the session to the factory's cleanup (below), which owns it until the task has ended. The record is removed at once only if the task never started. Once `open` has returned the lease, the caller owns cleanup. |
-| stream end while a unit is outstanding | If the `generate()` task ends while `feed` or `flush` awaits a unit's outcome, the lease fails with `engine_dead` for `EngineDeadError`; with `rejected_input` for a request error (`VLLMValidationError`, `GenerationError` or `RetryableRequestError`), which is how core reports an input it refused; otherwise with `abnormal_end` (a terminal output with finish reason `error`, `abort` or `length`, another exception, or any end without the unit's turn end). |
-| `feed(samples, on_accepted)` | Call `on_accepted(len(samples))`; if it returns, append to the packer. For each complete unit: send it, await its outcome, project it. Return the cumulative transcript after each unit whose text changed; with no complete unit, return `[]` at once. |
+| stream end while a unit is outstanding | If the `generate()` task ends while `feed` or `flush` awaits a unit's outcome, the lease fails with `engine_dead` for `EngineDeadError`; with `rejected_input` for `VLLMValidationError` or `RetryableRequestError`, which is how core reports an input it refused (PSTATE-END-013, PSTATE-END-014, PSTATE-FAIL-016); with `abnormal_end` for any other `GenerationError`, among them the codes `model_failure` (the model failed a row) and `row_bound_exceeded` (a row over the bound); otherwise with `abnormal_end` (a terminal output with finish reason `error`, `abort` or `length`, another exception, or any end before the unit's completion report). Reports that arrived before the end keep their outcomes; every unit still outstanding fails with the lease's reason. |
+| `feed(samples, on_accepted)` | Call `on_accepted(len(samples))`; if it returns, append to the packer. Queue every unit the samples complete, in order, each with its future (Engine binding, Per-unit accounting), then await the futures in order. Return the snapshots whose text changed, in unit order; with no complete unit, return `[]` at once. |
 | `update_locale(locale)` | Refuse a locale not in `locales` (`refused`, `locale`), leaving the lease open with its current locale; otherwise every unit packed after the call, including one built from samples already buffered and the final tail, uses the new locale. |
-| `flush()` | Pack and send the final-tail unit, await its outcome, end the input generator, and await the stream's end. Success only for a normal close: `finished=True`, finish reason `stop`, observed after our close; returns the final cumulative transcript. Any other end fails the lease: a refused final tail (`rejected_input`, as above); an `error`, `abort` or `length` finish, or any other end (`abnormal_end`); a dead engine (`engine_dead`); cancellation (`cancelled`). |
+| `flush()` | Pack and queue the final-tail unit with its future, end the input generator after it, then await the final tail's completion report and the stream's end. Success only for a normal close: the final tail's report, then a terminal output with `finished=True`, finish reason `"stop"` and no tokens, observed after our close; returns the final cumulative transcript. Any other end fails the lease: a refused final tail (`rejected_input`, as above); an `error`, `abort` or `length` finish, a non-retryable `GenerationError`, or any other end (`abnormal_end`); a dead engine (`engine_dead`); cancellation (`cancelled`). |
 | `finish()` | Await the `generate()` task's single end. |
 | `abort()` | Request the task's cancellation (Ending the stream), move the lease to `aborted`, and await the task, bounded by the caller. The lease is `aborted` before the wait, so a caller whose bound cancels `abort` can still call `release`, which keeps the session owned until the task ends. |
 | `release()` | Await the end of the `generate()` task (Retirement), bounded by the caller, then remove the record and move the lease to `released`. If the task ended with `EngineDeadError` that has not been raised to a caller or recorded as a cleanup fault, `release` raises it as `SessionFailed` with `engine_dead`, a fault the frontend escalates; otherwise `release` returns. A cancellation before the task has ended hands the session to the factory's cleanup. |
@@ -168,8 +186,9 @@ output, when it refuses.
 **Ending the stream.** A session ends its stream by cancelling the `generate()` task, whose
 cancellation handler sends core the stream's abort and then re-raises. The session requests that
 cancellation at most once: when `abort` is called, when a cancelled `open` gives the session up,
-or when the lease fails while the task is still running (a cancelled `feed` or `flush`, a
-transcript or input limit, a turn end other than a park), keeping the failure's reason. A later
+or when the lease fails while the task is still running (a cancelled `feed` or `flush`, the
+transcript limit, a non-finished output other than a completion report), keeping the failure's
+reason. A later
 `abort` on a lease whose cancellation was already requested only awaits the task. Only
 `teardown()` and `teardown_all()` cancel again, and a cancellation delivered while the handler
 runs can interrupt the abort it sends (Retirement). Every wait on the task (`abort`, `finish`,
@@ -178,10 +197,10 @@ runs can interrupt the abort it sends (Retirement). Every wait on the task (`abo
 **Engine aborts while idle.** Core ends a held stream with an `abort` finish when the engine is
 paused in abort mode (`pause_generation`'s default mode), when core shuts down (its default
 shutdown aborts every held stream), or when an operator aborts the request. Core has no deadline of its own for
-a stream that is never fed or parked idle: such a stream stays admitted, and counts against core's
+a stream that is never fed or waits idle between inputs: such a stream stays admitted, and counts against core's
 active limit, until its owner flushes or aborts it, so the frontend's own idle bounds are what end
 it. When the `generate()` task ends with an `abort` finish while the lease is `open`, the session
-has no unit outstanding, no `flush` is in progress, and the session has not requested the task's
+has no unit outstanding (every queued unit has its completion report), no `flush` is in progress, and the session has not requested the task's
 cancellation, the lease fails with `expired` (the engine ended an idle stream), and the next call
 raises it. An idle end by
 `EngineDeadError` fails it with `engine_dead`, and any other idle end with `abnormal_end`.
@@ -276,7 +295,9 @@ Exceptions raised by `open` or a lease carry two attributes the frontend reads w
   `locale`, `retirement_failed` (the factory closed its admission, Unestablished retirement), or
   another reason `StreamAdmissionError` carries;
 - `session_error = "failed"`, with `reason` one of `rejected_input`, `abnormal_end`, `expired`,
-  `engine_dead`, `cancelled`, `output_capacity`, `input_capacity`, `state`.
+  `engine_dead`, `cancelled`, `output_capacity`, `input_capacity`, `state`. No path of this
+  plugin raises `input_capacity`, because a stream has no input limit (Packer, Limits); the reason
+  stays in the set because the frontend maps it.
 
 Core's `StreamAdmissionError` names `engine_paused` (the engine is paused or asleep) and
 `active_limit` (core's active streams have reached `--max-num-active-seqs`). The factory passes
@@ -295,13 +316,22 @@ geometries.
 
 **Envelope.** Each unit is a prompt of exactly one token, the stream chunk-carrier token
 (`blank + 2`), plus one audio row of width 17,927: a 7-value header
-`[version=2, valid_samples, geometry_id, final_tail, prompt_index, chunk_sequence,
-admission_ms_mod]` followed by samples, zero-padded. Every header value is an integer below 2^24 so
-it is exact in float32.
+`[version=3, valid_samples, geometry_id, final_tail, prompt_index, reserved, admission_ms_mod]`
+followed by samples, zero-padded. The packer writes 0 in `reserved`, and the model reads it
+nowhere. Every header value is an integer below 2^24 so it is exact in float32. The prompt gives
+its audio item a unique multimodal identifier (`multi_modal_uuids`, a new `uuid4` per unit), so
+two units with identical content, such as consecutive silent chunks, never share an identifier.
+Core keys its encoder cache by identifier, and a reused identifier whose embedding count differs
+from the cached entry's ends the stream (PSTATE-END-014); when the plugin's processor-cache
+setting leaves an item without one, core generates a per-render identifier
+(`vllm/renderers/base.py:939-967`), and the explicit identifier keeps identity independent of
+that setting.
 
 **Segmentation.** For geometry `g` with right context `r`, a regular unit carries exactly
 `s_g = 1280 × (r + 1)` samples (1,280 at 80 ms, 8,960 at 560 ms, 17,920 at 1120 ms).
-`chunk_sequence` counts units from 0. The final tail is the one unit with `final_tail = 1`; it
+The packer stamps no sequence: the model counts each stream's applied inputs itself (the
+`registration` design, Input-driven streams), and core delivers a stream's inputs in order, one
+per step (PSTATE-INPUT-007). The final tail is the one unit with `final_tail = 1`; it
 carries the remaining samples, strictly fewer than `s_g` and possibly zero, and is always the last
 unit.
 
@@ -315,9 +345,14 @@ sample was appended, or `flush` was called for the final tail). The model
 reconstructs each unit's deadline from it, which is valid while a unit is used within 2^24 ms
 (about 4.6 hours) of being stamped.
 
-**Limits.** A unit whose `chunk_sequence` would reach 2^24 is not emitted: the packer raises its
-capacity error rather than wrap (about 15.5 days at 80 ms). The session maps it to
-`SessionFailed(reason="input_capacity")`; on core `/v1/realtime` the error ends the stream.
+**Limits.** A stream has no input limit. The header holds no count, and the model's count of a
+stream's applied inputs is an `int64`, which at 80 ms per unit lasts about 2.3 × 10^10 years.
+`admission_ms_mod` wraps every 2^24 ms by design.
+
+**Producers.** Three callers drive the one packer: the session factory, `pack_realtime` for core's
+`/v1/realtime`, and `get_generation_prompt` for the chunk prompts of core's transcription route
+(the `transcription` design, Chunk prompts), which builds one unit per chunk with a fresh packer
+and closes it on the final chunk.
 
 ## Server geometry
 
@@ -333,8 +368,8 @@ This component calls it the *server's geometry*: one right context `r` and its g
   `get_generation_prompt` all obtain it through that function (REG-LA-009), so no reader can
   disagree with another on the field or its fallback.
 - **One lookahead for the server's lifetime.** The configuration is fixed once startup ends, so
-  every session the factory opens, every core realtime stream and every whole-file request on
-  core's transcription route runs at the same lookahead for as long as the server process lives.
+  every session the factory opens, every core realtime stream and every file on core's
+  transcription route runs at the same lookahead for as long as the server process lives.
   No lease call, request field or frontend call selects or changes it; `update_locale` changes
   only the locale. A frontend that ingests a file through sessions, and a client that uploads the
   same file to core's transcription route, therefore get the same lookahead, which the HLD's
@@ -344,24 +379,26 @@ This component calls it the *server's geometry*: one right context `r` and its g
 
 **Geometry check in the model.** The model state fails, at planning, the row of any unit whose
 `geometry_id` is not the server's geometry index, whether it is a stream's first unit or a later
-one. It fails the row through the row-failure path (the `transaction-graph` design, Option and
-configuration) before the step's CHUNK bucket forms: the row stays at its scheduled position as
-a non-CHUNK row that the transaction rejects, and its request fails in `postprocess_state`. A
-failed row ends the request with finish reason `error`, which a session reports as
-`abnormal_end`. Neither plugin path can send such a unit, because both pack at the server's
+one. It fails the row through the row-failure path before the step's CHUNK bucket forms: the
+model state returns the request from `take_failed_requests`, a fault known on the host when the
+step is issued (PSTATE-FAIL-010), and the row commits no state and emits nothing. Core ends the
+stream with a `GenerationError` of code `model_failure`, which a session reports as
+`abnormal_end`. No plugin path can send such a unit, because every producer packs at the server's
 geometry; the check protects direct clients of the engine. This plan-time row failure is the
 HLD constraint's rule for a row at another geometry; it is not a stream-admission refusal, which
 `open` reports as `SessionRefused` with the reason core's `StreamAdmissionError` carries. The transaction's
 device geometry status remains a cross-check behind it.
 
-**Row status in the model.** No row status is recoverable. When a scheduled stream row's
-collected status resolves to any nonzero value, with transaction graphs on or off, the model
-state's `postprocess_state` fails that request alone, recording it for the model state's
-`take_failed_requests` (the `registration` design, Row failure), and the step and its other rows
-continue. The request ends with finish reason `error`, which the session maps to `abnormal_end`
-(SESS-ENG-009 for a unit outstanding, SESS-EXP-001 for an idle lease).
-An input that core refuses is a different path: core ends the stream, and the session reports
-`rejected_input` (Lease calls).
+**Row status in the model.** No row status is recoverable. A row whose transaction rejects it,
+with transaction graphs on or off, reports failure through its sampler's per-row failure flag
+(PSTATE-FAIL-009) and marks the stream's page failed, so no later row of the stream, one launched
+before the host learns of the failure included, commits state or emits tokens (PSTATE-FAIL-005;
+the `registration` design, Row failure). The step and its other rows continue. Core ends the
+stream with `GenerationError` code `model_failure`, and a row over the row bound with code
+`row_bound_exceeded` (PSTATE-FAIL-014); the session maps both to `abnormal_end` (SESS-ENG-009 for
+a unit outstanding, SESS-EXP-001 for an idle lease). An input that core refuses is a different
+path: core ends the stream with `VLLMValidationError` or `RetryableRequestError`, and the session
+reports `rejected_input` (Lease calls).
 
 ## Compatibility with frontends
 
@@ -407,8 +444,13 @@ release whose seam conformance suite and factory obligations state this design's
 - `expired` means the engine ended an idle stream (a pause in abort mode, core's shutdown or an
   operator abort), not an engine deadline.
 
-The counterpart release is `vllm-riva-frontend` v0.4.0b4, whose suite states the above; the pin
-and the README's compatibility line name it. The suite of v0.4.0b3 holds and fails a retirement
+The counterpart release is `vllm-riva-frontend` v0.4.0b4 (`b625886`), whose suite states the
+above; the pin and the README's compatibility line name it. Ordered read-ahead within a feed
+leaves the protocol unchanged, but an unchanged signature does not establish compatibility, so
+the pair is requalified on this design: tier 1's seam conformance suite with nothing skipped, and
+a stage 2 round on `Recognize` and `StreamingRecognize`. The frontend maps both `rejected_input`
+and `abnormal_end` to `internal` (its ING-ERR-013), so a failed row reaches its clients as it did
+before. The suite of v0.4.0b3 holds and fails a retirement
 wait apart from the generation task, which the target core offers no way to arrange, so v0.4.0b3 is
 not a counterpart release.
 
@@ -417,19 +459,22 @@ not a counterpart release.
 The model's `buffer_realtime_audio(audio_stream, input_stream, model_config)` hook runs the packer at
 the server's geometry, with the locale `auto` when the locale table has it, else its only
 locale; a multi-locale table without `auto` makes the hook raise `ValueError` naming the locales.
-It yields one prompt per unit and the final tail when `audio_stream` ends. Core puts every output's
-token IDs on `input_stream`; the model needs no generated-token context, so the hook drains that
-queue without using it, keeping it from growing for the life of the connection. Core admits this
+It yields one prompt per unit and the final tail when `audio_stream` ends. The model class sets
+`realtime_feeds_output_tokens = False`, so core puts no output on `input_stream`
+(PSTATE-DECL-032, PSTATE-DECL-033; `vllm/entrypoints/speech_to_text/realtime/connection.py:200-224`),
+and the hook does not read it. Core admits this
 route's stream as a persistent-state stream, as it does a session's, and an input it refuses ends
-the stream; that is core's contract for this route.
+the stream; that is core's contract for this route. When `generate()` raises for such a stream,
+for an admission refusal, a failed row, a row over the bound or a refused input, the route sends
+one `error` event with code `processing_error` and no `transcription.done` (PSTATE-DECL-036).
 
 ## Transcript projection
 
 The session reads the engine's delta outputs:
 - **Text.** Core detokenizes with special tokens skipped; the session appends each output's delta
   text to the current transcript, so word-piece spacing is handled by core's detokenizer.
-- **End of unit.** A unit ends at its turn end (Engine binding, Outcome of a unit); the park token
-  carries no text.
+- **End of unit.** A unit ends at its completion report (Engine binding, Outcome of a unit). A
+  report's tokens are labels, so its text is the unit's text; a report with no tokens adds none.
 
 The cumulative transcript is held in a bounded transcript (default retained limit 1 MiB of UTF-8
 per session); exceeding it fails the lease with `output_capacity`.
@@ -465,15 +510,19 @@ part of that later design.
 |----------|--------|------------------------|-----------|
 | Engine path | `AsyncLLM.generate` with an input generator, which core admits as a persistent-state stream | Direct `engine_core` calls | The generate path goes through the output processor, admits the stream before reading input, and aborts it when its task is cancelled |
 | Retirement | Taken only from evidence in how the `generate()` task ended; any other end closes the factory's admission | A utility round trip to core after the task ends, as a barrier; a retirement call added to core | The task's end already orders retirement before every later `open` through the same engine client; a barrier adds a round trip, up to one step, to every `release` for a guarantee only several API server processes need (Future roadmap 1); a new core call is outside the plugin |
-| Inputs in flight | One per session | Pipelining several | Each output belongs to the one unit in flight, so outcomes need no matching; throughput comes from concurrent sessions |
+| Inputs in flight | Read ahead within one `feed`, bounded by core's credits, with one future per unit resolved in report order | One unit in flight; read ahead across feeds | Core reports each input's completion in order, so the k-th report is the k-th unit's outcome with no matching; one unit in flight adds a round trip per unit to a feed that completes several. Read-ahead across feeds needs a frontend protocol change (Future roadmap 4) |
 | Refused input | Fail the lease with `rejected_input` | Reopen a stream and replay the session's audio | Core ends the stream when it refuses an input, so the session's state is gone and nothing can continue it; a replay would re-decode audio the client has already been answered for |
+| Failed row | `abnormal_end` for a non-retryable `GenerationError` | `rejected_input`, as for a refused input | A failed row is the model's fault, not a refusal of the client's input, and the persistent-state design reports it as a server error |
+| Sequence in the envelope | None: slot 5 reserved, written 0; envelope version 3 | Stamp a sequence per producer; remove the slot | A producer that renders one chunk at a time cannot know the count, and the model counts applied inputs itself; removing the slot would move `admission_ms_mod` and every header reader for 4 bytes of a 71,708-byte row |
+| Input identity | A unique `uuid4` multimodal identifier per unit, from every producer | Core's per-render identifier | Identical units are possible once the header holds no sequence; explicit identifiers keep identity independent of the processor-cache setting |
 | Queue-limit refusals | `QueueOverflowError` and `MaxQueuedTokensError` at admission → `refused`, `capacity` | Report them as `abnormal_end` | Both mean the engine is busy, which the frontend's `capacity` refusal already reports to clients as a retryable condition |
 | Unit timestamp | When the unit became complete | Session admission time | The model derives each unit's deadline from it; a fixed time makes later units look ever more overdue |
 | Cancelled calls | Lease becomes broken | Try to resynchronize | A cancelled call may leave a unit in flight with unknown outcome |
 | Orphan cleanup faults | Recorded and returned by `drain` | A fault callback given to the factory; logging only | `drain` is already the frontend's shutdown step, and its result reaches the frontend without a new registration path |
 | Idle abort | `expired`, whatever its cause | A reason per cause (pause, shutdown, operator abort) | Core does not tell the client why it aborted a stream; each cause means the engine ended a stream that was waiting for audio |
 | Text | Core's detokenized delta text | Detokenizing label IDs in the session | Core already detokenizes incrementally and handles word-piece spacing |
-| Final tail | One explicit final-tail unit, then close | A flush control token | The model finalizes from the final-tail unit and the close |
+| Final tail | One explicit final-tail unit, its own input, then close | A flush control token or row | The model finalizes from the final-tail unit; the close is a lifecycle signal that needs no row (PSTATE-END-006) |
+| Sampling limit | No `max_tokens` | `max_tokens` equal to the row bound | Core applies no token limit to an input-driven stream; the row bound is the model's declaration |
 | Packer ownership | One implementation shared by the factory and `buffer_realtime_audio` | Separate packers | Two packers could segment the same audio differently |
 | Caller IDs | Fresh `uuid4` per session | Caller-chosen, reused IDs | Core aborts every stream under an external ID when asked to abort that ID, so a reused ID could name two streams |
 | Cadence at `open` | None: `open(*, locale)`, every session at the server's geometry | `open(*, cadence, locale)` refusing a cadence the server does not serve; an optional `cadence` accepted only when it names the server's geometry | The server serves one geometry fixed at startup, so a per-stream cadence chooses nothing; an optional, checked argument keeps a protocol surface no caller needs and keeps frontends coded to pass it |
@@ -490,9 +539,9 @@ part of that later design.
 
 ## References
 
-- Core's persistent-state stream, at the target core (`pdtgct/vllm` `9503e3b878`):
-  `vllm/v1/engine/async_llm.py` (`generate`, `_admit_state_stream`, its cancellation handler),
-  `vllm/v1/engine/output_processor.py` (the turn end), `vllm/v1/engine/core.py` and
+- Core's persistent-state stream, at the target core (`pdtgct/vllm` `013bfd77ce`):
+  `vllm/v1/engine/async_llm.py` (`generate`, `_admit_state_stream`, credits, its cancellation
+  handler), `vllm/v1/engine/output_processor.py` (completion reports and the close), `vllm/v1/engine/core.py` and
   `vllm/v1/core/sched/scheduler.py` (admission refusal, freeing before the terminal output),
   `vllm/v1/engine/exceptions.py` (`StreamAdmissionError`) and `vllm/exceptions.py` (request and
   queue-limit errors).
@@ -515,7 +564,7 @@ deferred utterance finals are under Open Questions & Future Decisions.
    after the task's end, `release` awaits a utility round trip to core, which returns only after
    core has handled the abort, or core's retirement signal; the lease protocol is unchanged.
 2. **Engine stream deadlines.** The target core has no deadline for a stream that is never fed or
-   parked idle. Trigger: core adds such deadlines. Shape: their aborts reach the session as the
+   idle between inputs. Trigger: core adds such deadlines. Shape: their aborts reach the session as the
    idle `abort` finish it already reports as `expired`; the design names the deadlines.
 3. **A retirement core confirms.** The factory's retirement rests on `generate()` sending the
    stream's abort, which it cannot observe (Factory ownership, Retirement). Trigger: core offers a
@@ -524,3 +573,8 @@ deferred utterance finals are under Open Questions & Future Decisions.
    KV cache usage gauge above 0 once every session has ended). Shape: `release` and the cleanup task
    await that signal, or the factory aborts by the addressable name on every end without a
    finished output; the lease protocol is unchanged.
+4. **Read-ahead across feeds.** A `feed` returns only after its own units' outcomes, so a frontend
+   that feeds small pieces sends at most one piece's units ahead. Trigger: a stage 2 measurement
+   shows time to first transcript, when a session falls behind, dominated by `feed` round trips.
+   Shape: a frontend protocol release in which `feed` returns once its units are queued and the
+   lease delivers snapshots as they resolve.
