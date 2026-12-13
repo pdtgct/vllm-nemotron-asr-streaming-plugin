@@ -18,6 +18,7 @@ does not do until a factory is created.
 from __future__ import annotations
 
 import asyncio
+import collections
 import contextlib
 import logging
 import time
@@ -51,7 +52,7 @@ from .options import (
     resolve_stop_history,
     stream_extra_args,
 )
-from .packer import Packer, PackerCapacityError, Unit, wall_clock_ms
+from .packer import Packer, Unit, wall_clock_ms
 from .segments import (
     PUNCT_RUN_KEEP,
     ReportRejected,
@@ -104,15 +105,13 @@ class RetirementUnestablishedError(Exception):
 
 
 # @spec SESS-ENG-001, SESS-ENG-013
+# @spec SESS-ENG-001
 def _sampling_params(extra_args: dict[str, Any] | None = None) -> SamplingParams:
-    from vllm_nemotron_asr_streaming.nemotron_asr.manifests import (
-        REALTIME_MAX_TOKENS,
-    )
-
+    # No ``max_tokens``: an input-driven stream ignores it, and each row's
+    # count is bounded by the model's row bound.
     return SamplingParams(
         n=1,
         temperature=0,
-        max_tokens=REALTIME_MAX_TOKENS,
         output_kind=RequestOutputKind.DELTA,
         skip_special_tokens=True,
         # The session decodes each segment from its own labels (SESS-TXT-001),
@@ -160,7 +159,6 @@ class SessionLease:
         #: Resolved at the input generator's first read or the task's end.
         self._ready: asyncio.Future[None] = self._loop.create_future()
         self._units: asyncio.Queue[Unit | None] = asyncio.Queue()
-        self._outcome: asyncio.Future[str | None] | None = None
         self._busy = False
         #: A feed or flush is running.
         self._active = False
@@ -173,14 +171,12 @@ class SessionLease:
         self._segmenter = segmenter
         self._timebase = timebase
         self._extra_args = extra_args
-        #: The unit whose completion report is awaited, and the tokens and
-        #: values of that unit's outputs before its report.
-        self._unit_frames: UnitFrames | None = None
-        self._pending_ids: list[int] = []
-        self._pending_values: list[Any] = []
-        #: An output of the awaited unit whose ``token_values`` rows do not
-        #: match its tokens: the unit's report is rejected.
-        self._pending_misaligned: str | None = None
+        #: The units yielded or queued whose completion reports have not
+        #: arrived, in order, each with its frame counts and its outcome:
+        #: ``None`` when its report was applied, else the lease's reason.
+        self._outstanding: collections.deque[
+            tuple[UnitFrames, asyncio.Future[str | None]]
+        ] = collections.deque()
         #: Reports built from completion reports, not yet returned.
         self._reports: list[SegmentReport] = []
         self._finished = False
@@ -207,9 +203,10 @@ class SessionLease:
 
     # @spec SESS-ENG-002, SESS-ENG-008, SESS-OWN-001
     async def _inputs(self) -> AsyncIterator[StreamingInput]:
-        """The input generator: its first read is the admission; then one
-        unit at a time, only once the previous unit's outcome has arrived.
-        It runs in core's input task, so it touches no factory state."""
+        """The input generator: its first read is the admission; then each
+        unit as soon as it is queued, without waiting for an earlier unit's
+        outcome (core's credits bound how far ahead it is read). It runs in
+        core's input task, so it touches no factory state."""
         if not self._first_read:
             self._first_read = True
             self.admission = ACCEPTED
@@ -253,66 +250,55 @@ class SessionLease:
     def _on_output(self, output: Any) -> None:
         """Handle one engine output without awaiting."""
         completion = output.outputs[0] if output.outputs else None
-        if completion is not None and self.state == OPEN and not output.finished:
-            ids = completion.token_ids
-            values = getattr(completion, "token_values", None)
-            # Each output's rows must match its own tokens, so a row never
-            # moves to another output's label.
-            rows = None if values is None else len(values)
-            if (rows is None and ids) or (rows is not None and rows != len(ids)):
-                self._pending_misaligned = (
-                    f"an output has {len(ids)} tokens and "
-                    f"{'no' if rows is None else rows} token_values rows"
-                )
-            if ids:
-                self._pending_ids.extend(ids)
-                self._pending_values.append(values)
-            if completion.finish_reason == "stop":
-                self._take_report()
         if output.finished:
             self._finished = True
             self._finished_after_close = self._input_exhausted
             self._finish_reason = completion.finish_reason if completion else None
             return
-        if completion is None or completion.finish_reason is None:
+        if self.state != OPEN:
             return
-        # The end of the unit's turn: a park, or the lease fails.
-        if completion.finish_reason == "stop":
-            self._resolve(None)
-        else:
-            self._fail_and_cancel("abnormal_end")
-            self._resolve("abnormal_end")
+        if completion is None or completion.finish_reason != "stop":
+            # Every output before the terminal one is a completion report.
+            self._reject(
+                "an output that is not a completion report: finish reason "
+                f"{None if completion is None else completion.finish_reason!r}"
+            )
+            return
+        self._take_report(completion)
 
-    # @spec SESS-SEG-004, SESS-TXT-001, SESS-TXT-004
-    def _take_report(self) -> None:
-        """Apply the awaited unit's completion report to the segments."""
-        ids, self._pending_ids = self._pending_ids, []
-        chunks, self._pending_values = self._pending_values, []
-        unit, self._unit_frames = self._unit_frames, None
-        misaligned, self._pending_misaligned = self._pending_misaligned, None
-        if unit is None:
-            # A report with no unit awaiting it is a contract break of the
-            # stream, which ``_resolve`` and the end of the task report.
+    # @spec SESS-ENG-003, SESS-SEG-004, SESS-TXT-001, SESS-TXT-004
+    def _take_report(self, completion: Any) -> None:
+        """Apply a completion report to the oldest outstanding unit."""
+        if not self._outstanding:
+            self._reject("a completion report with no unit outstanding")
             return
-        values: Any
-        if not chunks:
-            values = None if ids else np.empty((0, len(VALUE_COLUMNS)), np.float32)
-        elif any(chunk is None for chunk in chunks):
-            values = None
-        else:
-            values = chunks[0] if len(chunks) == 1 else np.concatenate(chunks)
+        frames, outcome = self._outstanding.popleft()
+        ids = completion.token_ids
+        values = getattr(completion, "token_values", None)
+        rows = None if values is None else len(values)
         try:
-            if misaligned is not None:
-                raise ReportRejected("abnormal_end", misaligned)
-            self._reports.extend(self._segmenter.take(ids, values, unit))
+            if (rows is None and ids) or (rows is not None and rows != len(ids)):
+                raise ReportRejected(
+                    "abnormal_end",
+                    f"an output has {len(ids)} tokens and "
+                    f"{'no' if rows is None else rows} token_values rows",
+                )
+            if values is None:
+                values = np.empty((0, len(VALUE_COLUMNS)), np.float32)
+            self._reports.extend(self._segmenter.take(ids, values, frames))
         except ReportRejected as error:
-            logger.warning("session %s: %s", self.caller_id, error)
-            self._fail_and_cancel(error.reason)
-            self._resolve(error.reason)
+            outcome.set_result(error.reason)
+            self._reject(str(error), error.reason)
+            return
+        outcome.set_result(None)
 
-    def _resolve(self, failure: str | None) -> None:
-        if self._outcome is not None and not self._outcome.done():
-            self._outcome.set_result(failure)
+    def _reject(self, why: str, reason: str = "abnormal_end") -> None:
+        """Fail the lease, and every outstanding unit, with ``reason``."""
+        logger.warning("session %s: %s", self.caller_id, why)
+        self._fail_and_cancel(reason)
+        while self._outstanding:
+            _, outcome = self._outstanding.popleft()
+            outcome.set_result(reason)
 
     # @spec SESS-EXP-001, SESS-OWN-012
     def _on_end(self) -> None:
@@ -482,28 +468,27 @@ class SessionLease:
     # --------------------------------------------------------- unit sending
 
     # @spec SESS-ENG-002, SESS-ENG-003, SESS-ENG-008, SESS-ENG-009
-    async def _send(self, unit: Unit, frames: UnitFrames) -> None:
-        """Send one unit and await its outcome; nothing is resent."""
+    async def _send(self, units: list[tuple[Unit, UnitFrames]]) -> None:
+        """Queue ``units`` at once, then await their outcomes in order;
+        nothing is resent."""
         task = self.task
         assert task is not None
         if task.done():
             raise self._take_unit_end()
-        self._unit_frames = frames
-        outcome = self._outcome = self._loop.create_future()
-        self._units.put_nowait(unit)
-        await asyncio.wait({outcome, task}, return_when=asyncio.FIRST_COMPLETED)
-        self._outcome = None
-        if not outcome.done():
-            raise self._take_unit_end()
-        failure = outcome.result()
-        if failure is not None:
-            raise self._failure(failure)
-
-    def _capacity_failure(self, error: PackerCapacityError) -> SessionFailed:
-        self._fail_and_cancel("input_capacity")
-        failure = self._failure()
-        failure.__cause__ = error
-        return failure
+        outcomes = []
+        for unit, frames in units:
+            outcome: asyncio.Future[str | None] = self._loop.create_future()
+            self._outstanding.append((frames, outcome))
+            outcomes.append(outcome)
+            self._units.put_nowait(unit)
+        for outcome in outcomes:
+            if not outcome.done():
+                await asyncio.wait({outcome, task}, return_when=asyncio.FIRST_COMPLETED)
+            if not outcome.done():
+                raise self._take_unit_end()
+            failure = outcome.result()
+            if failure is not None:
+                raise self._failure(failure)
 
     # ----------------------------------------------------------- lease API
 
@@ -539,30 +524,23 @@ class SessionLease:
             # packed or sent and the lease is unchanged (SESS-IN-003).
             on_accepted(len(samples))
             with self._io():
-                try:
-                    units = self._packer.append(samples)
-                except PackerCapacityError as error:
-                    raise self._capacity_failure(error) from error
-                reports: list[SegmentReport] = []
-                for unit in units:
-                    await self._send(
-                        unit,
-                        self._regular_frames(self._packer.unit_samples, padded=False),
-                    )
-                    reports.extend(self._take_reports())
+                size = self._packer.unit_samples
+                units = [
+                    (unit, self._regular_frames(size, padded=False))
+                    for unit in self._packer.append(samples)
+                ]
                 if force_segment:
                     # A forced end of utterance: the remainder, padded with
                     # zeros to one ordinary unit, then the forced boundary.
                     remainder = self._packer.buffered
-                    try:
-                        padded = self._packer.pad()
-                    except PackerCapacityError as error:
-                        raise self._capacity_failure(error) from error
+                    padded = self._packer.pad()
                     if padded is not None:
-                        await self._send(
-                            padded, self._regular_frames(remainder, padded=True)
+                        units.append(
+                            (padded, self._regular_frames(remainder, padded=True))
                         )
-                        reports.extend(self._take_reports())
+                await self._send(units)
+                reports = self._take_reports()
+                if force_segment:
                     reports.append(self._segmenter.force())
                 return reports
 
@@ -579,16 +557,14 @@ class SessionLease:
     async def flush(self) -> SegmentReport:
         with self._call("flush"), self._io():
             valid = self._packer.buffered
-            try:
-                tail = self._packer.close()
-            except PackerCapacityError as error:
-                raise self._capacity_failure(error) from error
+            tail = self._packer.close()
             frames = UnitFrames(
                 n_u=self._timebase.final_tail(valid),
                 real_samples=valid,
                 final_tail=True,
             )
-            await self._send(tail, frames)
+            # The final tail is the stream's last input.
+            await self._send([(tail, frames)])
             self._take_reports()
             # Exhausting the input generator is the close (SESS-ENG-008).
             self._units.put_nowait(None)

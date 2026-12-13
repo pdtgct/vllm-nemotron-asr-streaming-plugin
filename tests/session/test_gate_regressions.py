@@ -630,5 +630,5 @@ def test_feed_leaves_the_lease_unchanged_when_on_accepted_raises(build):
     assert error is refused
     assert sent_after_error == 0 and state == "open"
     units = [unit_of(i) for i in engine.inputs]
-    assert [u.chunk_sequence for u in units] == [0], "no gap, nothing packed twice"
+    assert len(units) == 1, "no gap, nothing packed twice"
     assert units[0].valid_samples == UNIT

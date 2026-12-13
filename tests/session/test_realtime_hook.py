@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Core ``/v1/realtime`` hook (SESS-RT-*), the one-definition token bound, and
-the packer's capacity error on that route (SESS-PACK-008).
+"""Core ``/v1/realtime`` hook (SESS-RT-*) and the one-definition token bound.
 
 The hook is a classmethod that touches no weights, but the model module
 imports the engine, so these are ``engine`` tier.
@@ -73,7 +72,7 @@ def test_hook_packs_at_the_servers_geometry_with_a_final_tail(served):
     prompts = run(run_hook(chunks, hf))
     units = [unit(p) for p in prompts]
     assert len(units) == 3
-    assert [u.chunk_sequence for u in units] == [0, 1, 2]
+    assert [(u.version, u.reserved) for u in units] == [(3, 0)] * 3
     assert [u.final_tail for u in units] == [0, 0, 1]
     assert [u.valid_samples for u in units] == [s, s, 300]
     assert {u.geometry_id for u in units} == {GEOMETRY_INDEX[served]}
@@ -242,20 +241,6 @@ def test_hook_output_does_not_depend_on_the_queue_contents():
     assert [u.header[:6] for u in plain] == [u.header[:6] for u in noisy]
     for a, b in zip(plain, noisy, strict=True):
         np.testing.assert_array_equal(a.samples, b.samples)
-
-
-# @spec SESS-PACK-008
-def test_hook_lets_the_packer_capacity_error_propagate(monkeypatch):
-    # Never a normal close: the capacity error escapes the prompt stream.
-    from vllm_nemotron_asr_streaming.session import PackerCapacityError
-    from vllm_nemotron_asr_streaming.session.packer import Packer
-
-    def exhausted(self, samples):
-        raise PackerCapacityError("sequence space exhausted")
-
-    monkeypatch.setattr(Packer, "append", exhausted)
-    with pytest.raises(PackerCapacityError):
-        run(run_hook([ramp(1280 * 8)], make_hf_config(lookahead=0)))
 
 
 # @spec SESS-EP-001

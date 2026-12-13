@@ -36,9 +36,10 @@ A test scripts the engine with *outcomes*, one entry per input read, in read
 order (an entry may be a list emitted in order; ``default`` applies after the
 list; ``close_outcome`` answers the close):
 
-* ``Park(label_ids, text)``: the unit's labels and text, then its turn end with
-  finish reason ``stop`` (the park token, the configuration's EOS, ends it).
-* ``TurnEnd(finish_reason, text)``: a turn end with another finish reason.
+* ``Park(label_ids, text)``: the unit's completion report: its labels and
+  text, finish reason ``stop`` (core's ``INPUT_COMPLETE``), not finished.
+* ``TurnEnd(finish_reason, text)``: a non-finished output with another finish
+  reason.
 * ``Text(label_ids, text)``: output without a finish reason.
 * ``Finish(finish_reason, text)``: the terminal output (``finished=True``).
 * ``RequestError(exception)``: core refuses the input: the slot is freed and
@@ -121,15 +122,17 @@ def vx() -> SimpleNamespace:
 
 @dataclass
 class Park:
-    """A unit's labels and text, then its turn end (``stop``: the park)."""
+    """A unit's completion report: its labels and text, finish reason
+    ``stop`` (``INPUT_COMPLETE``), not finished."""
 
     label_ids: tuple[int, ...] = ()
     text: str = ""
     delay: float = 0.0
-    #: Emit the labels and text, then the turn end, as two outputs.
+    #: Emit the labels and text without a finish reason, then the report, as
+    #: two outputs (not a completion report: the lease fails).
     split: bool = False
-    #: Put the park token (EOS) at the end of the turn end's token IDs.
-    park_token: bool = True
+    #: Put a control token (``blank + 1``) at the end of the report's tokens.
+    park_token: bool = False
     #: ``token_values`` rows ``(confidence, frame)`` for ``label_ids``;
     #: ``None``: ``DEFAULT_VALUE`` for each label.
     values: tuple[tuple[float, float], ...] | None = None
@@ -255,6 +258,9 @@ class FakeStream:
     input_task: asyncio.Task | None = None
     #: The ``generate()`` body has exited.
     generator_exited: bool = False
+    #: The latest emission: core publishes a stream's reports in input
+    #: order (PSTATE-REPORT-004), so each emission waits for the one before.
+    emit_tail: asyncio.Future | None = None
 
 
 def is_turn_end(output: Any) -> bool:
@@ -575,6 +581,16 @@ class FakeEngine:
         for out in self._outputs_for(s.request_id, item):
             self._publish(s, out, position, type(item).__name__)
 
+    def _emit_in_order(self, s: FakeStream, position: int, outcome: Any) -> None:
+        previous = s.emit_tail
+
+        async def emit() -> None:
+            if previous is not None:
+                await asyncio.wait({previous})
+            await self._emit(s, position, outcome)
+
+        s.emit_tail = asyncio.ensure_future(emit())
+
     async def _emit(self, s: FakeStream, position: int, outcome: Any) -> None:
         items = outcome if isinstance(outcome, list) else [outcome]
         gate = self.outcome_gates.pop(s.request_id, None)
@@ -869,7 +885,7 @@ class FakeEngine:
                     outcome = self.outcomes[position]
                 else:
                     outcome = self.default
-                asyncio.ensure_future(self._emit(s, position, outcome))
+                self._emit_in_order(s, position, outcome)
                 position += 1
         except (asyncio.CancelledError, GeneratorExit):
             cancelled = True
@@ -884,7 +900,7 @@ class FakeEngine:
                 # The close (AL 836-841): the stream's last input.
                 s.input_exhausted = True
                 self._log("close", s.request_id)
-                asyncio.ensure_future(self._emit(s, position, self.close_outcome))
+                self._emit_in_order(s, position, self.close_outcome)
 
     # ------------------------------------------------------------ generate
 
@@ -1096,7 +1112,7 @@ def unit_of(streaming_input: Any) -> SimpleNamespace:
         geometry_id=header[2],
         final_tail=header[3],
         prompt_index=header[4],
-        chunk_sequence=header[5],
+        reserved=header[5],
         admission_ms_mod=header[6],
         samples=row[7 : 7 + valid].copy(),
     )

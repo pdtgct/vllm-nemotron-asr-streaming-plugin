@@ -65,11 +65,7 @@ def events(engine, kind):
 
 # @spec SESS-ENG-001, REG-CARD-016
 def test_sampling_parameters(build):
-    from vllm.sampling_params import RequestOutputKind
-
-    from vllm_nemotron_asr_streaming.nemotron_asr.manifests import (
-        REALTIME_MAX_TOKENS,
-    )
+    from vllm.sampling_params import RequestOutputKind, SamplingParams
 
     async def scenario():
         engine, _, lease = await opened(build)
@@ -80,35 +76,41 @@ def test_sampling_parameters(build):
     (params,) = engine.sampling_params
     assert params.n == 1
     assert params.temperature == 0
-    assert params.max_tokens == REALTIME_MAX_TOKENS == 142
+    assert params.max_tokens == SamplingParams().max_tokens, "max_tokens unset"
+    assert params.detokenize is False
     assert params.output_kind == RequestOutputKind.DELTA
     assert params.skip_special_tokens is True
     assert not params.stop, "no stop strings"
     assert not params.stop_token_ids, "no stop token IDs: one would end the stream"
 
 
-# @spec SESS-ENG-002
-def test_next_unit_is_yielded_only_after_the_previous_outcome(build):
-    """Core reads ahead (eight credits): it awaits the next input as soon as
-    it has one; the session's generator still holds each read until the
-    previous unit's turn end has arrived."""
+# @spec SESS-ENG-002, SESS-ENG-003
+def test_units_are_yielded_without_waiting_for_earlier_outcomes(build):
+    """Core reads ahead (eight credits), and the session's generator yields
+    every unit of a feed before the first unit's report arrives; the k-th
+    report is the k-th unit's outcome."""
 
     async def scenario():
-        engine = FakeEngine(default=Park(delay=0.03))
+        engine = FakeEngine(
+            outcomes=[
+                Park(ids("▁good"), delay=0.03),
+                Park(ids("▁day"), delay=0.03),
+                Park(delay=0.03),
+            ]
+        )
         engine, _, lease = await opened(build, engine)
-        await feed(lease, audio(UNIT * 3))
-        return engine
+        reports = await feed(lease, audio(UNIT * 3))
+        return engine, reports
 
-    engine = run(scenario())
+    engine, reports = run(scenario())
     from vllm.engine.protocol import StreamingInput
 
     assert len(engine.inputs) == 3
     ends = {e[2]: i for i, e in enumerate(engine.events) if e[0] == "turn_end"}
     reads = {e[2]: i for i, e in enumerate(engine.events) if e[0] == "read"}
-    waits = {e[2]: i for i, e in enumerate(engine.events) if e[0] == "read_wait"}
-    for position in (1, 2):
-        assert waits[position] < ends[position - 1], "core read ahead"
-        assert ends[position - 1] < reads[position], "but got no unit early"
+    assert reads[2] < ends[0], "all three units were read before any report"
+    assert ends[0] < ends[1] < ends[2], "reports in input order"
+    assert [r.text for r in reports] == ["good", "good day"]
     for item in engine.inputs:
         assert isinstance(item, StreamingInput)
         assert item.sampling_params is None, "no per-input sampling parameters"
@@ -128,43 +130,49 @@ def test_nothing_is_yielded_while_no_unit_is_complete(build):
 
 
 # @spec SESS-ENG-003
-def test_the_outcome_is_the_turn_end_not_an_output_ending_with_the_park_token(
-    build,
-):
-    """An output without a finish reason does not end the unit even if its
-    last token is the park token; the turn end does even without it."""
+@pytest.mark.parametrize("control", [False, True])
+def test_an_output_without_a_finish_reason_fails_the_lease(build, control):
+    """Every non-finished output is a completion report: one without a
+    finish reason fails the lease, whatever its last token."""
 
     async def scenario():
         engine = FakeEngine(default=Silent())
         engine, _, lease = await opened(build, engine)
-        engine.outcomes = [Text((engine.park_id,), "x")]
-        call = asyncio.ensure_future(feed(lease, audio(UNIT)))
-        await wait_until(lambda: events(engine, "emit"))
-        await asyncio.sleep(0.05)
-        pending = not call.done()
-        engine.end_stream(Finish("abort"))
-        error = await asyncio.wait_for(raised(call), 1)
-        return pending, error
+        engine.outcomes = [Text((engine.park_id,) if control else ids("▁good"), "x")]
+        error = await asyncio.wait_for(raised(feed(lease, audio(UNIT))), 1)
+        await asyncio.wait_for(lease.finish(), 1)
+        return engine, error
 
-    pending, error = run(scenario())
-    assert pending, "the unit ended on the park token, without a turn end"
+    engine, error = run(scenario())
+    assert (error.session_error, error.reason) == ("failed", "abnormal_end")
+    assert engine.held == set(), "the session ended its stream"
+
+
+# @spec SESS-ENG-003
+def test_a_report_split_across_outputs_fails_the_lease(build):
+    async def scenario():
+        engine = FakeEngine(
+            outcomes=[Park(ids("▁good", "▁day"), "xy", split=True)], default=Park()
+        )
+        _, _, lease = await opened(build, engine)
+        return await asyncio.wait_for(raised(feed(lease, audio(UNIT * 2))), 2)
+
+    error = run(scenario())
     assert (error.session_error, error.reason) == ("failed", "abnormal_end")
 
 
 # @spec SESS-ENG-003
-def test_outcome_split_across_outputs_ends_at_the_turn_end(build):
+def test_a_report_with_no_unit_outstanding_fails_the_lease(build):
     async def scenario():
-        engine = FakeEngine(
-            outcomes=[Park(ids("▁good", "▁day"), "xy", split=True, park_token=False)],
-            default=Park(),
-        )
+        engine = FakeEngine(outcomes=[[Park(ids("▁good")), Park(ids("▁day"))]])
         _, _, lease = await opened(build, engine)
-        result = await asyncio.wait_for(feed(lease, audio(UNIT * 2)), 2)
-        return engine, result
+        await feed(lease, audio(UNIT))
+        await asyncio.sleep(0.02)
+        return lease, await raised(feed(lease, audio(UNIT)))
 
-    engine, result = run(scenario())
-    assert [r.text for r in result] == ["good day"]
-    assert len(engine.inputs) == 2
+    lease, error = run(scenario())
+    assert lease.state == "failed"
+    assert (error.session_error, error.reason) == ("failed", "abnormal_end")
 
 
 # @spec SESS-ENG-003
@@ -179,7 +187,7 @@ def test_a_turn_end_other_than_stop_fails_the_lease(build, reason):
 
     engine, error = run(scenario())
     assert (error.session_error, error.reason) == ("failed", "abnormal_end")
-    assert len(engine.inputs) == 1, "no unit after the failed one"
+    assert len(engine.inputs) <= 2, "each unit sent at most once"
     assert engine.held == set(), "the session ended its stream"
 
 
@@ -195,7 +203,7 @@ def test_session_never_resends_and_closes_only_by_exhausting_its_generator(build
     from vllm.engine.protocol import StreamingInput
 
     units = [unit_of(i) for i in engine.inputs]
-    assert [u.chunk_sequence for u in units] == [0, 1, 2]
+    assert [(u.version, u.reserved) for u in units] == [(3, 0)] * 3
     assert [u.final_tail for u in units] == [0, 0, 1]
     for item in engine.inputs:
         assert type(item) is StreamingInput
@@ -219,7 +227,12 @@ def test_a_refused_unit_is_not_resent(build):
 
     engine, error = run(scenario())
     assert error.reason == "rejected_input"
-    assert len(engine.inputs) == 1
+    units = [unit_of(i) for i in engine.inputs]
+    assert len(units) <= 2, "the feed's two units, each at most once"
+    names = [i.prompt["multi_modal_uuids"]["audio"][0] for i in engine.inputs]
+    assert len(set(names)) == len(names)
+    for k, u in enumerate(units):
+        np.testing.assert_array_equal(u.samples, audio(UNIT, start=k * UNIT))
 
 
 # @spec SESS-ENG-008
@@ -376,3 +389,37 @@ def test_units_use_the_carrier_id_of_the_served_configuration(build, layout):
     engine = run(scenario())
     assert engine.blank == layout
     assert unit_of(engine.inputs[0]).token_ids == [layout + 2]
+
+
+# @spec SESS-ENG-002, SESS-ENG-009
+def test_every_outstanding_unit_fails_with_the_lease_when_the_engine_dies(build):
+    """A feed of three units: the first report arrives, then the engine dies.
+    The feed fails with the lease's reason; nothing is resent."""
+
+    async def scenario():
+        engine = FakeEngine(outcomes=[Park(ids("▁good")), Die()], default=Silent())
+        _, _, lease = await opened(build, engine)
+        error = await asyncio.wait_for(raised(feed(lease, audio(UNIT * 3))), 2)
+        return engine, lease, error
+
+    engine, lease, error = run(scenario())
+    assert (error.session_error, error.reason) == ("failed", "engine_dead")
+    assert lease.state == "failed"
+    assert len(engine.inputs) == 3, "all three units were sent, once each"
+
+
+# @spec SESS-ENG-002, SESS-EP-003
+def test_a_forced_feed_sends_its_padded_unit_with_its_regular_units(build):
+    async def scenario():
+        engine = FakeEngine(default=Park(delay=0.03))
+        _, _, lease = await opened(build, engine)
+        await lease.feed(
+            audio(UNIT * 2 + 100), on_accepted=lambda n: None, force_segment=True
+        )
+        return engine
+
+    engine = run(scenario())
+    reads = {e[2]: i for i, e in enumerate(engine.events) if e[0] == "read"}
+    ends = {e[2]: i for i, e in enumerate(engine.events) if e[0] == "turn_end"}
+    assert len(engine.inputs) == 3
+    assert reads[2] < ends[0], "the padded unit went out before any report"

@@ -194,7 +194,7 @@ class Segmenter:
         A report whose last label-or-EOU token is the EOU token closes the
         open segment, unless the segment is empty (the boundary is then
         dropped) or the unit is padded or the final tail (the token is
-        ignored). Control tokens after it (the park) do not count; a label
+        ignored). Control tokens after it do not count; a label
         after it breaks the report contract.
         """
         ids = [int(t) for t in token_ids]

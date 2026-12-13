@@ -24,7 +24,6 @@ from support.fake_engine import (
     Park,
     RequestError,
     Silent,
-    Text,
     TurnEnd,
     contains_key,
     run,
@@ -136,7 +135,7 @@ def test_invalid_audio_raises_value_error_and_changes_nothing(build, bad):
     assert accepted == [] and first == []
     assert len(engine.inputs) == 1 and result == []
     unit = unit_of(engine.inputs[0])
-    assert unit.chunk_sequence == 0 and unit.valid_samples == UNIT
+    assert unit.reserved == 0 and unit.valid_samples == UNIT
     np.testing.assert_array_equal(unit.samples, audio(UNIT))
 
 
@@ -189,7 +188,7 @@ def test_feed_accepts_then_sends_every_completed_unit_in_order(build):
     assert kinds.index("accepted") < kinds.index("read")
     assert len(engine.inputs) == 2
     units = [unit_of(i) for i in engine.inputs]
-    assert [u.chunk_sequence for u in units] == [0, 1]
+    assert [u.reserved for u in units] == [0, 0]
     np.testing.assert_array_equal(
         np.concatenate([u.samples for u in units]), samples[: UNIT * 2]
     )
@@ -408,18 +407,6 @@ def test_cancelled_call_breaks_the_lease(build, which):
     assert cleanup == [None, None, None]
 
 
-async def trigger_input_capacity(build, monkeypatch, engine=None):
-    from vllm_nemotron_asr_streaming.session import PackerCapacityError
-    from vllm_nemotron_asr_streaming.session.packer import Packer
-
-    def exhausted(self, samples):
-        raise PackerCapacityError("sequence space exhausted")
-
-    monkeypatch.setattr(Packer, "append", exhausted)
-    engine, factory, lease = await opened(build, engine)
-    return engine, factory, lease, await raised(feed(lease, audio(UNIT)))
-
-
 def failures():
     """A unit failure of each lease reason: (engine, the reason)."""
     from vllm.exceptions import GenerationError, RetryableRequestError
@@ -462,16 +449,6 @@ def test_failure_fails_the_lease_with_its_reason(build, kind):
     assert lease.state == "failed"
     for error in errors:
         failure(error, reason_of_kind(kind))
-
-
-# @spec SESS-LEASE-005
-def test_input_capacity_fails_the_lease(build, monkeypatch):
-    async def scenario():
-        _, _, lease, observed = await trigger_input_capacity(build, monkeypatch)
-        return observed, await raised(CALLS["feed"](lease))
-
-    for error in run(scenario()):
-        failure(error, "input_capacity")
 
 
 # @spec SESS-LEASE-005
@@ -591,19 +568,6 @@ def test_a_cancelled_feed_requests_the_tasks_cancellation(build):
     assert sent == [lease.caller_id], "the cancellation landed in generate()"
     assert running, "the task was still ending in its handler"
     failure(again, "cancelled")
-    assert engine.held == set()
-
-
-# @spec SESS-LEASE-008
-def test_input_capacity_requests_the_tasks_cancellation(build, monkeypatch):
-    async def scenario():
-        engine, factory, lease, error = await trigger_input_capacity(build, monkeypatch)
-        await asyncio.wait_for(lease.finish(), 1)
-        return engine, lease, error
-
-    engine, lease, error = run(scenario())
-    failure(error, "input_capacity")
-    assert engine.aborted == [lease.caller_id]
     assert engine.held == set()
 
 
@@ -1233,7 +1197,7 @@ def test_session_refused_carries_attribute_and_each_reason(build):
 
 
 # @spec SESS-ERR-002
-def test_session_failed_carries_attribute_and_each_reason(build, monkeypatch):
+def test_session_failed_carries_attribute_and_each_reason(build):
     from vllm_nemotron_asr_streaming.session import SessionFailed
 
     async def scenario():
@@ -1259,12 +1223,6 @@ def test_session_failed_carries_attribute_and_each_reason(build, monkeypatch):
         return got
 
     got = run(scenario())
-
-    async def capacity():
-        *_, error = await trigger_input_capacity(build, monkeypatch)
-        return error
-
-    got["input_capacity"] = run(capacity())
     assert set(got) == {
         "rejected_input",
         "abnormal_end",
@@ -1272,7 +1230,6 @@ def test_session_failed_carries_attribute_and_each_reason(build, monkeypatch):
         "engine_dead",
         "cancelled",
         "output_capacity",
-        "input_capacity",
         "state",
     }
     for reason, error in got.items():
@@ -1310,8 +1267,8 @@ def test_text_is_the_decoding_of_the_labels_and_core_text_is_ignored(build):
     async def scenario():
         engine = FakeEngine(
             outcomes=[
-                Park(ids("▁hel"), "core text", split=True),
-                [Text(ids("lo"), "ignored"), Park(ids("▁wor"), "too")],
+                Park(ids("▁hel"), "core text"),
+                Park(ids("lo", "▁wor"), "ignored"),
                 Park(ids("ld"), "x"),
             ]
         )
@@ -1343,23 +1300,6 @@ def test_the_park_adds_no_text_and_each_turn_end_ends_its_unit(build):
         "a park-only unit adds nothing"
     )
     assert len(engine.inputs) == 3, "each turn end ended its unit"
-
-
-# @spec SESS-TXT-003
-def test_unit_text_split_across_outputs_completes_at_the_turn_end(build):
-    async def scenario():
-        engine = FakeEngine(
-            outcomes=[
-                Park(ids("▁good"), split=True),
-                Park(ids("▁day"), split=True),
-            ],
-            default=Park(),
-        )
-        _, _, lease = await opened(build, engine)
-        result, _ = await feed(lease, audio(UNIT * 2))
-        return result
-
-    assert run(scenario())[-1].text == "good day"
 
 
 # @spec SESS-TXT-004
@@ -1444,3 +1384,19 @@ def test_the_server_default_binds_an_800_ms_policy_on_the_stream_only(build):
     for streaming_input in engine.inputs:
         assert not contains_key(streaming_input.prompt, "endpoint")
         assert getattr(streaming_input, "sampling_params", None) is None
+
+
+# @spec SESS-ERR-004
+def test_input_capacity_stays_a_reason_that_no_path_raises():
+    import pathlib
+
+    from vllm_nemotron_asr_streaming.session import errors
+
+    assert "input_capacity" in errors.FAILED_REASONS
+    package = pathlib.Path(errors.__file__).parent
+    raisers = [
+        path.name
+        for path in package.glob("*.py")
+        if path.name != "errors.py" and "input_capacity" in path.read_text()
+    ]
+    assert raisers == []

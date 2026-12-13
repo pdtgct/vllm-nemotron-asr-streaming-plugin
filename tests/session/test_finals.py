@@ -98,7 +98,7 @@ def test_forced_padding_header_and_samples(forced):
     assert np.array_equal(padded.samples[:1500], sent[5120:])
     assert not padded.samples[1500:].any(), "U − m zeros"
     assert padded.samples.shape[0] - 1500 == 5120 - 1500
-    assert padded.chunk_sequence == regular.chunk_sequence + 1
+    assert (padded.version, padded.reserved) == (3, 0)
 
 
 # @spec SESS-SEG-007, SESS-SEG-004
