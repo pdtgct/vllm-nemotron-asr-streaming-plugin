@@ -1,0 +1,650 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Segments, cleanup and words from scripted labels (utterance finals design,
+oracles T4, T10, T12 (b) and the session's part of T13).
+
+These tests drive the session's ``Segmenter`` directly with scripted
+``token_ids`` and ``token_values`` rows over the served tokenizer
+(``nvidia/nemotron-3.5-asr-streaming-0.6b`` at ``ea30d66d``, read from the
+local Hugging Face cache; the tests skip without it). The lease-level rules
+(padding, origin, options, engine binding) are in ``test_finals``.
+"""
+
+from __future__ import annotations
+
+import random
+
+import numpy as np
+import pytest
+from support.finals import (
+    SERVED_BLANK,
+    SERVED_EOU,
+    D,
+    check_words,
+    piece_id,
+    rows,
+    segmenter,
+    served,
+    unit,
+)
+from support.vocab import LONG, make_vocabulary
+
+from vllm_nemotron_asr_streaming.session.segments import (
+    MIN_CONFIDENCE,
+    ReportRejected,
+    Segmenter,
+    UnitFrames,
+)
+from vllm_nemotron_asr_streaming.session.vocabulary import (
+    BYTE_FALLBACK_REFUSAL,
+    PUNCT,
+    SPACE,
+    SPECIAL,
+    TokenizerRefused,
+    Vocabulary,
+)
+
+LOCALE_TAG = "<en-US>"
+
+
+def L(*pieces: str, frame: float = 0, conf: float = 0.5):
+    """Labels of ``pieces``, all on ``frame`` with ``conf``."""
+    return [(p, frame, conf) for p in pieces]
+
+
+def at(*pairs):
+    """Labels from ``(piece, frame)`` pairs, confidence 0.5."""
+    return [(p, f, 0.5) for p, f in pairs]
+
+
+# ------------------------------------------------------------ tokenizer
+
+
+# @spec SESS-TOK-001
+def test_the_served_tokenizer_passes_the_precondition():
+    _, vocab = served()
+    assert vocab.blank == SERVED_BLANK
+    assert vocab.kind(piece_id(LOCALE_TAG)) == SPECIAL
+    assert vocab.kind(piece_id("<unk>")) == SPECIAL
+    assert vocab.kind(piece_id("▁")) == SPACE
+    assert vocab.kind(piece_id("...")) == PUNCT
+    assert vocab.kind(piece_id("▁.")) == PUNCT
+    assert vocab.kind(SERVED_EOU) is None
+
+
+# @spec SESS-TOK-001
+def test_the_apostrophe_is_not_punctuation():
+    _, vocab = served()
+    assert "'" not in vocab.marks
+    assert {".", ",", "?", "¿", '"', "-"} <= vocab.marks
+
+
+# @spec SESS-TOK-001
+def test_a_tokenizer_with_a_byte_piece_is_refused():
+    """T12 (b): one ``<0x80>`` piece refuses the tokenizer."""
+    pieces = ["<unk>", "▁a", "<0x80>", "b"]
+    with pytest.raises(TokenizerRefused, match=BYTE_FALLBACK_REFUSAL):
+        Vocabulary.from_pieces(pieces, special_ids=[0])
+
+
+# @spec SESS-TOK-001
+def test_a_piece_that_decodes_to_a_replacement_character_is_refused():
+    pieces = ["<unk>", "▁a", "�"]
+    with pytest.raises(TokenizerRefused, match=BYTE_FALLBACK_REFUSAL):
+        Vocabulary.from_pieces(pieces, special_ids=[0])
+
+
+# @spec SESS-TOK-001
+def test_the_served_tokenizer_read_through_a_hugging_face_wrapper():
+    tokenizer, vocab = served()
+    from types import SimpleNamespace
+
+    wrapped = SimpleNamespace(backend_tokenizer=tokenizer, all_special_ids=[0])
+    again = Vocabulary.from_tokenizer(wrapped, blank=SERVED_BLANK)
+    assert again.kinds == vocab.kinds and again.lead == vocab.lead
+
+
+# ----------------------------------------------------------------- text
+
+
+# @spec SESS-TXT-001, SESS-SEG-012
+def test_text_is_the_tokenizers_decoding_and_keeps_its_spacing():
+    """Q11: the space before a ``▁``-initial mark stays in the text; words
+    drop it."""
+    seg = segmenter(words=True)
+    tokenizer, _ = served()
+    labels = L("你", "好", "▁.")
+    unit(seg, labels)
+    report = seg.terminal()
+    assert report.text == tokenizer.decode([piece_id(p) for p, _, _ in labels])
+    assert report.text == "你好 ."
+    assert [w.word for w in report.words] == ["你", "好."]
+    check_words(report)
+
+
+# @spec SESS-WORD-003
+def test_cjk_pieces_separated_by_bare_spaces_are_two_words():
+    seg = segmenter(words=True)
+    unit(seg, L("你", "▁", "▁", "好"))
+    report = seg.terminal()
+    assert report.text == "你  好"
+    assert [w.word for w in report.words] == ["你", "好"]
+    check_words(report)
+
+
+# @spec SESS-SEG-012
+def test_joins_previous_follows_the_first_text_label():
+    seg = segmenter()
+    (first,) = unit(seg, L("▁we"), eou=True)
+    assert first.joins_previous is False
+    (second,) = unit(seg, L(LOCALE_TAG, "ing", "▁it"), eou=True)
+    assert second.text == "ing it" and second.joins_previous is True
+    (third,) = unit(seg, L(LOCALE_TAG, "▁", "2", "0"), eou=True)
+    assert third.text == "20" and third.joins_previous is False
+
+
+# ------------------------------------------------------------- reports
+
+
+# @spec SESS-SEG-002, SESS-SEG-004
+def test_reports_generations_and_processed_samples():
+    seg = segmenter()
+    assert unit(seg, L("▁we"), real=1280)[0].text == "we"
+    assert unit(seg, real=1280) == [], "no text change, no report"
+    (closed,) = unit(seg, L("▁go"), eou=True, real=1280)
+    assert (closed.generation, closed.reason, closed.text) == (0, "model", "we go")
+    assert closed.processed_samples == 3 * 1280
+    (open_,) = unit(seg, L("▁to"), real=640)
+    assert open_.generation == 1 and open_.reason is None
+    assert open_.processed_samples == 3 * 1280 + 640
+
+
+# @spec SESS-SEG-004
+def test_an_empty_report_reads_no_row_and_advances_the_origin():
+    seg = segmenter()
+    seg.take([], np.empty((0, 2), np.float32), UnitFrames(n_u=4, real_samples=5120))
+    assert seg.origin == 4 and seg.processed_samples == 5120
+
+
+# @spec SESS-SEG-005, SESS-SEG-006
+@pytest.mark.parametrize("pieces", [(LOCALE_TAG, LOCALE_TAG), ("▁", "▁")])
+def test_an_empty_segments_model_boundary_is_dropped_and_its_labels_stay(pieces):
+    """A segment of locale tags only, or of ``▁`` labels only (text " "), is
+    empty: its model boundary is dropped, the labels stay, and a forced
+    report of it is empty."""
+    seg = segmenter(words=True)
+    assert unit(seg, L(*pieces), eou=True) == []
+    assert seg.generation == 0
+    (closed,) = unit(seg, L("2"), eou=True)
+    expected = " 2" if pieces[0] == "▁" else "2"
+    assert closed.text == expected and closed.generation == 0
+    unit(seg, L(*pieces))
+    forced = seg.force()
+    assert (forced.reason, forced.text, forced.words) == ("forced", "", ())
+    assert forced.generation == 1 and seg.generation == 2
+
+
+# @spec SESS-SEG-005
+def test_seg_transparent_with_a_whitespace_only_stretch():
+    """Cleanup off, no forced EOU: the joined segment texts equal the
+    decoding of the unsegmented labels, up to trailing whitespace."""
+    script = [
+        (L("▁we", "▁go"), True),
+        (L("▁"), True),
+        (L("▁", "▁"), True),
+        (L("▁to", "▁work", "ing"), True),
+        (L("▁"), False),
+        (L(".", "▁it"), True),
+    ]
+    tokenizer, _ = served()
+    seg = segmenter()
+    texts, joins = [], []
+    for labels, eou in script:
+        for r in unit(seg, labels, eou=eou):
+            if r.reason is not None:
+                texts.append(r.text)
+                joins.append(r.joins_previous)
+    final = seg.terminal()
+    if final.text:
+        texts.append(final.text)
+        joins.append(final.joins_previous)
+    joined = texts[0]
+    for text, join in zip(texts[1:], joins[1:]):
+        joined += text if join else " " + text
+    everything = [piece_id(p) for labels, _ in script for p, _, _ in labels]
+    assert joined.rstrip() == tokenizer.decode(everything).rstrip()
+
+
+# @spec SESS-SEG-004
+def test_a_padded_unit_keeps_labels_before_b_and_ignores_the_eou():
+    seg = segmenter(words=True)
+    seg.origin = 30
+    labels = at(("▁we", 0), ("▁go", 1), (LOCALE_TAG, 2), ("▁to", 2), ("▁it", 5))
+    reports = unit(seg, labels, eou=True, n_u=14, real=1500, padded_b=2)
+    assert [r.text for r in reports] == ["we go"]
+    assert seg.origin == 32, "the origin advances by b"
+    assert seg.processed_samples == 1500
+    forced = seg.force()
+    assert forced.text == "we go"
+    assert [(w.start_ms, w.end_ms) for w in forced.words] == [
+        (30 * D,) * 2,
+        (31 * D,) * 2,
+    ]
+
+
+# @spec SESS-SEG-008
+def test_the_final_tail_never_closes_a_model_segment():
+    seg = segmenter()
+    assert unit(seg, L("▁we"), eou=True, final_tail=True, n_u=2) == []
+    report = seg.terminal()
+    assert (report.reason, report.text, report.generation) == ("terminal", "we", 0)
+
+
+# ----------------------------------------------------------- the check
+
+
+# @spec SESS-SEG-003
+@pytest.mark.parametrize(
+    "case", ["mismatch", "non-integral", "negative", "at n_u", "nan", "missing"]
+)
+def test_a_report_that_breaks_the_label_contract_fails(case):
+    seg = segmenter()
+    ids, values = rows(L("▁we"))
+    if case == "mismatch":
+        values = values[:0]
+    elif case == "non-integral":
+        values[0, 1] = 1.5
+    elif case == "negative":
+        values[0, 1] = -1
+    elif case == "at n_u":
+        values[0, 1] = 14
+    elif case == "nan":
+        values[0, 1] = np.nan
+    elif case == "missing":
+        values = None
+    with pytest.raises(ReportRejected) as raised:
+        seg.take(ids, values, UnitFrames(n_u=14, real_samples=0))
+    assert raised.value.reason == "abnormal_end"
+
+
+# @spec SESS-SEG-003
+def test_a_control_row_is_not_checked():
+    seg = segmenter()
+    ids, values = rows(L("▁we"), eou=True)
+    assert values[-1].tolist() == [0.0, -1.0]
+    (report,) = seg.take(ids, values, UnitFrames(n_u=1, real_samples=0))
+    assert report.reason == "model"
+
+
+# --------------------------------------------------------------- limits
+
+
+# @spec SESS-TXT-004
+def test_a_segment_past_one_mebibyte_of_text_fails_and_a_new_segment_starts_at_zero():
+    vocab = make_vocabulary(40)
+    seg = Segmenter(vocab, eou_id=43, frame_ms=D)
+    for _ in range(2):
+        seg.take([LONG] * 16, np.zeros((16, 2), np.float32), UnitFrames(1, 0))
+        seg.take([3, 43], np.array([[0.5, 0], [0, -1]], np.float32), UnitFrames(1, 0))
+    with pytest.raises(ReportRejected) as raised:
+        seg.take([LONG] * 17, np.zeros((17, 2), np.float32), UnitFrames(1, 0))
+    assert raised.value.reason == "output_capacity"
+
+
+# @spec SESS-SEG-011
+def test_a_segment_past_the_label_limit_fails():
+    vocab = make_vocabulary(40)
+    seg = Segmenter(vocab, eou_id=43, frame_ms=D, label_limit=300)
+    tags = np.zeros((140, 2), np.float32)
+    seg.take([1] * 140, tags, UnitFrames(1, 0))
+    seg.take([1] * 140, tags, UnitFrames(1, 0))
+    with pytest.raises(ReportRejected) as raised:
+        seg.take([1] * 140, tags, UnitFrames(1, 0))
+    assert raised.value.reason == "output_capacity"
+
+
+# @spec SESS-SEG-011
+def test_the_label_limit_is_one_mebi_labels_text_and_special_together():
+    from vllm_nemotron_asr_streaming.session.segments import (
+        SEGMENT_LABEL_LIMIT,
+        SEGMENT_TEXT_LIMIT_BYTES,
+    )
+
+    assert SEGMENT_LABEL_LIMIT == 1_048_576
+    assert SEGMENT_TEXT_LIMIT_BYTES == 1 << 20
+
+
+# -------------------------------------------------------------- cleanup
+
+
+def texts_of(reports):
+    return [r.text for r in reports]
+
+
+# @spec SESS-SEG-009
+def test_cleanup_off_keeps_every_text_label():
+    seg = segmenter()
+    unit(seg, L(".", "▁", ".", "▁", "2", "0", "?", "?", "▁,"))
+    assert seg.terminal().text == ". . 20?? ,"
+
+
+# @spec SESS-SEG-009
+def test_c_lead_removes_leading_marks_and_their_spaces():
+    """``▁ . ▁ 2 0`` becomes ``▁ 2 0``: text "20", joins_previous false, one
+    word "20"."""
+    seg = segmenter(cleanup=True, words=True)
+    reports = unit(seg, L("▁", ".", "▁", "2", "0"))
+    assert texts_of(reports) == ["20"]
+    final = seg.terminal()
+    assert final.text == "20" and final.joins_previous is False
+    assert [w.word for w in final.words] == ["20"]
+
+
+# @spec SESS-SEG-009
+def test_c_lead_keeps_the_space_that_starts_the_first_word():
+    seg = segmenter(cleanup=True, words=True)
+    unit(seg, L("▁", "2", "0"))
+    final = seg.terminal()
+    assert final.text == "20" and final.joins_previous is False
+    assert [w.word for w in final.words] == ["20"]
+
+
+# @spec SESS-SEG-009
+def test_c_lead_applies_after_each_boundary_and_ignores_locale_tags():
+    seg = segmenter(cleanup=True)
+    unit(seg, L("▁we", "?"), eou=True)
+    (report,) = unit(seg, L(LOCALE_TAG, ".", "▁", ",", "▁go"))
+    assert report.text == "go" and not report.text.startswith((".", ","))
+
+
+# @spec SESS-SEG-010
+def test_c_run_keeps_one_label_of_adjacent_marks():
+    seg = segmenter(cleanup=True)
+    unit(seg, L("▁we", ".", ","))
+    assert seg.terminal().text == "we."
+
+
+# @spec SESS-SEG-010
+@pytest.mark.parametrize(
+    "pieces, text",
+    [
+        (("?", "▁", "¿"), "we? ¿"),
+        ((".", "▁", ","), "we. ,"),
+        ((".", "▁,"), "we. ,"),
+        (("...",), "we..."),
+    ],
+)
+def test_whitespace_ends_a_run(pieces, text):
+    seg = segmenter(cleanup=True)
+    unit(seg, L("▁we", *pieces))
+    assert seg.terminal().text == text
+
+
+# @spec SESS-SEG-010
+@pytest.mark.parametrize("keep, text", [("first", "we?"), ("last", "we.")])
+def test_punct_run_keep_selects_the_label_of_a_run(keep, text):
+    seg = segmenter(cleanup=True, run_keep=keep)
+    unit(seg, L("▁we", "?", "."))
+    assert seg.terminal().text == text
+
+
+# @spec SESS-SEG-010
+@pytest.mark.parametrize("keep", ["first", "last"])
+@pytest.mark.parametrize("boundary", ["model", "forced"])
+def test_a_final_is_never_revised_by_a_mark_after_its_boundary(keep, boundary):
+    seg = segmenter(cleanup=True, run_keep=keep)
+    if boundary == "model":
+        (first,) = unit(seg, L("▁we", "?"), eou=True)
+    else:
+        unit(seg, L("▁we", "?"))
+        first = seg.force()
+    assert first.text == "we?"
+    assert unit(seg, L(".")) == []
+    final = seg.terminal()
+    assert final.text == "" and final.generation == 1
+
+
+# @spec SESS-SEG-010
+@pytest.mark.parametrize("keep", ["first", "last"])
+def test_interims_are_prefix_stable(keep):
+    seg = segmenter(cleanup=True, run_keep=keep)
+    script = [
+        L("▁we", "?"),
+        L(".", "▁go"),
+        L(",", "▁to", "...", "?"),
+        L(LOCALE_TAG, "▁", "▁work"),
+    ]
+    seen = []
+    for labels in script:
+        seen += texts_of(unit(seg, labels))
+    seen.append(seg.terminal().text)
+    for earlier, later in zip(seen, seen[1:]):
+        assert later.startswith(earlier), (earlier, later)
+
+
+# @spec SESS-SEG-010, SESS-WORD-005
+def test_a_removed_label_is_absent_from_text_times_and_the_mean():
+    seg = segmenter(cleanup=True, words=True)
+    labels = [("▁we", 1, 0.2), (".", 9, 0.0), (",", 9, 1.0), ("▁go", 3, 0.6)]
+    unit(seg, labels)
+    final = seg.terminal()
+    assert final.text == "we. go"
+    first, second = final.words
+    assert first.word == "we." and first.end_ms == 1 * D
+    assert first.confidence == pytest.approx((0.2 + 0.0) / 2)
+    assert second.word == "go"
+
+
+# ----------------------------------------------------------- frame move
+
+
+def moved(seg, labels, eou=False):
+    unit(seg, labels, eou=eou)
+    report = seg.terminal() if not eou else None
+    return report
+
+
+# @spec SESS-WORD-001
+def test_frame_move_content_space_tag_content():
+    """content, ▁, locale tag, content at frames [1, 5, 6, 7]: the run of
+    ``▁`` and the tag takes frame 1, then the tag is discarded."""
+    seg = segmenter(words=True)
+    unit(seg, at(("▁we", 1), ("▁", 5), (LOCALE_TAG, 6), ("ing", 7)))
+    assert seg._moved_frames() == [1, 1, 1, 7]
+
+
+# @spec SESS-WORD-001
+@pytest.mark.parametrize(
+    "labels, expected",
+    [
+        # A space before, inside and after a run of marks.
+        ([("▁we", 2), ("▁", 4), (".", 5), ("▁go", 6)], [2, 2, 2, 6]),
+        ([("▁we", 2), (".", 4), ("▁", 5), (",", 5), ("▁go", 6)], [2, 2, 2, 2, 6]),
+        ([("▁we", 2), (".", 4), ("▁", 5), ("▁go", 6)], [2, 2, 5, 6]),
+        # A mark after a locale tag.
+        ([("▁we", 2), (LOCALE_TAG, 3), (".", 4), ("▁go", 6)], [2, 2, 2, 6]),
+        # A run of spaces alone is not moved.
+        ([("▁we", 2), ("▁", 4), ("▁", 5), ("2", 6)], [2, 4, 5, 6]),
+        # Every label movable: frames stay.
+        ([(".", 3), ("▁", 4), (",", 5)], [3, 4, 5]),
+        # A run at the stream's start takes 0.
+        ([(".", 3), ("▁go", 6)], [0, 6]),
+    ],
+)
+def test_frame_move_branches(labels, expected):
+    seg = segmenter(words=True)
+    unit(seg, at(*labels))
+    assert seg._moved_frames() == expected
+
+
+# @spec SESS-WORD-001
+def test_a_run_that_opens_a_later_segment_takes_the_last_non_space_frame():
+    seg = segmenter(words=True)
+    (first,) = unit(seg, at(("▁we", 2), ("▁go", 4), ("▁", 6)), eou=True)
+    assert first.words[-1].end_ms == 4 * D
+    seg.origin = 20
+    unit(seg, at((".", 1), ("▁to", 3)))
+    final = seg.terminal()
+    assert [(w.word, w.start_ms, w.end_ms) for w in final.words] == [
+        (".", 4 * D, 4 * D),
+        ("to", 23 * D, 23 * D),
+    ]
+
+
+# ---------------------------------------------------------------- words
+
+
+# @spec SESS-WORD-003, SESS-WORD-004
+def test_word_times_are_first_and_last_label_frames_times_d():
+    seg = segmenter(words=True)
+    seg.origin = 7
+    unit(seg, at(("▁to", 0), ("▁work", 2), ("ing", 5), (".", 9), ("▁it", 11)))
+    final = seg.terminal()
+    assert [(w.word, w.start_ms, w.end_ms) for w in final.words] == [
+        ("to", 7 * D, 7 * D),
+        ("working.", 9 * D, 12 * D),
+        ("it", 18 * D, 18 * D),
+    ]
+    check_words(final)
+
+
+# @spec SESS-WORD-003
+def test_a_segment_that_begins_with_a_continuation_piece():
+    seg = segmenter(words=True)
+    unit(seg, L("ing", "▁it"))
+    assert [w.word for w in seg.terminal().words] == ["ing", "it"]
+
+
+# @spec SESS-WORD-003
+def test_a_mark_with_no_word_before_it_is_a_word():
+    seg = segmenter(words=True)
+    unit(seg, L(".", "▁it"))
+    assert [w.word for w in seg.terminal().words] == [".", "it"]
+
+
+# @spec SESS-WORD-005
+@pytest.mark.parametrize(
+    "confidences, expected",
+    [((0.0, 0.0), 1.17549435e-38), ((1.0, 1.0), 1.0), ((0.2, 0.4), 0.3)],
+)
+def test_word_confidence_is_the_clamped_mean(confidences, expected):
+    seg = segmenter(words=True)
+    unit(seg, [("▁work", 0, confidences[0]), ("ing", 1, confidences[1])])
+    (word,) = seg.terminal().words
+    assert word.confidence == pytest.approx(expected, rel=1e-6)
+    assert word.confidence >= MIN_CONFIDENCE
+
+
+# @spec SESS-WORD-005
+def test_word_confidence_clamps_a_value_above_one():
+    seg = segmenter(words=True)
+    unit(seg, [("▁we", 0, 1.5)])
+    assert seg.terminal().words[0].confidence == 1.0
+
+
+# @spec SESS-WORD-002
+def test_words_only_on_closed_reports_and_only_when_requested():
+    seg = segmenter(words=True)
+    (open_,) = unit(seg, L("▁we"))
+    assert open_.words is None
+    (closed,) = unit(seg, L("▁go"), eou=True)
+    assert [w.word for w in closed.words] == ["we", "go"]
+    plain = segmenter()
+    (closed,) = unit(plain, L("▁we"), eou=True)
+    assert closed.words is None
+
+
+# ------------------------------------------------------------ properties
+
+
+PROPERTY_PIECES = [
+    "▁we", "▁go", "▁to", "▁work", "ing", "▁it", "▁is", "▁time", "▁", ".",
+    ",", "?", "¿", "...", "▁.", "▁,", "你", "好", "ギ", "2", "0", LOCALE_TAG,
+]  # fmt: skip
+
+
+# @spec SESS-WORD-003, SESS-WORD-004, SESS-WORD-005, SESS-SEG-009, SESS-SEG-010
+@pytest.mark.parametrize("cleanup", [False, True])
+@pytest.mark.parametrize("seed", range(20))
+def test_word_properties_hold_on_every_final(seed, cleanup):
+    """T10 on random scripted streams."""
+    rng = random.Random(seed)
+    seg = segmenter(words=True, cleanup=cleanup)
+    finals = []
+    n_u = 4
+    for _ in range(60):
+        frames = sorted(rng.randrange(n_u) for _ in range(rng.randrange(5)))
+        labels = [(rng.choice(PROPERTY_PIECES), f, rng.random()) for f in frames]
+        eou = rng.random() < 0.2
+        for report in unit(seg, labels, eou=eou, n_u=n_u):
+            assert report.reason is None or report.words is not None
+            if report.reason is None:
+                assert report.words is None
+            else:
+                finals.append(report)
+        if rng.random() < 0.1:
+            finals.append(seg.force())
+    finals.append(seg.terminal())
+    audio_ms = seg.origin * D
+    for report in finals:
+        check_words(report, audio_ms=audio_ms)
+        if cleanup and report.text:
+            assert report.text.lstrip()[:1] not in seg._vocab.marks
+    ends = [w.end_ms for r in finals for w in r.words]
+    assert ends == sorted(ends)
+
+
+# @spec SESS-SEG-010
+@pytest.mark.parametrize("seed", range(10))
+def test_cleanup_leaves_no_run_of_two_marks(seed):
+    rng = random.Random(seed)
+    _, vocab = served()
+    seg = segmenter(cleanup=True, words=True)
+    for _ in range(40):
+        labels = [
+            (rng.choice(PROPERTY_PIECES), 0, 0.5) for _ in range(rng.randrange(6))
+        ]
+        unit(seg, labels, eou=rng.random() < 0.2, n_u=1)
+        stored = [t for t in seg._segment.ids if vocab.kind(t) != SPECIAL]
+        for a, b in zip(stored, stored[1:]):
+            assert not (
+                vocab.kind(a) == PUNCT
+                and vocab.kind(b) == PUNCT
+                and not vocab.starts_with_space(b)
+            ), (vocab.pieces[a], vocab.pieces[b])
+
+
+# ------------------------------------------------------- bounded memory
+
+
+# @spec SESS-SEG-011, SESS-TXT-004
+def test_ten_thousand_locale_tags_stay_bounded_and_close_with_speech():
+    """T12 (a) on the session: a scripted run of 10,000 locale-tag labels
+    adds no text and no report; the next word's boundary frees them."""
+    seg = segmenter(words=True)
+    for _ in range(100):
+        assert unit(seg, L(*[LOCALE_TAG] * 100), eou=True) == []
+    assert len(seg._segment.ids) == 10_000
+    (closed,) = unit(seg, L("▁we"), eou=True)
+    assert closed.text == "we" and len(seg._segment.ids) == 0
+
+
+# @spec SESS-SEG-011
+def test_retained_segment_state_reaches_a_plateau_over_many_segments():
+    import tracemalloc
+
+    seg = segmenter(words=True, cleanup=True)
+
+    def segments(count):
+        for _ in range(count):
+            unit(seg, L("▁we", "▁go", "▁to", "▁work", "ing", "."), n_u=1)
+            unit(seg, [], eou=True, n_u=1)
+            unit(seg, L("▁it"), eou=True, n_u=1)
+
+    segments(50)
+    tracemalloc.start()
+    segments(50)
+    first, _ = tracemalloc.get_traced_memory()
+    segments(500)
+    second, _ = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    assert second - first < 4096, (first, second)

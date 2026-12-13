@@ -143,6 +143,35 @@ class Packer:
         self._buffer = merged[count * self._unit_samples :].copy()
         return units
 
+    @property
+    def unit_samples(self) -> int:
+        """Samples in a regular unit."""
+        return self._unit_samples
+
+    # @spec SESS-EP-003
+    def pad(self) -> Unit | None:
+        """Pad the buffered samples with zeros to one regular unit and emit
+        it: a forced end of utterance (the utterance finals design, 4.2).
+        Return ``None`` when nothing is buffered."""
+        if self._closed:
+            raise RuntimeError("the packer is closed")
+        m = self._buffer.shape[0]
+        if m == 0:
+            return None
+        if self._next_sequence + 1 > HEADER_LIMIT:
+            raise PackerCapacityError(
+                "chunk_sequence space exhausted: a unit would need a sequence "
+                f"of {HEADER_LIMIT} or more"
+            )
+        samples = np.zeros(self._unit_samples, dtype=np.float32)
+        samples[:m] = self._buffer
+        unit = self._unit(
+            samples, final_tail=False, sequence=self._next_sequence, stamp=self._stamp()
+        )
+        self._next_sequence += 1
+        self._buffer = np.empty(0, dtype=np.float32)
+        return unit
+
     def close(self) -> Unit:
         """Return the final tail (the remaining samples, possibly none)."""
         if self._closed:

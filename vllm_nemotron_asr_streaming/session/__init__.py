@@ -12,13 +12,17 @@ from typing import Any
 
 from .errors import SessionFailed, SessionRefused
 from .packer import Packer, PackerCapacityError, Unit
+from .segments import EndpointingOptions, SegmentReport, WordTiming
 
 __all__ = [
+    "EndpointingOptions",
     "Packer",
     "PackerCapacityError",
+    "SegmentReport",
     "SessionFailed",
     "SessionRefused",
     "Unit",
+    "WordTiming",
     "create_session_factory",
 ]
 

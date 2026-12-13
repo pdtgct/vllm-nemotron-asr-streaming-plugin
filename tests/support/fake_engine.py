@@ -75,6 +75,11 @@ from support.card import BLANK, CARD_LOOKAHEADS, LOCALES
 
 ROW_WIDTH = 17_927
 
+#: The ``token_values`` row the double gives a label a test does not script:
+#: ``(confidence, frame)``. A control token's row is ``(0.0, -1.0)``.
+DEFAULT_VALUE = (0.5, 0.0)
+CONTROL_VALUE = (0.0, -1.0)
+
 #: The label count a fake engine and a fake served configuration use when a
 #: test does not name one. The session tests run once per layout (see
 #: ``tests/session/conftest.py``) so a session that hard-codes the card's or
@@ -125,6 +130,9 @@ class Park:
     split: bool = False
     #: Put the park token (EOS) at the end of the turn end's token IDs.
     park_token: bool = True
+    #: ``token_values`` rows ``(confidence, frame)`` for ``label_ids``;
+    #: ``None``: ``DEFAULT_VALUE`` for each label.
+    values: tuple[tuple[float, float], ...] | None = None
 
 
 @dataclass
@@ -143,6 +151,7 @@ class Text:
     label_ids: tuple[int, ...] = ()
     text: str = ""
     delay: float = 0.0
+    values: tuple[tuple[float, float], ...] | None = None
 
 
 @dataclass
@@ -431,6 +440,7 @@ class FakeEngine:
         token_ids: tuple[int, ...] = (),
         finish_reason: str | None = None,
         finished: bool = False,
+        values: tuple[tuple[float, float], ...] | None = None,
     ) -> Any:
         v = vx()
         completion = v.CompletionOutput(
@@ -441,6 +451,12 @@ class FakeEngine:
             logprobs=None,
             finish_reason=finish_reason,
         )
+        # The core field ``token_values`` (float32 ``[len(token_ids), 2]``):
+        # scripted rows for the labels, then the control rows.
+        rows = list(values) if values is not None else []
+        for token in token_ids[len(rows) :]:
+            rows.append(CONTROL_VALUE if token >= self.blank else DEFAULT_VALUE)
+        completion.token_values = np.asarray(rows, dtype=np.float32).reshape(-1, 2)
         return v.RequestOutput(
             request_id=request_id,
             prompt=None,
@@ -456,12 +472,18 @@ class FakeEngine:
             park = (self.park_id,) if outcome.park_token else ()
             if outcome.split:
                 return [
-                    self._output(rid, text=outcome.text, token_ids=ids),
+                    self._output(
+                        rid, text=outcome.text, token_ids=ids, values=outcome.values
+                    ),
                     self._output(rid, token_ids=park, finish_reason="stop"),
                 ]
             return [
                 self._output(
-                    rid, text=outcome.text, token_ids=ids + park, finish_reason="stop"
+                    rid,
+                    text=outcome.text,
+                    token_ids=ids + park,
+                    finish_reason="stop",
+                    values=outcome.values,
                 )
             ]
         if isinstance(outcome, TurnEnd):
@@ -472,7 +494,12 @@ class FakeEngine:
             ]
         if isinstance(outcome, Text):
             return [
-                self._output(rid, text=outcome.text, token_ids=tuple(outcome.label_ids))
+                self._output(
+                    rid,
+                    text=outcome.text,
+                    token_ids=tuple(outcome.label_ids),
+                    values=outcome.values,
+                )
             ]
         if isinstance(outcome, Finish):
             return [
@@ -1168,6 +1195,7 @@ def make_model_config(hf_config: SimpleNamespace | None = None) -> SimpleNamespa
         hf_text_config=hf,
         architectures=list(hf.architectures),
         architecture=hf.architectures[0],
+        token_value_names=("confidence", "frame"),
     )
 
 

@@ -50,7 +50,7 @@ def test_ordinary_close_still_flushes(build):
         return engine, await lease.flush()
 
     engine, transcript = run(scenario())
-    assert transcript == ""
+    assert transcript.text == "" and transcript.reason == "terminal"
     assert engine.held == set()
 
 
@@ -510,15 +510,20 @@ def test_a_release_cancelled_after_the_factory_closes_starts_no_cleanup(
 
 
 # @spec SESS-FLUSH-002, SESS-FLUSH-003, SESS-TXT-004, SESS-LEASE-005
-def test_a_terminal_output_over_the_transcript_limit_fails_flush(build):
-    from vllm_nemotron_asr_streaming.session.factory import TRANSCRIPT_LIMIT_BYTES
+def test_a_final_tail_over_the_text_limit_fails_flush(build):
+    """The final tail's labels take the segment past 1 MiB; a terminal
+    output's own text is never read (SESS-TXT-001)."""
+    from support.vocab import LONG, ids
 
     async def scenario():
         engine = FakeEngine(
-            close_outcome=Finish("stop", "x" * (TRANSCRIPT_LIMIT_BYTES + 1))
+            outcomes=[Park((LONG,) * 16), Park(ids("é"))],
+            close_outcome=Finish("stop", "x" * ((1 << 20) + 1)),
         )
         _, factory = build(engine)
         lease = await factory.open(locale="en-US")
+        # One unit and a remainder whose final tail commits an encoder frame.
+        await lease.feed(np.zeros(1280 * 2 - 1, np.float32), on_accepted=lambda n: None)
         error = await raised(lease.flush())
         faults = await factory.drain(time.monotonic() + 1)
         released = await raised(lease.release())

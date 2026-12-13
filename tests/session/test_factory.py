@@ -241,7 +241,15 @@ def test_factory_satisfies_the_protocol_structurally(build):
     assert isinstance(factory.locales, frozenset)
     assert factory.default_locale is None or isinstance(factory.default_locale, str)
     assert inspect.iscoroutinefunction(factory.open)
-    assert _params(factory.open) == [("locale", K.KEYWORD_ONLY, True)]
+    assert _params(factory.open) == [
+        ("locale", K.KEYWORD_ONLY, True),
+        ("endpointing", K.KEYWORD_ONLY, False),
+        ("word_time_offsets", K.KEYWORD_ONLY, False),
+        ("punctuation_cleanup", K.KEYWORD_ONLY, False),
+    ]
+    assert factory.supports_endpointing is True
+    assert factory.supports_word_time_offsets is True
+    assert factory.supports_punctuation_cleanup is True
     assert inspect.iscoroutinefunction(factory.drain)
     assert [p[0] for p in _params(factory.drain)] == ["deadline"]
     assert not inspect.iscoroutinefunction(factory.teardown_all)
@@ -264,6 +272,7 @@ def test_lease_satisfies_the_protocol_structurally(build):
     assert _params(lease.feed) == [
         ("samples", K.POSITIONAL_OR_KEYWORD, True),
         ("on_accepted", K.KEYWORD_ONLY, True),
+        ("force_segment", K.KEYWORD_ONLY, False),
     ]
     assert [p[0] for p in _params(lease.update_locale)] == ["locale"]
     for name in ("flush", "finish", "abort", "release"):
@@ -272,15 +281,21 @@ def test_lease_satisfies_the_protocol_structurally(build):
 
 # @spec SESS-FAC-006
 @pytest.mark.engine
-def test_open_takes_exactly_a_keyword_only_locale_without_default():
+def test_open_takes_keyword_only_locale_and_the_stream_options():
     from vllm_nemotron_asr_streaming.session import create_session_factory
 
     factory = create_session_factory(FakeEngine(), make_model_config())
     assert inspect.iscoroutinefunction(factory.open)
+    K = inspect.Parameter
     assert [
         (p.name, p.kind, p.default)
         for p in inspect.signature(factory.open).parameters.values()
-    ] == [("locale", inspect.Parameter.KEYWORD_ONLY, inspect.Parameter.empty)]
+    ] == [
+        ("locale", K.KEYWORD_ONLY, K.empty),
+        ("endpointing", K.KEYWORD_ONLY, None),
+        ("word_time_offsets", K.KEYWORD_ONLY, False),
+        ("punctuation_cleanup", K.KEYWORD_ONLY, False),
+    ]
 
 
 # @spec SESS-FAC-006

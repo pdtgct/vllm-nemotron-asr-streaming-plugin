@@ -28,6 +28,7 @@ from support.fake_engine import (
     unit_of,
     wait_until,
 )
+from support.vocab import ids
 
 pytestmark = pytest.mark.engine
 
@@ -154,7 +155,7 @@ def test_the_outcome_is_the_turn_end_not_an_output_ending_with_the_park_token(
 def test_outcome_split_across_outputs_ends_at_the_turn_end(build):
     async def scenario():
         engine = FakeEngine(
-            outcomes=[Park((11, 12), "xy", split=True, park_token=False)],
+            outcomes=[Park(ids("▁good", "▁day"), "xy", split=True, park_token=False)],
             default=Park(),
         )
         _, _, lease = await opened(build, engine)
@@ -162,7 +163,7 @@ def test_outcome_split_across_outputs_ends_at_the_turn_end(build):
         return engine, result
 
     engine, result = run(scenario())
-    assert result == ["xy"]
+    assert [r.text for r in result] == ["good day"]
     assert len(engine.inputs) == 2
 
 

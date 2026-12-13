@@ -31,6 +31,7 @@ from support.fake_engine import (
     unit_of,
     wait_until,
 )
+from support.vocab import LONG, ids
 
 pytestmark = pytest.mark.engine
 
@@ -151,7 +152,8 @@ def test_invalid_audio_error_leaves_lease_open(build):
         return error, transcript
 
     error, transcript = run(scenario())
-    assert isinstance(error, ValueError) and transcript == ""
+    assert isinstance(error, ValueError)
+    assert transcript.text == "" and transcript.reason == "terminal"
 
 
 # @spec SESS-IN-002
@@ -209,22 +211,26 @@ def test_remaining_samples_stay_buffered_across_feeds(build):
     assert len(engine.inputs) == 1
 
 
-# @spec SESS-IN-004
-def test_feed_returns_cumulative_text_after_each_changing_unit(build):
+# @spec SESS-IN-004, SESS-SEG-002
+def test_feed_returns_a_report_after_each_unit_that_changes_the_text(build):
     async def scenario():
         engine = FakeEngine(
             outcomes=[
-                Park((5,), "hel"),
-                Park((), ""),
-                Park((6,), "lo wor"),
-                Park((7,), "ld"),
+                Park(ids("▁hel")),
+                Park(()),
+                Park(ids("lo", "▁wor")),
+                Park(ids("ld")),
             ]
         )
         _, _, lease = await opened(build, engine)
         result, _ = await feed(lease, audio(UNIT * 4))
         return result
 
-    assert run(scenario()) == ["hel", "hello wor", "hello world"]
+    reports = run(scenario())
+    assert [r.text for r in reports] == ["hel", "hello wor", "hello world"]
+    assert {r.reason for r in reports} == {None}
+    assert {r.generation for r in reports} == {0}
+    assert [r.processed_samples for r in reports] == [UNIT, UNIT * 3, UNIT * 4]
 
 
 # @spec SESS-IN-004
@@ -339,7 +345,7 @@ def test_a_failed_lease_raises_its_failure_reason_for_disallowed_calls(build):
 @pytest.mark.parametrize("second", ["feed", "update_locale", "flush", "abort"])
 def test_concurrent_call_raises_runtime_error_without_effect(build, second):
     async def scenario():
-        engine = FakeEngine(outcomes=[Park((), "ab", delay=0.15)])
+        engine = FakeEngine(outcomes=[Park(ids("▁good"), delay=0.15)])
         _, _, lease = await opened(build, engine)
         first = asyncio.ensure_future(feed(lease, audio(UNIT)))
         await wait_until(lambda: engine.inputs)
@@ -353,7 +359,7 @@ def test_concurrent_call_raises_runtime_error_without_effect(build, second):
     error, result, transcript = run(scenario())
     assert isinstance(error, RuntimeError)
     assert not hasattr(error, "session_error")
-    assert result == ["ab"] and transcript == "ab"
+    assert [r.text for r in result] == ["good"] and transcript.text == "good"
 
 
 # @spec SESS-LEASE-003
@@ -430,7 +436,7 @@ def failures():
         "abnormal_end": FakeEngine(outcomes=[Finish("error")]),
         "abnormal_end-turn": FakeEngine(outcomes=[TurnEnd("length")]),
         "engine_dead": FakeEngine(outcomes=[Die()]),
-        "output_capacity": FakeEngine(outcomes=[Park((), "a" * ((1 << 20) + 1))]),
+        "output_capacity": FakeEngine(outcomes=[Park((LONG,) * 17)]),
     }
 
 
@@ -774,16 +780,17 @@ def test_flush_with_no_remainder_still_sends_an_empty_final_tail(build):
 def test_flush_returns_the_final_transcript_and_flushes_the_lease(build):
     async def scenario():
         engine = FakeEngine(
-            outcomes=[Park((1,), "good "), Park((2,), "day")],
+            outcomes=[Park(ids("▁good")), Park(ids("▁day"))],
         )
         _, _, lease = await opened(build, engine)
-        await feed(lease, audio(UNIT))
+        await feed(lease, audio(UNIT * 2))
         transcript = await lease.flush()
         after = await raised(CALLS["feed"](lease))
         return lease, transcript, after, await lease.finish(), await lease.release()
 
     lease, transcript, after, finish, release = run(scenario())
-    assert transcript == "good day"
+    assert transcript.text == "good day" and transcript.reason == "terminal"
+    assert transcript.processed_samples == UNIT * 2
     failure(after, "state")
     assert finish is None and release is None
     assert lease.state == "released"
@@ -1299,13 +1306,13 @@ def test_caller_bug_exceptions_carry_neither_attribute(build):
 
 
 # @spec SESS-TXT-001
-def test_transcript_appends_each_outputs_delta_text_verbatim(build):
+def test_text_is_the_decoding_of_the_labels_and_core_text_is_ignored(build):
     async def scenario():
         engine = FakeEngine(
             outcomes=[
-                Park((1, 2), "hel", split=True),
-                [Text((3,), "lo "), Park((4,), "wor")],
-                Park((5,), "ld"),
+                Park(ids("▁hel"), "core text", split=True),
+                [Text(ids("lo"), "ignored"), Park(ids("▁wor"), "too")],
+                Park(ids("ld"), "x"),
             ]
         )
         _, _, lease = await opened(build, engine)
@@ -1313,8 +1320,8 @@ def test_transcript_appends_each_outputs_delta_text_verbatim(build):
         return result, await lease.flush()
 
     result, final = run(scenario())
-    assert result[-1] == "hello world" and final == "hello world"
-    assert result[0] == "hel"
+    assert result[-1].text == "hello world" and final.text == "hello world"
+    assert result[0].text == "hel"
 
 
 # @spec SESS-TXT-003
@@ -1322,9 +1329,9 @@ def test_the_park_adds_no_text_and_each_turn_end_ends_its_unit(build):
     async def scenario():
         engine = FakeEngine(
             outcomes=[
-                Park((1,), "ab"),
-                Park((), ""),
-                Park((2,), "cd", park_token=False),
+                Park(ids("▁good")),
+                Park(()),
+                Park(ids("▁day"), park_token=False),
             ]
         )
         _, _, lease = await opened(build, engine)
@@ -1332,7 +1339,9 @@ def test_the_park_adds_no_text_and_each_turn_end_ends_its_unit(build):
         return engine, result
 
     engine, result = run(scenario())
-    assert result == ["ab", "abcd"], "a park-only unit adds nothing"
+    assert [r.text for r in result] == ["good", "good day"], (
+        "a park-only unit adds nothing"
+    )
     assert len(engine.inputs) == 3, "each turn end ended its unit"
 
 
@@ -1340,21 +1349,25 @@ def test_the_park_adds_no_text_and_each_turn_end_ends_its_unit(build):
 def test_unit_text_split_across_outputs_completes_at_the_turn_end(build):
     async def scenario():
         engine = FakeEngine(
-            outcomes=[Park((1,), "ab", split=True), Park((2,), "cd", split=True)],
+            outcomes=[
+                Park(ids("▁good"), split=True),
+                Park(ids("▁day"), split=True),
+            ],
             default=Park(),
         )
         _, _, lease = await opened(build, engine)
         result, _ = await feed(lease, audio(UNIT * 2))
         return result
 
-    assert run(scenario())[-1] == "abcd"
+    assert run(scenario())[-1].text == "good day"
 
 
 # @spec SESS-TXT-004
-def test_transcript_over_one_mebibyte_of_utf8_fails_the_lease(build):
+def test_segment_text_over_one_mebibyte_of_utf8_fails_the_lease(build):
     async def scenario():
-        # Two bytes per character: fewer than 1 MiB characters, over 1 MiB bytes.
-        engine = FakeEngine(outcomes=[Park((), "é" * (512 * 1024 + 1))])
+        # 16 long pieces decode to 1 MiB − 1 bytes (the first drops its
+        # space); "é" adds two bytes.
+        engine = FakeEngine(outcomes=[Park((LONG,) * 16 + ids("é"))])
         _, _, lease = await opened(build, engine)
         error = await raised(feed(lease, audio(UNIT)))
         return error, await raised(CALLS["feed"](lease))
@@ -1365,22 +1378,22 @@ def test_transcript_over_one_mebibyte_of_utf8_fails_the_lease(build):
 
 
 # @spec SESS-TXT-004
-def test_transcript_exactly_one_mebibyte_is_accepted(build):
+def test_segment_text_of_exactly_one_mebibyte_is_accepted(build):
     async def scenario():
-        engine = FakeEngine(outcomes=[Park((), "é" * (512 * 1024))])
+        engine = FakeEngine(outcomes=[Park((LONG,) * 16 + ids("."))])
         _, _, lease = await opened(build, engine)
         result, _ = await feed(lease, audio(UNIT))
         return result
 
-    (text,) = run(scenario())
-    assert len(text.encode()) == 1 << 20
+    (report,) = run(scenario())
+    assert len(report.text.encode()) == 1 << 20
 
 
 # @spec SESS-TXT-004
-def test_transcript_limit_counts_the_whole_cumulative_transcript(build):
+def test_text_limit_counts_the_whole_open_segment(build):
     async def scenario():
-        half = "a" * (512 * 1024)
-        engine = FakeEngine(outcomes=[Park((), half), Park((), half), Park((), "b")])
+        half = (LONG,) * 8
+        engine = FakeEngine(outcomes=[Park(half), Park(half), Park(ids("é"))])
         _, _, lease = await opened(build, engine)
         return await raised(feed(lease, audio(UNIT * 3)))
 
@@ -1390,19 +1403,44 @@ def test_transcript_limit_counts_the_whole_cumulative_transcript(build):
 # -------------------------------------------------------------- endpointing
 
 
-# @spec SESS-EP-001
-def test_session_requests_set_no_endpoint_policy(build):
+# @spec SESS-EP-002, SESS-ENG-013
+def test_a_session_with_endpointing_disabled_and_no_words_sets_no_extra_args(build):
     async def scenario():
-        engine, _, lease = await opened(build)
+        engine, factory = build(default_stop_history_ms="disabled")
+        lease = await factory.open(locale=LOCALE)
         await feed(lease, audio(UNIT + 5))
         await lease.flush()
         return engine
 
     engine = run(scenario())
     (call,) = engine.generate_calls
-    assert not getattr(call.sampling_params, "extra_args", None)
+    assert call.sampling_params.extra_args is None
+    assert call.sampling_params.detokenize is False
     assert not [k for k in call.kwargs if "endpoint" in k.lower()]
     for streaming_input in engine.inputs:
         assert not contains_key(streaming_input.prompt, "endpoint")
         params = getattr(streaming_input, "sampling_params", None)
         assert params is None or not getattr(params, "extra_args", None)
+
+
+# @spec SESS-EP-002
+def test_the_server_default_binds_an_800_ms_policy_on_the_stream_only(build):
+    async def scenario():
+        engine, factory = build()
+        lease = await factory.open(locale=LOCALE)
+        await feed(lease, audio(UNIT + 5))
+        await lease.flush()
+        return engine
+
+    engine = run(scenario())
+    (call,) = engine.generate_calls
+    assert call.sampling_params.extra_args == {
+        "endpoint_policy": {
+            "mode": "greedy_blank",
+            "threshold_frames": 10,
+            "residue_frames": 2,
+        }
+    }
+    for streaming_input in engine.inputs:
+        assert not contains_key(streaming_input.prompt, "endpoint")
+        assert getattr(streaming_input, "sampling_params", None) is None
