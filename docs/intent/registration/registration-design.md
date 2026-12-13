@@ -163,9 +163,14 @@ Every rule that depends on launch options runs in post-override validation (belo
 Translation of a card:
 - requires `encoder_config`, `vocab_size == blank_token_id + 1` (labels are `0 … blank-1`),
   `encoder_config.supported_num_lookahead_tokens` and `encoder_config.default_num_lookahead_tokens`;
-- mints the control tokens after the blank (see the `transcription` design for the table), sets
-  `eos_token_id` to `blank + 1` as the only EOS, a token no row emits, `vocab_size = blank + 6`
-  and the model's logit width to `vocab_size`;
+- mints the control tokens after the blank (see the `transcription` design for the table) as
+  these served configuration fields: `eos_token_id` = `blank + 1`, the only EOS, a token no row
+  emits; `audio_chunk_token_id` = `blank + 2`, the stream chunk carrier; `eou_token_id` =
+  `blank + 3`; and `file_carrier_token_id` = `blank + 4` and `continuation_token_id` = `blank + 5`,
+  two reserved IDs that no component schedules or emits. The fields keep the names that
+  already-translated configurations carry, so such a configuration passes the schema check
+  unchanged; a reserved field's name states no role. Translation sets `vocab_size = blank + 6` and
+  the model's logit width to `vocab_size`;
 - maps the encoder fields, each required to be an integer: `hidden_size` → `d_model`,
   `num_hidden_layers` → `n_layers`, `conv_kernel_size` → `conv_kernel`, `sliding_window` →
   `att_context_left` (`sliding_window − 1`), `num_mel_bins` → `n_mels`; maps
@@ -898,7 +903,7 @@ workspace, which core locks after the serving capture.
 - **Memory diagnostics.** The target core reads no list of the options that enlarge the model's
   execution memory or graphs, so core's own failures of profiling, capture and capacity planning
   name none of them. The model's capture line and capture-failure message (Segment-graph memory)
-  name the arms, the geometry, `max_num_seqs` and the remedies (Future roadmap 12).
+  name the arms, the geometry, `max_num_seqs` and the remedies (Future roadmap 11).
 
 ### Segment-graph capture on the hook
 
@@ -1033,7 +1038,8 @@ these overrides, which the runner calls on the worker:
 | `add_request(req_index, new_req_data)` | Records the request (its slot, admission generation, `NewRequestData` and the request-shape verdict of its first input; Request shape, below). Core calls it once per stream (PSTATE-INPUT-018) and once per plain request. |
 | `remove_request(req_id)` | Retires the request within the call (State-slot access, Retirement). |
 | `initialize_kv_cache(kv_cache_config, block_tables)` | Checks that the one KV-cache group holds exactly the state layer and that core bound its pages, then the resolved runner mode (REG-ENG-017). |
-| `prepare_inputs(input_batch, req_states)` | Classifies the step (Execution memory), takes a real step's output ring slot, reads each row's input as core delivered it (State-slot access, Later inputs), fails at planning a row whose input is not shaped as the processor builds it (Error boundary, below), binds the step's rows to their slots and plans the step once. |
+| `prepare_inputs_embeds(scheduled_encoder_inputs, input_batch, req_states)` | Core calls it before `prepare_inputs` (`vllm/v1/worker/gpu/model_runner.py:2232`, `:2245`). Screens the step's rows (Error boundary, below): finds the rows that fail at planning, drops an encoder input only when its own item is one the encoder path refuses, then runs core's encoder and its gather over the rows that did not fail. It reads and writes no state page. |
+| `prepare_inputs(input_batch, req_states)` | Classifies the step (Execution memory), takes a real step's output ring slot, reads each row's input as core delivered it (State-slot access, Later inputs), fails at planning a row whose input is not shaped as the processor builds it (Error boundary, below), runs the binding check, which binds the step's rows to their slots before any device work that reads or writes a state page (State-slot access, Binding check), and plans the step once. |
 | `prepare_attn(...)` | Builds no attention metadata and returns `{}`; refuses a capture, a FULL step and a micro-batch (REG-ENG-029). |
 | `custom_sampler(sampler)` | Returns the model's sampler, which reports each row's labels, their count and its failure from the step's output ring slot (Input-driven streams, Output ring). |
 | `compute_sample_logits(hidden_states)` | Returns rows `0..P-1` of a fixed logits buffer (`[P_max, vocab_size]`, allocated in `prepare_execution_memory`; Input-driven streams, Output ring) for the step's `P` sampled rows, computing nothing and reading no device value on the host. The custom sampler ignores logits. The inherited projection would call the model's `compute_logits`, which reaches `forced_logits_rows`, whose range check reads `chosen.min()` and `chosen.max()` on the host (`nemotron_asr/rnnt.py:552`) and so waits for the device on every step. |
@@ -1046,8 +1052,8 @@ Supported tasks.
 
 **Row failure.** A step can fail some of its rows and complete the others, through two channels
 that core treats alike (PSTATE-FAIL-010):
-- **On the device.** A row that the transaction rejects (its geometry, its protocol checks, or the
-  stream's failure mark) sets its failure flag in the sampler's output, and the runner adds the
+- **On the device.** A row that the transaction rejects (its device-channel header checks, Error
+  boundary below; the stream's failure mark; or a final tail already committed) sets its failure flag in the sampler's output, and the runner adds the
   row's request to `failed_req_ids` (PSTATE-FAIL-009). The transaction also writes the failure
   mark into the stream's page, so every later row of the stream, one launched before the host
   learns of the failure included, commits no state and emits no token (PSTATE-FAIL-005).
@@ -1097,7 +1103,10 @@ later step before that work has run:
   last read it has completed, or a fresh `pin_memory()` allocation per call
   (`nemotron_asr/advance.py:1750-1760`). One pinned buffer per purpose, reused by the next step,
   is not allowed: the copy is non-blocking, so the next step's host packing would overwrite a
-  plan whose copy has not run (Execution memory, Host staging).
+  plan whose copy has not run (Execution memory, Host staging). The rings are the model's
+  `HostStaging`, allocated in `prepare_execution_memory`, and, while transaction graphs are on, the
+  step arena's ring of `B + 1` pinned host buffers, which each capture call allocates with its
+  cells and releases with them (the `transaction-graph` design, Host arena ring).
 - **Forward return and logits.** The forward-return buffer and the logits buffer (Input-driven
   streams, Output ring) are shared by every step. The model writes neither after allocation and
   never reads either. Core reads the forward return only in its sampling gather
@@ -1143,6 +1152,13 @@ the faults of the request's shape and of that resolution fall in both classes (R
 | a feature whose item is not shaped as the processor builds it | fail the request | the request chooses each field's class and each tensor's dtype (Request shape, below) |
 | an envelope smaller than its header | fail the request | the request's item is truncated |
 | an envelope wider than the carrier row (`hidden_size`) | fail the request | the request's item is oversized |
+| a header slot the model reads (every slot but the reserved slot 5) that holds no finite integer value | fail the request | the request writes the header's values |
+| an envelope version other than 3 | fail the request | the request writes the header's values (Input-driven streams, Sequence rule) |
+| `valid_samples` below 0 or above the row's sample capacity, the envelope's length minus the 7-value header (at most 17,920) | fail the request | the request writes the count and chooses the envelope's length |
+| `final_tail` other than 0 or 1 | fail the request | the request writes the header's values |
+| `geometry_id` other than the server's geometry index | fail the request | the request writes the header's values (the `session` design, Geometry check in the model) |
+| `prompt_index` outside `0 … num_prompts − 1`, the rows of the prompt embedding table | fail the request | the request writes the header's values; the locale table may name fewer distinct rows than `num_prompts`, and a row no locale names is accepted |
+| `admission_ms_mod` outside `0 … 2^24 − 1` | fail the request | the request writes the header's values |
 | a feature without position metadata | raise | core's msgpack decoder refuses a feature without a placeholder range |
 | a non-CHUNK row with a scheduled encoder input | raise | core schedules encoder input only for a token that a feature covers |
 | a CHUNK row with more than one scheduled encoder input | raise | a one-token window overlaps at most one scheduled input |
@@ -1151,6 +1167,13 @@ the faults of the request's shape and of that resolution fall in both classes (R
 
 A row that matches both a fail-the-request fault and a raise fault fails its request: the client
 caused it.
+
+The header rows above are the planning-channel header checks. The transaction checks two header
+values again on the device and gives a failing row a nonzero status (Row failure, above): a
+`geometry_id` other than the CHUNK bucket's geometry, a cross-check behind the planning check, and
+a final tail whose `valid_samples` is not below one regular unit's samples, `1280 × (r + 1)` at
+right context `r`. REG-INPUT-009 lists the nine header checks with their channels; every unit a
+plugin producer packs passes them.
 
 The model state screens a step's rows in `prepare_inputs_embeds`, before it runs core's encoder
 (`execute_mm_encoder`) and gather (`gather_mm_embeddings`), so core never meets a request's fault: a
@@ -1250,7 +1273,7 @@ binds them, and latches on any other (TXG-LIFE-009).
   block 0 is core's null block, so a valid slot lies between 1 and the bound block count minus 1.
   The bound block count is the first dimension of the views core bound last, never the
   state-group layout's page count, because a transaction-graph cell's in-graph gathers carry no
-  bound below the captured page count (REG-STATE-003, TXG-EXEC-010). For a layout that is not
+  bound below the captured page count (REG-STATE-003, TXG-EXEC-017). For a layout that is not
   block-compact the extensible KV cache's growth rebinds nothing, so the bound views keep the
   reservation's page count, and core's scheduler, which assigns only block IDs below the final
   count, is then the only bound. That reliance is an assumption on core's contract with a narrow
@@ -1279,7 +1302,7 @@ binds them, and latches on any other (TXG-LIFE-009).
   preserved as initialized, except the failure mark, which a row rejected on the device writes
   (Input-driven streams, Failure; the `transaction-graph` design, Fresh rows). The layout has no bytes outside
   its states, so core's zeroing and the layer's agree on every byte except the blank labels
-  (Future roadmap 11).
+  (Future roadmap 10).
 - **Retirement.** Core calls `add_request` once per stream, at its first input, and
   `remove_request` once when the stream ends (finish, abort or error), also on a step with no
   forward work, and before it adds any request it calls `remove_request` for that request's ID.
@@ -1336,10 +1359,14 @@ binds them, and latches on any other (TXG-LIFE-009).
   cache, and the drop releases nothing. Core also calls `clear_cudagraphs` before a wake
   recapture, with the serving KV cache still bound; sleep mode is refused (Engine settings), and
   the next read would rebuild the cache from the bound `kv_cache`.
-- **Binding check.** Before it launches a step, the model checks, for each row `i`, that core's
-  host mapping `input_batch.idx_mapping_np[i]` equals the `req_index` the row's request recorded at
-  `add_request`; the row's block ID comes from that record. On a difference it launches nothing
-  and raises, as for any violation of core's contract (Error boundary). Core calls `add_request` and
+- **Binding check.** In `prepare_inputs`, before the model launches any device work of the step
+  that reads or writes a state page (the fresh-page initialization and the transaction), the model
+  state checks, for each row `i`, that core's host mapping `input_batch.idx_mapping_np[i]` equals
+  the `req_index` the row's request recorded at `add_request`; the row's block ID comes from that
+  record. On a difference it raises before any such work, as for any violation of core's contract
+  (Error boundary). Core's encoder and gather, which the model state runs from
+  `prepare_inputs_embeds` before core calls `prepare_inputs`, precede the check and touch no state
+  page. Core calls `add_request` and
   `remove_request` only at the start of a step, so the device work a step launches writes only the
   pages of the incarnations it planned. A host record outlives no step: the step's outputs reach
   core through its ring slot, and the model state keeps no status for a step after
@@ -1689,7 +1716,7 @@ adding it here and to the import-time check.
 | Per-request failure | The sampler's per-row failure flag and the page's failure mark for faults found on the device; a planning-failed flag and `take_failed_requests` for faults known on the host at planning; core ends each failed stream alone with `model_failure` | Raise from `postprocess_state`; retry or roll back the row in the model; a host wait that collects every row's status | A raise ends every stream; a retried row repeats its fault; the failure mark stops a row launched before the host learns of the failure, so no wait is needed |
 | Faults a request's inputs cause | Fail the request alone at planning, through the planning-failed set and `take_failed_requests`; raise only for a violation of core's contract with the model state; a fault no list names takes its class by whether a request's input can cause it | Raise for every fault; fail a contract violation per request too; raise for every unlisted fault | A direct engine client can send a multi-token prompt, a unit at another geometry or a malformed file item, and a raise would end every stream on the server for one client's input. A contract violation means core and the model disagree about a request's state, so no outcome confined to that request is safe. Raising for every unlisted fault would end the server for an input the lists missed; the class test needs no list to be complete |
 | Observing the release of the profiling KV cache | A `StorageWeakRef` taken at the profiling binding, expired at the serving binding (REG-STATE-019), in an arm under `--num-gpu-blocks-override` with transaction graphs on and an arm under a profiled budget with them off | Device and allocator memory readings after core's teardown; the override arm with transaction graphs off | The only model-state call between core's teardown and the serving KV-cache allocation is `get_additional_cg_support()`, a capability query that is neither a release point nor a measurement point, so the plugin has no measurement point there without a core change; a reading at the serving binding, which follows the allocation, mixes both caches. With transaction graphs on, the override arm also exercises core's state-group layout and the profiling cells, which read the profiling KV cache; the profiled-budget arm runs with them off, so that it isolates the segment graphs' release |
-| Rows that schedule more than one token | Fail the row's request alone at planning (REG-STATE-014; the request-shape rule's one-token clause also refuses every input that could schedule one), through the planning-failed set and `take_failed_requests`; the step's other rows run at their own token positions | Sample the row's last token and drop the others; run the row's tokens in order as several stream units, as vLLM's and SGLang's Mamba prefill scan a multi-token row from the request's state | Each token of this model's stream is one unit of audio, and the design keeps per-step work and per-request state constant: one unit per request per step, so a step's cost does not depend on what one client sends. A multi-token row would let one request's work grow within a step. Sampling the last token and dropping the rest discards audio and returns a wrong transcript with no error. Running the tokens as several units costs `k` dependent encoder and decoder passes for a `k`-unit row, which every co-batched row waits for; it needs the intermediate units' labels to pass through the model's own output queue, since core samples one position per row; and the transaction-graph cells and their per-unit checks (TXG-TXN-010, TXG-EXEC-007) would address units, not rows. Plugin-packed input never schedules a multi-token row. A consumer that needs multi-token input uses a design that re-prefills or scans history, such as Mamba prefill or bounded sessions. Running the tokens as several units is Future roadmap 14 |
+| Rows that schedule more than one token | Fail the row's request alone at planning (REG-STATE-014; the request-shape rule's one-token clause also refuses every input that could schedule one), through the planning-failed set and `take_failed_requests`; the step's other rows run at their own token positions | Sample the row's last token and drop the others; run the row's tokens in order as several stream units, as vLLM's and SGLang's Mamba prefill scan a multi-token row from the request's state | Each token of this model's stream is one unit of audio, and the design keeps per-step work and per-request state constant: one unit per request per step, so a step's cost does not depend on what one client sends. A multi-token row would let one request's work grow within a step. Sampling the last token and dropping the rest discards audio and returns a wrong transcript with no error. Running the tokens as several units costs `k` dependent encoder and decoder passes for a `k`-unit row, which every co-batched row waits for; it needs the intermediate units' labels to pass through the model's own output queue, since core samples one position per row; and the transaction-graph cells and their per-unit checks (TXG-TXN-010, TXG-EXEC-007) would address units, not rows. Plugin-packed input never schedules a multi-token row. A consumer that needs multi-token input uses a design that re-prefills or scans history, such as Mamba prefill or bounded sessions. Running the tokens as several units is Future roadmap 12 |
 | State-layer view lifetime | Views held by reference in a cache keyed on the bound `kv_cache` object, dropped at a binding, at an identity mismatch and in `clear_cudagraphs` (State-slot access, View lifetime) | Derive the views on every read; hold weak references to the bound tensors; keep the views as plain attributes replaced at each binding | Deriving on every read needs no hook but costs about 2.7 µs per read, and weak references about 3.8 µs, against about 0.02 µs for the identity comparison (CPU measurements). Plain attributes hold the profiling KV cache until the serving binding, after core has allocated the serving KV cache |
 | Envelope-header faults | Each fault in one of REG-STATE-015's two classes, by whether a request's input can cause it (Model-state interface, Error boundary) | Raise for every envelope fault; fail the request for every one | Core lets a direct engine client bypass the processor, so a malformed item reaches planning, and a raise would end every stream on the server. A fault that no request input can cause means core and the model disagree about the step, which no per-request outcome makes safe |
 | Request shape | Accept only the input the processor builds, by one rule (`request_shape_fault`): one stream-carrier token with one feature carrying a stream unit's item, from every producer | Accept a bare control token as a forced-EOU or flush request; a separate file prompt | One row kind serves every producer; a forced end of utterance, if needed, is a unit header flag, and the close needs no row |
@@ -1735,9 +1762,7 @@ adding it here and to the import-time check.
 
 ## Future roadmap
 
-Each item names what is deferred, the trigger that reopens it and the shape of the change. An item
-marked "Retired." keeps its number because specifications and other documents cite later items by
-number.
+Each item names what is deferred, the trigger that reopens it and the shape of the change.
 
 1. **Version gate.** A version check for clean vLLM releases. Trigger: RFC 1's state layer
    ships in a release. Shape: `register()` checks the release version; until then the core check
@@ -1789,14 +1814,13 @@ number.
    TXG-CFG-018), at the server's one geometry. Trigger: a geometry's tier 5 round (HLD, Success
    Metrics). Shape: `docs/evidence.md` records it; a failed comparison becomes a refusal with its
    measured reason (REG-ENG-030).
-9. Retired.
-10. **Overlap under asynchronous scheduling.** The model waits for no step's result on the host
+9. **Overlap under asynchronous scheduling.** The model waits for no step's result on the host
     (Engine settings), so asynchronous scheduling can overlap a step's host planning with earlier
     steps' device work. Trigger: the A40 round's synchronous arm against its asynchronous arm at
     80, 160 and 320 ms, 32 and 64 sessions. Shape: if asynchronous scheduling does not lower final
     latency or time to first transcript on net effect, the round records where the host or the
     device waits, and the README's scheduling default follows the measurement.
-11. **Page initial values in core.** The layer's `initialize_pages` writes each fresh page after
+10. **Page initial values in core.** The layer's `initialize_pages` writes each fresh page after
     core's `StatePageInitializer` has zeroed it. Every descriptor's initializer is zero or one
     scalar (the blank label), and the layout has no bytes outside its states, so the spec's
     `initial_values`, one scalar per state, can carry the layout's initializers. Trigger: the next
@@ -1804,14 +1828,13 @@ number.
     step. Shape: the layer builds `initial_values` from the layout's descriptors; `initialize_pages`
     and its call in the forward go; REG-STATE-010 names core's initialization; a test shows equal
     pages.
-12. **Memory contributors in core's failures.** The target core reads no list of the options that
+11. **Memory contributors in core's failures.** The target core reads no list of the options that
     enlarge the model's memory (Execution memory, Memory diagnostics). Trigger: core accepts such
     a list from a model. Shape: the model passes `max_num_seqs`, the two segment arms and
     `encoder_capture_sizes` when graphed execution is configured and
     `transaction_graph_populations` while transaction graphs are on; core names them in a failure
     of profiling, capture or capacity planning.
-13. Retired.
-14. **Multi-unit rows.** A row that schedules `k > 1` tokens fails its request (REG-STATE-014).
+12. **Multi-unit rows.** A row that schedules `k > 1` tokens fails its request (REG-STATE-014).
     The alternative, not built: run the row's tokens in order as `k` stream units, as vLLM and
     SGLang scan a multi-token prefill row from the request's state and write its final state once.
     Trigger: a client or frontend needs to submit several units in one input, such as a batch
@@ -1823,8 +1846,7 @@ number.
     transaction graphs address units (TXG-TXN-010, TXG-EXEC-007 per unit) or keep falling back
     with `multi-token` (the `transaction-graph` design, Future roadmap). A multi-unit input is a
     longer input, so the design relaxes the request-shape rule's one-token clause for it.
-15. Retired.
-16. **Distinct items under one client UUID.** Core's encoder cache keys an item by its multimodal
+13. **Distinct items under one client UUID.** Core's encoder cache keys an item by its multimodal
     identifier, which a direct engine client may supply. When a row fails for a prompt-structure
     fault, the model still runs every encoder input whose own item is valid, so a request that shares
     an identifier with identical content still gets its output; two items with different content
@@ -1832,7 +1854,7 @@ number.
     core validates client-supplied identifiers against content, or a client is seen reusing them.
     Shape: the model screens a scheduled encoder input whose identifier another live request uses
     with different content.
-17. **Embedding masks core's scheduler mishandles.** A direct engine client can send a feature
+14. **Embedding masks core's scheduler mishandles.** A direct engine client can send a feature
     whose `is_embed` mask is empty or not one-dimensional, or whose count (the mask's sum) is not a
     non-negative integer: negative, NaN or fractional. Core's scheduler reads the mask before any
     model-state hook runs: it indexes the mask while it plans encoder inputs, and it feeds the
@@ -1844,17 +1866,16 @@ number.
     every mask, but only after core's scheduler has read it, and it cannot undo core's accounting.
     Trigger: core validates a feature's placeholder range when it decodes or admits a request.
     Shape: none in the model; the request is then refused at admission.
-18. Retired.
-19. **Capture sizes bounded by `P_max`.** The encoder capture list ends at `max_num_seqs`, so a
+15. **Capture sizes bounded by `P_max`.** The encoder capture list ends at `max_num_seqs`, so a
     size above `P_max` (Input-driven streams, Output ring) is captured and never replayed. Trigger:
-    a served configuration whose `max_num_batched_tokens` is below `max_num_seqs`. Shape: the list
+    core accepts a `max_num_batched_tokens` below `max_num_seqs`. Shape: the list
     ends at `P_max`.
-20. **A per-model cache setting in core.** The plugin overrides the multimodal processor cache's
+16. **A per-model cache setting in core.** The plugin overrides the multimodal processor cache's
     size unconditionally because core reads no per-model setting for it and records no source for
     the value (REG-ENG-037). Trigger: core gains a per-model default for the size, or records
     whether the operator set it. Shape: the plugin declares its default there, drops the override,
     and an explicit `--mm-processor-cache-gb` takes effect again.
-21. **Carrier embeddings shared across streams.** Every producer gives each unit a unique
+17. **Carrier embeddings shared across streams.** Every producer gives each unit a unique
     `multi_modal_uuids` entry, so rows identical across streams never share carrier embeddings in
     core's encoder cache. How often such rows occur and what sharing would save are unmeasured.
     Trigger: a measurement showing that identical rows across streams are frequent enough for the

@@ -319,9 +319,10 @@ every step's outputs and pages to equal the same steps run one at a time.
 10. the counters.
 
 A call declined at step 4 or 6 increments its fallback counter and returns for the graphs-off
-transaction. A call before verification passed raises at step 2, naming the lifecycle defect and
-running neither path, without latching the binding. An exception at step 1, 3 or 7 latches the
-binding and propagates; a missing `E(S)` or `D(t(S))` entry at step 7 is one such case, as is a
+transaction. A call while the binding is latched raises at step 1 (Failure containment), leaving
+the latch set and running neither path. A call before verification passed raises at step 2, naming
+the lifecycle defect and running neither path, without latching the binding. An exception at step
+3 or 7 latches the binding and propagates; a missing `E(S)` or `D(t(S))` entry at step 7 is one such case, as is a
 missing entry found by post-warmup check 3. At step 4, 5, 6 or 8 an exception propagates with
 resident state unchanged and the binding unlatched; from step 9 on it latches the binding and
 propagates. On the target core every exception that leaves the forward or a model-state method
@@ -949,11 +950,12 @@ judged on net effect, with no fixed ceiling (Pete, 2026-12-12).
 ## Qualification
 
 The HLD's tier 5 (Success Metrics) owns the acceptance contract (Pete, 2026-12-12); this section
-gives the procedures that implement it. Tier 5 is met per geometry, on an A40 at FP32, on the
+gives the procedures that implement it. Tier 5 is met per geometry and per numerical mode (FP32
+with batch-invariant mode off, and FP32 with it on; the HLD names both), on an A40, on the
 stage 1 build, under the README's plain serve command at that geometry (asynchronous scheduling, no
 runner flag, core's default KV-cache sizing), with every comparison against `B_hook`. Geometries
 qualify one at a time, in the order 320 ms (the README default), then 160 and 80 ms, then 560 and
-1120 ms. A claim names the geometry and the clauses it met.
+1120 ms. A claim names the geometry, the numerical mode and the clauses it met.
 
 Clauses (i) to (iii) apply to steps made only of CHUNK rows.
 
@@ -1038,7 +1040,8 @@ figure comes from a run with that headroom.
   fallback); and a profiled budget with the extensible KV cache off (the profiling capture over
   block 0 of its profiling KV cache, whose block count the record holds). Each reports the
   figures of Measurement. Under a fixed budget the startup log carries the uncharged-memory
-  WARNING.
+  WARNING. With the profiling capture suppressed in a configuration that requires one (When
+  core's estimate runs), startup fails at the serving capture's entry.
 - **(v) Refusals.** Each refusal refuses its configuration: the option under `--enforce-eager`,
   with an eager segment arm, under a runner mode the hook configuration refuses, with a population
   above the admission limit, with a `--num-gpu-blocks-override` below that limit plus one, on a
@@ -1063,29 +1066,34 @@ test-only code.
 **Fault-injection procedure.** The transaction-level driver constructs each case directly through
 the adapter, with no seed dependence. Each case other than the all-failed step runs beside
 continuing CHUNK rows from `Q`'s streams. Each case runs twice: once with the faulted request's row
-fresh and once continuing, except where the construction fixes one. Each step runs replayed and as
-the graphs-off transaction of the same row plan.
+fresh and once continuing, except where the construction fixes one. Each step runs twice: once
+with the option on, through the path its case prescribes (a cell replay, the `multi-token`
+fallback, or the all-failed bypass; the Fallbacks column), and once as the graphs-off execution of
+the same row plan (the graphs-off transaction, or for an all-failed step the bypass as it runs
+with the option off).
 
 The **comparison point** is the step's completion: the output slot after the runner's output copy,
 the failure flags core receives, and every page the exactness copy holds after the step. Every row
 outside the faulted request must be bit-equal between the two runs. The faulted request must match
-the table in both runs. In the Pages column, "fresh-page initialization" is the initializer's write
-before the transaction (REG-STATE-010); a continuing page has none. Error codes are the
+the table in both runs. In the Pages column, a page "as at the step's start" is, for a continuing
+row, the page as it was at the start of the step, and, for a fresh row, the page as the fresh-page
+initialization (REG-STATE-010) left it, because that initializer writes a fresh row's page before
+the transaction and a continuing row's page receives no write before it. Error codes are the
 `GenerationError` codes core reports.
 
 | Case | Construction | Expected report | Pages | Fallbacks |
 | --- | --- | --- | --- | --- |
-| Oversized final tail | a final tail of `1280(L + 1)` samples | `ROW_STATUS_FINAL_OVERSIZE`; the stream ends with `model_failure` | no write beyond fresh-page initialization, except the failure mark set | 0; the step is covered |
-| Failed page | a continuing stream's row fails, and its next row is already in a step in flight | the later row's failure flag set, no label committed; the stream ends with `model_failure` once | no write beyond the failure mark | 0 |
-| Fresh row fails on the device | a fresh row rejected by the transaction, such as an oversized one-chunk stream | `model_failure` | the initialized page, with the failure mark set | 0 |
-| Row after the final tail | a continuing stream's input delivered after its final tail | `model_failure` | no write beyond the failure mark | 0 |
-| Planning-failed row | a foreign-geometry unit beside CHUNK rows | `model_failure`, reported once through `take_failed_requests`; its slot position holds the rejected-row output and a set failure flag | no write beyond fresh-page initialization | 0; `K` counts only the CHUNK rows |
-| Multi-token row | a direct engine client schedules a two-token row beside one-token rows | `model_failure` at planning | no write beyond fresh-page initialization | 1 `multi-token` per step |
-| All-failed step | every row of the step fails at planning; no CHUNK row accompanies it | `model_failure` for each request, reported once | no write beyond fresh-page initialization | 0; one `K = 0` histogram entry; no cell replayed |
-| Recycled marked page | a fresh row on a page whose previous owner left the failure mark set | a successful completion report with the row's labels; no failure | the page initialized, then stored by the row | 0 |
+| Oversized final tail | a final tail of `1280(L + 1)` samples | `ROW_STATUS_FINAL_OVERSIZE`; the stream ends with `model_failure` | as at the step's start, except the failure mark set | 0; the step replays its cell |
+| Failed page | a continuing stream's row fails, and its next row is already in a step in flight | the later row's failure flag set, no label committed; the stream ends with `model_failure` once | as at the start of the failing row's step, except the failure mark set | 0; both steps replay their cells |
+| Fresh row fails on the device | a fresh row rejected by the transaction, such as an oversized one-chunk stream | `model_failure` | as at the step's start (the initialized page), except the failure mark set | 0; the step replays its cell |
+| Row after the final tail | a continuing stream's input delivered after its final tail | `model_failure` | as at the step's start, except the failure mark set | 0; the step replays its cell |
+| Planning-failed row | a foreign-geometry unit beside CHUNK rows | `model_failure`, reported once through `take_failed_requests`; its slot position holds the rejected-row output and a set failure flag | as at the step's start; no failure mark written | 0; the step replays its cell; `K` counts only the CHUNK rows |
+| Multi-token row | a direct engine client schedules a two-token row beside one-token rows | `model_failure` at planning | as at the step's start; no failure mark written | 1 `multi-token` per step; the step runs graphs-off |
+| All-failed step | every row of the step fails at planning; no CHUNK row accompanies it | `model_failure` for each request, reported once | as at the step's start; no failure mark written | 0; the step takes the all-failed bypass; one `K = 0` histogram entry; no cell replayed |
+| Recycled marked page | a fresh row on a page whose previous owner left the failure mark set | a successful completion report with the row's labels; no failure | the page initialized, then stored by the row | 0; the step replays its cell |
 
 **Row-bound overflow** is not constructed here. One row emits at most the row bound's 141 labels
-at every geometry (`registration`, Row bound), so no input at the captured shapes reaches it. A
+at every geometry (`registration`, Row bound), so no input at the captured shapes exceeds it. A
 unit test forces `Post`'s `num_sampled` above the bound through a test-only override. It expects the
 stream to end with `row_bound_exceeded` and core to set the row's count to 0.
 
@@ -1220,6 +1228,29 @@ engine.
 - **Phase split.** `advance.advance_model_rows` is composed of prepare, glue and segment functions
   that take the same arguments in total, so the graphs-off transaction and the chain run the same
   glue code: `Pre` is the prepare-to-encoder glue and `Post` the decoder-to-scatter glue.
+- **Transaction interface.** `advance.advance_model_rows` is the one entry to the streaming
+  transaction, and its arguments and return are exactly these:
+  - positional: `core`, the model's acoustic core; `input_ids` and `inputs_embeds`, the runner's
+    token axis; `plan`, the step's row plan (Steps and rows), which carries each row's binding,
+    host-produced vectors and planned-rejection bit and the step's output-slot index
+    (`registration`, Output ring, Slot index as data);
+  - keyword, the resident pools by role, as the model's projection forms them over the component
+    pools: `channel_pools`, `time_pools`, `len_pools`, `h_pool`, `c_pool`, `queue_pool`,
+    `book_pool`, `frontend_raw_pool`, `frontend_mel_pool` and `frontend_counter_pool`;
+  - keyword, the endpoint arguments: `endpoint_history_pool`, `endpoint_book_pool` and
+    `eou_token_id`, all given or all `None` (Endpoint arguments);
+  - keyword: `adapter`, the emission adapter; `decode_resolver`; `encoder_transition`;
+    `placeholder_id`, the carrier placeholder token; `staging`, the host staging ring
+    (`registration`, Execution memory, Host staging); `capture`, the evidence-capture flag, off on every
+    replay; and `memory_profile`, the memory-profile mode.
+
+  It returns the forward-return buffer's slice for the step's token positions (`registration`,
+  Output ring, Forward return); the rows' outputs go to the step's output slot. It raises
+  `ValueError` for a structural defect, before any resident page is read or written. The signature
+  at plugin `86cc01f` (`nemotron_asr/advance.py:4247-4281`) also takes `park_id`, `commit_sink`,
+  `native_burst_handoff`, `file_carrier_id`, `continuation_id`, `geometry_order`,
+  `graph_covers_decode` and `bucket_transition`; this design has no park token, commit reservation,
+  file carrier or second geometry, so those parameters are not part of the interface.
 - **Segment entries.** The chain reads `E(S)` and `D(t(S))` from the segment bindings by key, and
   records their identities in the cell's signature.
 - **Counters across engines.** Module-level state is reset when a binding is built, so a second

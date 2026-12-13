@@ -533,6 +533,8 @@ each refused setting. The refused settings are:
 
 - prefix caching set explicitly on;
 - native burst (`experimental_native_burst`), which the state layer does not support;
+- a non-empty `--masked-token-ids`, which the model's sampler cannot apply, since it reads no
+  logits;
 - speculative decoding, KV transfer, dual-batch overlap, sleep mode, the CuMem allocator,
   hierarchical sparse attention, fault tolerance or elastic expert parallelism;
 - any of `tensor_parallel_size`, `pipeline_parallel_size`, `data_parallel_size`,
@@ -1000,6 +1002,7 @@ failed start names every problem. The message begins with one of these prefixes:
 | `encoder_population_bucketing is not supported for this model` | the retired key | remove it; `encoder_capture_sizes` selects the sizes |
 | `prefix caching must be False` | set explicitly on | remove the setting |
 | `experimental_native_burst` ... not supported on the state layer | native burst set | remove `experimental_native_burst` |
+| `masked_token_ids is not supported for this model` | `--masked-token-ids` set to a non-empty list; the model's sampler reads no logits, so a mask core fills into them would change nothing | remove `--masked-token-ids` |
 | `The KV cache holds <n> requests of state that can't be recomputed, fewer than the <m> that can be active` (core's message) | the KV cache holds fewer state pages than requests that can be active | lower `--max-num-seqs` or `--max-num-active-seqs`, or raise `--num-gpu-blocks-override` or the budget |
 | `speculative decoding must be off`, `KV transfer must be off`, `sleep mode must be off`, `CuMem must be off`, and similar | a [refused setting](#refused-settings) | remove the setting |
 | `<name> must be 1` | a parallel size other than 1 | serve on one device |

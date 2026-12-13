@@ -72,7 +72,7 @@ Tests assert the information a spec requires in a log line or error, not its exa
 
 ## Future roadmap
 
-- **Page initial values in core.** Trigger: the `registration` design's Future roadmap 11. Shape:
+- **Page initial values in core.** Trigger: the `registration` design's Future roadmap 10. Shape:
   `state_layer` drops `initialize_pages`, and the forward's call to it goes.
-- **Multi-unit rows.** Trigger: the `registration` design's Future roadmap 14. Shape: the
+- **Multi-unit rows.** Trigger: the `registration` design's Future roadmap 12. Shape: the
   transaction-graph seams address units instead of rows.

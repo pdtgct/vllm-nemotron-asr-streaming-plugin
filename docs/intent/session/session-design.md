@@ -126,8 +126,8 @@ output, when it refuses.
 - **Caller ID.** A fresh `uuid4` per session, never reused. Core keys the stream on an internal ID
   it derives from the caller ID, so the caller ID is only the stream's external name.
 - **Sampling.** `n=1`, `temperature=0`, delta output, special tokens skipped, and no stop strings
-  or stop token IDs, the same on every input (PSTATE-DECL-028 fixes them at admission). The
-  session sets no `max_tokens`: core applies no token limit to an input-driven stream
+  or stop token IDs, the same on every input (PSTATE-DECL-028, notes persistent-state specs, fixes
+  them at admission). The session sets no `max_tokens`: core applies no token limit to an input-driven stream
   (PSTATE-DECL-027), and the model's row bound governs each row. Core refuses a stream whose
   parameters set, among others, `n > 1`, another output kind, stop strings, penalties, `bad_words`
   or `prompt_logprobs`. The model emits only labels and, under an endpoint policy, the EOU token;
@@ -156,7 +156,7 @@ output, when it refuses.
   finish reason `FinishReason.INPUT_COMPLETE`, public string `"stop"`
   (`vllm/v1/engine/__init__.py:91-96`), carrying the labels that input's row emitted, possibly
   none. The k-th report of a stream is the outcome of the k-th unit the session yielded. A
-  non-finished output with any other finish reason fails the lease with `abnormal_end`. A normal
+  non-finished output with any other finish reason, or with none, fails the lease with `abnormal_end`. A normal
   close ends with one terminal output, `finished=True`, finish reason `"stop"`, with no tokens
   (PSTATE-END-007; `vllm/v1/engine/output_processor.py:129-141`). Core ends a stream early by
   raising from `generate()` or by a terminal output with finish reason `error`, `abort` or
@@ -489,6 +489,21 @@ deferred until per-utterance finals are designed with the frontend, since a poli
 report segments to the frontend changes nothing it can use. Segment boundaries from EOU tokens are
 part of that later design.
 
+**Forced EOU (Pete, 2026-12-13).** A client can force an end of utterance: a Riva
+`StreamingRecognizeRequest` carries `force_eou` (`"true"`) in its `runtime_config`
+(`nvidia-riva/common`), which ends the current utterance
+with a final transcript without ending the stream, and the public Riva realtime client sends it
+with an audio append that it then commits (`nvidia-riva/python-clients`). A forced EOU stays a
+serving-layer signal. It never reaches the GPU or the model engine: it becomes no unit, no row, no
+EOU token and no field of a unit's header, and it changes no model state. The session closes the
+current transcript segment once the completion reports of every unit the flagged piece completed
+have arrived; samples the packer still holds after that piece carry into the next segment, so a
+forced EOU drops and pads no audio. A forced EOU with no text since the last segment boundary
+closes an empty segment. NeMo's public cache-aware streaming pipeline treats an end of utterance
+the same way, on the host: it ends the utterance's text and keeps the encoder caches and decoder
+state. The session reports segments only once segment reports exist (SESS-EP-003, deferred with
+SESS-EP-002).
+
 ## Implementation notes
 
 - **Ownership until the task ends.** Cancelling a real `generate()` awaits sending the engine's
@@ -535,10 +550,15 @@ part of that later design.
 ### Deferred
 1. **Utterance finals.** The session sets no endpoint policy and defines no way for the lease to
    report segment completions. Both are settled together with the frontend,
-   since either alone gives the frontend nothing it can use for per-utterance finals.
+   since either alone gives the frontend nothing it can use for per-utterance finals. A forced EOU
+   (Endpointing) uses the same segment report, so its meaning is fixed now and it goes live with
+   utterance finals (SESS-EP-003).
 
 ## References
 
+- Core's persistent-state contract, the notes persistent-state specs: every PSTATE ID in this
+  design resolves in notes `docs/intent/persistent-state/persistent-state-specs-input-driven.md`,
+  except PSTATE-HIST-006, which resolves in `docs/intent/persistent-state/persistent-state-specs.md`.
 - Core's persistent-state stream, at the target core (`pdtgct/vllm` `013bfd77ce`):
   `vllm/v1/engine/async_llm.py` (`generate`, `_admit_state_stream`, credits, its cancellation
   handler), `vllm/v1/engine/output_processor.py` (completion reports and the close), `vllm/v1/engine/core.py` and

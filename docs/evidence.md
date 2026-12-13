@@ -761,7 +761,7 @@ another reader. Medians average observations 100 and 101; p90 is nearest rank, o
   `experiments/2026-12-01-plugin-compiled-default-a084e54/`; its p90 spread was 1,111.2 ms), at
   another chunk size and session count, so it bounds nothing here.
 - The cause is not measured. That scheduling causes the difference is an inference; the
-  [`registration` design's Future roadmap item 10](intent/registration/registration-design.md#future-roadmap)
+  [`registration` design's Future roadmap item 9](intent/registration/registration-design.md#future-roadmap)
   states the candidate mechanism as a hypothesis and the round that would test it.
 
 ## Transaction graphs, tier 5

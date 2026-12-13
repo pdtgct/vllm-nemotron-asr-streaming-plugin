@@ -11,7 +11,7 @@ Core vLLM serves complete-file transcription (`POST /v1/audio/transcriptions`, a
 file route and gRPC `Recognize`, which call the same service) for models implementing
 `SupportsTranscription`. For an input-driven model, core's route transcribes a file through one
 admitted persistent-state stream: the route is the stream's client and the file's chunk prompts are
-its inputs (PSTATE-INPUT-029). This component supplies what the route asks of the model: the
+its inputs (PSTATE-INPUT-029, notes persistent-state specs). This component supplies what the route asks of the model: the
 chunk size, the refusals, the locale and one prompt per chunk.
 
 Guiding principles:
@@ -31,7 +31,8 @@ Guiding principles:
 
 The model class declares `SupportsTranscription` with:
 - `supports_transcription_only = False` (the model also serves `realtime`);
-- `supports_segment_timestamp = False` and `supports_diarized_transcription = False`;
+- `supports_segment_timestamp = False`, `supports_diarized_transcription = False` and
+  `supports_explicit_language_detection = False`;
 - `supported_languages`: a static class table of the two-letter languages of the supported
   checkpoint's locale table that core's language map (Whisper's `LANGUAGES`) contains. Core refuses
   the class at definition time if the table names any other code, and refuses a request language
@@ -50,8 +51,8 @@ The model class declares `SupportsTranscription` with:
 
 `get_generation_prompt` raises `ValueError`, which core's handler returns as HTTP 400
 (`vllm/entrypoints/serve/exception_handling/register.py:36`), for: a task other than
-transcription, a text prompt, hotwords, a target language, an unmappable language, beam search
-and any client completion limit. Core itself refuses `verbose_json` and `diarized_json` for this
+transcription, a text prompt, hotwords, a target language, an unmappable language, beam search,
+any client completion limit and an `endpoint_policy` key in `vllm_xargs`. Core itself refuses `verbose_json` and `diarized_json` for this
 model (`vllm/entrypoints/speech_to_text/base/serving.py:647-678`), since it declares neither
 segment timestamps nor diarization.
 
@@ -169,7 +170,15 @@ What reaches the model, by core request field:
   `repetition_penalty` for every stream with `VLLMValidationError` naming the field
   (`vllm/v1/engine/async_llm.py:923-946`), which the route answers with 400 before admission
   (PSTATE-ADMIT-026). The model adds no guard for them.
-- **`vllm_xargs`:** only `locale` is read (Language); other keys are ignored.
+- **`endpoint_policy` in `vllm_xargs`.** Refused whatever its value, with "endpoint_policy is not
+  supported for this model". Core copies `vllm_xargs` into `SpeechToTextParams.extra_args`
+  (`transcription/protocol.py:211`) and into the stream's `SamplingParams.extra_args` (`:284`),
+  where the model state reads an endpoint policy at `add_request` (the `registration` design,
+  REG-STATE-020). A file runs with endpointing disabled (Engine interaction): a well-formed policy
+  would put EOU tokens into the file's transcript, and a malformed one would fail the admitted
+  stream with HTTP 500. Refusing the key in `get_generation_prompt` answers 400 before admission.
+- **`vllm_xargs`:** only `locale` (Language) and `endpoint_policy` (above) are read; other keys
+  are ignored.
 - **File size and length:** the model imposes none (Length and memory).
 
 Semantics of the guards:
@@ -177,7 +186,7 @@ Semantics of the guards:
   number and a generous value are all present and refused. `use_beam_search` is present when true.
 - Both set: beam search is reported first.
 - Order inside `get_generation_prompt`: task, text prompt, hotwords and target language, beam
-  search, completion limit, language, then the chunk prompt. A translation request with beam
+  search, completion limit, `endpoint_policy`, language, then the chunk prompt. A translation request with beam
   search is therefore refused as a wrong task, if core's own beam-search refusal has not answered
   first.
 - Each guard reads only request fields, never the chunk's samples or `is_final`, so every chunk
@@ -305,7 +314,7 @@ which.
 | Language | the request's, else `auto` | the same, plus `vllm_xargs.locale` |
 | Refusals (400) | translation, text prompt, hotwords, target language | the same, plus beam search (from core) and `max_completion_tokens` |
 | Length | the offline plugin's encoder-frame bound | core's limits |
-| Accuracy | complete-audio decode | equal to this model's stream; at 320 ms compared with the offline plugin on clips it accepts |
+| Accuracy | complete-audio decode | equal to this model's stream (FILE-EQ-001); at 320 ms equal to the offline plugin's transcript on the tier 3 clips it accepts (FILE-EQ-003) |
 
 File wall time is reported against the offline plugin and judged on net effect, not gated.
 
@@ -332,11 +341,11 @@ tokenizer mode marks all of them special.
 
 ## Implementation notes
 
-- **Where malformed units are refused.** The model state checks each unit's header at planning
-  against its row and the served configuration (envelope version, geometry index equal to the
-  server's, locale row inside the locale table, `valid_samples` within the row) and fails only that
-  row through the row-failure path (PSTATE-FAIL-010); a chunk prompt the plugin builds always
-  passes.
+- **Where malformed units are refused.** The model state checks each unit's header against its
+  row and the served configuration: seven checks at planning, which fail only that row through the
+  row-failure path (PSTATE-FAIL-010), and two on the device, which give the row a nonzero status.
+  REG-INPUT-009 lists the nine checks and their channels; a chunk prompt the plugin builds passes
+  all nine.
 - **One geometry function.** `get_speech_to_text_config`, `get_generation_prompt` and the model
   state's header check take the server's geometry from `served_lookahead`; no second geometry
   helper exists.
@@ -355,6 +364,7 @@ tokenizer mode marks all of them special.
 | Sequence of a file's units | Counted by the model per stream | Stamped by the producer | A fresh packer per chunk cannot know the count; the model's count is the number of inputs it applied |
 | Input identity | A unique `uuid4` multimodal identifier per unit | Core's per-render identifier | Two units can have identical content (silent chunks); explicit identifiers keep identity independent of the multimodal cache settings |
 | Beam search | Core's refusal, with the model's guard kept | Rely on core alone | The guard costs nothing and covers callers that build `SpeechToTextParams` directly |
+| `endpoint_policy` in `vllm_xargs` | Refused in `get_generation_prompt` with "endpoint_policy is not supported for this model", before admission | Ignore it; apply it to the file | Core copies `vllm_xargs` into the request's `extra_args`, where the model state reads a stream's endpoint policy, so an unrefused key would reach the model and fail the request after admission; a file's transcript has no segments to end |
 | Completion limit | Refused whatever its value | Compare with a bound; ignore it | A label count is not a meaningful client limit, and silently ignoring a client option hides that it has no effect |
 | File limits | Core's route limits, documented as core's | A plugin file cap | The model holds no whole-file state; longer audio takes the stream path, which has no bound |
 | Files at `active_limit` | HTTP 503 before the response starts (Pete, 2026-12-10) | Queue the file; a plugin file gate | `active_limit` is a capacity refusal; queuing belongs to a frontend gate |
@@ -372,8 +382,9 @@ None.
   (`vllm/model_executor/models/interfaces.py`); `SpeechToTextConfig`, `SpeechToTextParams`
   (`vllm/config/speech_to_text.py`); core's route (`vllm/entrypoints/speech_to_text/base/serving.py`);
   audio limits (`vllm/envs.py`); credits (`vllm/config/scheduler.py`).
-- Core's route contract: notes `docs/intent/persistent-state/persistent-state-specs-input-driven.md`
-  (PSTATE-INPUT-029 to PSTATE-INPUT-031, PSTATE-END-007, PSTATE-END-013).
+- Core's route contract, the notes persistent-state specs: notes
+  `docs/intent/persistent-state/persistent-state-specs-input-driven.md` (PSTATE-INPUT-029 to
+  PSTATE-INPUT-031, PSTATE-END-007, PSTATE-END-013), where every PSTATE ID in this design resolves.
 - Packer and envelope: `session/packer.py`; geometry: `lookahead.py`; prompt:
   `transcription.py`.
 

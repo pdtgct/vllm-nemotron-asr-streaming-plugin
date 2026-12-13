@@ -568,13 +568,20 @@ endpoint) need stage 2.
    may be replaced only for an invalidation named before the run and independently attributable
    to infrastructure or the harness (for example, a pod loss or a client crash), at most twice. An
    unexplained failure, or fewer than 10 complete blocks, leaves tier 4 inconclusive, never a
-   pass. Transcripts stay equal, and the claim is judged on net effect. Tier 4 is met, and
+   pass. Each utterance's final transcript in every B pass equals its final transcript in every A
+   pass of the run: the comparison is internal to the run, against no baseline or reference build,
+   and shows that file load does not change streaming transcripts. The claim is judged on net
+   effect. Tier 4 is met, and
    claimed, separately with transaction graphs off and with them on, each under this rule.
 5. **Transaction graphs** (opt-in; Pete, 2026-12-12). At each qualified geometry, graphs on
    against graphs off on the same server configuration under the plain asynchronous command, at
    32 and 64 sessions: transcripts equal, 0 fallbacks, and final latency p50/p90 and time to first
    transcript judged on net effect against same-configuration spread, with ready time, graph
-   memory and KV blocks reported. In every numerical mode:
+   memory and KV blocks reported. A numerical mode is a precision policy and a batch-invariance
+   setting. Tier 5 has two: FP32 (`--dtype float32`, `experimental_encoder_compute_dtype` unset or
+   `float32`) with batch-invariant mode off, and FP32 with it on (`VLLM_BATCH_INVARIANT=1`). The
+   encoder-only FP16 policy (`experimental_encoder_compute_dtype` `float16`) is an unqualified
+   experiment that no tier 5 claim covers. A claim names its mode. In each of the two modes:
    1. step outputs and resident state equal bit for bit for the same row plan on the
       qualification workload;
    2. the same on a mixed workload with files in flight on core's route;
@@ -642,7 +649,7 @@ memory than that profiling capture.
   read-only worker extension, and the cause is not measured (`docs/evidence.md`, The
   transaction-graph option under the plain serve command). Trigger: an unprofiled served latency
   run with repeats on the target core. Shape: the run is recorded in `docs/evidence.md` and the
-  README's Expected performance cites it; the `registration` design's Future roadmap item 10 holds
+  README's Expected performance cites it; the `registration` design's Future roadmap item 9 holds
   the scheduling comparison.
 - **M2, core FULL_DECODE_ONLY.** One launch per step. Trigger: the transaction-graph chain
   qualified at a geometry. Shape: the model state reports `UNIFORM_SINGLE_TOKEN_DECODE` with
