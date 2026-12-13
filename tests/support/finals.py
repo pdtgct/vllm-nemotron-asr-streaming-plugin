@@ -45,24 +45,76 @@ def _served() -> tuple[Any, Vocabulary] | None:
     return tokenizer, Vocabulary.from_tokenizer(tokenizer, blank=SERVED_BLANK)
 
 
+class _SyntheticTokenizer:
+    """The synthetic vocabulary (``support.vocab``) behind the two tokenizer
+    methods the tests use."""
+
+    def __init__(self, vocab: Vocabulary) -> None:
+        self._vocab = vocab
+
+    def decode(self, ids: Sequence[int]) -> str:
+        return self._vocab.decode(list(ids))
+
+    def token_to_id(self, piece: str) -> int | None:
+        from support.vocab import ID
+
+        return ID.get(piece)
+
+
+#: Which tokenizer the helpers use: the served one, or the synthetic
+#: vocabulary with ``blank`` labels. ``use_backend`` sets it per test.
+_BACKEND: dict[str, Any] = {"synthetic": None}
+
+
+def use_backend(synthetic_blank: int | None) -> None:
+    """Use the synthetic vocabulary with ``synthetic_blank`` labels, or the
+    served tokenizer when ``None``."""
+    _BACKEND["synthetic"] = synthetic_blank
+
+
+def is_served() -> bool:
+    return _BACKEND["synthetic"] is None
+
+
+@functools.cache
+def _synthetic(blank: int) -> tuple[Any, Vocabulary]:
+    from support.vocab import make_vocabulary
+
+    vocab = make_vocabulary(blank)
+    return _SyntheticTokenizer(vocab), vocab
+
+
 def served() -> tuple[Any, Vocabulary]:
-    """The served tokenizer from the local Hugging Face cache, or a skip."""
+    """The tokenizer and vocabulary the helpers use: the served tokenizer
+    from the local Hugging Face cache (or a skip), or the synthetic one."""
+    blank = _BACKEND["synthetic"]
+    if blank is not None:
+        return _synthetic(blank)
     got = _served()
     if got is None:
         pytest.skip(f"{SERVED_REPO}@{SERVED_REVISION[:8]} tokenizer.json is not cached")
     return got
 
 
+def blank_id() -> int:
+    return served()[1].blank
+
+
+def eou_id() -> int:
+    """The model's EOU token (``blank + 3``)."""
+    return blank_id() + 3
+
+
 def piece_id(piece: str) -> int:
     tokenizer, _ = served()
     token = tokenizer.token_to_id(piece)
-    assert token is not None, f"{piece!r} is not in the served vocabulary"
+    assert token is not None, f"{piece!r} is not in the vocabulary"
     return token
 
 
 def segmenter(**options: Any) -> Segmenter:
     _, vocab = served()
-    return Segmenter(vocab, eou_id=SERVED_EOU, frame_ms=D, **options)
+    return Segmenter(vocab, eou_id=eou_id(), frame_ms=D, **options)
 
 
 Label = tuple[str, float, float]  # (piece, in-unit frame, confidence)
@@ -73,7 +125,7 @@ def rows(labels: Sequence[Label], *, eou: bool = False) -> tuple[list[int], np.n
     ids = [piece_id(p) for p, _, _ in labels]
     values = [(c, f) for _, f, c in labels]
     if eou:
-        ids.append(SERVED_EOU)
+        ids.append(eou_id())
         values.append((0.0, -1.0))
     return ids, np.asarray(values, dtype=np.float32).reshape(-1, 2)
 

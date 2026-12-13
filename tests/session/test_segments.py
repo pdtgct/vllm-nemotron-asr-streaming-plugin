@@ -17,9 +17,11 @@ import numpy as np
 import pytest
 from support.finals import (
     SERVED_BLANK,
-    SERVED_EOU,
     D,
+    blank_id,
     check_words,
+    eou_id,
+    is_served,
     piece_id,
     rows,
     segmenter,
@@ -46,6 +48,22 @@ from vllm_nemotron_asr_streaming.session.vocabulary import (
 LOCALE_TAG = "<en-US>"
 
 
+@pytest.fixture(autouse=True, params=["synthetic", "served"])
+def backend(request, layout):
+    """Every rule runs on the synthetic vocabulary (``support.vocab``, always
+    present) and on the served tokenizer (skipped when it is not cached)."""
+    from support import finals
+
+    finals.use_backend(layout if request.param == "synthetic" else None)
+    yield request.param
+    finals.use_backend(None)
+
+
+def served_only():
+    if not is_served():
+        pytest.skip("a served-tokenizer check")
+
+
 def L(*pieces: str, frame: float = 0, conf: float = 0.5):
     """Labels of ``pieces``, all on ``frame`` with ``conf``."""
     return [(p, frame, conf) for p in pieces]
@@ -61,6 +79,7 @@ def at(*pairs):
 
 # @spec SESS-TOK-001
 def test_the_served_tokenizer_passes_the_precondition():
+    served_only()
     _, vocab = served()
     assert vocab.blank == SERVED_BLANK
     assert vocab.kind(piece_id(LOCALE_TAG)) == SPECIAL
@@ -68,7 +87,7 @@ def test_the_served_tokenizer_passes_the_precondition():
     assert vocab.kind(piece_id("▁")) == SPACE
     assert vocab.kind(piece_id("...")) == PUNCT
     assert vocab.kind(piece_id("▁.")) == PUNCT
-    assert vocab.kind(SERVED_EOU) is None
+    assert vocab.kind(eou_id()) is None
 
 
 # @spec SESS-TOK-001
@@ -95,6 +114,7 @@ def test_a_piece_that_decodes_to_a_replacement_character_is_refused():
 
 # @spec SESS-TOK-001
 def test_the_served_tokenizer_read_through_a_hugging_face_wrapper():
+    served_only()
     tokenizer, vocab = served()
     from types import SimpleNamespace
 
@@ -654,7 +674,7 @@ def test_retained_segment_state_reaches_a_plateau_over_many_segments():
 def test_control_tokens_after_the_eou_do_not_move_the_boundary():
     seg = segmenter()
     ids, values = rows(L("▁we"), eou=True)
-    park = SERVED_BLANK + 1
+    park = blank_id() + 1
     ids.append(park)
     values = np.vstack([values, np.array([[0.0, -1.0]], np.float32)])
     (closed,) = seg.take(ids, values, UnitFrames(n_u=1, real_samples=0))

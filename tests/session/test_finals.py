@@ -562,3 +562,54 @@ def test_a_later_final_tail_accepts_labels_on_every_frame_it_commits(build, tail
     final = run(scenario())
     assert final.text == "hello"
     assert final.words[0].start_ms == (4 + n_u - 1) * D
+
+
+# @spec SESS-SEG-013
+def test_a_model_boundary_in_the_last_unit_of_a_forced_feed_comes_first(build):
+    async def scenario():
+        engine = FakeEngine()
+        engine.outcomes = [labelled(("▁hello",), (0,), eou_id=eou(engine))]
+        _, lease = await opened(build, engine)
+        reports = await feed(lease, audio(FRAME), force_segment=True)
+        return engine, reports
+
+    engine, reports = run(scenario())
+    assert len(engine.inputs) == 1, "m = 0: no padded unit"
+    assert [(r.generation, r.text, r.reason) for r in reports] == [
+        (0, "hello", "model"),
+        (1, "", "forced"),
+    ]
+
+
+# @spec SESS-FAC-009
+def test_a_model_without_token_value_names_is_refused():
+    from vllm_nemotron_asr_streaming.session import create_session_factory
+
+    config = make_model_config(make_hf_config())
+    del config.token_value_names
+    with pytest.raises(TypeError, match="token_values"):
+        create_session_factory(FakeEngine(), config)
+
+
+# @spec SESS-FAC-009
+@pytest.mark.parametrize("columns", [("confidence",), ("frame",), ("other", "frame")])
+def test_a_missing_value_column_is_refused(build, columns):
+    with pytest.raises(TypeError, match="token_values column"):
+        build(value_columns=columns)
+
+
+# @spec SESS-FAC-009
+def test_value_columns_are_read_by_their_declared_position(build):
+    """Columns ``(frame, confidence)``: the session reads each by name."""
+
+    async def scenario():
+        engine = FakeEngine(outcomes=[Park(ids("▁hello"), values=((0.0, 0.25),))])
+        _, factory = build(engine, value_columns=("frame", "confidence"))
+        lease = await factory.open(locale=LOCALE, word_time_offsets=True)
+        await feed(lease, audio(FRAME))
+        return await lease.flush()
+
+    final = run(scenario())
+    (word,) = final.words
+    assert (word.word, word.start_ms) == ("hello", 0)
+    assert word.confidence == pytest.approx(0.25)

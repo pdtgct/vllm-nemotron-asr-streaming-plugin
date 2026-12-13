@@ -544,7 +544,9 @@ the segment with `reason="forced"`; nothing reaches the engine but an ordinary u
 state is reset. `flush` closes the open segment with `reason="terminal"`. An empty forced or
 terminal report has text `""` and still advances `generation`. The frontend sends nothing for an
 empty forced report; it maps an empty terminal report as the utterance finals design's 3.6
-requires (Realtime still sends its terminal completion).
+requires (Realtime still sends its terminal completion). A `feed` that fails raises
+its failure and returns no report, so a `model` final that an earlier unit of the same `feed`
+closed is not delivered; the lease, and its stream, fail as a whole.
 
 **Cleanup (provisional, pending T6).** With `punctuation_cleanup`, no report begins with
 punctuation (C-LEAD) and a run of adjacent marks keeps one label (C-RUN, the first unless
