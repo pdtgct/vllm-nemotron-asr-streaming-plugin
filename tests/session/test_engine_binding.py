@@ -462,3 +462,18 @@ def test_a_forced_feed_sends_its_padded_unit_with_its_regular_units(build):
     ends = {e[2]: i for i, e in enumerate(engine.events) if e[0] == "turn_end"}
     assert len(engine.inputs) == 3
     assert reads[2] < ends[0], "the padded unit went out before any report"
+
+
+# @spec SESS-EXP-001, SESS-LEASE-005
+def test_a_feed_whose_stream_ends_after_its_reports_returns_no_report(build):
+    """Every report arrives, then the stream ends while the input is open,
+    before the feed resumes: the feed fails instead of returning them."""
+
+    async def scenario():
+        engine = FakeEngine(outcomes=[[Park(ids("▁good"), "x"), Finish("stop")]])
+        _, _, lease = await opened(build, engine)
+        return lease, await raised(feed(lease, audio(UNIT)))
+
+    lease, error = run(scenario())
+    assert lease.state == "failed"
+    assert (error.session_error, error.reason) == ("failed", "abnormal_end")

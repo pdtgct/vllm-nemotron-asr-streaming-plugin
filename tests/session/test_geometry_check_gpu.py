@@ -11,8 +11,9 @@ and runner settings, TXG-CFG-018: no scheduling and no runner setting, at
 core's default KV-cache sizing; TXG-CFG-006 serves
 them only at 80 and 160 ms). The target core admits each
 stream when ``AsyncLLM.generate`` is given an input generator; there is no
-admission argument, and a failed request ends with finish reason ``error``
-through the model state's ``take_failed_requests`` (REG-MS-003, REG-MS-004).
+admission argument, and a failed request ends with core's ``model_failure``
+error, which ``generate()`` raises, through the model state's
+``take_failed_requests`` (REG-MS-003, REG-MS-004).
 Units for another geometry are built with the session packer: correct
 ``valid_samples`` for that geometry and envelope version 3, so the geometry
 check, not the envelope check, is what fails the row.
@@ -144,7 +145,8 @@ async def drive(served, prompts: list[Any]):
     """Send ``prompts`` as the inputs of one input-driven stream, without
     waiting for any outcome (core admits the stream when ``generate`` is
     given the input generator; exhausting it is the close). Return the
-    outputs received."""
+    outputs received and the exception that ended the stream, if any: a
+    failed row ends it with core's ``GenerationError``."""
     from vllm.engine.protocol import StreamingInput
     from vllm.sampling_params import RequestOutputKind, SamplingParams
 
@@ -159,25 +161,48 @@ async def drive(served, prompts: list[Any]):
         skip_special_tokens=True,
         detokenize=False,
     )
-    return [
-        out async for out in served.llm.generate(inputs(), params, str(uuid.uuid4()))
-    ]
+    outputs: list[Any] = []
+    try:
+        async for out in served.llm.generate(inputs(), params, str(uuid.uuid4())):
+            outputs.append(out)
+    except Exception as error:  # noqa: BLE001
+        return SimpleNamespace(outputs=outputs, error=error)
+    return SimpleNamespace(outputs=outputs, error=None)
 
 
-def finish_reason(outputs) -> str | None:
-    return outputs[-1].outputs[0].finish_reason
+def closed_normally(stream) -> bool:
+    """No exception, and a terminal output with finish reason ``stop``."""
+    last = stream.outputs[-1] if stream.outputs else None
+    return (
+        stream.error is None
+        and last is not None
+        and last.finished
+        and last.outputs[0].finish_reason == "stop"
+    )
 
 
-def reported_units(served, outputs) -> int:
+def failed_its_row(stream) -> bool:
+    """The stream ended with core's failed-row error (PSTATE-FAIL-002): the
+    request error ``model_failure``, which ``generate()`` raises as a
+    ``GenerationError`` that is not retryable."""
+    from vllm.exceptions import GenerationError, RetryableRequestError
+
+    return (
+        isinstance(stream.error, GenerationError)
+        and not isinstance(stream.error, RetryableRequestError)
+        and "could not advance the request's state" in str(stream.error)
+    )
+
+
+def reported_units(stream) -> int:
     """The completion reports: outputs that do not end the stream, with
     finish reason ``stop``; one per unit whose outcome arrived
     (SESS-ENG-003). The realtime hook packs a stream's audio into its units
     and a final-tail unit, which reports too (SESS-FLUSH-001), so a stream
     that closes normally reports once per prompt it sent."""
-    del served
     return sum(
         1
-        for o in outputs
+        for o in stream.outputs
         if not o.finished and o.outputs and o.outputs[0].finish_reason == "stop"
     )
 
@@ -192,9 +217,9 @@ def run_streams(served, *streams):
 # @spec SESS-MODEL-001, SESS-GEOM-001
 def test_a_stream_at_the_servers_geometry_runs_to_a_normal_close(served_engine):
     prompts = server_prompts(served_engine, 2)
-    (outputs,) = run_streams(served_engine, prompts)
-    assert outputs[-1].finished and finish_reason(outputs) == "stop"
-    assert reported_units(served_engine, outputs) == len(prompts)
+    (stream,) = run_streams(served_engine, prompts)
+    assert closed_normally(stream)
+    assert reported_units(stream) == len(prompts)
 
 
 # @spec SESS-MODEL-001, SESS-MODEL-003, REG-MS-005
@@ -203,16 +228,14 @@ def test_a_later_unit_at_another_geometry_fails_its_row_alone(served_engine):
     faulty[1] = repacked(faulty[1], LATER_RIGHT_CONTEXT, LATER_GEOMETRY)
     clean = server_prompts(served_engine, 3, seed=2)
     bad, good = run_streams(served_engine, faulty, clean)
-    assert bad[-1].finished and finish_reason(bad) == "error"
-    assert reported_units(served_engine, bad) == 1, (
-        "the first unit reported before the second failed"
-    )
+    assert failed_its_row(bad), bad.error
+    assert reported_units(bad) == 1, "the first unit reported before the second failed"
     # The other stream, sent alongside, is unaffected. Whether the two shared
     # a step cannot be asserted here: the engine core runs in another
     # process and no output names its step. test_startup_gpu's REG-MS-005
     # check records each step's rows in the worker and asserts it.
-    assert good[-1].finished and finish_reason(good) == "stop"
-    assert reported_units(served_engine, good) == len(clean)
+    assert closed_normally(good), good.error
+    assert reported_units(good) == len(clean)
 
 
 # @spec SESS-MODEL-002
@@ -228,18 +251,19 @@ def test_a_first_unit_at_another_geometry_fails_its_row(
     faulty[0] = repacked(faulty[0], right_context, geometry)
     clean = server_prompts(served_engine, 2, seed=4)
     bad, good = run_streams(served_engine, faulty, clean)
-    assert bad[-1].finished and finish_reason(bad) == "error"
-    assert reported_units(served_engine, bad) == 0
-    assert good[-1].finished and finish_reason(good) == "stop"
+    assert failed_its_row(bad), bad.error
+    assert reported_units(bad) == 0
+    assert closed_normally(good), good.error
 
 
 # @spec SESS-MODEL-003, REG-MS-005
 def test_a_row_status_of_another_class_fails_that_request_alone(served_engine):
     """A later unit at the server's geometry whose envelope carries a version
     the model does not accept: the envelope status (a collected row status
-    of another class than geometry) fails that request with ``error``; the
-    other stream, sent alongside, continues to a normal close. That the two
-    shared a step is not visible to this client (see the note in
+    of another class than geometry) fails that request with core's
+    ``model_failure`` error; the other stream, sent alongside, continues to
+    a normal close. That the two shared a step is not visible to this client
+    (see the note in
     ``test_a_later_unit_at_another_geometry_fails_its_row_alone``)."""
     faulty = server_prompts(served_engine, 2, seed=5)
     faulty[1] = repacked(
@@ -247,7 +271,7 @@ def test_a_row_status_of_another_class_fails_that_request_alone(served_engine):
     )
     clean = server_prompts(served_engine, 3, seed=6)
     bad, good = run_streams(served_engine, faulty, clean)
-    assert bad[-1].finished and finish_reason(bad) == "error"
-    assert reported_units(served_engine, bad) == 1
-    assert good[-1].finished and finish_reason(good) == "stop"
-    assert reported_units(served_engine, good) == len(clean)
+    assert failed_its_row(bad), bad.error
+    assert reported_units(bad) == 1
+    assert closed_normally(good), good.error
+    assert reported_units(good) == len(clean)

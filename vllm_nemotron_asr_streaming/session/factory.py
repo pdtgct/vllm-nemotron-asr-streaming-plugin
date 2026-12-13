@@ -503,6 +503,13 @@ class SessionLease:
             failure = outcome.result()
             if failure is not None:
                 raise self._failure(failure)
+        if not close and task.done():
+            # The stream ended while the input was open, after the units'
+            # reports: the feed fails instead of returning them (SESS-EXP-001).
+            if self.state == OPEN:
+                self._fail(self._idle_reason())
+                self._end_taken = True
+            raise self._failure()
 
     # ----------------------------------------------------------- lease API
 
