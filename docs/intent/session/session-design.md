@@ -532,19 +532,24 @@ and the frontend serves files through this call when the factory declares
 The call checks the samples as `feed` does, opens a session with the given options, feeds the
 file unpaced in pieces of `FILE_FEED_UNITS` (32) units, flushes, and releases the session. The
 pieces bound the rows the session packs and queues at once, whatever the file's length; core's
-input credits bound its read-ahead. The final tail is always sent, so a file whose length is a
+input credits bound its read-ahead. Each `feed` returns after its piece's reports, so the
+stream's input queue empties once per piece. The final tail is always sent, so a file whose length is a
 multiple of the unit still flushes the encoder's lookahead. Open reports are dropped; the result
 keeps the closed reports with text (`finals`), their texts joined (`join_finals`: a space before
-each final after the first unless it continues the previous word), their words in stream time,
-and the file's length in samples. Any exception, including the cancellation of the call, tears
-the session down and hands it to the factory's cleanup, which frees the state page when the
-`generate()` task ends; the call re-raises without waiting.
+each final after the first unless it continues the previous word or a space already separates
+them), their words in stream time, and the file's length in samples. When a `feed` or the `flush`
+raises, including through the cancellation of the call, the call requests the `generate()`
+task's cancellation once (a lease failure may have requested it already, and a second request
+could interrupt the abort `generate()` is sending), hands the session to the factory's cleanup
+and re-raises without waiting. The cleanup removes the session's record when the task ends; the
+stream's retirement is core's, through the abort `generate()` sends, and a task end without
+evidence of that retirement is a cleanup fault (Factory ownership).
 
 A file decodes one unit per engine step, about `duration / chunk` steps (some 540 at 560 ms for
-300 s of audio), so its latency grows with its length, and its steps share the engine with
-realtime streams, whose final latency they can raise. A file's transcript is the same stream a
-realtime client would send; its equality with core's offline transcript is measured, not
-guaranteed.
+300 s of audio) plus one round trip per piece, so its latency grows with its length, and its steps share the engine with
+realtime streams, whose final latency they can raise. A file's transcript's equality with the
+transcript of the same audio streamed in real time, or with an offline transcript, is measured,
+not guaranteed.
 
 ## Transcript projection
 

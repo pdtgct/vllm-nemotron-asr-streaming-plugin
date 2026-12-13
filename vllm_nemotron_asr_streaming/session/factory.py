@@ -865,8 +865,11 @@ class StreamingSessionFactory:
             terminal = await lease.flush()
         except BaseException:
             # The factory owns the stream until its task ends; the caller
-            # gets the exception now (SESS-FILE-004).
-            lease.teardown()
+            # gets the exception now (SESS-FILE-004). The cancellation is
+            # requested once: a lease failure may have requested it already,
+            # and a second one could interrupt the abort ``generate()`` is
+            # sending.
+            lease._request_cancel()
             self._start_cleanup(lease)
             raise
         if terminal.text:

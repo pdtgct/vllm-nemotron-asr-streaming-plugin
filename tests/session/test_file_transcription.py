@@ -18,6 +18,7 @@ from support.fake_engine import (
     FakeEngine,
     Park,
     Silent,
+    Text,
     run,
     unit_of,
     wait_until,
@@ -88,6 +89,27 @@ def test_a_long_file_is_fed_a_window_at_a_time(build):
     np.testing.assert_array_equal(samples, audio(UNIT * count))
 
 
+# @spec SESS-FILE-002
+def test_a_file_queues_at_most_one_piece_of_units(build):
+    from vllm_nemotron_asr_streaming.session.factory import FILE_FEED_UNITS
+
+    async def scenario():
+        engine, factory = build(FakeEngine(default=Silent()))
+        call = asyncio.ensure_future(
+            factory.transcribe_file(audio(UNIT * FILE_FEED_UNITS * 3), locale=LOCALE)
+        )
+        await wait_until(lambda: factory.sessions and engine.inputs)
+        await asyncio.sleep(0.05)
+        (lease,) = factory.sessions.values()
+        sent = len(engine.inputs) + lease._units.qsize()
+        call.cancel()
+        await asyncio.gather(call, return_exceptions=True)
+        await factory.drain(time.monotonic() + 1)
+        return sent
+
+    assert run(scenario()) == FILE_FEED_UNITS, "one piece, not the whole file"
+
+
 # @spec SESS-FILE-003
 def test_the_transcript_joins_the_finals_in_order(build):
     engine = FakeEngine()
@@ -103,6 +125,30 @@ def test_the_transcript_joins_the_finals_in_order(build):
     assert [r.text for r in result.finals] == ["hello", "wor", "ld"]
     assert result.text == "hello world", "a final that continues a word joins it"
     assert result.words is None
+
+
+# @spec SESS-FILE-003
+def test_open_reports_are_not_finals(build):
+    engine = FakeEngine()
+    engine.outcomes = [
+        Park(ids("▁hello")),
+        Park(ids("▁world") + (eou(engine),)),
+        Park(),
+    ]
+    result = transcribe(build, engine, audio(UNIT * 2))
+    assert [r.text for r in result.finals] == ["hello world"]
+    assert result.text == "hello world"
+
+
+# @spec SESS-FILE-003
+def test_no_second_space_after_a_final_that_ends_with_one(build):
+    engine = FakeEngine()
+    engine.outcomes = [
+        Park(ids("▁hello", "▁") + (eou(engine),)),
+        Park(ids("▁world")),
+    ]
+    result = transcribe(build, engine, audio(UNIT + 10))
+    assert result.text == "hello world"
 
 
 # @spec SESS-FILE-003
@@ -150,30 +196,81 @@ def test_an_unserved_locale_is_refused_as_open_refuses_it(build):
 
 
 # @spec SESS-FILE-004
-def test_a_failed_stream_raises_the_lease_failure_and_frees_the_stream(build):
-    engine = FakeEngine(outcomes=[Die()])
-    with pytest.raises(SessionFailed) as failed:
-        transcribe(build, engine, audio(UNIT * 2))
-    assert failed.value.reason == "engine_dead"
+def test_a_failure_in_a_later_piece_raises_and_leaves_nothing_owned(build):
+    from vllm_nemotron_asr_streaming.session.factory import FILE_FEED_UNITS
+
+    async def scenario():
+        failing = FILE_FEED_UNITS + 3
+        engine, factory = build(
+            FakeEngine(outcomes=[Park()] * failing + [Die()], default=Silent())
+        )
+        error = None
+        try:
+            await factory.transcribe_file(
+                audio(UNIT * FILE_FEED_UNITS * 2), locale=LOCALE
+            )
+        except SessionFailed as failed:
+            error = failed
+        faults = await factory.drain(time.monotonic() + 1)
+        return engine, factory, error, faults
+
+    engine, factory, error, faults = run(scenario())
+    assert error is not None and error.reason == "engine_dead"
+    assert faults == [] and factory.sessions == {} and engine.held == set()
+
+
+# @spec SESS-FILE-004, SESS-LEASE-009
+def test_a_rejected_report_cancels_once_and_the_held_abort_completes(build):
+    """A report that breaks the contract fails the lease, which requests the
+    task's cancellation; ``generate()`` is sending its abort when the call
+    hands the session over, and the call must not cancel it again."""
+
+    async def scenario():
+        engine, factory = build(FakeEngine(outcomes=[Text(ids("▁good"), "x")]))
+        gate = engine.hold_abort()
+        call = asyncio.ensure_future(
+            factory.transcribe_file(audio(UNIT * 2), locale=LOCALE)
+        )
+        await wait_until(gate.entered.is_set)
+        await wait_until(call.done)
+        (lease,) = factory.sessions.values()
+        owned = lease.cleanup_task is not None and not lease.task.done()
+        gate.release()
+        faults = await factory.drain(time.monotonic() + 1)
+        return engine, factory, call.exception(), owned, faults
+
+    engine, factory, error, owned, faults = run(scenario())
+    assert isinstance(error, SessionFailed) and error.reason == "abnormal_end"
+    assert owned, "the factory's cleanup owns the stream while its abort runs"
+    assert faults == [] and factory.sessions == {} and engine.held == set()
 
 
 # @spec SESS-FILE-004
 def test_a_cancelled_call_raises_at_once_and_the_factory_frees_the_stream(build):
     async def scenario():
         engine, factory = build(FakeEngine(default=Silent()))
+        gate = engine.hold_abort()
         call = asyncio.ensure_future(
             factory.transcribe_file(audio(UNIT * 3), locale=LOCALE)
         )
         await wait_until(lambda: len(engine.inputs) == 3)
         call.cancel()
         result = await asyncio.wait_for(asyncio.gather(call, return_exceptions=True), 1)
-        await wait_until(lambda: engine.held == set())
+        # The call has raised while generate() is still sending its abort.
+        (lease,) = factory.sessions.values()
+        owned = (
+            not lease.task.done()
+            and lease.cleanup_task is not None
+            and len(factory._cleanup_tasks) == 1
+        )
+        gate.release()
         faults = await factory.drain(time.monotonic() + 1)
-        return result[0], faults
+        return result[0], owned, faults, factory, engine
 
-    error, faults = run(scenario())
+    error, owned, faults, factory, engine = run(scenario())
     assert isinstance(error, asyncio.CancelledError)
-    assert faults == []
+    assert owned, "the factory's cleanup owns the stream until its task ends"
+    assert faults == [] and factory.sessions == {} and engine.held == set()
 
 
 # @spec SESS-FILE-001
