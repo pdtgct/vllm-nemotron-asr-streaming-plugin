@@ -99,6 +99,8 @@ send both streaming audio and whole files. On stage 2, its streaming routes use 
 session factory.
 
 The [user manual's Clients section](docs/manual.md#clients) documents core-route clients and stage 2 setup.
+[Compatibility](docs/compatibility.md) compares the plugin with NeMo Speech, NIM ASR and the Riva API,
+Hugging Face Transformers and the OpenAI audio API.
 
 ## Quick start
 
