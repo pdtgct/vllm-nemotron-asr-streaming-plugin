@@ -651,7 +651,8 @@ state.
 - Core realtime: `SupportsRealtime.buffer_realtime_audio` in
   `vllm/model_executor/models/interfaces.py`; `vllm/entrypoints/speech_to_text/realtime/`.
 - Envelope and geometries: `nemotron_asr/advance.py`, `nemotron_asr/manifests.py`; unit timestamps:
-  `nemotron_asr/accepted_audio.py`, `nemotron_asr/plan.py`; endpointing:
+  `nemotron_asr/advance.py` (`admission_ms_mod` in the envelope header), `nemotron_asr/plan.py`;
+  endpointing:
   `nemotron_asr/endpointing.py`; front-end constants: `nemotron_asr/frontend.py`
   (`MEL_TAIL_FRAMES`), `nemotron_asr/advance.py` (`PRE_ENCODE_DROP`).
 - NeMo (public, `NVIDIA-NeMo/Speech`): the frame move
