@@ -32,7 +32,12 @@ def model_lengths():
 
 
 def tail_count(committed: int, total_samples: int, cadence: int) -> int:
-    """The model front end's final-tail commit (the frontend module's rule)."""
+    """The model front end's final-tail commit, copied from
+    ``nemotron_asr/frontend.py`` (``final_count``: a session-first final
+    commits at most ``C - 7`` frames; a later one commits ``min(rest, C)``
+    when at least 7 frames remain, else none). This copy must track that
+    module: the encoder lengths come from the model itself, this rule does
+    not."""
     remaining = total_samples // 160 - committed
     if committed == 0:
         return max(min(remaining, cadence - 7), 0)

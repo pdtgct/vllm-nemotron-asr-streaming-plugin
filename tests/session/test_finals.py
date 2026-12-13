@@ -25,9 +25,6 @@ from support.fake_engine import (
 from support.vocab import ids
 
 from vllm_nemotron_asr_streaming.session import EndpointingOptions
-from vllm_nemotron_asr_streaming.session.factory import (
-    _vocabulary as real_vocabulary,
-)
 from vllm_nemotron_asr_streaming.session.options import (
     ENDPOINT_POLICY_KEY,
     LABEL_CONFIDENCE_KEY,
@@ -449,6 +446,13 @@ def test_the_vocabulary_reader_reads_the_served_tokenizer(monkeypatch):
     transformers = pytest.importorskip("transformers")
     from huggingface_hub import try_to_load_from_cache
     from support.finals import SERVED_REPO, SERVED_REVISION
+
+    # The session conftest replaces the factory's reader with the synthetic
+    # vocabulary; undo it (and the layout patch, unused here) to read for real.
+    monkeypatch.undo()
+    from vllm_nemotron_asr_streaming.session.factory import (
+        _vocabulary as real_vocabulary,
+    )
 
     path = try_to_load_from_cache(
         SERVED_REPO, "tokenizer.json", revision=SERVED_REVISION

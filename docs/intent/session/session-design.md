@@ -344,7 +344,7 @@ Core's `StreamAdmissionError` names `engine_paused` (the engine is paused or asl
 its `reason` through unchanged, so a reason a later core adds reaches the frontend, which projects
 an unknown reason as an internal error. The plugin defines `SessionRefused` and `SessionFailed`
 carrying the two attributes. Other exceptions (`ValueError` for bad audio, `RuntimeError` for
-concurrent calls, `TypeError` for an `open` call with an argument other than `locale`) carry
+concurrent calls, `TypeError` for an `open` call with an argument that does not bind to its signature) carry
 neither and indicate a caller bug.
 
 ## Packer
