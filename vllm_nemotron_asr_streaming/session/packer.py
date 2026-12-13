@@ -204,11 +204,14 @@ async def pack_realtime(
     audio_stream: AsyncIterator[Any],
     input_stream: asyncio.Queue,
     hf_config: Any,
+    *,
+    locale: str | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """Pack ``audio_stream`` for core's realtime route.
 
     Yields one prompt per unit at the server's geometry (``served_lookahead``)
-    and the default locale, then the final tail when ``audio_stream`` ends.
+    and ``locale`` (a key of the locale table; the default locale when
+    ``None``), then the final tail when ``audio_stream`` ends.
     ``input_stream`` is drained, unused, for the life of the stream. A
     ``PackerCapacityError`` propagates, so the stream never ends with a normal
     close.
@@ -220,7 +223,13 @@ async def pack_realtime(
     )
 
     table = hf_config.prompt_dictionary
-    locale = default_locale(table)
+    if locale is not None:
+        if locale not in table:
+            raise ValueError(
+                f"locale {locale!r} is not in the locale table: {sorted(table)}"
+            )
+    else:
+        locale = default_locale(table)
     if locale is None:
         raise ValueError(
             "the locale table has several locales and no 'auto'; the realtime "

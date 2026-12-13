@@ -164,6 +164,35 @@ def test_hook_raises_value_error_naming_the_locales_when_none_is_default(build):
     assert "en-US" in message and "de-DE" in message
 
 
+def run_packer(chunks, hf, **kw):
+    from vllm_nemotron_asr_streaming.session.packer import pack_realtime
+
+    return collect(pack_realtime(stream(chunks), asyncio.Queue(), hf, **kw))
+
+
+# @spec SESS-RT-005
+def test_pack_realtime_packs_at_the_given_locale_without_a_default():
+    """A table with no default locale still packs a named locale's row."""
+    hf = make_hf_config(locales={"en-US": 0, "de-DE": 4}, lookahead=0)
+    units = [unit(p) for p in run(run_packer([ramp(1280 + 10)], hf, locale="de-DE"))]
+    assert [u.prompt_index for u in units] == [4, 4]
+    assert [u.final_tail for u in units] == [0, 1]
+
+
+# @spec SESS-RT-005
+def test_pack_realtime_uses_the_default_locale_when_none_is_given():
+    hf = make_hf_config(locales={"auto": 9, "en-US": 0}, lookahead=0)
+    units = [unit(p) for p in run(run_packer([ramp(10)], hf, locale=None))]
+    assert [u.prompt_index for u in units] == [9]
+
+
+# @spec SESS-RT-005
+def test_pack_realtime_refuses_a_locale_not_in_the_table():
+    hf = make_hf_config(locales={"auto": 9, "en-US": 0}, lookahead=0)
+    with pytest.raises(ValueError, match="'fr-FR'"):
+        run(run_packer([ramp(10)], hf, locale="fr-FR"))
+
+
 # @spec SESS-RT-003
 def test_hook_drains_the_input_queue_without_using_it():
     async def scenario():
