@@ -98,7 +98,7 @@ class FileTranscript:
 def join_finals(finals: Sequence[SegmentReport]) -> str:
     """The finals' texts in order, with one space before each final after
     the first unless it continues the previous final's word
-    (``joins_previous``) or a space already separates the two texts."""
+    (``joins_previous``) or whitespace already separates the two texts."""
     parts: list[str] = []
     for report in finals:
         if (

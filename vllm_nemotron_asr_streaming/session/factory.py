@@ -415,7 +415,8 @@ class SessionLease:
     # @spec SESS-LEASE-008, SESS-LEASE-009
     def _request_cancel(self) -> None:
         """Request the task's cancellation, once: the session's only path for
-        it (``abort``, a cancelled ``open``, a lease failure); ``teardown`` and
+        it (``abort``, a cancelled ``open``, a lease failure, a failed
+        ``transcribe_file``); ``teardown`` and
         ``teardown_all`` cancel the task directly."""
         task = self.task
         if task is not None and not task.done() and not self._cancel_requested:
@@ -916,8 +917,9 @@ class StreamingSessionFactory:
     # @spec SESS-OWN-003, SESS-LEASE-010
     async def _cleanup(self, lease: SessionLease, task: asyncio.Task) -> None:
         # No deadline of its own and no cancellation: the owner's ``abort``
-        # or ``teardown``, the cancelled ``open`` or the lease's failure
-        # already requested the task's cancellation, or the stream is ending.
+        # or ``teardown``, the cancelled ``open``, the lease's failure or a
+        # failed ``transcribe_file`` already requested the task's
+        # cancellation, or the stream is ending.
         await asyncio.wait({task})
         self._drop(lease)
 

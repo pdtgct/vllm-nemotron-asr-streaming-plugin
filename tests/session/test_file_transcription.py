@@ -233,6 +233,7 @@ def test_a_rejected_report_cancels_once_and_the_held_abort_completes(build):
         )
         await wait_until(gate.entered.is_set)
         await wait_until(call.done)
+        assert len(factory.sessions) == 1, "the factory still owns the stream"
         (lease,) = factory.sessions.values()
         owned = lease.cleanup_task is not None and not lease.task.done()
         gate.release()
