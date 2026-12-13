@@ -55,10 +55,12 @@ from .options import (
 from .packer import Packer, Unit, wall_clock_ms
 from .segments import (
     PUNCT_RUN_KEEP,
+    FileTranscript,
     ReportRejected,
     Segmenter,
     SegmentReport,
     UnitFrames,
+    join_finals,
 )
 from .timebase import FrameGeometry, TimeBase
 from .vocabulary import Vocabulary
@@ -67,6 +69,11 @@ logger = logging.getLogger(__name__)
 
 #: The per-label value columns the session reads from ``token_values``.
 VALUE_COLUMNS = ("confidence", "frame")
+
+#: Units ``transcribe_file`` packs and queues per ``feed``: a file is packed a
+#: piece at a time, so the rows queued at once stay bounded however long the
+#: file is (SESS-FILE-002); core's input credits bound its own read-ahead.
+FILE_FEED_UNITS = 32
 #: The served configuration's attribute that sets the server's default
 #: ``stop_history`` in milliseconds, or ``"disabled"`` (``--hf-overrides``).
 DEFAULT_STOP_HISTORY_KEY = "endpoint_stop_history_ms"
@@ -102,6 +109,21 @@ class RetirementUnestablishedError(Exception):
     """The cleanup fault recorded when a session's ``generate()`` task ended
     without evidence that its stream retired, and its own exception is a
     cancellation or reached a caller (SESS-OWN-012)."""
+
+
+def _check_samples(samples: Any) -> None:
+    if (
+        not isinstance(samples, np.ndarray)
+        or samples.dtype != np.float32
+        or samples.ndim != 1
+        or not np.isfinite(samples).all()
+    ):
+        raise ValueError("samples must be a finite one-dimensional float32 array")
+
+
+def _accept_all(count: int) -> None:
+    """``transcribe_file`` accepts all of the file's audio."""
+    del count
 
 
 # @spec SESS-ENG-001, SESS-ENG-013
@@ -532,15 +554,7 @@ class SessionLease:
         force_segment: bool = False,
     ) -> list[SegmentReport]:
         with self._call("feed"):
-            if (
-                not isinstance(samples, np.ndarray)
-                or samples.dtype != np.float32
-                or samples.ndim != 1
-                or not np.isfinite(samples).all()
-            ):
-                raise ValueError(
-                    "samples must be a finite one-dimensional float32 array"
-                )
+            _check_samples(samples)
             # The caller accepts the audio first: if it raises, nothing was
             # packed or sent and the lease is unchanged (SESS-IN-003).
             on_accepted(len(samples))
@@ -666,6 +680,7 @@ class StreamingSessionFactory:
     supports_endpointing = True
     supports_word_time_offsets = True
     supports_punctuation_cleanup = True
+    supports_transcribe_file = True
 
     # @spec SESS-FAC-004, SESS-OWN-001, SESS-GEOM-001, SESS-GEOM-002
     # @spec SESS-FAC-009, SESS-TOK-001
@@ -818,6 +833,56 @@ class StreamingSessionFactory:
             raise SessionRefused("capacity", str(error)) from error
         reason = "engine_dead" if isinstance(error, EngineDeadError) else "abnormal_end"
         raise SessionFailed(reason, f"the stream ended before admission: {reason}")
+
+    # @spec SESS-FILE-001, SESS-FILE-002, SESS-FILE-003, SESS-FILE-004
+    async def transcribe_file(
+        self,
+        samples: np.ndarray,
+        *,
+        locale: str,
+        endpointing: Any = None,
+        word_time_offsets: bool = False,
+        punctuation_cleanup: bool = False,
+    ) -> FileTranscript:
+        """Transcribe a complete file as one stream, unpaced: its units, then
+        the final tail, through the same lease calls as a realtime stream."""
+        _check_samples(samples)
+        lease = await self.open(
+            locale=locale,
+            endpointing=endpointing,
+            word_time_offsets=word_time_offsets,
+            punctuation_cleanup=punctuation_cleanup,
+        )
+        finals: list[SegmentReport] = []
+        try:
+            step = lease._packer.unit_samples * FILE_FEED_UNITS
+            for start in range(0, len(samples), step):
+                reports = await lease.feed(
+                    samples[start : start + step], on_accepted=_accept_all
+                )
+                finals.extend(r for r in reports if r.reason is not None and r.text)
+            # The final tail is sent whatever the file's length.
+            terminal = await lease.flush()
+        except BaseException:
+            # The factory owns the stream until its task ends; the caller
+            # gets the exception now (SESS-FILE-004).
+            lease.teardown()
+            self._start_cleanup(lease)
+            raise
+        if terminal.text:
+            finals.append(terminal)
+        await lease.release()
+        words = (
+            tuple(w for r in finals for w in (r.words or ()))
+            if word_time_offsets
+            else None
+        )
+        return FileTranscript(
+            finals=tuple(finals),
+            text=join_finals(finals),
+            words=words,
+            processed_samples=len(samples),
+        )
 
     def _drop(self, lease: SessionLease) -> None:
         if self.sessions.get(lease.caller_id) is lease:

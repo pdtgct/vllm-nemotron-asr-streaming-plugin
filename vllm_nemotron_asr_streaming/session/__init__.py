@@ -12,10 +12,11 @@ from typing import Any
 
 from .errors import SessionFailed, SessionRefused
 from .packer import Packer, Unit
-from .segments import EndpointingOptions, SegmentReport, WordTiming
+from .segments import EndpointingOptions, FileTranscript, SegmentReport, WordTiming
 
 __all__ = [
     "EndpointingOptions",
+    "FileTranscript",
     "Packer",
     "SegmentReport",
     "SessionFailed",

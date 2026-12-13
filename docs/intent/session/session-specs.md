@@ -141,6 +141,17 @@ These specs apply to every producer of SESS-PACK-011: the session factory, core 
 - [ ] **SESS-RT-005**: `pack_realtime(audio_stream, input_stream, hf_config, *, locale=None)` shall pack every unit at `locale`'s row when `locale` is given, raising `ValueError` when it is not a key of the locale table, and at the default locale of SESS-RT-002 otherwise; the model's `buffer_realtime_audio` resolves the request's language to that locale.
 - [ ] **SESS-RT-004**: The plugin shall add no error handling of its own to core's `/v1/realtime` route: when `generate()` raises for that route's stream, for an admission refusal, a failed row, a row over the row bound or a refused input, the client shall receive core's one `error` event with code `processing_error` and no `transcription.done`.
 
+## File transcription
+
+Design: [session-design.md](session-design.md) §File transcription. On a core whose transcription
+route cannot split a file at exact sample positions, the frontend serves complete files through
+this call; core's `/v1/audio/transcriptions` keeps the model's refusal.
+
+- [ ] **SESS-FILE-001**: The factory shall set `supports_transcribe_file = True` and provide `async transcribe_file(samples, *, locale, endpointing=None, word_time_offsets=False, punctuation_cleanup=False) -> FileTranscript`; it shall refuse samples that `feed` refuses with the same `ValueError` before opening anything, then open a session with the given options, so that its refusals are `open`'s (`SessionRefused`, SESS-OPEN-*).
+- [ ] **SESS-FILE-002**: `transcribe_file` shall feed the samples, unpaced and in order, through the session's `feed` in pieces of at most `FILE_FEED_UNITS` units, then `flush`, so that the stream carries the file's units and then a final tail whatever the file's length (an empty file, or one whose length is a multiple of the unit, still ends with a final tail).
+- [ ] **SESS-FILE-003**: `transcribe_file` shall return a `FileTranscript` whose `finals` are the closed reports with text from every `feed` and the `flush`, in order; whose `text` joins their texts in order with one space before each final after the first unless that final has `joins_previous`; whose `words` are the finals' words in order, in stream time, when `word_time_offsets` is true, and `None` otherwise; and whose `processed_samples` is the number of samples.
+- [ ] **SESS-FILE-004**: When `transcribe_file` returns, it shall have released its session (SESS-REL-001); if any call it makes raises, including through the cancellation of `transcribe_file`, then it shall cancel the session's `generate()` task, hand the session to the factory's cleanup (SESS-OWN-003) and re-raise the exception without awaiting the task's end.
+
 ## Transcript projection
 
 Design: [session-design.md](session-design.md) §Transcript projection, §Segments, §Words; the
@@ -196,5 +207,5 @@ contract these specs restate.
 
 The session design's Future roadmap gives each deferred item with its trigger and shape:
 retirement across engine clients, engine stream deadlines, a retirement core confirms, and
-read-ahead across feeds, two-pass end of utterance (`early_stop_*`), and the cleanup targets
-pending the black-box NIM check (T6).
+read-ahead across feeds, two-pass end of utterance (`early_stop_*`), the cleanup targets
+pending the black-box NIM check (T6), and file transcription on core's route.

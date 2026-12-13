@@ -78,6 +78,35 @@ class SegmentReport:
     words: tuple[WordTiming, ...] | None = None
 
 
+@dataclass(frozen=True)
+class FileTranscript:
+    """The result of ``StreamingSessionFactory.transcribe_file``
+    (SESS-FILE-003)."""
+
+    #: The stream's closed segments with text, in order.
+    finals: tuple[SegmentReport, ...]
+    #: The finals' texts joined in order (``join_finals``).
+    text: str
+    #: The finals' words in order, in stream time; ``None`` unless the call
+    #: requested words.
+    words: tuple[WordTiming, ...] | None
+    #: Real 16 kHz samples transcribed: the file's length.
+    processed_samples: int
+
+
+# @spec SESS-FILE-003
+def join_finals(finals: Sequence[SegmentReport]) -> str:
+    """The finals' texts in order, with one space before each final after
+    the first unless it continues the previous final's word
+    (``joins_previous``)."""
+    parts: list[str] = []
+    for report in finals:
+        if parts and not report.joins_previous:
+            parts.append(" ")
+        parts.append(report.text)
+    return "".join(parts)
+
+
 class ReportRejected(Exception):
     """A completion report breaks the label contract, or a segment exceeds a
     limit; ``reason`` is the lease's failure reason."""

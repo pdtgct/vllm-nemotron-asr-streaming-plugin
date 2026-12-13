@@ -57,6 +57,7 @@ class SessionFactory(Protocol):
     supports_endpointing: bool              # True
     supports_word_time_offsets: bool        # True
     supports_punctuation_cleanup: bool      # True
+    supports_transcribe_file: bool          # True (File transcription)
 
     async def open(
         self,
@@ -66,6 +67,15 @@ class SessionFactory(Protocol):
         word_time_offsets: bool = False,
         punctuation_cleanup: bool = False,
     ) -> SessionLease: ...
+    async def transcribe_file(
+        self,
+        samples: np.ndarray,
+        *,
+        locale: str,
+        endpointing: EndpointingOptions | None = None,
+        word_time_offsets: bool = False,
+        punctuation_cleanup: bool = False,
+    ) -> FileTranscript: ...
     async def drain(self, deadline: float) -> list[BaseException]: ...
     def teardown_all(self) -> set[asyncio.Task]: ...
 
@@ -508,6 +518,34 @@ the stream; that is core's contract for this route. When `generate()` raises for
 for an admission refusal, a failed row, a row over the bound or a refused input, the route sends
 one `error` event with code `processing_error` and no `transcription.done` (PSTATE-DECL-036).
 
+## File transcription
+
+`transcribe_file(samples, *, locale, endpointing=None, word_time_offsets=False,
+punctuation_cleanup=False)` transcribes a complete file as one input-driven stream. It is the
+interim file path on cores whose transcription route cannot split a file at exact sample
+positions: core's route chunks a file with its own splitter and calls the model's
+`get_generation_prompt` once per chunk, and that hook cannot tell which chunk is the last, so the
+route cannot send a final tail. The model therefore refuses core's `/v1/audio/transcriptions`,
+and the frontend serves files through this call when the factory declares
+`supports_transcribe_file`.
+
+The call checks the samples as `feed` does, opens a session with the given options, feeds the
+file unpaced in pieces of `FILE_FEED_UNITS` (32) units, flushes, and releases the session. The
+pieces bound the rows the session packs and queues at once, whatever the file's length; core's
+input credits bound its read-ahead. The final tail is always sent, so a file whose length is a
+multiple of the unit still flushes the encoder's lookahead. Open reports are dropped; the result
+keeps the closed reports with text (`finals`), their texts joined (`join_finals`: a space before
+each final after the first unless it continues the previous word), their words in stream time,
+and the file's length in samples. Any exception, including the cancellation of the call, tears
+the session down and hands it to the factory's cleanup, which frees the state page when the
+`generate()` task ends; the call re-raises without waiting.
+
+A file decodes one unit per engine step, about `duration / chunk` steps (some 540 at 560 ms for
+300 s of audio), so its latency grows with its length, and its steps share the engine with
+realtime streams, whose final latency they can raise. A file's transcript is the same stream a
+realtime client would send; its equality with core's offline transcript is measured, not
+guaranteed.
+
 ## Transcript projection
 
 The session builds every report from the labels the engine returns. The stream opens with
@@ -690,3 +728,8 @@ deferred utterance finals are under Open Questions & Future Decisions.
    provisional; `early_stop_*` are refused. Trigger: the black-box NIM run (T6) of the utterance
    finals design, and the model's two-pass detector. Shape: cleanup rules and `PUNCT_RUN_KEEP` set
    to the measured behaviour; the two-pass fields mapped into the endpoint policy.
+6. **File transcription on core's route.** Files are served through `transcribe_file`, one
+   input-driven stream per file, because core's transcription route cannot split a file at exact
+   sample positions or mark its final tail. Trigger: core's route gains an exact-sample split
+   that sends a file's units and final tail as one input-driven stream. Shape: the model stops
+   refusing core's route, frontends send files there, and `transcribe_file` is retired.
