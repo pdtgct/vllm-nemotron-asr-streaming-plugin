@@ -33,6 +33,11 @@ DEFERRED = pytest.mark.skip(
     "vllm#67151; neither build the plugin targets does"
 )
 
+FILE_ROUTE_REFUSED = (
+    "file transcription is refused until core's transcription route splits a file "
+    "at exact sample positions (transcription.FILE_TRANSCRIPTION_UNSUPPORTED)"
+)
+
 
 @pytest.fixture
 def client(card_dir):
@@ -71,6 +76,7 @@ def test_non_streaming_terminal_form_is_an_error_without_partial_text(
 
 
 # @spec FILE-BUD-002
+@pytest.mark.skip(reason=FILE_ROUTE_REFUSED)
 def test_non_streaming_eos_returns_the_transcript(client):
     """Control: an EOS ending (``stop``) is a normal response, including one
     at the ``max_model_len`` boundary, since core checks EOS first."""
@@ -123,6 +129,7 @@ def test_streaming_abort_marks_the_last_chunk_then_usage_then_done(
 
 
 # @spec FILE-ENG-006
+@pytest.mark.skip(reason=FILE_ROUTE_REFUSED)
 def test_streaming_eos_carries_only_label_text_then_cores_usual_end(client):
     """A step that emitted only a special token (the park, ``blank + 1``)
     yields no event; every event before the finish carries label text, and

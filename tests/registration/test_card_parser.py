@@ -676,8 +676,8 @@ _RUNTIME_MODULES = (
     "tokenizer_mode.py",
     "lookahead.py",
     "locales.py",
-    "nemotron_asr/file_rows.py",
     "nemotron_asr/model_state_v2.py",
+    "nemotron_asr/output_ring.py",
     "nemotron_asr/nemotron_asr.py",
 )
 

@@ -28,10 +28,10 @@ Authority boundaries, stated exactly:
   against the plan authority by the transaction's row-status bits, so
   host/device drift masks rows instead of corrupting sessions.
 
-Registry mutations are atomic per hook call. Prompt transitions remain
-provisional until the transaction's status is consumed at the normal
-scheduling boundary: a failed row clears the proposal and preserves
-the prior admitted prompt, while a clean row publishes it.
+Registry mutations are atomic per hook call. A prompt transition takes
+effect when its row is planned: a row that then fails on the device sets its
+stream's failure mark, so no later row of the stream runs on the prompt the
+registry recorded (Input-driven streams, Failure).
 
 Torch + stdlib only at import (CPU tensors): the whole module runs under
 the macOS loader chain and is differentially tested locally. The item rule
@@ -50,8 +50,8 @@ from dataclasses import dataclass, field, fields
 import torch
 
 from vllm_nemotron_asr_streaming.nemotron_asr.advance import (
+    ACCEPTED_ENVELOPE_VERSIONS,
     ENV_ADMISSION_MS_MOD,
-    ENV_CHUNK_SEQUENCE,
     ENV_FINAL_TAIL,
     ENV_GEOMETRY_ID,
     ENV_PROMPT_INDEX,
@@ -78,35 +78,6 @@ _DEADLINE_BUDGET_NS_BY_GEOMETRY: tuple[int, ...] = tuple(
     round(samples / _SAMPLES_PER_MS * 1_000_000)
     for samples in RAW_SAMPLES_PER_CHUNK.values()
 )
-
-
-#: Ready deadline of a FILE row's chunk: far beyond any stream deadline, so a
-#: FILE row never makes its geometry's bucket more urgent (FILE-ROW-001: a
-#: file request's rows carry no unit deadline). An absolute nanosecond stamp,
-#: comparable with the stream deadlines it is ordered against.
-FILE_READY_DEADLINE_NS = 1 << 62
-
-
-def file_envelope_header(
-    *,
-    valid_samples: int,
-    geometry_id: int,
-    final_tail: bool,
-    prompt_index: int,
-    chunk_sequence: int,
-    now_ms: int,
-) -> tuple[float, ...]:
-    """The CHUNK header a FILE row's chunk carries: the same seven values a
-    stream unit carries, so the file runs the streaming transition."""
-    header = [0.0] * ENVELOPE_HEADER_SLOTS
-    header[ENV_VERSION] = float(ENVELOPE_VERSION)
-    header[ENV_VALID_SAMPLES] = float(valid_samples)
-    header[ENV_GEOMETRY_ID] = float(geometry_id)
-    header[ENV_FINAL_TAIL] = 1.0 if final_tail else 0.0
-    header[ENV_PROMPT_INDEX] = float(prompt_index)
-    header[ENV_CHUNK_SEQUENCE] = float(chunk_sequence)
-    header[ENV_ADMISSION_MS_MOD] = float(int(now_ms) % ADMISSION_EPOCH_MODULUS_MS)
-    return tuple(header)
 
 
 def stream_order_key(header: Sequence[float], *, now_ns: int) -> tuple[int, int]:
@@ -415,8 +386,10 @@ def request_shape_fault(
     (:func:`feature_placement_fault`), and:
 
     - a fresh request (``num_computed_tokens`` 0) whose first token is the
-      file carrier is a file: its prompt is that token alone, and its one
-      feature carries a file's item;
+      file carrier is a file. This vLLM build cannot serve one (its
+      transcription route does not split a file at exact sample positions),
+      so the rule refuses it with
+      :data:`~vllm_nemotron_asr_streaming.transcription.FILE_TRANSCRIPTION_UNSUPPORTED`;
     - any other request is a stream. A fresh stream's first token is the
       stream carrier, so its first row is a CHUNK, which registers the
       stream with the session registry. From ``num_computed_tokens`` on, no
@@ -424,23 +397,15 @@ def request_shape_fault(
       exactly one feature, every feature sits on one, and each carries a
       stream unit's item.
 
-    Every item must pass :func:`encoder_item_fault`. Every request, stream
-    or file, holds exactly one token from its ``num_computed_tokens`` on
-    (core refuses an empty prompt, so the rule refuses more than one): a
-    fresh request is one token long, and a continuing turn is the frontier
-    token and one new token. The model declares chunked prefill
-    (``persistent_state_chunked_prefill``), so core may schedule a prefix
-    of a longer input as a row of its own; a valid first chunk would then
-    commit state, and whether the request fails would depend on the split.
-    The verdict recorded at ``add_request`` instead fails the request on the
-    first step that schedules any chunk of it, so every split ends as the unsplit input does
-    (REG-STATE-023). The rule refuses no other token of a stream: the one
-    new token of a continuing turn may be a label or a control token, which
-    the transaction's protocol checks judge (a forced EOU, TXG-COV-012). It
-    reads the prompt, the placements and the items' metadata, never an
-    item's values. A feature without position metadata raises
-    ``ValueError``: core's msgpack decoder refuses one, so only core can
-    deliver it."""
+    Every item must pass :func:`encoder_item_fault`. Every stream request
+    holds exactly one token from its ``num_computed_tokens`` on (core refuses
+    an empty prompt, so the rule refuses more than one): a fresh request is
+    one token long. A request that breaks the rule fails on the first step
+    that schedules it (REG-STATE-023). It reads the prompt, the placements and
+    the items' metadata, never an item's values. A feature without position
+    metadata raises ``ValueError``: core's msgpack decoder refuses one, so
+    only core can deliver it. A later input reaches no model-state call; its
+    rows are judged by :func:`later_input_fault`."""
     for index, feature in enumerate(mm_features):
         if getattr(feature, "mm_position", None) is None:
             raise ValueError(f"multimodal feature {index} has no position metadata")
@@ -451,16 +416,11 @@ def request_shape_fault(
     chunk, file_carrier = int(chunk_token_id), int(file_carrier_id)
     tokens = [int(token) for token in prompt]
     if start == 0 and tokens[:1] == [file_carrier]:
-        if len(tokens) != 1:
-            return f"file prompt holds {len(tokens)} tokens, not its carrier alone"
-        if len(mm_features) != 1:
-            return f"file request carries {len(mm_features)} features, not one"
-        offset = int(mm_features[0].mm_position.offset)
-        if offset != 0:
-            return f"file feature at position {offset} is not on its carrier"
-        return _item_of_kind_fault(
-            mm_features[0], FILE_ITEM_FIELDS, carrier_width=carrier_width
+        from vllm_nemotron_asr_streaming.transcription import (
+            FILE_TRANSCRIPTION_UNSUPPORTED,
         )
+
+        return FILE_TRANSCRIPTION_UNSUPPORTED
     if start == 0 and tokens[:1] != [chunk]:
         return "a fresh stream request's first token is not the stream carrier"
     rest = tokens[start:]
@@ -492,6 +452,55 @@ def request_shape_fault(
     return None
 
 
+# @spec REG-STATE-008, REG-STATE-015
+def later_input_fault(
+    mm_features: Sequence[object],
+    *,
+    num_computed_tokens: int,
+    layout_length: int,
+    carrier_width: int,
+) -> str | None:
+    """Why a later input of an input-driven stream, as core delivers it to
+    the row (the row's features, its ``num_computed_tokens`` and the length
+    of its compacted layout), is not one unit, or ``None``.
+
+    Core delivers a later input with no model-state call: it replaces the
+    row's tokens with the compacted layout, the frontier token followed by
+    the input's tokens, of which the first is computed, and replaces the
+    row's features with the input's, moved past the frontier. A unit is one
+    carrier token with its one feature, so the row's layout is two tokens
+    long, ``num_computed_tokens`` is 1, and its one feature sits at position
+    1, placed as the processor places it (:func:`feature_placement_fault`),
+    with a stream unit's item (:func:`encoder_item_fault`).
+
+    These checks run on the host, from what core keeps on the host. Core
+    keeps no host copy of the input's token, so whether that token is the
+    stream carrier is checked on the device (``ROW_STATUS_ROLE_MISMATCH``),
+    where a mismatch fails the row alone."""
+    for index, feature in enumerate(mm_features):
+        if getattr(feature, "mm_position", None) is None:
+            raise ValueError(f"multimodal feature {index} has no position metadata")
+    start = int(num_computed_tokens)
+    if start != 1:
+        return f"a later input starts at position {start}, not past its frontier token"
+    if int(layout_length) != start + 1:
+        return (
+            f"a later input holds {int(layout_length) - start} tokens past its "
+            "frontier token, not one"
+        )
+    placement = feature_placement_fault(mm_features)
+    if placement is not None:
+        return placement
+    if len(mm_features) != 1:
+        return f"a later input carries {len(mm_features)} features, not one"
+    offset = int(mm_features[0].mm_position.offset)
+    if offset != start:
+        return f"a later input's feature at position {offset} is not on its carrier"
+    return _item_of_kind_fault(
+        mm_features[0], STREAM_ITEM_FIELDS, carrier_width=carrier_width
+    )
+
+
 # @spec REG-STATE-015
 def check_envelope_header(
     header: Sequence[float] | None,
@@ -512,7 +521,7 @@ def check_envelope_header(
             f"envelope header for {request_id!r} has {len(header)} slots, "
             f"expected {ENVELOPE_HEADER_SLOTS}"
         )
-    if _header_int(header, ENV_VERSION, "version") != ENVELOPE_VERSION:
+    if _header_int(header, ENV_VERSION, "version") not in ACCEPTED_ENVELOPE_VERSIONS:
         raise RequestRowFault(
             f"envelope header for {request_id!r} carries version "
             f"{header[ENV_VERSION]!r}, expected {ENVELOPE_VERSION}"
@@ -527,7 +536,6 @@ def check_envelope_header(
             f"envelope header for {request_id!r} carries a non-boolean final "
             f"flag {final}"
         )
-    _header_int(header, ENV_CHUNK_SEQUENCE, "chunk_sequence")
     geometry = _header_int(header, ENV_GEOMETRY_ID, "geometry_id")
     if not 0 <= geometry < num_geometries:
         raise RequestRowFault(
@@ -574,9 +582,8 @@ def _reconstruct_deadline_ns(
 def _row_deadline_ns(
     row: ObservedRow, admission_ms_mod: int, *, now_ns: int, geometry: int
 ) -> int:
-    """A CHUNK row's ready deadline; a FILE row has none (it sorts last)."""
-    if row.is_file:
-        return FILE_READY_DEADLINE_NS
+    """A CHUNK row's ready deadline."""
+    del row
     return _reconstruct_deadline_ns(admission_ms_mod, now_ns=now_ns, geometry=geometry)
 
 
@@ -588,7 +595,10 @@ class ObservedRow:
     of the CPU feature overlapping a CHUNK row's scheduled token,
     irrespective of encoder-cache hit/miss; ``None`` for non-CHUNK rows.
     ``has_prior_state`` mirrors the scheduler's freshness authority
-    (``num_computed_tokens > 0``).
+    (``num_computed_tokens > 0``). ``scheduled_token_id`` is the stream
+    carrier for every unit row of an input-driven stream: core keeps no host
+    copy of a later input's token, so the transaction checks the token on
+    the device (``ROW_STATUS_ROLE_MISMATCH``).
     """
 
     request_id: str
@@ -602,15 +612,11 @@ class ObservedRow:
     #: ``extra_args["label_confidence"]`` (REG-STATE-020): the row's labels
     #: carry their entropy confidence; otherwise the value is 0.0.
     label_confidence: bool = False
-    is_file: bool = False
-    file_advances: bool = False
     #: Bind the row as non-CHUNK so the transaction fails it alone.
     reject: bool = False
 
     def advances_chunk(self, placeholder_id: int) -> bool:
         """Whether the row's role this step is a CHUNK (host authority)."""
-        if self.is_file:
-            return self.file_advances
         return self.scheduled_token_id == placeholder_id
 
 
@@ -641,9 +647,6 @@ class PlanContext:
     label_confidence: torch.Tensor = field(
         default_factory=lambda: torch.zeros(0, dtype=torch.bool)
     )
-    is_file: torch.Tensor = field(
-        default_factory=lambda: torch.zeros(0, dtype=torch.bool)
-    )
     #: Per-row planned-rejection bits (TXG-COV-010): a row that planning
     #: failed stays in the plan, bound non-CHUNK, with its bit set. Empty
     #: when no row failed at planning.
@@ -658,11 +661,6 @@ class _Session:
     generation: int
     geometry_id: int
     prompt_index: int
-    pending_prompt_index: int | None = None
-    progress_unit: int = -1
-    progress_counter: int = 0
-    progress_key: tuple[int, int, int] = (-1, -1, -1)
-    progress_flushed: bool = False
 
 
 def _header_int(header: Sequence[float], slot: int, name: str) -> int:
@@ -700,50 +698,6 @@ class SessionRegistry:
             session = self._sessions.pop(req_id)
             self._blocks.pop(session.block_id, None)
 
-    # @spec PORT-SESS-016
-    def publish_progress(
-        self,
-        request_id: str,
-        generation: int,
-        raw: tuple[int, int, int],
-        *,
-        starts_chunk: bool,
-    ) -> tuple[int, int, int] | None:
-        """Consume one status-clean transaction after registry lease validation.
-
-        The worker's consume-once commit sink is the authority for control
-        commits. Logical units include forced controls as well as CHUNKs;
-        frontend counters alone cannot identify those ticketless units.
-        """
-        session = self._sessions.get(request_id)
-        if (
-            session is None
-            or session.generation != generation
-            or session.progress_flushed
-        ):
-            return None
-        sequence, cursor, phase = raw
-        if starts_chunk:
-            if sequence <= session.progress_counter:
-                return None
-            session.progress_counter = sequence
-            session.progress_unit += 1
-        elif phase in (4, 5):
-            session.progress_unit += 1
-            phase -= 3
-            if phase == 1:
-                # Forced EOU commit alone is not a CHUNK, cursor advance,
-                # or legal park. Retain its unit identity without progress.
-                return None
-        elif phase == 3:
-            session.progress_unit += 1
-            session.progress_flushed = True
-        key = (session.progress_unit, cursor, phase)
-        if key <= session.progress_key:
-            return None
-        session.progress_key = key
-        return key
-
     def live_block_ids(self) -> list[int]:
         """The registry's allocated-block liveness authority, sorted."""
         return sorted(self._blocks)
@@ -779,27 +733,6 @@ class SessionRegistry:
             self.validate_lease(bindings)
         except ValueError:
             return False
-        return True
-
-    def resolve_status(
-        self,
-        *,
-        request_id: str,
-        admission_generation: int,
-        clean: bool,
-    ) -> bool:
-        """Resolve one staged prompt proposal at status consumption.
-
-        Returns ``False`` for a stale request/generation report instead
-        of raising: this runs after resident commit at the scheduling
-        boundary, where ABA drift is a recorded fatal fact.
-        """
-        session = self._sessions.get(request_id)
-        if session is None or session.generation != admission_generation:
-            return False
-        if clean and session.pending_prompt_index is not None:
-            session.prompt_index = session.pending_prompt_index
-        session.pending_prompt_index = None
         return True
 
     @staticmethod
@@ -868,7 +801,7 @@ class SessionRegistry:
                 )
         new_sessions: dict[str, _Session] = {}
         new_blocks: dict[int, str] = {}
-        prompt_updates: dict[str, int | None] = {}
+        prompt_updates: dict[str, int] = {}
         staged_generation = self._generation
 
         def visible_session(request_id: str) -> _Session | None:
@@ -1000,11 +933,6 @@ class SessionRegistry:
                     f"{session.block_id} to {row.block_id} — resident "
                     "state never migrates outside park serialization"
                 )
-            if session.pending_prompt_index is not None:
-                raise ValueError(
-                    f"request {row.request_id!r} has a prompt status pending from the "
-                    "previous CHUNK"
-                )
             if is_chunk:
                 header_geometry, prompt, admission_ms_mod = self._parse_chunk_header(
                     row,
@@ -1033,9 +961,11 @@ class SessionRegistry:
                     )
                     continue
                 prior = session.prompt_index
-                # Provisional only: resolve_status publishes it after a
-                # clean transaction status, or clears it on failure.
-                prompt_updates[row.request_id] = prompt if prompt != prior else None
+                # The transition takes effect at planning: a row that fails on
+                # the device marks its stream failed, so no later row runs on
+                # the recorded prompt.
+                if prompt != prior:
+                    prompt_updates[row.request_id] = prompt
                 bindings.append(
                     PreparedRowBinding(
                         request_id=row.request_id,
@@ -1078,8 +1008,8 @@ class SessionRegistry:
             self.prune(keep)
         self._sessions.update(new_sessions)
         self._blocks.update(new_blocks)
-        for request_id, pending_prompt in prompt_updates.items():
-            self._sessions[request_id].pending_prompt_index = pending_prompt
+        for request_id, prompt in prompt_updates.items():
+            self._sessions[request_id].prompt_index = prompt
         self._generation = staged_generation
         return tuple(bindings)
 
@@ -1150,7 +1080,6 @@ def prepare_plan_context(
         label_confidence=torch.tensor(
             [row.label_confidence for row in rows], dtype=torch.bool
         ),
-        is_file=torch.tensor([row.is_file for row in rows], dtype=torch.bool),
         planned_rejection=torch.tensor(failed if any(failed) else [], dtype=torch.bool),
     )
 
@@ -1229,7 +1158,7 @@ def build_row_plan(
         endpoint_mode=context.endpoint_mode,
         endpoint_threshold_frames=context.endpoint_threshold_frames,
         endpoint_residue_frames=context.endpoint_residue_frames,
-        is_file=context.is_file,
+        label_confidence=context.label_confidence,
         **_planned_rejection_field(context),
     )
 

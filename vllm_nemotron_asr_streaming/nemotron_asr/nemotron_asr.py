@@ -6,17 +6,15 @@ Cross-chunk state lives in one engine-managed aggregate page per request.
 The MRv2 ModelState projects bounded core slot views into each transaction.
 The full-context path survives only as an EVAL-tier parity probe.
 
-RNN-T emission is D-b (PORT-DEC-001/002/003): the forward that ingests
-audio runs featurizer -> encoder -> LID -> the complete greedy
-label-looping decode in-model, parks the emitted labels in a per-request
-replay queue, and every generation step emits the next queued label via
-a forced-logits row from ``compute_logits`` (0 at the chosen id, -inf
-elsewhere); the park token — the checkpoint's ``eos_token_id`` — ends
-the burst through the resumable stop path. Greedy sampling is enforced
-by the replay-echo guard (PORT-DEC-005/007).
+The model serves a stream as an input-driven stream (registration design,
+Input-driven streams): each scheduled row applies one unit. The forward runs
+featurizer -> encoder -> LID -> the complete greedy label-looping decode
+in-model and writes every label of the unit, with its count, per-label values,
+failure flag and status, into the step's output ring slot; the model's
+sampler returns views of that slot to core, so one row reports all of its
+unit's labels.
 """
 
-import dataclasses
 import json
 import time
 from collections.abc import Mapping
@@ -36,22 +34,14 @@ from vllm.model_executor.models.interfaces import (
 from vllm_nemotron_asr_streaming.nemotron_asr.advance import (
     DecodeRequest,
     DecodeResolver,
-    EmissionAdapter,
     HostStaging,
     ResolvedDecode,
-    make_mrv1_adapter,
 )
 from vllm_nemotron_asr_streaming.nemotron_asr.batch_invariance import (
     BatchInvariantExecution,
     bind_batch_invariant_mode,
     execution_mode,
     installed_batch_invariant_mode,
-)
-from vllm_nemotron_asr_streaming.nemotron_asr.commit_sink import (
-    BoundedCommitSink,
-    CommitCollection,
-    QueueCount,
-    resolve_status_reports,
 )
 from vllm_nemotron_asr_streaming.nemotron_asr.convert import (
     LID_REQUIRED_PATTERN,
@@ -78,6 +68,11 @@ from vllm_nemotron_asr_streaming.locales import (
 from vllm_nemotron_asr_streaming.nemotron_asr.manifests import (
     CADENCES,
     REALTIME_MAX_TOKENS,
+    SESSION_LIMITS,
+)
+from vllm_nemotron_asr_streaming.nemotron_asr.output_ring import (
+    TOKEN_VALUE_NAMES,
+    core_carries_token_values,
 )
 from vllm_nemotron_asr_streaming.nemotron_asr.plan import (
     ObservedRow,
@@ -86,7 +81,6 @@ from vllm_nemotron_asr_streaming.nemotron_asr.plan import (
     SessionRegistry,
     envelope_width_fault,
     prepare_plan_context,
-    resolve_row_envelope_header,
 )
 from vllm_nemotron_asr_streaming.nemotron_asr.precision import (
     FP32_BRINGUP,
@@ -369,13 +363,19 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
     persistent_state_reads_positions = False
     # @spec REG-TASK-004
     persistent_state_accepts_synthetic_warmup = False
-    # @spec REG-TASK-005: a stop-free EOS (the park) is the only resumable
-    # stop.
-    persistent_state_resumable_stops = frozenset({"eos"})
-    # @spec REG-TASK-006: every input the model accepts holds one token to
-    # prefill (the request-shape rule, REG-STATE-015), so every split of it
-    # into prefill chunks is the unsplit input.
-    persistent_state_chunked_prefill = True
+    # @spec REG-INPUT-001: core adds a stream once and delivers each later
+    # input to the same row; a row's state update and labels depend only on
+    # its page and its input.
+    persistent_state_stream_mode = "input_driven"
+    # @spec REG-RING-002: the row bound, the most labels one row returns: a
+    # unit's full burst at the largest geometry plus one EOU control.
+    persistent_state_max_row_output_tokens = SESSION_LIMITS["queue_capacity"]
+    # @spec REG-INPUT-002: the labels never become input.
+    realtime_feeds_output_tokens = False
+    if core_carries_token_values():
+        # Per-label values beside each label, when the running core carries
+        # ``SamplerOutput.token_values``.
+        token_value_names = TOKEN_VALUE_NAMES
     is_attention_free = True
     # @spec FILE-IF-002
     supported_languages = _supported_languages()
@@ -493,31 +493,6 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
         self._registry = SessionRegistry()
         self._plan_slot = PlanContextSlot()
         self._plan_step = 0
-        self._emission_adapter: EmissionAdapter = make_mrv1_adapter(
-            hidden_size=hf_config.hidden_size,
-            park_id=hf_config.eos_token_id,
-            blank_id=self.core.blank_id,
-            continuation_id=int(hf_config.continuation_token_id),
-        )
-        native_burst_enabled = getattr(hf_config, "experimental_native_burst", False)
-        if not isinstance(native_burst_enabled, bool):
-            raise ValueError("experimental_native_burst must be a boolean")
-        self._native_burst_handoff = None
-        if native_burst_enabled:
-            from vllm_nemotron_asr_streaming.nemotron_asr.native_burst import (
-                NativeBurstHandoff,
-                native_burst_token_budget,
-                validate_native_burst_config,
-            )
-
-            validate_native_burst_config(
-                vllm_config,
-                hf_config=hf_config,
-                require_160ms_profile=True,
-            )
-            self._native_burst_handoff = NativeBurstHandoff(
-                max_tokens=native_burst_token_budget(hf_config)
-            )
         self._max_num_seqs = int(vllm_config.scheduler_config.max_num_seqs)
         server_geometry = _server_geometry(hf_config)
         self._server_geometry = server_geometry
@@ -556,7 +531,6 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
             hf_config,
             graph_binding=self._decode_graph_binding,
         )
-        self._commit_sink: BoundedCommitSink | None = None
         self._host_staging: HostStaging | None = None
         self._vllm_config = vllm_config
         #: The first profiling dummy step's preparation succeeded
@@ -793,59 +767,20 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
     # @spec FILE-IF-004, FILE-IF-005, FILE-PROMPT-001
     @classmethod
     def get_generation_prompt(cls, stt_params: Any) -> Any:
-        from vllm_nemotron_asr_streaming.transcription import build_file_prompt
-
-        return build_file_prompt(stt_params)
-
-    def prepare_row_plan_context(
-        self,
-        *,
-        req_ids: Any,
-        token_ids_cpu: Any,
-        num_computed_tokens_cpu: Any,
-        num_scheduled_tokens: Any,
-        requests: Any,
-        scheduled_encoder_inputs: Any,
-    ) -> None:
-        """MRV1 oracle projection into the common transaction plan."""
-        rows: list[ObservedRow] = []
-        for index, request_id in enumerate(req_ids):
-            if int(num_scheduled_tokens[index]) != 1:
-                raise ValueError("every streaming row must be single-token")
-            computed = int(num_computed_tokens_cpu[index])
-            token = int(token_ids_cpu[index, computed])
-            request = requests[request_id]
-            groups = request.block_ids
-            if len(groups) != 1 or len(groups[0]) != 1:
-                raise ValueError("persistent state requires one slot per request")
-            endpoint_mode, endpoint_threshold, endpoint_residue = (
-                self._endpoint_controls(request)
-            )
-            rows.append(
-                ObservedRow(
-                    request_id=str(request_id),
-                    block_id=int(groups[0][0]),
-                    scheduled_token_id=token,
-                    has_prior_state=computed > 0,
-                    envelope_header=resolve_row_envelope_header(
-                        scheduled_token_id=token,
-                        placeholder_id=int(self.config.audio_chunk_token_id),
-                        num_computed_tokens=computed,
-                        mm_features=request.mm_features,
-                        scheduled_encoder_input_ids=scheduled_encoder_inputs.get(
-                            request_id, ()
-                        ),
-                        carrier_width=int(self.config.hidden_size),
-                    ),
-                    endpoint_mode=endpoint_mode,
-                    endpoint_threshold_frames=endpoint_threshold,
-                    endpoint_residue_frames=endpoint_residue,
-                    label_confidence=self._label_confidence(request),
-                )
-            )
-        self._stage_plan(
-            rows, resident_request_ids=tuple(str(value) for value in requests)
+        """Refuse the file transcription route: a file must be split into
+        units at exact sample positions, which this vLLM build's route does
+        not do."""
+        from vllm_nemotron_asr_streaming.transcription import (
+            FILE_TRANSCRIPTION_UNSUPPORTED,
         )
+
+        del stt_params
+        raise ValueError(FILE_TRANSCRIPTION_UNSUPPORTED)
+
+    @property
+    def row_bound(self) -> int:
+        """The row bound (``persistent_state_max_row_output_tokens``)."""
+        return int(self.persistent_state_max_row_output_tokens)
 
     def _stage_plan(
         self,
@@ -855,8 +790,6 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
     ) -> Any:
         import time
 
-        if self._commit_sink is not None and self._commit_sink.has_staged:
-            raise RuntimeError("previous transaction status was not consumed")
         self._plan_step += 1
         context = prepare_plan_context(
             self._registry,
@@ -934,37 +867,36 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
         except ValueError as error:
             raise RequestRowFault(f"request's {error}") from None
 
-    # @spec REG-STATE-014, REG-STATE-015, TXG-COV-010, FILE-ENG-002
+    # @spec REG-STATE-014, REG-STATE-015, TXG-COV-010
     def _stage_v2_projection(self, projection: Any) -> Any:
+        """Observe the step's rows for the session registry. Every clean row
+        is a unit row: the host plans it as a carrier row, and the device
+        checks the row's token (``ROW_STATUS_ROLE_MISMATCH``)."""
         input_batch = projection.input_batch
         metadata = projection.request_metadata
         if metadata is None:
             raise RuntimeError("MRv2 projection omitted request metadata")
-        # The rows the model state failed at planning, and each clean stream
-        # CHUNK row's screened header.
+        # The rows the model state failed at planning, and each clean row's
+        # screened header.
         planning_failed = getattr(projection, "planning_failed", None) or ()
         stream_headers = projection.stream_headers
+        carrier = int(self.config.audio_chunk_token_id)
         rows: list[ObservedRow] = []
         for index, (request_id, binding) in enumerate(
             zip(projection.req_ids, projection.bindings)
         ):
             request = metadata[request_id]
-            token = projection.token_ids[index]
-            file_row = projection.file_rows.get(request_id)
-            if request_id in planning_failed or (
-                file_row is not None and file_row.failed
-            ):
+            if request_id in planning_failed:
                 # Failed at planning: the row stays at its position, bound
                 # non-CHUNK with its planned-rejection bit, which the
-                # transaction rejects; its tokens are not classified.
+                # transaction rejects.
                 rows.append(
                     ObservedRow(
                         request_id=request_id,
                         block_id=int(binding.slot_id),
-                        scheduled_token_id=token,
+                        scheduled_token_id=-1,
                         has_prior_state=not bool(binding.fresh),
                         envelope_header=None,
-                        is_file=file_row is not None,
                         reject=True,
                     )
                 )
@@ -974,25 +906,6 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
                     f"row {request_id!r} schedules more than one token but did "
                     "not fail at planning"
                 )
-            if file_row is not None:
-                # FILE-ROW-001: a FILE row's role and header come from the
-                # step plan, not from the request's multimodal feature; it runs
-                # with endpointing disabled (FILE-ENG-002), and screening has
-                # already failed it for a malformed policy.
-                plan = file_row.file_plan
-                assert plan is not None
-                rows.append(
-                    ObservedRow(
-                        request_id=request_id,
-                        block_id=int(binding.slot_id),
-                        scheduled_token_id=token,
-                        has_prior_state=not bool(binding.fresh),
-                        envelope_header=file_row.header,
-                        is_file=True,
-                        file_advances=plan.advances_audio,
-                    )
-                )
-                continue
             endpoint_mode, endpoint_threshold, endpoint_residue = (
                 self._endpoint_controls(request)
             )
@@ -1000,7 +913,7 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
                 ObservedRow(
                     request_id=request_id,
                     block_id=int(binding.slot_id),
-                    scheduled_token_id=token,
+                    scheduled_token_id=carrier,
                     has_prior_state=not bool(binding.fresh),
                     envelope_header=stream_headers.get(request_id),
                     endpoint_mode=endpoint_mode,
@@ -1737,75 +1650,10 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
         }
         return execution_mode(getattr(self, "core", None)).readiness_receipt(receipt)
 
-    def _ensure_commit_sink(self, device: torch.device) -> BoundedCommitSink:
-        if self._commit_sink is None:
-            self._commit_sink = BoundedCommitSink(
-                self._registry,
-                max_rows=self._max_num_seqs,
-                device=device,
-            )
-        return self._commit_sink
-
     def _ensure_host_staging(self) -> HostStaging:
         if self._host_staging is None:
             self._host_staging = HostStaging(self._max_num_seqs)
         return self._host_staging
-
-    # @spec REG-MS-007
-    def commit_status_awaits_collection(self) -> bool:
-        """Whether a step's commit status awaits its collection by
-        ``collect_commit_status``: the step staged a commit or recorded its
-        completion event, and no collection has taken it. A model whose
-        initialization did not complete has no sink and nothing pending."""
-        sink = getattr(self, "_commit_sink", None)
-        return sink is not None and sink.awaits_collection
-
-    # @spec FILE-QC-005, REG-ENG-020
-    def collect_commit_status(self) -> CommitCollection:
-        """Consume the staged step once: the resolved statuses, the requests
-        to fail and one ``QueueCount`` per report resolved to status 0 that
-        carries a count; all three empty without a staged commit, after
-        waiting for the completion event of a step that recorded one without
-        staging (an all-failed step)."""
-        sink = self._commit_sink
-        if sink is None:
-            return CommitCollection()
-        if not sink.has_staged:
-            sink.wait_fence()
-            return CommitCollection()
-        reports, _records, lease_ok = sink.collect()
-        statuses, failed = resolve_status_reports(
-            self._registry, reports, lease_ok=lease_ok
-        )
-        queue_counts = tuple(
-            QueueCount(
-                request_id=report.request_id,
-                admission_generation=report.admission_generation,
-                count=int(report.queue_count),
-            )
-            for report in reports
-            if statuses.get(report.request_id) == 0 and report.queue_count is not None
-        )
-        self._committed_progress = {}
-        for report in reports:
-            if statuses.get(report.request_id) != 0 or report.progress_key is None:
-                continue
-            key = self._registry.publish_progress(
-                report.request_id,
-                report.admission_generation,
-                report.progress_key,
-                starts_chunk=report.starts_chunk,
-            )
-            if key is not None:
-                self._committed_progress[report.request_id] = key
-        return CommitCollection(
-            statuses=statuses, failed=failed, queue_counts=queue_counts
-        )
-
-    def consume_committed_progress(self) -> dict[str, tuple[int, int, int]]:
-        progress = getattr(self, "_committed_progress", {})
-        self._committed_progress = {}
-        return progress
 
     # @spec FILE-PROMPT-004
     def embed_multimodal(self, **kwargs: Any) -> Any:
@@ -1883,40 +1731,40 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
         persistent_state_projection: Any = None,
         **kwargs: Any,
     ) -> torch.Tensor:
+        """Run one step and return the output ring's forward-return buffer
+        (every path returns it; core reads it only to index the sampled
+        rows). Each real step's rows write their outputs into the step's
+        output slot (Input-driven streams, Output ring)."""
         del positions, intermediate_tensors, kwargs
+        from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+
         from vllm_nemotron_asr_streaming.nemotron_asr.advance import (
             advance_model_rows,
+            write_rejected_rows,
         )
         from vllm_nemotron_asr_streaming.nemotron_asr.plan import (
             build_row_plan,
         )
-        from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
         if inputs_embeds is None:
             raise RuntimeError("Nemotron forward requires embeddings")
-        if (
-            persistent_state_projection is not None
-            and persistent_state_projection.no_page_io
-        ):
-            if not persistent_state_projection.dummy_run:
+        projection = persistent_state_projection
+        if projection is not None and projection.no_page_io:
+            if not projection.dummy_run:
                 raise RuntimeError("no-page-I/O projection must be a dummy invocation")
             # @spec REG-MEM-001, REG-MEM-002, REG-MEM-003, REG-MEM-009, REG-MEM-010
-            if persistent_state_projection.is_profile:
+            if projection.is_profile:
                 self._profile_dummy_step(inputs_embeds.device)
-            return torch.zeros_like(inputs_embeds)
+            return self._forward_return(projection, inputs_embeds)
         if input_ids is None:
             raise RuntimeError("Nemotron forward requires raw ids")
-        if persistent_state_projection is None:
+        if projection is None:
             raise ValueError("Nemotron forward requires an MRv2 state projection")
-        binding = self._transaction_graph_binding
-        if binding is not None and binding.failed:
-            # @spec TXG-FAIL-003, TXG-FAIL-010: a latched worker refuses every
-            # real step that schedules a row, before any other check.
-            from vllm_nemotron_asr_streaming.nemotron_asr.transaction_graph import (
-                LATCHED,
+        if self._transaction_graph_binding is not None:
+            raise RuntimeError(
+                "transaction graphs are not supported for this model on input-"
+                "driven streams yet (transaction graphs: Stage 3 of the D4 port)"
             )
-
-            raise RuntimeError(LATCHED)
         # @spec REG-MEM-011, REG-MEM-006: a real step runs only on a worker
         # whose preparation succeeded, and never captures while serving.
         if not self._execution_memory_prepared:
@@ -1933,9 +1781,13 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
                     "a real step before core's serving capture: the serving "
                     "segment graphs are not captured"
                 )
-        context = self._stage_v2_projection(persistent_state_projection)
-        planning_failed = self._record_planning(persistent_state_projection, context)
-        state_batch = persistent_state_projection.state_batch
+        slot = projection.output_slot
+        if slot is None:
+            raise RuntimeError("a real step's projection carries no output slot")
+        output = self._forward_return(projection, inputs_embeds)
+        context = self._stage_v2_projection(projection)
+        planning_failed = self._record_planning(projection, context)
+        state_batch = projection.state_batch
         if state_batch is None:
             raise RuntimeError("MRv2 projection omitted bounded state views")
         # @spec REG-STATE-010: a fresh row's page may hold a previous owner's
@@ -1943,32 +1795,15 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
         # current stream before the transaction reads it, whether or not the
         # row failed at planning, an all-failed step included.
         state_batch.initialize_fresh_pages()
-        row_ids, row_embeds, last_positions = self._rows_by_position(
-            input_ids, inputs_embeds, persistent_state_projection.input_batch
+        row_ids, row_embeds = self._rows_by_position(
+            input_ids, inputs_embeds, projection.input_batch
         )
-        if (
-            planning_failed
-            and len(planning_failed) == len(context.request_ids)
-            and self._native_burst_handoff is None
-        ):
-            output = self._runner_output(
-                self._all_failed_bypass(context, row_embeds),
-                last_positions,
-                inputs_embeds,
-            )
-            # @spec REG-ENG-020: the step stages no commit, but its device
-            # work read the step's state and inputs (the fresh pages and the
-            # row gather above); its commit event follows that work, and
-            # ``postprocess_state`` waits for it.
-            self._ensure_commit_sink(inputs_embeds.device).record_fence()
+        if planning_failed and len(planning_failed) == len(context.request_ids):
+            # @spec TXG-FAIL-009: no transaction runs; every row reports its
+            # failure flag.
+            write_rejected_rows(slot, len(context.request_ids))
             return output
-        pools = self._state_pools(persistent_state_projection)
-        self._write_file_envelopes(row_embeds, persistent_state_projection)
-        commit_sink = state_batch.commit_sink(
-            self._ensure_commit_sink(inputs_embeds.device)
-        )
-        num_decodes = 0
-        num_prefills = len(context.request_ids)
+        pools = self._state_pools(projection)
         graph_binding = self._decode_graph_binding
         graph_covers_decode = graph_binding is not None
         chunk_rows = int(context.is_chunk.sum().item())
@@ -1977,120 +1812,74 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
             execution_tier = graph_binding.execution_tier(chunk_rows)
         plan = build_row_plan(
             context,
-            num_decodes=num_decodes,
-            num_prefills=num_prefills,
+            num_decodes=0,
+            num_prefills=len(context.request_ids),
             null_block_id=int(NULL_BLOCK_ID),
-            num_pool_blocks=int(pools.replay_queue.shape[0]),
+            num_pool_blocks=int(pools.replay_book.shape[0]),
             execution_tier=execution_tier,
         )
-        if last_positions is not None:
-            # @spec TXG-COV-014: a step with a multi-token row; its rows were
-            # placed by their token positions above (TXG-TXN-010).
-            plan = dataclasses.replace(plan, multi_token=True)
-        native_handoff = self._native_burst_handoff
-        if native_handoff is not None:
-            if persistent_state_projection is None:
-                raise RuntimeError("native burst requires a native runner projection")
-            native_handoff.prepare(persistent_state_projection)
-        binding = self._transaction_graph_binding
         # @spec TXG-COV-012: every transaction of a real step receives the
-        # endpoint arguments (the endpoint history and book pools and the EOU
-        # token), with transaction graphs on or off, so it runs with
-        # ``endpoint_enabled`` true and a row without an endpoint policy takes
-        # the forced-EOU path exactly as in ``B_hook``.
-        transaction: dict[str, Any] = dict(
+        # endpoint arguments (the endpoint book pool and the EOU token), so it
+        # runs with ``endpoint_enabled`` true.
+        advance_model_rows(
+            self.core,
+            row_ids,
+            row_embeds,
+            plan,
             channel_pools=list(pools.channel),
             time_pools=list(pools.convolution),
             len_pools=list(pools.valid_length),
             h_pool=pools.predictor_h,
             c_pool=pools.predictor_c,
-            queue_pool=pools.replay_queue,
             book_pool=pools.replay_book,
             frontend_raw_pool=pools.frontend_raw,
             frontend_mel_pool=pools.frontend_mel,
             frontend_counter_pool=pools.frontend_counters,
             endpoint_book_pool=pools.endpoint_book,
             eou_token_id=int(self.config.eou_token_id),
-            adapter=self._emission_adapter,
             decode_resolver=self._decode_resolver,
             encoder_transition=self._encoder_execution.transition,
             bucket_transition=None,
             placeholder_id=int(self.config.audio_chunk_token_id),
-            park_id=int(self.config.eos_token_id),
-            commit_sink=commit_sink,
+            row_bound=self.row_bound,
+            output=slot,
             staging=self._ensure_host_staging(),
             graph_covers_decode=graph_covers_decode,
-            native_burst_handoff=native_handoff,
-            file_carrier_id=int(self.config.file_carrier_token_id),
-            continuation_id=int(self.config.continuation_token_id),
-            geometry_order=persistent_state_projection.geometry_order,
         )
-        try:
-            if binding is not None:
-                # @spec TXG-COV-003, TXG-EXEC-012: a scheduled step replays
-                # its cells; a step ``execute`` declines (already counted)
-                # runs wholly as the option-off transaction below. ``execute``
-                # is looked up on the binding at call time.
-                result = binding.execute(
-                    self.core, row_ids, row_embeds, plan, **transaction
-                )
-                if result is not None:
-                    return self._runner_output(result, last_positions, inputs_embeds)
-            result = advance_model_rows(
-                self.core,
-                row_ids,
-                row_embeds,
-                plan,
-                **transaction,
+        return output
+
+    # @spec REG-RING-006, REG-MEM-010
+    @staticmethod
+    def _forward_return(projection: Any, inputs_embeds: torch.Tensor) -> torch.Tensor:
+        """The output ring's forward-return buffer, one element per token
+        position. A dummy step of a model state whose ring is not yet
+        allocated returns zeros of the same shape."""
+        num_tokens = int(inputs_embeds.shape[0])
+        ring = None if projection is None else projection.ring
+        if ring is None:
+            return torch.zeros(
+                (num_tokens, 1), dtype=torch.float32, device=inputs_embeds.device
             )
-            return self._runner_output(result, last_positions, inputs_embeds)
-        except BaseException:
-            if native_handoff is not None:
-                native_handoff.clear()
-            raise
+        return ring.forward_output(num_tokens)
 
     # @spec REG-STATE-014, TXG-TXN-010
     @staticmethod
     def _rows_by_position(
         input_ids: torch.Tensor, inputs_embeds: torch.Tensor, input_batch: Any
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
-        """Each row's runner inputs at its last token position, the position
-        core samples. In a one-token step row ``i`` is position ``i`` and the
-        runner's tensors pass through; otherwise (a row that failed at
-        planning for scheduling several tokens) each row's ``input_ids`` and
-        ``inputs_embeds`` are gathered from ``query_start_loc[i + 1] - 1``,
-        whose index is returned for the output."""
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Each row's runner inputs at its last token position. In a
+        one-token step row ``i`` is position ``i`` and the runner's tensors
+        pass through; otherwise (a row that failed at planning for
+        scheduling several tokens) each row's ``input_ids`` and
+        ``inputs_embeds`` are gathered from ``query_start_loc[i + 1] - 1``.
+        A row's outputs go to its step position ``i`` in the output slot,
+        whatever its token count."""
         counts = getattr(input_batch, "num_scheduled_tokens", None)
         if counts is None or all(int(c) == 1 for c in counts):
-            return input_ids.long(), inputs_embeds, None
+            return input_ids.long(), inputs_embeds
         ends = torch.as_tensor(counts, dtype=torch.int64).cumsum(0) - 1
         last = ends.to(inputs_embeds.device)
-        return input_ids.long()[last], inputs_embeds[last], last
-
-    def _runner_output(
-        self,
-        rows: torch.Tensor,
-        last_positions: torch.Tensor | None,
-        inputs_embeds: torch.Tensor,
-    ) -> torch.Tensor:
-        """The runner-facing output: one row per scheduled token, each row's
-        output at its last token position and the rejected-row output at
-        every other position (TXG-TXN-010)."""
-        if last_positions is None:
-            return rows
-        from vllm_nemotron_asr_streaming.nemotron_asr.advance import (
-            rejected_row_output,
-        )
-
-        out = rejected_row_output(
-            int(inputs_embeds.shape[0]),
-            int(rows.shape[-1]),
-            park_id=int(self.config.eos_token_id),
-            dtype=rows.dtype,
-            device=rows.device,
-        )
-        out[last_positions] = rows[: int(last_positions.shape[0])]
-        return out
+        return input_ids.long()[last], inputs_embeds[last]
 
     # @spec TXG-FAIL-008
     @staticmethod
@@ -2118,54 +1907,6 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
             )
         return failed
 
-    # @spec TXG-FAIL-009, TXG-FAIL-010, TXG-COV-013
-    def _all_failed_bypass(self, context: Any, inputs_embeds: torch.Tensor) -> Any:
-        """A real step whose every row failed at planning: no transaction runs
-        (neither the binding's ``execute`` nor the option-off transaction),
-        nothing is reserved or staged, and each scheduled row gets the
-        rejected-row output in the runner's order. ``postprocess_state`` fails
-        the requests from the planning-failed set (TXG-FAIL-008).
-
-        The forward refuses a real step on a latched worker before it plans
-        one (TXG-FAIL-003, TXG-FAIL-010), so a latched worker never gets
-        here. Where transaction graphs are on, the binding counts the step as
-        a bypass, not a fallback (TXG-COV-013)."""
-        from vllm_nemotron_asr_streaming.nemotron_asr.advance import (
-            rejected_row_output,
-        )
-
-        binding = getattr(self, "_transaction_graph_binding", None)
-        if binding is not None:
-            record_bypass = getattr(binding, "record_all_failed_step", None)
-            if record_bypass is not None:
-                record_bypass(len(context.request_ids))
-        return rejected_row_output(
-            len(context.request_ids),
-            int(self.config.hidden_size),
-            park_id=int(self.config.eos_token_id),
-            dtype=inputs_embeds.dtype,
-            device=inputs_embeds.device,
-        )
-
-    @staticmethod
-    def _write_file_envelopes(inputs_embeds: torch.Tensor, projection: Any) -> None:
-        """Write each advancing FILE row's chunk envelope (the stream unit's
-        header and samples) into its carrier row, so the row runs the
-        streaming transition (FILE-ROW-003, FILE-ROW-004)."""
-        for index, request_id in enumerate(projection.req_ids):
-            row = projection.file_rows.get(request_id)
-            if row is None or row.header is None:
-                continue
-            carrier = inputs_embeds[index]
-            carrier.zero_()
-            carrier[: len(row.header)] = torch.tensor(
-                row.header, dtype=carrier.dtype, device=carrier.device
-            )
-            if row.samples is not None:
-                count = int(row.samples.shape[0])
-                start = len(row.header)
-                carrier[start : start + count] = row.samples.to(carrier.dtype)
-
     def consume_batch_stats(self) -> list[tuple[str, int]] | None:
         from vllm_nemotron_asr_streaming.nemotron_asr.advance import (
             consume_batch_stats,
@@ -2178,14 +1919,16 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
         hidden_states: torch.Tensor,
         sampling_metadata: Any = None,
     ) -> torch.Tensor:
+        """Zero logits of the served width. Core samples through the model
+        state (``compute_sample_logits``, the output ring); this is only the
+        interface's logits projection, and reads no value of
+        ``hidden_states``."""
         del sampling_metadata
-        from vllm_nemotron_asr_streaming.nemotron_asr.rnnt import (
-            forced_logits_rows,
-            read_decision_carrier,
+        return torch.zeros(
+            (int(hidden_states.shape[0]), self.num_logits),
+            dtype=torch.float32,
+            device=hidden_states.device,
         )
-
-        ids = read_decision_carrier(hidden_states)
-        return forced_logits_rows(ids, num_logits=self.num_logits)
 
     @classmethod
     def get_model_state_cls(cls) -> type[Any]:

@@ -718,9 +718,10 @@ def stream_envelope(
     seed: int = 0,
 ) -> torch.Tensor:
     """One stream unit's carrier row (SESS-PACK-001): header then samples, the
-    header in ``manifests.ENVELOPE_HEADER_FIELDS`` order (version 2, valid
-    samples, geometry, final tail, prompt, chunk sequence, admission stamp),
-    as the session packer builds it.
+    header in ``manifests.ENVELOPE_HEADER_FIELDS`` order (version 3, valid
+    samples, geometry, final tail, prompt, the reserved slot 0, admission
+    stamp). ``sequence`` seeds the samples only: the stream's position is the
+    page's input counter (Input-driven streams, Sequence rule).
 
     ``final`` sets the final-tail slot. A final tail carries fewer samples
     than a full chunk, so a caller that builds one passes ``valid_samples``
@@ -740,12 +741,12 @@ def stream_envelope(
     width = RAW_SAMPLES_PER_CHUNK[tuple(CADENCES)[geometry]]
     valid = width if valid_samples is None else int(valid_samples)
     values = {
-        "version": 2,
+        "version": 3,
         "valid_samples": valid,
         "geometry_id": geometry,
         "final_tail": int(final),
         "prompt_index": prompt,
-        "chunk_sequence": sequence,
+        "chunk_sequence": 0,
         "admission_ms_mod": int(time.time() * 1000) % ADMISSION_EPOCH_MODULUS_MS,
     }
     row = torch.zeros(7 + width, dtype=torch.float32)
@@ -978,22 +979,20 @@ class Runner:
         #: The ``QueueCount`` values of every real step's collection, in
         #: order (FILE-QC-005), as ``collect_commit_status`` returned them.
         self.queue_count_log: list[tuple[Any, ...]] = []
-        #: Optional ``hook(collection) -> collection``: replaces what the
-        #: model state receives (fault injection). The logs above record the
-        #: model's own collection, before the hook.
-        self.collect_hook: Callable[[Any], Any] | None = None
-        collect = model.collect_commit_status
-
-        def recording_collect() -> Any:
-            result = collect()
-            statuses, failed, counts = collection_parts(result)
-            self.commit_log.append((dict(statuses), set(failed)))
-            self.queue_count_log.append(tuple(counts))
-            if self.collect_hook is not None:
-                result = self.collect_hook(result)
-            return result
-
-        model.collect_commit_status = recording_collect
+        #: Each real step's reported labels per request (the first
+        #: ``num_sampled`` labels of its output row, after core's row-bound
+        #: mask), in order.
+        self.label_log: list[dict[str, list[int]]] = []
+        #: Each real step's per-label values per request, aligned with
+        #: ``label_log`` (empty when the core carries no ``token_values``).
+        self.value_log: list[dict[str, list[list[float]]]] = []
+        #: The ``SamplerOutput`` of every real step, in order.
+        self.sampler_log: list[Any] = []
+        #: core's sampler, as the model state wraps it (``custom_sampler``,
+        #: installed once after model loading).
+        self.base_sampler = RecordingSampler()
+        custom = state.custom_sampler(self.base_sampler)
+        self.sampler = self.base_sampler if custom is None else custom[0]
 
     # -- preparation ---------------------------------------------------------
 
@@ -1181,7 +1180,7 @@ class Runner:
             self._fed.pop(req_id, None)
             self._features.pop(req_id, None)
             self._turn_base.pop(req_id, None)
-        output = self._as_session_turns(output)
+        output = self._as_input_deliveries(output, finished)
         for mm_hash in output.free_encoder_mm_hashes:
             state.encoder_cache.free_encoder_cache(mm_hash)
         self._phase("add_requests")
@@ -1192,6 +1191,16 @@ class Runner:
             state.add_request(index, request)
         if output.scheduled_new_reqs:
             state.apply_staged_writes()
+        # core's update_requests: a delivered input replaces the row's
+        # tokens with the compacted layout and its features with the
+        # input's, with no model-state call.
+        cached = output.scheduled_cached_reqs
+        for req_id, layout in getattr(cached, "new_prompt_token_ids", {}).items():
+            self._prompts[req_id] = list(layout)
+            self._turn_base[req_id] = 0
+            state.encoder_cache.mm_features[req_id].clear()
+        for req_id, features in getattr(cached, "new_mm_features", {}).items():
+            state.encoder_cache.mm_features[req_id].extend(features)
         if output.total_num_scheduled_tokens == 0:
             return None, self._finish(EMPTY_MODEL_RUNNER_OUTPUT)
         batch = self._real_batch(output, computed)
@@ -1208,14 +1217,47 @@ class Runner:
         hidden = self._forward(batch, embeds, kwargs, attn_metadata)
         self._phase("sample")
         logits = state.compute_sample_logits(hidden[batch.logits_indices])
-        # the forced logits decide the token: argmax is what the sampler draws
-        for req_id, token in zip(batch.req_ids, logits.argmax(dim=-1).tolist()):
-            self._sampled[req_id] = int(token)
-        state.postprocess_state(
-            batch.idx_mapping,
-            torch.ones(batch.num_reqs, dtype=torch.int32, device=state.device),
-            None,
+        sampled = self.sampler(logits, batch)
+        self.sampler_log.append(sampled)
+        # core's row-bound mask: a count outside [0, bound] reports nothing.
+        bound = int(
+            getattr(self.model, "row_bound", sampled.sampled_token_ids.shape[1])
         )
+        counts = sampled.num_sampled.clone()
+        counts.masked_fill_((counts < 0) | (counts > bound), 0)
+        labels: dict[str, list[int]] = {}
+        values: dict[str, list[list[float]]] = {}
+        token_values = getattr(sampled, "token_values", None)
+        failed_rows = (
+            [False] * batch.num_reqs
+            if sampled.failed is None
+            else [bool(f) for f in sampled.failed.tolist()]
+        )
+        ring = getattr(state, "_ring", None)
+        statuses = (
+            [0] * batch.num_reqs
+            if ring is None
+            else ring.sampled_slot().status[: batch.num_reqs].tolist()
+        )
+        for row, req_id in enumerate(batch.req_ids):
+            count = int(counts[row])
+            labels[req_id] = sampled.sampled_token_ids[row, :count].tolist()
+            if token_values is not None:
+                values[req_id] = token_values[row, :count].tolist()
+            # The row's last label is the frontier core keeps for the
+            # stream's next input.
+            if labels[req_id]:
+                self._sampled[req_id] = int(labels[req_id][-1])
+        self.label_log.append(labels)
+        self.value_log.append(values)
+        self.commit_log.append(
+            (
+                {r: int(st) for r, st in zip(batch.req_ids, statuses, strict=True)},
+                {r for r, f in zip(batch.req_ids, failed_rows, strict=True) if f},
+            )
+        )
+        self.queue_count_log.append(())
+        state.postprocess_state(batch.idx_mapping, counts, None)
         # core's runner asks once per step, after ``postprocess_state``
         self.failed_log.append(state.take_failed_requests())
         self._phase("finish_step")
@@ -1247,53 +1289,70 @@ class Runner:
             )
         )
 
-    def _as_session_turns(self, output: Any) -> Any:
-        """Re-deliver a session's next turn as the target core does (the
-        registration design, Recorded prompt; REG-STATE-008, REG-STATE-011).
-        A test sends a live request again as a new request with no computed
-        tokens; core folds the turn into the same request and compacts its
-        history: it drops the last sampled token (the park) and every earlier
-        token but the frontier (the last token fed), delivers the frontier
-        followed by the new input as the prompt with ``num_computed_tokens``
-        1 on the same slot, and keeps only the new input's features, at
-        offsets past the frontier. The runner's ``remove_request`` before the
-        ``add_request`` is core's."""
+    def _as_input_deliveries(self, output: Any, finished: set[str]) -> Any:
+        """Deliver a live stream's later input as core's input-driven streams
+        deliver it (Input-driven streams; REG-STATE-008). A test sends a live
+        request again as a new request; core instead keeps the request's row
+        and delivers the input to it as a cached request: the compacted
+        layout (the frontier token, then the input's tokens) with
+        ``num_computed_tokens`` 1, and the input's features moved past the
+        frontier. No ``remove_request`` or ``add_request`` reaches the model
+        state."""
+        import dataclasses as _dc
+
         from vllm.multimodal.inputs import PlaceholderRange
 
         new_reqs = []
-        self._step_features = {}
-        changed = False
+        delivered: dict[str, Any] = {}
         for request in output.scheduled_new_reqs:
-            history = self._fed.get(request.req_id)
-            self._turn_base[request.req_id] = 0
-            if history and int(request.num_computed_tokens) == 0:
-                frontier = int(history[-1])
-                self._turn_base[request.req_id] = 1
-                self._fed[request.req_id] = [frontier]
-                shifted = [
-                    dataclasses.replace(
-                        f,
-                        mm_position=PlaceholderRange(
-                            offset=int(f.mm_position.offset) + 1,
-                            length=int(f.mm_position.length),
-                        ),
-                    )
-                    for f in request.mm_features
-                ]
-                prompt = [frontier, *request.prefill_token_ids]
-                request = dataclasses.replace(
-                    request,
-                    prompt_token_ids=prompt,
-                    prefill_token_ids=prompt,
-                    mm_features=shifted,
-                    num_computed_tokens=1,
-                )
-                changed = True
-            self._step_features[request.req_id] = list(request.mm_features)
-            new_reqs.append(request)
-        if not changed:
+            live = (
+                request.req_id in self.req_states.req_id_to_index
+                and request.req_id not in finished
+            )
+            if not live:
+                self._turn_base[request.req_id] = 0
+                new_reqs.append(request)
+                continue
+            delivered[request.req_id] = request
+        if not delivered:
             return output
-        return dataclasses.replace(output, scheduled_new_reqs=new_reqs)
+        cached = output.scheduled_cached_reqs
+        req_ids = list(cached.req_ids)
+        computed = list(cached.num_computed_tokens)
+        new_block_ids = list(cached.new_block_ids)
+        num_output = list(cached.num_output_tokens)
+        layouts = dict(getattr(cached, "new_prompt_token_ids", {}))
+        features = dict(getattr(cached, "new_mm_features", {}))
+        for req_id, request in delivered.items():
+            history = self._fed.get(req_id) or self._prompts.get(req_id) or [0]
+            frontier = int(self._sampled.get(req_id, history[-1]))
+            layouts[req_id] = [frontier, *request.prefill_token_ids]
+            features[req_id] = [
+                _dc.replace(
+                    f,
+                    mm_position=PlaceholderRange(
+                        offset=int(f.mm_position.offset) + 1,
+                        length=int(f.mm_position.length),
+                    ),
+                )
+                for f in request.mm_features
+            ]
+            req_ids.append(req_id)
+            computed.append(1)
+            new_block_ids.append(None)
+            num_output.append(0)
+        cached = _dc.replace(
+            cached,
+            req_ids=req_ids,
+            num_computed_tokens=computed,
+            new_block_ids=new_block_ids,
+            num_output_tokens=num_output,
+            new_prompt_token_ids=layouts,
+            new_mm_features=features,
+        )
+        return _dc.replace(
+            output, scheduled_new_reqs=new_reqs, scheduled_cached_reqs=cached
+        )
 
     def _finish(self, output: Any) -> Any:
         """The target core has no step completion: nothing is returned."""

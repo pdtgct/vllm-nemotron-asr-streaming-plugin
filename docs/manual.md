@@ -1059,6 +1059,13 @@ which only a client that bypasses the plugin's packer and processor can send.
   qualification states no stage 2 latency figure. The round exercised gRPC `Recognize` and `StreamingRecognize` only; the Riva Realtime WebSocket, the frontend's file route, mixed concurrent traffic and shutdown with open streams have no stage 2 record.
 - A direct engine client's prompt or streaming input of more than one token fails its request;
   every unit the plugin packs is one token.
+- File transcription is refused on this build. The model serves a stream as an input-driven
+  stream of one unit per input, and a complete file needs core's transcription route to split it
+  into units at exact sample positions, which the route does not do yet. `/v1/audio/transcriptions`
+  answers every file request with the error "file transcription is not supported for this model on
+  this vLLM build: it requires the transcription route's exact-sample split", and a direct engine
+  client's file request fails with `model_failure`. The items below describe the route on a build
+  that serves it.
 - Core's `/v1/audio/transcriptions` serves files directly, with no frontend:
   - Requests queued in core hold their decoded audio in the API server with no bound.
     `--max-num-seqs` bounds only the files actively scheduled. If clients are not trusted, put a cap
@@ -1124,6 +1131,10 @@ Each item names a limit this manual states, the trigger that lifts it and what c
 - **Stage 2 routes without a record.** The Riva Realtime WebSocket, the frontend's file route,
   mixed concurrent traffic and shutdown with open streams have no stage 2 record. Trigger: a stage
   2 round that covers them. Change: Limits drops the statement and cites the round.
+- **File transcription on input-driven streams.** The file route is refused. Trigger: core route
+  change for exact-sample split (the transcription route splits a file into units at exact sample
+  positions and sends them as one input-driven stream). Change: Limits and the support boundary
+  drops the refusal, and the model stops refusing the route.
 - **The transcription route's guards and terminal forms.** Trigger: a build the plugin targets
   carries vllm#67144 and vllm#67151. Change: Limits and the support boundary drops the
   partial-text and inactive-guard limits for that build.

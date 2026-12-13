@@ -135,9 +135,14 @@ def weightless_state(vllm_config: Any, layout: Any, *, bound: bool = True) -> An
     model._state_spec = layout
     model._persistent_state_layer = layer(layout, bind=bound)
     model._registry = Registry()
-    model._native_burst_handoff = None
+    model.num_logits = int(model.config.vocab_size)
     cls = Nemotron3_5AsrStreamingForRNNT.get_model_state_cls()
-    return cls(vllm_config, model, None, torch.device("cpu"))
+    state = cls(vllm_config, model, None, torch.device("cpu"))
+    # Core calls ``prepare_execution_memory`` before any real step; the
+    # weightless model has no execution memory of its own, so allocate only
+    # the model state's output ring (REG-RING-008).
+    state._allocate_ring()
+    return state
 
 
 def request(
@@ -202,18 +207,6 @@ def inputs(
     """``prepare_inputs``; returns the step's projection snapshot."""
     projection = state.prepare_inputs(batch(req_ids, computed, scheduled), None)
     return projection["persistent_state_projection"]
-
-
-def collection(
-    *,
-    failed: Iterable[str] = (),
-    statuses: dict[str, int] | None = None,
-    queue_counts: tuple[Any, ...] = (),
-) -> Any:
-    """A ``CommitCollection``-shaped result of ``collect_commit_status``."""
-    return SimpleNamespace(
-        failed=set(failed), statuses=dict(statuses or {}), queue_counts=queue_counts
-    )
 
 
 def postprocess(state: Any, rows: int = 1) -> None:

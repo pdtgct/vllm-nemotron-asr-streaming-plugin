@@ -10,10 +10,10 @@ initialization by the forward, an all-failed step, the envelope-header faults)
 are in ``test_execution_memory`` on ``support.model_harness``.
 
 Model-internal seams these tests read: the model state's request records
-(``_requests``, ``_pending_removal``), its file buffers (``file_buffers``),
-file progress (``_file_progress``, ``_failed_files``), the step's projection
-snapshot (``bindings``, ``planning_failed``, ``state_batch``) and the
-layer's views (``pages``, ``component_pools``).
+(``_requests``), the step's projection snapshot (``bindings``,
+``planning_failed``, ``state_batch``) and the layer's views (``pages``,
+``component_pools``). A stream's later inputs, delivered with no model-state
+call, are ``test_input_driven``.
 """
 
 from __future__ import annotations
@@ -543,42 +543,6 @@ class _Sink:
         return plan
 
 
-def _plan(*pairs):
-    return SimpleNamespace(
-        bindings=[SimpleNamespace(request_id=r, block_id=s) for r, s in pairs]
-    )
-
-
-def _two_row_batch(state):
-    state.add_request(0, sl.request("a", 1))
-    state.add_request(1, sl.request("b", 2))
-    sl.attn(state)
-    return sl.inputs(state, ("a", "b"), (0, 0)).state_batch
-
-
-# @spec REG-STATE-004
-def test_a_commit_matching_the_steps_bindings_is_reserved(state):
-    sink = _Sink()
-    _two_row_batch(state).commit_sink(sink).reserve(_plan(("a", 1), ("b", 2)))
-    assert len(sink.reserved) == 1
-
-
-@pytest.mark.parametrize(
-    "pairs",
-    [(("b", 2), ("a", 1)), (("a", 1), ("b", 3)), (("a", 1),)],
-    ids=["order", "slot", "rows"],
-)
-# @spec REG-STATE-004
-def test_a_commit_differing_from_the_steps_bindings_writes_nothing(state, pairs):
-    sink = _Sink()
-    commit = _two_row_batch(state).commit_sink(sink)
-    try:
-        commit.reserve(_plan(*pairs))
-    except Exception:  # noqa: BLE001 - refusing is allowed; writing is not
-        pass
-    assert sink.reserved == [], "a mismatched commit reached the state"
-
-
 # @spec REG-STATE-005
 def test_the_projection_takes_the_views_and_the_layout_only(state, layout):
     from vllm_nemotron_asr_streaming.nemotron_asr.state_profile import (
@@ -608,39 +572,6 @@ def _compacted(req_id: str, slot: int, *new_input: int):
     return sl.request(req_id, slot, computed=1, tokens=(sl.STREAM_TOKEN, *new_input))
 
 
-# @spec REG-STATE-011, REG-STATE-008
-def test_a_continuing_turn_keeps_the_generation_and_replaces_the_prompt(state):
-    state.add_request(0, sl.request("a", 3))
-    generation = state._requests["a"].handle.generation
-    state.remove_request("a")
-    turn = _compacted("a", 3, 9)
-    state.add_request(0, turn)
-    record = state._requests["a"]
-    assert record.handle.slot == 3 and record.handle.generation == generation
-    assert record.prompt == (sl.STREAM_TOKEN, 9)
-    assert record.metadata is turn
-    assert state._pending_removal is None
-    assert state.model._registry.prunes == []
-
-
-@pytest.mark.parametrize("call", ["prepare_attn", "prepare_inputs", "remove", "add"])
-# @spec REG-STATE-011
-def test_a_finished_stream_retires_at_the_next_call(state, call):
-    state.add_request(0, sl.request("a", 3))
-    state.remove_request("a")
-    assert "a" in state._requests and state._pending_removal == "a"
-    if call == "prepare_attn":
-        sl.attn(state)
-    elif call == "prepare_inputs":
-        sl.inputs(state, ("req_0_random",), (0,))
-    elif call == "remove":
-        state.remove_request("never-added")
-    else:
-        state.add_request(1, sl.request("b", 4))
-    assert "a" not in state._requests and state._pending_removal is None
-    assert state.model._registry.prunes[:1] == [()]
-
-
 # @spec REG-STATE-011
 def test_a_reused_request_id_starts_fresh(state):
     state.add_request(0, sl.request("a", 3))
@@ -658,32 +589,6 @@ def test_a_reused_request_id_on_another_slot_starts_fresh(state):
     state.add_request(0, sl.request("a", 4))
     assert state._requests["a"].handle.slot == 4
     assert state.model._registry.prunes == [()]
-
-
-# @spec REG-STATE-011
-def test_a_second_removal_retires_the_first(state):
-    state.add_request(0, sl.request("a", 3))
-    state.add_request(1, sl.request("b", 4))
-    state.remove_request("a")
-    state.remove_request("b")
-    assert "a" not in state._requests and state._pending_removal == "b"
-
-
-# @spec REG-STATE-011
-def test_a_zero_token_step_defers_retirement_to_the_next_steps_first_call(state):
-    state.add_request(0, sl.request("a", 3))
-    state.add_request(1, sl.request("b", 4))
-    # step 1 finishes "a" and schedules nothing: core returns before
-    # prepare_attn and prepare_inputs
-    state.remove_request("a")
-    assert "a" in state._requests
-    # step 2's first call is core's removal-before-add of a new request
-    state.remove_request("c")
-    assert "a" not in state._requests
-    state.add_request(0, sl.request("c", 3))
-    sl.attn(state)
-    snapshot = sl.inputs(state, ("b", "c"), (1, 0))
-    assert [b.request_id for b in snapshot.bindings] == ["b", "c"]
 
 
 @pytest.mark.parametrize("computed", [0, 1], ids=["fresh", "computed"])
@@ -707,23 +612,6 @@ def test_add_request_with_prior_state_that_continues_nothing_raises(state, pendi
         state.add_request(0, bad)
 
 
-# @spec REG-STATE-012, REG-STATE-015, REG-STATE-016
-def test_core_continuing_a_retired_file_request_fails_it_at_planning(state):
-    """Core continues a file request only when a direct engine client opened
-    it as a stream. Core's ``remove_request`` retires the file, and its next
-    model-state call is the continuing ``add_request`` on the same slot: the
-    model state records the request, without its file buffer, and fails it at
-    planning instead of raising."""
-    state.add_request(0, file_request(state, "f", 2))
-    state.remove_request("f")
-    state.add_request(0, _compacted("f", 2, sl.STREAM_TOKEN))
-    assert "f" not in state.file_buffers._entries
-    assert "f" not in state._file_progress
-    sl.attn(state)
-    snapshot = sl.inputs(state, ("f",), (1,))
-    assert snapshot.planning_failed == {"f"}
-
-
 @pytest.mark.parametrize("after", ["another call", "on another slot"])
 # @spec REG-STATE-012, REG-STATE-016
 def test_a_retired_file_request_is_known_only_until_the_next_call(state, after):
@@ -741,127 +629,8 @@ def test_a_retired_file_request_is_known_only_until_the_next_call(state, after):
         state.add_request(0, _compacted("f", slot, sl.STREAM_TOKEN))
 
 
-# @spec REG-STATE-016, FILE-BUF-003
-def test_remove_request_retires_a_file_request_within_the_call(state):
-    state.add_request(0, file_request(state, "f", 2))
-    assert "f" in state.file_buffers._entries and "f" in state._file_progress
-    state._failed_files.add("f")
-    state.remove_request("f")
-    assert "f" not in state._requests
-    assert state._pending_removal is None, "a file request was held pending"
-    assert "f" not in state.file_buffers._entries
-    assert "f" not in state._file_progress and "f" not in state._failed_files
-
-
-# @spec REG-STATE-016
-def test_a_file_removal_does_not_decide_or_replace_a_pending_stream(state):
-    """A file's removal retires it within the call; a stream held pending
-    before it is decided by that call too (any ``remove_request`` decides an
-    earlier pending removal)."""
-    state.add_request(0, sl.request("s", 1))
-    state.add_request(1, file_request(state, "f", 2))
-    state.remove_request("s")
-    state.remove_request("f")
-    assert "s" not in state._requests and "f" not in state._requests
-    assert state._pending_removal is None
-
-
-# @spec FILE-BUF-004
-def test_a_new_generation_on_a_slot_drops_an_earlier_generations_buffer(state):
-    """A buffer recorded under an earlier admission generation on the same
-    slot is dropped when ``add_request`` gives the slot a new generation."""
-    state.add_request(0, file_request(state, "f1", 2))
-    # a stale record on slot 2 that no removal cleared
-    state._requests.pop("f1")
-    state.add_request(1, file_request(state, "f2", 2))
-    assert "f1" not in state.file_buffers._entries
-    assert "f2" in state.file_buffers._entries
-
-
 # ---------------------------------------------------------------------------
 # Recorded prompt and multi-token rows (REG-STATE-008, REG-STATE-014)
-
-
-# @spec REG-STATE-008
-def test_a_row_reads_its_token_from_the_compacted_prompt(state):
-    """The turn's one new token, at ``num_computed_tokens`` 1, is read from
-    the compacted prompt; the next position is past it, a sampled token."""
-    from vllm_nemotron_asr_streaming.nemotron_asr.model_state_v2 import SAMPLED_TOKEN
-
-    state.add_request(0, sl.request("a", 3))
-    sl.attn(state)
-    sl.inputs(state, ("a",), (0,))
-    state.remove_request("a")
-    state.add_request(0, _compacted("a", 3, 9))
-    sl.attn(state)
-    snapshot = sl.inputs(state, ("a",), (1,))
-    assert snapshot.token_ids == (9,)
-    sl.attn(state)
-    assert sl.inputs(state, ("a",), (2,)).token_ids == (SAMPLED_TOKEN,)
-
-
-# @spec REG-STATE-008
-def test_a_position_past_the_prompt_is_a_sampled_non_chunk_token(state):
-    from vllm_nemotron_asr_streaming.nemotron_asr.model_state_v2 import SAMPLED_TOKEN
-
-    state.add_request(0, sl.request("a", 3))
-    sl.attn(state)
-    snapshot = sl.inputs(state, ("a",), (1,))
-    assert snapshot.token_ids == (SAMPLED_TOKEN,)
-    assert snapshot.token_ids[0] != int(state.model.config.audio_chunk_token_id)
-
-
-# @spec REG-STATE-008, REG-STATE-014, REG-STATE-015
-def test_a_window_crossing_the_end_of_the_prompt_fails_the_row_at_planning(state):
-    """``a`` is a stream's first unit shaped as the processor builds it, a
-    one-token prompt, so only its window fails it: two tokens from position
-    0 of a one-token prompt. The row's tokens are left unclassified (a
-    sampled token), and the step's other row is unaffected. The same unit
-    with a one-token window is a clean CHUNK row."""
-    from vllm_nemotron_asr_streaming.nemotron_asr.model_state_v2 import SAMPLED_TOKEN
-
-    a = stream_unit(state, "a", 3)
-    assert _shape_fault(state, a) is None
-    state.add_request(0, a)
-    # a stream's first unit: a fresh stream starts with a CHUNK row
-    # (REG-STATE-015)
-    state.add_request(1, stream_unit(state, "b", 4))
-    sl.attn(state)
-    snapshot = sl.inputs(state, ("a", "b"), (0, 0), scheduled=(2, 1))
-    assert snapshot.planning_failed == {"a"}
-    assert [b.request_id for b in snapshot.bindings] == ["a", "b"]
-    assert snapshot.token_ids[0] == SAMPLED_TOKEN, "the window was classified"
-    sl.attn(state)
-    assert not sl.inputs(state, ("a", "b"), (0, 0)).planning_failed
-
-
-# @spec REG-STATE-014, REG-STATE-015
-def test_a_multi_token_row_fails_alone_at_planning(state):
-    """``a`` is shaped as the processor builds a stream, and its first unit
-    runs as a clean CHUNK row at position 0. Its next row, past the prompt,
-    schedules three sampled positions, so only the row's token count fails
-    it, classifying none of its tokens. The step's other row is unaffected,
-    and a one-token row of ``a`` at the same position is clean."""
-    from vllm_nemotron_asr_streaming.nemotron_asr.model_state_v2 import SAMPLED_TOKEN
-
-    a = stream_unit(state, "a", 3)
-    assert _shape_fault(state, a) is None
-    state.add_request(0, a)
-    sl.attn(state)
-    first = sl.inputs(state, ("a",), (0,))
-    assert not first.planning_failed
-    assert first.token_ids == (_carrier(state),)
-    # a stream's first unit: a fresh stream starts with a CHUNK row
-    # (REG-STATE-015)
-    state.add_request(1, stream_unit(state, "b", 4))
-    sl.attn(state)
-    snapshot = sl.inputs(state, ("a", "b"), (1, 0), scheduled=(3, 1))
-    assert not snapshot.dummy_run
-    assert snapshot.planning_failed == {"a"}
-    assert "b" not in snapshot.planning_failed
-    assert snapshot.token_ids[0] == SAMPLED_TOKEN
-    sl.attn(state)
-    assert not sl.inputs(state, ("a", "b"), (1, 0)).planning_failed
 
 
 #: Requests as core delivers them, by what the request-shape rule's one-token
@@ -966,53 +735,6 @@ _SPLIT_CASES = [
 ]
 
 
-@pytest.mark.parametrize("name, split", _SPLIT_CASES)
-# @spec REG-STATE-023, REG-STATE-015, TXG-COV-010
-def test_a_longer_input_fails_on_its_first_scheduled_chunk_for_every_split(
-    state, name, split
-):
-    """Under chunked prefill core may schedule any prefix of a longer input
-    as a row of its own. Whatever the split, the first step that schedules
-    any of the request's tokens fails it at planning: the row stays in the
-    step's plan at its scheduled position, in the planning-failed set, and
-    the step's other row is unaffected. A one-token first chunk is a clean
-    CHUNK row by its own window and envelope, so only the verdict recorded
-    at ``add_request`` fails it."""
-    make, _, continues = _LONGER_INPUTS[name]
-    if continues:
-        _live_stream(state, "a", 3)
-    request = make(state)
-    start = int(request.num_computed_tokens)
-    state.add_request(0, request)
-    state.add_request(1, stream_unit(state, "b", 4))
-    sl.attn(state)
-    snapshot = sl.inputs(state, ("a", "b"), (start, 0), scheduled=(split[0], 1))
-    assert not snapshot.dummy_run
-    assert snapshot.planning_failed == {"a"}, (split, snapshot.planning_failed)
-    assert [b.request_id for b in snapshot.bindings] == ["a", "b"]
-
-
-# @spec REG-STATE-015, REG-STATE-008, REG-STATE-014
-def test_the_window_checks_judge_a_row_before_its_recorded_verdict(state):
-    """A request with a recorded shape fault (two units) still has each
-    row's window judged first: a window crossing the end of its prompt, or
-    of more than one token, leaves the row's tokens unclassified (a sampled
-    token). A row with a one-token window is then failed by the recorded
-    verdict."""
-    from vllm_nemotron_asr_streaming.nemotron_asr.model_state_v2 import SAMPLED_TOKEN
-
-    a = stream_units(state, "a", 3, 2)
-    state.add_request(0, a)
-    state.add_request(1, stream_unit(state, "b", 4))
-    sl.attn(state)
-    crossing = sl.inputs(state, ("a", "b"), (1, 0), scheduled=(2, 1))
-    assert crossing.planning_failed == {"a"}
-    assert crossing.token_ids[0] == SAMPLED_TOKEN
-    sl.attn(state)
-    one = sl.inputs(state, ("a", "b"), (0, 0))
-    assert one.planning_failed == {"a"}, "the recorded verdict did not fail the row"
-
-
 def _device_envelope(state, req_id: str, slot: int):
     """A two-unit stream request whose first unit's envelope is not
     host-resident (a meta tensor stands for a device payload): envelope
@@ -1092,85 +814,30 @@ def test_initialize_kv_cache_accepts_the_one_state_layer_group(state):
 # Row failure (REG-MS-003 to REG-MS-006, REG-STATE-017)
 
 
-def _failing_step(state, *, failed=(), planning=(), raise_in=None):
-    """A real step of rows ``a`` and ``b`` whose collection reports
-    ``failed`` and whose plan failed ``planning``."""
-    state.add_request(0, sl.request("a", 1))
-    state.add_request(1, sl.request("b", 2))
-    sl.attn(state)
-    sl.inputs(state, ("a", "b"), (0, 0))
-    state._snapshot = dataclasses.replace(
-        state._snapshot, planning_failed=set(planning)
-    )
-
-    def collect():
-        if raise_in == "collect":
-            raise RuntimeError("collection failed")
-        return sl.collection(failed=failed, statuses={r: 1 for r in failed})
-
-    def stats():
-        if raise_in == "stats":
-            raise RuntimeError("statistics failed")
-
-    state.model.collect_commit_status = collect
-    state.model.consume_batch_stats = stats
-
-
-# @spec REG-MS-003, SESS-MODEL-003
-def test_postprocess_records_collected_failures_without_raising(state):
-    _failing_step(state, failed={"b"})
-    sl.postprocess(state, 2)
-    assert state.take_failed_requests() == {"b"}
-
-
-# @spec REG-MS-003, TXG-FAIL-008
-def test_postprocess_records_the_planning_failed_set(state):
-    _failing_step(state, failed={"b"}, planning={"a"})
-    sl.postprocess(state, 2)
-    assert state.take_failed_requests() == {"a", "b"}
-
-
 # @spec REG-MS-003
 def test_a_dummy_step_records_no_failed_request(state):
     sl.inputs(state, ("req_0_random",), (0,))
-    state.model.collect_commit_status = lambda: sl.collection(failed={"x"})
     state.model.consume_batch_stats = lambda: None
     sl.postprocess(state)
     assert state.take_failed_requests() is None
 
 
-# @spec REG-MS-004
-def test_take_failed_requests_returns_and_clears_the_record(state):
-    assert state.take_failed_requests() is None
-    _failing_step(state, failed={"a"})
-    sl.postprocess(state, 2)
-    assert state.take_failed_requests() == {"a"}
-    assert state.take_failed_requests() is None
-
-
-# @spec REG-MS-004
-def test_take_failed_requests_returns_every_step_since_the_previous_call(state):
-    _failing_step(state, failed={"a"})
-    sl.postprocess(state, 2)
-    state.remove_request("a")
-    state.remove_request("b")
-    state.add_request(0, sl.request("c", 3))
+# @spec REG-STATE-014, REG-MS-003, REG-FAIL-003
+def test_a_multi_token_row_fails_alone_at_planning_and_is_recorded_once(state):
+    """A row scheduled more than one token fails at planning; its request is
+    recorded once, and its later rows fail at planning without recording it
+    again. (Its neighbours running on is ``test_input_driven``'s and the
+    ``gpu`` tier's.)"""
+    state.add_request(0, sl.request("a", 1, tokens=(sl.STREAM_TOKEN,) * 3))
+    state.model.consume_batch_stats = lambda: None
     sl.attn(state)
-    sl.inputs(state, ("c",), (0,))
-    state.model.collect_commit_status = lambda: sl.collection(
-        failed={"c"}, statuses={"c": 2}
-    )
-    sl.postprocess(state)
-    assert state.take_failed_requests() == {"a", "c"}
-
-
-@pytest.mark.parametrize("raise_in", ["collect", "stats"])
-# @spec REG-MS-006
-def test_a_raising_postprocess_drops_the_plan_and_records_nothing(state, raise_in):
-    _failing_step(state, failed={"a"}, planning={"b"}, raise_in=raise_in)
-    with pytest.raises(RuntimeError):
-        sl.postprocess(state, 2)
-    assert state._snapshot is None, "the step's plan survived the raise"
+    snapshot = sl.inputs(state, ("a",), (0,), (3,))
+    assert snapshot.planning_failed == {"a"}
+    sl.postprocess(state, 1)
+    assert state.take_failed_requests() == {"a"}
+    sl.attn(state)
+    assert "a" in sl.inputs(state, ("a",), (3,)).planning_failed
+    sl.postprocess(state, 1)
     assert state.take_failed_requests() is None
 
 
@@ -1223,18 +890,6 @@ def test_the_configuration_hook_refuses_native_burst_naming_its_removal(
     )
 
 
-class _StagedSink:
-    """A commit sink holding one staged step's status reports."""
-
-    def __init__(self, reports) -> None:
-        self.reports = list(reports)
-        self.has_staged = True
-
-    def collect(self):
-        self.has_staged = False
-        return self.reports, None, True
-
-
 class _GenerationRegistry:
     """The model's session registry reduced to what collection asks: each
     request's current admission generation; it records published progress."""
@@ -1249,29 +904,3 @@ class _GenerationRegistry:
     def publish_progress(self, request_id, generation, raw, *, starts_chunk):
         self.published.append(request_id)
         return raw
-
-
-@pytest.mark.parametrize("current", [{}, {"a": 2}], ids=["retired", "re-admitted"])
-# @spec REG-STATE-017, REG-MS-003
-def test_a_report_for_a_non_current_incarnation_fails_its_request(state, current):
-    """A clean report whose request the registry no longer holds at the
-    report's admission generation resolves nonzero: failed, no queue count
-    and no published progress; a current report beside it is unaffected."""
-    from vllm_nemotron_asr_streaming.nemotron_asr.commit_sink import (
-        SessionStatusReport,
-    )
-
-    model = state.model
-    registry = _GenerationRegistry({**current, "b": 3})
-    model._registry = registry
-    model._commit_sink = _StagedSink(
-        [
-            SessionStatusReport("a", 1, 0, progress_key=(1, 0, 1), queue_count=4),
-            SessionStatusReport("b", 3, 0, progress_key=(1, 0, 1), queue_count=2),
-        ]
-    )
-    collection = model.collect_commit_status()
-    assert collection.statuses["a"] != 0 and "a" in collection.failed
-    assert collection.statuses["b"] == 0 and "b" not in collection.failed
-    assert [c.request_id for c in collection.queue_counts] == ["b"]
-    assert registry.published == ["b"]

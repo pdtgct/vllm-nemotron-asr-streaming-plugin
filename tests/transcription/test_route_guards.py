@@ -16,6 +16,11 @@ from support.stt_route import output, post, route_factory
 
 pytestmark = pytest.mark.engine
 
+FILE_ROUTE_REFUSED = (
+    "file transcription is refused until core's transcription route splits a file "
+    "at exact sample positions (transcription.FILE_TRANSCRIPTION_UNSUPPORTED)"
+)
+
 
 def _guard_fields_reach_the_model() -> bool:
     """Whether core's ``SpeechToTextParams`` carries ``use_beam_search`` and
@@ -80,6 +85,7 @@ def test_refused_request_gets_a_400_json_error_and_never_reaches_the_engine(
 
 
 # @spec FILE-GRD-008
+@pytest.mark.skip(reason=FILE_ROUTE_REFUSED)
 def test_an_accepted_request_does_reach_the_engine(client):
     """Control for the spy: the same route without a refused field."""
     engine, test_client = client([output("hello", [5, 6], "stop")])

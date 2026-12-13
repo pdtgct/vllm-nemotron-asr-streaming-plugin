@@ -139,15 +139,13 @@ FIELD_OWNERS = {
 #: (``nemotron_asr/nemotron_asr.py``), the session factory and
 #: ``buffer_realtime_audio`` (``session/``), ``get_generation_prompt``
 #: (``transcription.py``), the processor's header check
-#: (``nemotron_asr/processor.py``) and native burst's configuration check
-#: (``nemotron_asr/native_burst.py``).
+#: (``nemotron_asr/processor.py``).
 READERS = (
     "nemotron_asr/nemotron_asr.py",
     "session/factory.py",
     "session/packer.py",
     "transcription.py",
     "nemotron_asr/processor.py",
-    "nemotron_asr/native_burst.py",
 )
 
 #: Names of earlier served-set readers; no module may define or use them.

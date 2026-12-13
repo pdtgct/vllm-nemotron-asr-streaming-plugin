@@ -316,14 +316,13 @@ def _write_earlier_entry(reference, module_hash: str) -> dict:
     """Write core's model-info cache entry for ``reference`` under
     ``module_hash`` as an earlier version of the plugin left it, and return
     its model information. The entry is the installed class's information
-    with two settings an earlier version declared differently: chunked
-    prefill undeclared (``False``), and ``max_tokens`` among the resumable
-    stops. The second marks the entry, so a configuration built from it is
-    told apart from one built from the installed class however the class
-    declares chunked prefill."""
+    with two settings an earlier version declared differently: the turn
+    stream mode and no row bound. The second marks the entry, so a
+    configuration built from it is told apart from one built from the
+    installed class."""
     earlier = _plain(_installed_info())
-    earlier["persistent_state_chunked_prefill"] = False
-    earlier["persistent_state_resumable_stops"] = ["eos", "max_tokens"]
+    earlier["persistent_state_stream_mode"] = "turn"
+    earlier["persistent_state_max_row_output_tokens"] = None
     path = reference._get_cache_dir() / reference._get_cache_filename()
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({"hash": module_hash, "modelinfo": earlier}))
@@ -340,10 +339,10 @@ def _assert_configured_from_the_installed_class(config, earlier: dict) -> None:
         "core configured the model from an earlier version's model-info cache entry"
     )
     assert served == _plain(_installed_info())
-    # REG-TASK-006: the installed class declares chunked prefill, so core
-    # supports it for the model.
-    assert config.persistent_state_chunked_prefill is True
-    assert config.is_chunked_prefill_supported is True
+    # REG-INPUT-001, REG-INPUT-002: the installed class declares input-driven
+    # streams and their row bound.
+    assert config.persistent_state_stream_mode == "input_driven"
+    assert config.persistent_state_max_row_output_tokens == 141
 
 
 @pytest.mark.engine

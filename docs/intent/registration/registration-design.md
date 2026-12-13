@@ -1145,7 +1145,7 @@ the faults of the request's shape and of that resolution fall in both classes (R
 | --- | --- | --- |
 | a request whose prompt is not shaped as the processor builds it | fail the request | the request chooses its prompt's tokens and the positions of its features (Request shape, below) |
 | a feature of the request not placed as the processor places it | fail the request | the request chooses each placeholder range's offset, length and embedding mask (Request shape, below) |
-| a row whose input is not the carrier token | fail the request | the request's input is a bare token, a control token included, rather than a unit |
+| a row whose input is not the carrier token | fail the request | the request's input is a bare token, a control token included, rather than a unit. A first input's token is checked on the host, at planning. Core keeps no host copy of a later input's token, so the transaction checks it on the device (`ROW_STATUS_ROLE_MISMATCH`): that row alone fails through its failure flag, the step's other rows commit, and nothing latches |
 | a CHUNK row that no feature, or more than one, overlaps | fail the request | the request's prompt and items disagree on where the units are |
 | an overlapping feature whose modality is not audio | fail the request | the request sent another modality |
 | an overlapping feature with no kwargs payload or no envelope payload | fail the request | the request's item carries no envelope |
@@ -1380,8 +1380,12 @@ binds them, and latches on any other (TXG-LIFE-009).
   and the worker rewrites the row's tokens at `num_computed_tokens` 1 and replaces the row's
   encoder-cache feature list with the delivered features before the step's forward
   (PSTATE-INPUT-021; `vllm/v1/worker/gpu/model_runner.py:1450-1468`). The model state reads a row's
-  input token and feature from that worker state when it plans the step: the token at position 1
-  of the layout, and the one feature the delivery placed on it. The model reads no position
+  feature and layout length from that worker state when it plans the step, and checks them on the
+  host: the layout is the frontier token and one token (`prefill_len` 2), and one feature sits on
+  position 1. The worker keeps the layout's tokens only on the device, so the check that the token
+  at position 1 is the stream carrier runs in the transaction: a mismatch sets
+  `ROW_STATUS_ROLE_MISMATCH`, and that row alone fails through its failure flag while the step's
+  other rows commit (Error boundary). The model reads no position
   (`persistent_state_reads_positions = False`), and no compaction offset applies
   (PSTATE-INPUT-025). A row never reads a token the sampler produced, because the model's emitted
   labels never become input (PSTATE-DECL-022).

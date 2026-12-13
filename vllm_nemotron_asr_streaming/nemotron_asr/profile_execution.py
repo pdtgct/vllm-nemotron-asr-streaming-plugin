@@ -253,7 +253,6 @@ def run_persistent_state_profile(
             **invocation_kwargs,
         )
         pools = invocation.pools
-        native_handoff = getattr(model, "_native_burst_handoff", None)
         if device.type == "cuda":
             warmup_advance_model_rows_scatter(
                 channel_pools=list(pools.channel),
@@ -261,7 +260,6 @@ def run_persistent_state_profile(
                 len_pools=list(pools.valid_length),
                 h_pool=pools.predictor_h,
                 c_pool=pools.predictor_c,
-                queue_pool=pools.replay_queue,
                 book_pool=pools.replay_book,
                 frontend_raw_pool=pools.frontend_raw,
                 frontend_mel_pool=pools.frontend_mel,
@@ -270,16 +268,7 @@ def run_persistent_state_profile(
             )
 
         def invoke() -> torch.Tensor:
-            native_profile_sink = None
-            if native_handoff is not None:
-                from vllm_nemotron_asr_streaming.nemotron_asr.native_burst import (
-                    NativeBurstProfileSink,
-                )
-
-                native_profile_sink = NativeBurstProfileSink(
-                    max_tokens=native_handoff.max_tokens
-                )
-            return advance_model_rows(
+            body = advance_model_rows(
                 model.core,
                 invocation.input_ids,
                 invocation.inputs_embeds,
@@ -289,30 +278,27 @@ def run_persistent_state_profile(
                 len_pools=list(pools.valid_length),
                 h_pool=pools.predictor_h,
                 c_pool=pools.predictor_c,
-                queue_pool=pools.replay_queue,
                 book_pool=pools.replay_book,
                 frontend_raw_pool=pools.frontend_raw,
                 frontend_mel_pool=pools.frontend_mel,
                 frontend_counter_pool=pools.frontend_counters,
                 endpoint_book_pool=pools.endpoint_book,
                 eou_token_id=_required_control(model.config, "eou_token_id"),
-                adapter=model._emission_adapter,
                 decode_resolver=_profile_decode_resolver(model),
                 encoder_transition=model._encoder_execution.transition,
                 placeholder_id=_required_control(
                     model.config,
                     "audio_chunk_token_id",
                 ),
-                park_id=_required_control(model.config, "eos_token_id"),
-                commit_sink=None,
-                capture=False,
-                # The profile keeps its dense-eager admission flag and never
-                # claims graph coverage.
+                row_bound=model.row_bound,
+                # The profile writes no output ring slot, keeps its
+                # dense-eager admission flag and never claims graph coverage.
+                output=None,
                 memory_profile=True,
                 graph_covers_decode=False,
-                native_burst_handoff=native_profile_sink,
                 staging=None,
             )
+            return body.status
 
         if (
             getattr(execution, "arm", None)

@@ -3,30 +3,33 @@
 """MRv2 projection of the state layer's views into Nemotron transactions.
 
 The state is one ``MambaSpec`` page per request (``state_layer``), allocated
-by core's ``MambaManager``. Core gives the model state no step record: the
-model state rebuilds each step from ``add_request`` / ``remove_request`` and
-the ``InputBatch``. Per request it records, at ``add_request``, the prompt,
-the slot (``block_ids[0][0]``), the ``NewRequestData`` and an admission
-generation; a row is fresh when its ``num_computed_tokens`` is 0 (the Mamba
-builder's ``has_initial_states_p``), and a fresh row's page is initialized
-before the forward. A dummy step is a step with a row ``add_request`` never
-recorded; the profiling dummy step is a dummy step with no ``prepare_attn``
-call before ``prepare_inputs``.
+by core's ``MambaManager``. The model serves a stream as an input-driven
+stream (``persistent_state_stream_mode = "input_driven"``): core adds the
+stream once, with its first input, and delivers every later input to the same
+row with no model-state call, replacing the row's tokens with the compacted
+layout (the frontier token, then the input) and its features with the
+input's. Each scheduled row applies one unit.
 
-A stream request's ``remove_request`` records one pending removal; the next
-model-state call decides it: an ``add_request`` of the same request that
-continues it (same slot, ``num_computed_tokens > 0``) replaces the turn, every
-other call retires the request first. A file request's ``remove_request``
-retires it within the call.
+Per stream the model state records, at ``add_request``, the slot
+(``block_ids[0][0]``), the ``NewRequestData`` and an admission generation; a
+row is fresh when its ``num_computed_tokens`` is 0 (the Mamba builder's
+``has_initial_states_p``), and a fresh row's page is initialized before the
+forward. A dummy step is a step with a row ``add_request`` never recorded;
+the profiling dummy step is a dummy step with no ``prepare_attn`` call before
+``prepare_inputs``.
 
-A row whose request causes a planning fault (a request not shaped as the
-model's processor builds it, which ``add_request`` records; more than one
-scheduled token; a window past its recorded prompt; a malformed envelope or
-file item; a malformed endpoint policy) fails alone at planning, before core's
-encoder path reads it; ``postprocess_state`` records it with the step's other failed
-rows, and core ends those requests through ``take_failed_requests``. A
-violation of core's model-state contract raises, among them a step prepared
-while an earlier real step's commit status awaits ``postprocess_state``.
+A row whose request causes a planning fault (a first input not shaped as the
+model's processor builds it, which ``add_request`` records; a later input
+that is not one unit; more than one scheduled token; a malformed envelope or
+endpoint policy) fails alone at planning, before core's encoder path reads
+it; ``postprocess_state`` records it, and core ends the request through
+``take_failed_requests``. A row that fails on the device sets its failure
+flag in the step's output slot. A violation of core's model-state contract
+raises.
+
+Each real step writes its rows' outputs into one slot of the output ring
+(``output_ring``), taken at ``prepare_inputs``; the model's sampler returns
+views of that slot to core.
 
 The model owns every graph it runs: core's runner captures no graph over its
 forward (``get_additional_cg_support``, ``initialize_kv_cache``,
@@ -35,7 +38,6 @@ forward (``get_additional_cg_support``, ``initialize_kv_cache``,
 
 from __future__ import annotations
 
-import time
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -43,7 +45,7 @@ import torch
 from vllm.config.compilation import CUDAGraphMode
 from vllm.logger import init_logger
 from vllm.v1.attention.backend import AttentionCGSupport
-from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
+from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.model_states.interface import ModelState
@@ -52,26 +54,19 @@ from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_nemotron_asr_streaming import engine_flags
 from vllm_nemotron_asr_streaming.engine_flags import selects_hook_captured_graph
-from vllm_nemotron_asr_streaming.lookahead import geometry_index, served_lookahead
-from vllm_nemotron_asr_streaming.nemotron_asr import file_rows
-from vllm_nemotron_asr_streaming.nemotron_asr.file_rows import (
-    FileAction,
-    FileHostBuffers,
-    StepPlan,
-    StepRow,
-)
-from vllm_nemotron_asr_streaming.nemotron_asr.manifests import (
-    CADENCES,
-    RAW_SAMPLES_PER_CHUNK,
+from vllm_nemotron_asr_streaming.nemotron_asr.manifests import CADENCES
+from vllm_nemotron_asr_streaming.nemotron_asr.output_ring import (
+    OutputRing,
+    RingSampler,
+    RingSlot,
 )
 from vllm_nemotron_asr_streaming.nemotron_asr.plan import (
     RequestRowFault,
     check_envelope_header,
     encoder_item_fault,
-    file_envelope_header,
+    later_input_fault,
     request_shape_fault,
     resolve_row_envelope_header,
-    stream_order_key,
 )
 from vllm_nemotron_asr_streaming.nemotron_asr.state_profile import (
     StateLayout,
@@ -79,11 +74,6 @@ from vllm_nemotron_asr_streaming.nemotron_asr.state_profile import (
 )
 
 logger = init_logger(__name__)
-
-#: Host-side stand-in for a scheduled token the sampler produced on the
-#: device: never a valid token id, so never the CHUNK or file carrier. A row
-#: that fails at planning before its tokens are classified carries it too.
-SAMPLED_TOKEN = -1
 
 #: The backend name of the model state's runner-graph support (REG-ENG-016).
 CG_SUPPORT_NAME = "nemotron_asr_streaming model state (captures its own graphs)"
@@ -115,9 +105,9 @@ def _cuda_platform() -> bool:
 
 @dataclass(frozen=True)
 class SlotHandle:
-    """A request incarnation's slot and admission generation. The slot is
-    the request's ``MambaManager`` block; the generation comes from the model
-    state's own counter and is new for every fresh incarnation."""
+    """A stream's slot and admission generation. The slot is the request's
+    ``MambaManager`` block; the generation comes from the model state's own
+    counter and is new for every stream."""
 
     slot: int
     generation: int
@@ -125,30 +115,29 @@ class SlotHandle:
 
 @dataclass
 class _Request:
-    """What ``add_request`` recorded for one held request. ``is_file``: its
-    scheduled token at its first ``add_request`` was the file carrier.
-    ``fault``: why the request, as its latest ``add_request`` delivered it, is
-    not shaped as the model's processor builds it (``request_shape_fault``),
-    or ``None``; a request with a fault fails at planning (REG-STATE-015)."""
+    """What ``add_request`` recorded for one held stream. ``fault``: why the
+    stream's first input is not shaped as the model's processor builds it
+    (``request_shape_fault``), or ``None``; a stream with a fault fails at
+    planning (REG-STATE-015)."""
 
     handle: SlotHandle
-    prompt: tuple[int, ...]
     metadata: NewRequestData
-    is_file: bool = False
     fault: str | None = None
+    #: A row of the stream failed at planning: every later row fails at
+    #: planning too, and the stream is recorded once (REG-FAIL-003).
+    planning_failed: bool = False
 
 
 @dataclass(frozen=True)
 class _Screen:
     """One real step's rows as planning screens them, before core's encoder
-    path reads them: each row's scheduled host tokens, the rows failed at
-    planning for a fault their request caused (REG-STATE-008, REG-STATE-014,
-    REG-STATE-015), each clean stream CHUNK row's validated envelope header,
-    and the scheduled encoder inputs core's encoder may run (every input
-    whose own item the model's encoder takes)."""
+    path reads them: the rows failed at planning for a fault their request
+    caused (REG-STATE-008, REG-STATE-014, REG-STATE-015), each clean row's
+    validated envelope header, and the scheduled encoder inputs core's
+    encoder may run (every input whose own item the model's encoder
+    takes)."""
 
     input_batch: Any
-    token_rows: tuple[tuple[int, ...], ...]
     failed: frozenset[str]
     headers: dict[str, tuple[float, ...]]
     encoder_inputs: dict[str, list[int]]
@@ -181,59 +170,24 @@ class ProjectionSnapshot:
     req_states: Any
     model_kwargs: dict[str, Any]
     request_metadata: dict[str, NewRequestData] | None = None
-    token_ids: tuple[int, ...] = ()
     dummy_run: bool = False
     is_profile: bool = False
     no_page_io: bool = False
     state_batch: StateBatch | None = None
-    file_rows: dict[str, StepRow] = field(default_factory=dict)
-    geometry_order: tuple[int, ...] = ()
     #: The step's planning-failed set (TXG-FAIL-008): the model state records
     #: the rows it fails at planning, and the model's forward adds every row
     #: the plan binds with its planned-rejection bit (TXG-COV-010).
     planning_failed: set[str] = field(default_factory=set)
-    #: The file requests whose file action this step planned (FILE-QC-006).
-    planned_files: tuple[str, ...] = ()
     #: Each row's admission generation in this step's plan, recorded by the
-    #: model's forward (FILE-QC-013).
+    #: model's forward.
     admission_generations: dict[str, int] = field(default_factory=dict)
-    #: Each clean stream CHUNK row's validated envelope header, from the
-    #: step's screening (REG-STATE-015).
+    #: Each clean row's validated envelope header, from the step's screening
+    #: (REG-STATE-015).
     stream_headers: dict[str, tuple[float, ...]] = field(default_factory=dict)
-
-
-@dataclass
-class _FileProgress:
-    """A FILE request's progress through its file, kept for its life."""
-
-    position: int = 0
-    tail_done: bool = False
-    #: Queued labels not yet emitted (FILE-QC-007: 0 at take). Only an
-    #: accepted count from the step's collection changes it (FILE-QC-006).
-    queue_count: int = 0
-    #: The count's validity is unknown: a planned row had no accepted count
-    #: and no rejection (FILE-QC-009). The retained number is kept.
-    queue_count_unknown: bool = False
-    #: The admission generation of the incarnation taken at the first
-    #: schedule, recorded from its first clean count (FILE-QC-013).
-    admission_generation: int | None = None
-    #: Steps whose file action was planned.
-    planned_steps: int = 0
-
-
-class _ResidentCommitSink:
-    def __init__(self, sink: Any, slots: tuple[int, ...], request_ids: tuple[str, ...]):
-        self.sink = sink
-        self.slots = slots
-        self.request_ids = request_ids
-
-    # @spec REG-STATE-004, REG-STATE-006
-    def reserve(self, plan: Any) -> Any:
-        if tuple(b.request_id for b in plan.bindings) != self.request_ids:
-            raise ValueError("commit row order differs from resident bindings")
-        if tuple(b.block_id for b in plan.bindings) != self.slots:
-            raise ValueError("commit slots differ from resident bindings")
-        return self.sink.reserve(plan)
+    #: The output ring, whose forward-return buffer every forward returns.
+    ring: OutputRing | None = None
+    #: The real step's output slot (``None`` for a dummy step).
+    output_slot: RingSlot | None = None
 
 
 class StateBatch:
@@ -271,9 +225,6 @@ class StateBatch:
         forward calls this before its transaction, on the current stream."""
         self.layer.initialize_pages(self.fresh_slots)
 
-    def commit_sink(self, sink: Any) -> _ResidentCommitSink:
-        return _ResidentCommitSink(sink, self.slot_indices, self.request_ids)
-
 
 class NemotronASRModelState(ModelState):
     """Model-local projection with no slot allocation or retirement authority."""
@@ -294,27 +245,13 @@ class NemotronASRModelState(ModelState):
             getattr(compilation, "cudagraph_mode", None),
             getattr(compilation, "mode", None),
         )
-        self.file_buffers = FileHostBuffers()
-        self._file_progress: dict[str, _FileProgress] = {}
-        self._failed_files: set[str] = set()
-        #: Each held request's record, from its latest ``add_request``.
+        #: Each held stream's record, from its ``add_request``.
         self._requests: dict[str, _Request] = {}
-        #: The stream request ``remove_request`` named last, until the next
-        #: call decides it (a turn replacement or a retirement).
-        self._pending_removal: str | None = None
-        #: The ID and slot of the file request ``remove_request`` retired last,
-        #: until the next call: core continues a file request only for a
-        #: direct engine client, and that continuation is the next call
-        #: (REG-STATE-012, REG-STATE-016).
-        self._retired_file: tuple[str, int] | None = None
-        #: The requests added since the last ``prepare_inputs``, in order: the
-        #: step's new requests, which plan before its cached ones.
-        self._step_added: list[str] = []
         #: The admission-generation counter (``SlotHandle.generation``).
         self._generation = 0
-        #: Each row's scheduled host tokens: a new request's at
-        #: ``add_request``, every row's at ``prepare_inputs``.
-        self._scheduled_tokens: dict[str, tuple[int, ...]] = {}
+        #: The output ring (Input-driven streams, Output ring), allocated in
+        #: ``prepare_execution_memory`` and released at ``shutdown``.
+        self._ring: OutputRing | None = None
         #: Whether ``prepare_attn`` ran since the last ``prepare_inputs``.
         self._attn_prepared = False
         self._epoch = 0
@@ -340,10 +277,28 @@ class NemotronASRModelState(ModelState):
             and self.needs_cudagraph_capture()
         )
 
-    # @spec REG-MEM-018
+    # @spec REG-MEM-018, REG-RING-001, REG-RING-008
     def prepare_execution_memory(self) -> None:
+        # The output ring first: the profiling dummy step that follows
+        # returns its forward-return buffer.
+        self._allocate_ring()
         self.model.prepare_execution_memory_hook(
             self.device, graphs_by_core=self._graphs_by_core()
+        )
+
+    def _allocate_ring(self) -> None:
+        """Allocate the output ring once: ``max_concurrent_batches`` slots of
+        ``P_max = min(max_num_seqs, max_num_batched_tokens)`` rows, each row
+        ``persistent_state_max_row_output_tokens`` labels wide."""
+        if self._ring is not None:
+            return
+        self._ring = OutputRing(
+            slots=int(getattr(self.vllm_config, "max_concurrent_batches", 1)),
+            max_rows=min(int(self.max_num_reqs), int(self.max_num_tokens)),
+            row_bound=int(self.model.row_bound),
+            max_tokens=int(self.max_num_tokens),
+            vocab_size=int(self.model.num_logits),
+            device=self.device,
         )
 
     # @spec REG-MEM-019
@@ -399,8 +354,11 @@ class NemotronASRModelState(ModelState):
     # @spec REG-MEM-026
     def shutdown(self) -> None:
         model = getattr(self, "model", None)
-        if model is not None and hasattr(model, "shutdown_graphs_hook"):
-            model.shutdown_graphs_hook()
+        try:
+            if model is not None and hasattr(model, "shutdown_graphs_hook"):
+                model.shutdown_graphs_hook()
+        finally:
+            self._ring = None
 
     # @spec REG-TASK-002
     def get_supported_generation_tasks(self) -> tuple[Any, ...]:
@@ -417,13 +375,8 @@ class NemotronASRModelState(ModelState):
 
     @property
     def _metadata(self) -> dict[str, NewRequestData]:
-        """Each live request's latest ``NewRequestData``."""
+        """Each live stream's ``NewRequestData``."""
         return {r: record.metadata for r, record in self._requests.items()}
-
-    @property
-    def _prompts(self) -> dict[str, tuple[int, ...]]:
-        """Each live request's latest prompt, as core delivered it."""
-        return {r: record.prompt for r, record in self._requests.items()}
 
     def _state_layer(self) -> Any:
         return self.model._persistent_state_layer
@@ -477,213 +430,17 @@ class NemotronASRModelState(ModelState):
 
     # -- request lifetime (worker side) --------------------------------------
 
-    def _decide_pending(self) -> None:
-        """Retire the pending removal, if any: every model-state call other
-        than a continuing ``add_request`` of the same request decides it. The
-        call also forgets the file request retired last."""
-        self._retired_file = None
-        pending = self._pending_removal
-        if pending is not None:
-            self._pending_removal = None
-            self._retire(pending)
-
     def _retire(self, req_id: str) -> None:
-        """Drop everything kept for ``req_id``: its record (prompt, metadata,
-        slot), its registry entry, its file buffer and progress, and its
-        failed-file mark."""
+        """Drop everything kept for ``req_id``: its record and its registry
+        entry."""
         self._requests.pop(req_id, None)
-        self._scheduled_tokens.pop(req_id, None)
         self.model._registry.prune(tuple(self._requests))
-        # FILE-BUF-003: a retired request frees its file buffer.
-        for freed in self.file_buffers.free_finished((req_id,)):
-            self._file_progress.pop(freed, None)
-        self._file_progress.pop(req_id, None)
-        self._failed_files.discard(req_id)
 
-    def _continues(self, req_id: str, new_req_data: NewRequestData, slot: int) -> bool:
-        """Whether ``new_req_data`` is a turn of the live request ``req_id``:
-        the same request, prior state (``num_computed_tokens > 0``), the same
-        slot."""
-        record = self._requests.get(req_id)
-        return (
-            record is not None
-            and int(new_req_data.num_computed_tokens) > 0
-            and record.handle.slot == slot
-        )
-
-    # @spec FILE-BUF-001, FILE-BUF-004, FILE-BUF-005, FILE-ROW-001
-    # @spec REG-STATE-015
-    def _take_file(self, request: NewRequestData) -> None:
-        """Take a file request's samples and header into a request-owned
-        host buffer at its first schedule and mark it a FILE request.
-
-        ``add_request`` calls it only for a file request that the
-        request-shape rule (``request_shape_fault``) accepts: the file prompt
-        alone, with one feature on it whose item is a file's and passes the
-        item rule (``encoder_item_fault``), by which screening also drops
-        encoder inputs. A malformed header fails that row alone through the
-        transaction's row-failure path; it never raises out of the step. The
-        model's processor builds no malformed file request (it refuses audio
-        that is not one-dimensional and a bad header at input processing), so
-        only a direct engine client can send one.
-        """
-        req_id = request.req_id
-        try:
-            self._take_file_checked(request)
-        except (ValueError, KeyError, TypeError, AttributeError, IndexError):
-            # any missing or unreadable field makes the item malformed
-            self.file_buffers.free_finished([req_id])
-            self._file_progress.pop(req_id, None)
-            self._failed_files.add(req_id)
-
-    def _take_file_checked(self, request: NewRequestData) -> None:
-        req_id = request.req_id
-        (feature,) = request.mm_features
-        item = feature.data
-        record = self._requests.get(req_id)
-        if record is None:
-            raise ValueError(f"file request {req_id!r} has no state slot")
-        handle = record.handle
-        dropped = self.file_buffers.take(
-            req_id,
-            handle.slot,
-            handle.generation,
-            item["samples"].data,
-            item["file_header"].data,
-        )
-        for old in dropped:
-            self._file_progress.pop(old, None)
-        header = self.file_buffers.header(req_id)
-        count = self.file_buffers.num_samples(req_id)
-        if header.shape[0] != 3 or int(header[2]) != count:
-            raise ValueError(
-                f"file request {req_id!r} header {header.tolist()} disagrees "
-                f"with its {count} samples"
-            )
-        num_prompts = int(self.model.config.num_prompts)
-        if not 0 <= int(header[0]) < len(CADENCES) or not (
-            0 <= int(header[1]) < num_prompts
-        ):
-            raise ValueError(f"file request {req_id!r} has a bad header")
-        # FILE-PROMPT-007: a header of another geometry than the server's fails
-        # the row at planning.
-        if int(header[0]) != self._server_geometry():
-            raise ValueError(
-                f"file request {req_id!r} header geometry {int(header[0])} is "
-                f"not the server's geometry {self._server_geometry()}"
-            )
-        # FILE-QC-007: count 0 and no recorded generation at take.
-        self._file_progress[req_id] = _FileProgress()
-
-    def _server_geometry(self) -> int:
-        """The server's geometry index (SESS-GEOM-001), read once."""
-        geometry = getattr(self, "_server_geometry_index", None)
-        if geometry is None:
-            geometry = geometry_index(served_lookahead(self.model.config))
-            self._server_geometry_index = geometry
-        return geometry
-
-    # @spec FILE-ENG-001, FILE-ENG-003, FILE-BUF-002, FILE-ROW-002
-    # @spec FILE-QC-010, FILE-QC-011
-    def plan_step(
-        self,
-        scheduler_output: SchedulerOutput | tuple[str, ...],
-        *,
-        stream_rows: dict[str, tuple[int, int]] | None = None,
-    ) -> StepPlan:
-        """Plan the step's rows once: FILE rows resolve their action from the
-        file's queue count, stage the one chunk (or tail) they advance through
-        ``file_buffers.stage`` and advance their position.
-
-        Planning reads no label book and changes no queue count (FILE-QC-011).
-        A file that has had a step and whose count's validity is unknown is
-        failed alone before its file action is planned (FILE-QC-010).
-        ``stream_rows`` maps stream request IDs to ``(geometry_index,
-        deadline)``. The rows are the step's request IDs in planning order
-        (new requests, then cached ones), given directly or as a scheduler
-        output.
-        """
-        if isinstance(scheduler_output, tuple):
-            req_ids = list(scheduler_output)
-        else:
-            cached = scheduler_output.scheduled_cached_reqs
-            req_ids = [r.req_id for r in scheduler_output.scheduled_new_reqs]
-            req_ids += list(cached.req_ids)
-        rows: list[StepRow] = []
-        for req_id in req_ids:
-            progress = self._file_progress.get(req_id)
-            if (
-                progress is not None
-                and progress.queue_count_unknown
-                and progress.planned_steps > 0
-            ):
-                self._failed_files.add(req_id)
-            if req_id in self._failed_files:
-                rows.append(
-                    StepRow(
-                        req_id,
-                        0,
-                        None,
-                        file_rows.FileStepPlan(FileAction.END, 0, 0),
-                        failed=True,
-                    )
-                )
-                continue
-            if progress is None:
-                key = (stream_rows or {}).get(req_id)
-                if key is None:
-                    rows.append(StepRow(req_id, -1, None, None))
-                else:
-                    rows.append(StepRow(req_id, int(key[0]), int(key[1]), None))
-                continue
-            geometry, locale_row, total = (
-                int(v) for v in self.file_buffers.header(req_id)
-            )
-            chunk_samples = list(RAW_SAMPLES_PER_CHUNK.values())[geometry]
-            progress.planned_steps += 1
-            plan = file_rows.plan_file_step(
-                queue_len=int(progress.queue_count),
-                position=progress.position,
-                total_samples=total,
-                chunk_samples=chunk_samples,
-                tail_done=progress.tail_done,
-            )
-            device_chunk = None
-            header = None
-            sequence = 0
-            if plan.advances_audio:
-                if plan.length:
-                    view = self.file_buffers.stage(req_id, plan.start, plan.length)
-                    device_chunk = file_rows.copy_chunk_to_device(
-                        view, device=self.device
-                    )
-                sequence = plan.start // chunk_samples
-                header = file_envelope_header(
-                    valid_samples=plan.length,
-                    geometry_id=geometry,
-                    final_tail=plan.action is FileAction.TAIL,
-                    prompt_index=locale_row,
-                    chunk_sequence=sequence,
-                    now_ms=int(time.time() * 1000),
-                )
-                progress.position = plan.start + plan.length
-                progress.tail_done = plan.action is FileAction.TAIL
-            rows.append(
-                StepRow(
-                    req_id,
-                    geometry,
-                    None,
-                    plan,
-                    samples=device_chunk,
-                    header=header,
-                    chunk_sequence=sequence,
-                )
-            )
-        return StepPlan(rows=rows, groups=file_rows.plan_chunk_groups(rows))
-
-    # @spec REG-STATE-002, REG-STATE-007, REG-STATE-011, REG-STATE-012
-    # @spec REG-STATE-015
+    # @spec REG-STATE-002, REG-STATE-007, REG-STATE-011, REG-STATE-015
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
+        """Record a stream's first input: core adds an input-driven stream
+        once and delivers every later input to the same row with no
+        model-state call (REG-STATE-008)."""
         del req_index
         req_id = new_req_data.req_id
         groups = new_req_data.block_ids
@@ -693,79 +450,24 @@ class NemotronASRModelState(ModelState):
                 f"cache group, got block_ids {[list(g) for g in groups]}"
             )
         slot = int(groups[0][0])
-        retired_file, self._retired_file = self._retired_file, None
-        continues = self._pending_removal == req_id and self._continues(
-            req_id, new_req_data, slot
-        )
-        fault: str | None = None
-        if continues:
-            # A turn replacement: the session keeps its bookkeeping.
-            self._pending_removal = None
-        else:
-            self._decide_pending()
-            if req_id in self._requests:
-                # Core removes every request before it adds it again.
-                raise RuntimeError(
-                    f"request {req_id!r} was added again without a removal"
-                )
-            if int(new_req_data.num_computed_tokens) != 0:
-                if retired_file != (req_id, slot):
-                    raise RuntimeError(
-                        f"request {req_id!r} arrived with prior state "
-                        f"({new_req_data.num_computed_tokens} computed tokens) but "
-                        "continues no live request on its slot"
-                    )
-                # REG-STATE-012: the file request remove_request just retired,
-                # continued by core because a direct engine client opened it
-                # as a stream; the model serves a file as one request.
-                fault = "core continued a file request, which is one request"
+        if req_id in self._requests:
+            # Core removes every request before it adds it again.
+            raise RuntimeError(f"request {req_id!r} was added again without a removal")
+        if int(new_req_data.num_computed_tokens) != 0:
+            raise RuntimeError(
+                f"request {req_id!r} arrived with prior state "
+                f"({new_req_data.num_computed_tokens} computed tokens): an "
+                "input-driven stream is added once, before its first input runs"
+            )
         tokens = new_req_data.prefill_token_ids
         if tokens is None:
             raise ValueError("state step omitted new host token slice")
-        carrier = getattr(
-            getattr(self.model, "config", None), "file_carrier_token_id", None
-        )
-        start = int(new_req_data.num_computed_tokens)
-        # The scheduled token; a row of more tokens fails at planning.
-        window = tuple(tokens[start : start + 1])
-        if continues:
-            previous = self._requests[req_id]
-            handle, is_file = previous.handle, previous.is_file
-        else:
-            self._generation += 1
-            handle = SlotHandle(slot, self._generation)
-            is_file = start == 0 and carrier is not None and window == (int(carrier),)
-        if fault is None:
-            fault = self._request_shape_fault(tokens, new_req_data)
+        self._generation += 1
         self._requests[req_id] = _Request(
-            handle, tuple(tokens), new_req_data, is_file=is_file, fault=fault
+            SlotHandle(slot, self._generation),
+            new_req_data,
+            fault=self._request_shape_fault(tokens, new_req_data),
         )
-        self._step_added.append(req_id)
-        handoff = self.model._native_burst_handoff
-        if handoff is not None:
-            from vllm_nemotron_asr_streaming.nemotron_asr.native_burst import (
-                validate_native_burst_history,
-                validate_native_burst_sampling,
-            )
-
-            validate_native_burst_sampling(
-                new_req_data.sampling_params,
-                park_id=int(self.model.config.eos_token_id),
-                capacity=handoff.max_tokens - 1,
-            )
-            validate_native_burst_history(
-                new_req_data,
-                max_model_len=self.max_model_len,
-                burst_tokens=handoff.max_tokens,
-            )
-        self._scheduled_tokens[req_id] = window
-        if is_file and not continues:
-            if fault is None:
-                self._take_file(new_req_data)
-            else:
-                # Not shaped as the processor builds a file request: nothing
-                # is taken, and the file fails at planning.
-                self._failed_files.add(req_id)
 
     # @spec REG-STATE-015
     def _request_shape_fault(
@@ -789,45 +491,39 @@ class NemotronASRModelState(ModelState):
             carrier_width=int(config.hidden_size),
         )
 
-    # @spec REG-STATE-011, REG-STATE-016, FILE-BUF-003
+    # @spec REG-STATE-011, REG-STATE-016
     def remove_request(self, req_id: str) -> None:
-        # Core calls this for a finished request and before it adds a request
-        # again (a stream's next turn). Core never continues a file request,
-        # so it retires now; a stream's removal is decided by the next call.
-        self._decide_pending()
-        record = self._requests.get(req_id)
-        if record is None:
-            return
-        if record.is_file:
-            self._retire(req_id)
-            # Kept until the next call, which core's continuation of the file
-            # would be (REG-STATE-012, REG-STATE-016).
-            self._retired_file = (req_id, record.handle.slot)
-        else:
-            self._pending_removal = req_id
+        # Core calls this once for a finished stream; a stream is never
+        # continued by a second add_request. Retirement frees nothing (core
+        # owns the stream's page and rows) and is idempotent: a second call,
+        # or a call for a request never added, drops nothing more.
+        self._retire(req_id)
 
-    # @spec REG-MEM-013
+    # @spec REG-MS-009, REG-RING-004
     def custom_sampler(self, sampler: Any) -> tuple[Any, Any] | None:
-        handoff = getattr(getattr(self, "model", None), "_native_burst_handoff", None)
-        if handoff is None:
-            return None
-        from vllm_nemotron_asr_streaming.nemotron_asr.native_burst import (
-            NativeBurstSampler,
-        )
+        # Installed once, before prepare_execution_memory allocates the ring:
+        # the sampler reads the ring through the model state at each call.
+        return RingSampler(sampler, lambda: self._ring), None
 
-        state = self
+    # @spec REG-MS-009, REG-RING-007
+    def compute_sample_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Rows of the fixed logits buffer: the ring sampler reads no logits,
+        so nothing is computed and nothing reads the forward's return."""
+        ring = self._ring
+        if ring is None:
+            raise RuntimeError(
+                "the output ring is not allocated: core sampled before "
+                "prepare_execution_memory"
+            )
+        return ring.sample_logits(int(hidden_states.shape[0]))
 
-        class Sampler(NativeBurstSampler):
-            def __call__(self, logits: torch.Tensor, input_batch: Any) -> Any:
-                if state._dummy_run:
-                    assert handoff is not None
-                    with handoff.dummy_sampling(
-                        park_id=int(state.model.config.eos_token_id)
-                    ):
-                        return super().__call__(logits, input_batch)
-                return super().__call__(logits, input_batch)
-
-        return Sampler(sampler, handoff), None
+    # @spec REG-MEM-013, REG-RING-003
+    def dummy_sampler_run(self, sampler: Any, hidden_states: torch.Tensor) -> bool:
+        """Core's sampler warm-up: the ring sampler has no kernels to warm,
+        so the warm-up writes no slot, takes none and skips core's default
+        pass."""
+        del sampler, hidden_states
+        return True
 
     # @spec REG-MS-002
     def dummy_inputs_embeds(
@@ -883,31 +579,35 @@ class NemotronASRModelState(ModelState):
             input_batch.num_computed_tokens_np[keep],
         )
 
+    def _row_features(self, req_id: str) -> list[Any]:
+        """The features core holds for the row's current input: the first
+        input's from ``add_request``, a later input's as core delivered them
+        to the row (it replaces the row's features with the input's)."""
+        cache = getattr(self, "encoder_cache", None)
+        features = None if cache is None else cache.mm_features.get(req_id)
+        if features is None:
+            features = self._requests[req_id].metadata.mm_features
+        return list(features)
+
     # @spec REG-STATE-008, REG-STATE-014, REG-STATE-015, REG-STATE-020
-    # @spec FILE-PROMPT-007, FILE-BUF-001
     def _screen_rows(
         self,
         input_batch: Any,
         scheduled_encoder_inputs: dict[str, list[int]],
     ) -> _Screen | None:
-        """Classify a real step's rows before any of them is read: each row's
-        scheduled host tokens, the rows that fail at planning for a fault
-        their request caused (a request not shaped as the model's processor
-        builds it, which ``add_request`` recorded; a stream row's features or
-        envelope; a file whose item ``add_request`` could not take; any row's
-        endpoint policy),
-        each clean stream CHUNK row's validated envelope header and the
-        encoder inputs core's encoder may run (``_runnable_encoder_inputs``).
-        ``None`` for a dummy step (a row the model state does not hold). A
-        fault of core's contract raises.
+        """Classify a real step's rows before any of them is read: the rows
+        that fail at planning for a fault their request caused, each clean
+        row's validated envelope header and the encoder inputs core's encoder
+        may run (``_runnable_encoder_inputs``). ``None`` for a dummy step (a
+        row the model state does not hold). A fault of core's contract
+        raises.
 
-        Core sends no token slices for cached requests unless pipeline
-        parallelism is on, which this model refuses, so a row's host tokens
-        are read from the prompt recorded at the request's latest
-        ``add_request`` (REG-STATE-008). A position past that prompt holds a
-        token the sampler produced on the device; the host never reads it,
-        and no sampled token is a CHUNK carrier, so such a row is marked
-        ``SAMPLED_TOKEN``."""
+        Every row applies one unit. A first input (``num_computed_tokens``
+        0) is judged by the request-shape rule ``add_request`` recorded; a
+        later input by ``later_input_fault``, from the features core
+        delivered to the row and its layout length (``prefill_len``). Both
+        are checked on the host; a later input's token, of which core keeps
+        no host copy, is checked on the device (REG-STATE-008)."""
         req_ids = tuple(input_batch.req_ids)
         if any(r not in self._requests for r in req_ids):
             return None
@@ -917,56 +617,55 @@ class NemotronASRModelState(ModelState):
         carrier_width = int(config.hidden_size)
         endpoint_controls = getattr(self.model, "_endpoint_controls", None)
         label_confidence = getattr(self.model, "_label_confidence", None)
-        token_rows: list[tuple[int, ...]] = []
+        prefill_lens = getattr(input_batch, "prefill_len_np", None)
         failed: set[str] = set()
         headers: dict[str, tuple[float, ...]] = {}
+        features: dict[str, list[Any]] = {}
         for index, req_id in enumerate(req_ids):
             record = self._requests[req_id]
             start = int(input_batch.num_computed_tokens_np[index])
             count = int(input_batch.num_scheduled_tokens[index])
-            try:
-                window = self._row_window(req_id, start, count)
-            except RequestRowFault:
-                window = ()
-            if len(window) != 1:
-                # A window crossing the end of the recorded prompt
-                # (REG-STATE-008), or more than one token (REG-STATE-014):
-                # the row's tokens are not classified.
-                token_rows.append((SAMPLED_TOKEN,))
+            row_features = self._row_features(req_id)
+            features[req_id] = row_features
+            if count != 1:
+                # More than one token (REG-STATE-014): the row is no unit.
                 failed.add(req_id)
                 continue
-            token = int(window[0])
-            token_rows.append((token,))
-            if record.fault is not None:
-                # A request not shaped as the model's processor builds it, as
-                # its latest add_request delivered it (REG-STATE-015): after
-                # the window checks, it fails before envelope resolution, so
-                # no envelope fault of the row raises. A longer input fails
-                # on the first step that schedules any chunk of it
-                # (REG-STATE-023).
+            if record.fault is not None or record.planning_failed:
+                # A stream whose first input is not shaped as the model's
+                # processor builds it (REG-STATE-015), or one with a row that
+                # failed at planning (REG-FAIL-003).
                 failed.add(req_id)
                 continue
             try:
+                if start > 0:
+                    layout = (
+                        start + 1 if prefill_lens is None else int(prefill_lens[index])
+                    )
+                    fault = later_input_fault(
+                        row_features,
+                        num_computed_tokens=start,
+                        layout_length=layout,
+                        carrier_width=carrier_width,
+                    )
+                    if fault is not None:
+                        raise RequestRowFault(fault)
                 if endpoint_controls is not None:
-                    # Every request's endpoint policy is the client's, a
-                    # file's too, though a file runs with endpointing
-                    # disabled (REG-STATE-020, FILE-ENG-002).
+                    # Every request's endpoint policy is the client's
+                    # (REG-STATE-020).
                     endpoint_controls(record.metadata)
                 if label_confidence is not None:
                     # A malformed opt-in fails its request alone.
                     label_confidence(record.metadata)
-                if record.is_file:
-                    # A file whose item add_request could not take.
-                    if req_id in self._failed_files:
-                        failed.add(req_id)
-                    continue
                 if placeholder is None:
                     continue
                 header = resolve_row_envelope_header(
-                    scheduled_token_id=token,
+                    # The host treats every unit row as a carrier row; the
+                    # device checks the token.
+                    scheduled_token_id=int(placeholder),
                     placeholder_id=int(placeholder),
                     num_computed_tokens=start,
-                    mm_features=record.metadata.mm_features,
+                    mm_features=row_features,
                     scheduled_encoder_input_ids=scheduled_encoder_inputs.get(
                         req_id, ()
                     ),
@@ -984,11 +683,10 @@ class NemotronASRModelState(ModelState):
                 failed.add(req_id)
         return _Screen(
             input_batch,
-            tuple(token_rows),
             frozenset(failed),
             headers,
             self._runnable_encoder_inputs(
-                scheduled_encoder_inputs, carrier_width=carrier_width
+                scheduled_encoder_inputs, features, carrier_width=carrier_width
             ),
         )
 
@@ -996,6 +694,7 @@ class NemotronASRModelState(ModelState):
     def _runnable_encoder_inputs(
         self,
         scheduled_encoder_inputs: dict[str, list[int]],
+        features: dict[str, list[Any]],
         *,
         carrier_width: int,
     ) -> dict[str, list[int]]:
@@ -1006,96 +705,40 @@ class NemotronASRModelState(ModelState):
         than the carrier) is dropped; its row fails at planning, and a
         request whose feature has the same identifier has the same item and
         fails too. A row that fails for its request's prompt or its features'
-        placement (``request_shape_fault``, ``feature_placement_fault``) keeps
-        its valid inputs, which another request sharing their identifier
-        gathers, in this step or a later one. An input that names no feature
-        of its request is core's to refuse."""
+        placement keeps its valid inputs, which another request sharing their
+        identifier gathers, in this step or a later one. An input that names
+        no feature of its request is core's to refuse."""
         runnable: dict[str, list[int]] = {}
         for req_id, inputs in scheduled_encoder_inputs.items():
-            record = self._requests.get(req_id)
-            if record is None:
+            row_features = features.get(req_id)
+            if row_features is None:
                 runnable[req_id] = list(inputs)
                 continue
-            features = record.metadata.mm_features
             kept = [
                 index
                 for index in inputs
-                if not 0 <= int(index) < len(features)
-                or encoder_item_fault(features[int(index)], carrier_width=carrier_width)
+                if not 0 <= int(index) < len(row_features)
+                or encoder_item_fault(
+                    row_features[int(index)], carrier_width=carrier_width
+                )
                 is None
             ]
             if kept:
                 runnable[req_id] = kept
         return runnable
 
-    # @spec REG-STATE-008
-    def _row_window(self, req_id: str, start: int, count: int) -> tuple[int, ...]:
-        """The host tokens of a row scheduling ``count`` tokens from position
-        ``start``, from the request's recorded prompt: ``SAMPLED_TOKEN`` for
-        each position past the prompt. A window crossing the end of the
-        prompt is the request's fault (:class:`RequestRowFault`)."""
-        prompt = self._requests[req_id].prompt
-        window = prompt[start : start + count]
-        if window and len(window) != count:
-            raise RequestRowFault(
-                f"request {req_id!r} schedules tokens across the end of its prompt"
-            )
-        return tuple(window) or (SAMPLED_TOKEN,) * count
-
-    def _row_tokens(self, input_batch: Any) -> list[tuple[int, ...]]:
-        """Each row's scheduled host tokens (``_row_window``)."""
-        return [
-            self._row_window(
-                req_id,
-                int(input_batch.num_computed_tokens_np[index]),
-                int(input_batch.num_scheduled_tokens[index]),
-            )
-            for index, req_id in enumerate(input_batch.req_ids)
-        ]
-
-    # @spec REG-MS-007
-    def _require_previous_step_collected(self) -> None:
-        """Refuse to prepare a step while an earlier real step's commit
-        status awaits ``postprocess_state``. Core collects each real step it
-        ran (``sample_tokens`` runs ``postprocess_state`` before the next
-        ``execute_model``) and never collects a dummy step, which stages no
-        commit; a step whose forward raised before it staged left nothing to
-        collect. The check changes nothing, so a ``postprocess_state`` that
-        follows it still collects the earlier step."""
-        if not self.model.commit_status_awaits_collection():
-            return
-        snapshot = self._snapshot
-        step = (
-            "an earlier real step"
-            if snapshot is None or snapshot.dummy_run
-            else f"real step {snapshot.epoch} (requests {list(snapshot.req_ids)})"
-        )
-        raise RuntimeError(
-            f"core prepared a step while the commit status of {step} awaits "
-            "postprocess_state: the model state collects each real step before "
-            "the next step is prepared, because the next step reuses the "
-            "step's commit status slot and step buffers; the earlier step's "
-            "request outcomes are not known to core, so a fresh engine is "
-            "required"
-        )
-
     # @spec REG-MEM-001, REG-MEM-012, REG-STATE-002, REG-STATE-003
-    # @spec REG-STATE-007, REG-STATE-010, REG-STATE-014, REG-MS-007
+    # @spec REG-STATE-007, REG-STATE-010, REG-STATE-014, REG-RING-003
     def prepare_inputs(
         self,
         input_batch: InputBatch,
         req_states: RequestState,
     ) -> dict[str, Any]:
-        self._require_previous_step_collected()
-        self._decide_pending()
         attn_prepared, self._attn_prepared = self._attn_prepared, False
-        added, self._step_added = self._step_added, []
         screen, self._screen = self._screen, None
         self._epoch = getattr(self, "_epoch", 0) + 1
         self._snapshot = None
-        handoff = self.model._native_burst_handoff
-        if handoff is not None:
-            handoff.clear()
+        ring = self._ring
         req_ids = tuple(input_batch.req_ids)
         # A dummy batch carries fresh random request IDs that no add_request
         # recorded; only the memory profile's dummy step (core's
@@ -1105,6 +748,9 @@ class NemotronASRModelState(ModelState):
         self._dummy_run = dummy_run
         self._is_profile = is_profile
         if dummy_run:
+            # A dummy step takes no output slot (REG-RING-003).
+            if ring is not None:
+                ring.take_none()
             snapshot = ProjectionSnapshot(
                 self._epoch,
                 req_ids,
@@ -1118,8 +764,14 @@ class NemotronASRModelState(ModelState):
                 dummy_run=True,
                 is_profile=is_profile,
                 no_page_io=True,
+                ring=ring,
             )
         else:
+            if ring is None:
+                raise RuntimeError(
+                    "a real step before prepare_execution_memory: the output "
+                    "ring is not allocated"
+                )
             if screen is None or screen.input_batch is not input_batch:
                 screen = self._screen_rows(input_batch, self._scheduled_encoder_inputs)
             assert screen is not None
@@ -1139,31 +791,8 @@ class NemotronASRModelState(ModelState):
                 self.model._state_spec,
                 int(self.model.config.n_layers),
             )
-            token_rows = list(screen.token_rows)
-            self._scheduled_tokens = dict(zip(req_ids, token_rows, strict=True))
-            # A file row that failed at planning is planned as a failed file.
-            self._failed_files.update(
-                r for r in screen.failed if self._requests[r].is_file
-            )
-            # The step's new requests plan first, as core ordered them.
-            step_added = set(added)
-            plan_order = tuple(r for r in added if r in set(req_ids)) + tuple(
-                r for r in req_ids if r not in step_added
-            )
-            step_plan = self._plan_production_step(
-                req_ids,
-                bindings,
-                batch,
-                token_rows,
-                input_batch,
-                plan_order,
-                headers=screen.headers,
-                failed=screen.failed,
-            )
-            # TXG-FAIL-008: the rows the model state failed at planning.
-            planning_failed = set(screen.failed) | {
-                row.request_id for row in step_plan.rows if row.failed
-            }
+            # The real step's output slot: the host counter advances once.
+            slot = ring.take()
             snapshot = ProjectionSnapshot(
                 self._epoch,
                 req_ids,
@@ -1175,144 +804,48 @@ class NemotronASRModelState(ModelState):
                 req_states,
                 {},
                 {r: self._requests[r].metadata for r in req_ids},
-                token_ids=tuple(tokens[0] for tokens in token_rows),
                 state_batch=batch,
-                file_rows={
-                    row.request_id: row for row in step_plan.rows if row.is_file
-                },
-                geometry_order=step_plan.geometry_order,
-                planning_failed=planning_failed,
-                planned_files=tuple(
-                    row.request_id
-                    for row in step_plan.rows
-                    if row.is_file and not row.failed
-                ),
+                # TXG-FAIL-008: the rows the model state failed at planning.
+                planning_failed=set(screen.failed),
                 stream_headers=dict(screen.headers),
+                ring=ring,
+                output_slot=slot,
             )
         self._scheduled_encoder_inputs = {}
         self._features = None
         self._snapshot = snapshot
         return {"persistent_state_projection": snapshot}
 
-    def _plan_production_step(
-        self,
-        req_ids: tuple[str, ...],
-        bindings: tuple[RowBinding, ...],
-        batch: StateBatch,
-        token_rows: list[tuple[int, ...]],
-        input_batch: InputBatch,
-        plan_order: tuple[str, ...] | None = None,
-        *,
-        headers: dict[str, tuple[float, ...]],
-        failed: frozenset[str] = frozenset(),
-    ) -> StepPlan:
-        """Make the step's plan once: order the stream rows by the geometry
-        and deadline of their screened headers (``headers``, from
-        ``_screen_rows``), then plan the rows in ``plan_order`` (default: the
-        batch order). FILE rows plan from their file's queue count; no label
-        book is read (FILE-QC-011). A row in ``failed`` takes no part in
-        ordering."""
-        del bindings, batch, input_batch
-        if plan_order is None:
-            plan_order = req_ids
-        if not any(
-            r in self._file_progress or r in self._failed_files for r in req_ids
-        ):
-            # A stream-only step: no FILE row, so no planning work.
-            return StepPlan(rows=[], groups=[])
-        config = self.model.config
-        now_ns = time.time_ns()
-        stream_rows: dict[str, tuple[int, int]] = {}
-        for index, req_id in enumerate(req_ids):
-            token = token_rows[index][0]
-            if (
-                req_id in failed
-                or req_id in self._file_progress
-                or token != int(config.audio_chunk_token_id)
-            ):
-                continue
-            header = headers.get(req_id)
-            if header is None:
-                continue
-            stream_rows[req_id] = stream_order_key(header, now_ns=now_ns)
-        return self.plan_step(plan_order, stream_rows=stream_rows)
-
-    # @spec SESS-MODEL-003, TXG-FAIL-008, FILE-QC-006, FILE-QC-012
-    # @spec REG-MS-003, REG-MS-006, REG-ENG-020
+    # @spec SESS-MODEL-003, TXG-FAIL-008, REG-MS-003, REG-MS-006, REG-MS-008
+    # @spec REG-FAIL-003
     def postprocess_state(
         self,
         idx_mapping: torch.Tensor,
         num_sampled: torch.Tensor,
         num_computed_tokens: torch.Tensor | None = None,
     ) -> None:
+        """Record the step's planning-failed rows; it waits for nothing. A
+        row that fails on the device reports its failure flag in its output
+        slot, which core copies with the step's outputs."""
+        del idx_mapping, num_sampled, num_computed_tokens
         snapshot, self._snapshot = self._snapshot, None
         if snapshot is None or snapshot.dummy_run:
             return
-        # The collection waits for the step's commit event before it reads
-        # the step's status. Every collected failure (any nonzero status,
-        # SESS-MODEL-003), every planning-failed row (TXG-FAIL-008) and every
-        # file row with no accepted count (FILE-QC-012) fails its request
-        # alone; nothing is recorded for a step whose postprocessing raises.
-        collection = self.model.collect_commit_status()
-        failed = set(collection.failed) | set(snapshot.planning_failed)
-        failed |= self._apply_queue_counts(snapshot, collection)
         self.model.consume_batch_stats()
-        self._failed_requests |= failed
+        recorded: set[str] = set()
+        for req_id in snapshot.planning_failed:
+            record = self._requests.get(req_id)
+            if record is not None and record.planning_failed:
+                continue
+            if record is not None:
+                record.planning_failed = True
+            recorded.add(req_id)
+        self._failed_requests |= recorded
 
     # @spec REG-MS-004
     def take_failed_requests(self) -> set[str] | None:
         failed, self._failed_requests = self._failed_requests, set()
         return failed or None
-
-    # @spec FILE-QC-006, FILE-QC-008, FILE-QC-009, FILE-QC-012, FILE-QC-013
-    def _apply_queue_counts(
-        self, snapshot: ProjectionSnapshot, collection: Any
-    ) -> set[str]:
-        """Apply the step's collected counts to the file progress of the file
-        rows the step planned; return the files that had no count accepted.
-
-        A file progress records its admission generation from its first
-        step's count of the incarnation the step bound, before any count is
-        applied (FILE-QC-013). A count is accepted only for a planned file row
-        of the same request and recorded generation whose status resolved to
-        0 (FILE-QC-006). A rejected row keeps its count (FILE-QC-008); a row
-        with no outcome keeps the number and marks its validity unknown
-        (FILE-QC-009). No count is decremented on the host.
-        """
-        statuses = collection.statuses
-        counts = tuple(collection.queue_counts)
-        unaccepted: set[str] = set()
-        for req_id in snapshot.planned_files:
-            progress = self._file_progress.get(req_id)
-            if progress is None:
-                continue
-            status = statuses.get(req_id)
-            if progress.admission_generation is None and status == 0:
-                bound = snapshot.admission_generations.get(req_id)
-                if bound is not None and any(
-                    c.request_id == req_id and c.admission_generation == bound
-                    for c in counts
-                ):
-                    progress.admission_generation = bound
-            accepted = None
-            if status == 0 and progress.admission_generation is not None:
-                accepted = next(
-                    (
-                        c
-                        for c in counts
-                        if c.request_id == req_id
-                        and c.admission_generation == progress.admission_generation
-                    ),
-                    None,
-                )
-            if accepted is not None:
-                progress.queue_count = int(accepted.count)
-                progress.queue_count_unknown = False
-                continue
-            if status is None or status == 0:
-                progress.queue_count_unknown = True
-            unaccepted.add(req_id)
-        return unaccepted
 
     # @spec REG-ENG-029
     def prepare_dummy_inputs(self, num_reqs: int, num_tokens: int) -> dict[str, Any]:
@@ -1345,7 +878,6 @@ class NemotronASRModelState(ModelState):
                 "the Nemotron streaming model does not support micro-batches "
                 "(dual batch overlap)"
             )
-        self._decide_pending()
         # The model builds no Mamba metadata: it plans its rows on the host.
         self._attn_prepared = True
         return {}

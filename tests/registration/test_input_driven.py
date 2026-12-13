@@ -1,0 +1,383 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Input-driven streams: the output ring, later-input planning and a stream
+of several units end to end on the CPU harness (registration design,
+Input-driven streams; REG-INPUT, REG-RING, REG-STATE-008, REG-STATE-015).
+
+The ring tests use the ring alone and core's real ``SamplerOutput``. The
+stream tests run the real model and model state on CPU through
+``support.model_harness.Runner``, which delivers a live stream's later input
+as core's input-driven streams do: the compacted layout and the input's
+features on the stream's kept row, with no model-state call.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+from types import SimpleNamespace
+
+import pytest
+import torch
+from support import model_harness as h
+
+from vllm_nemotron_asr_streaming.nemotron_asr.output_ring import (
+    TOKEN_VALUE_NAMES,
+    OutputRing,
+    RingSampler,
+    core_carries_token_values,
+)
+
+#: The eager arms at lookahead 6 (geometry 3, 560 ms), two sequences.
+EAGER = {"encoder_execution_arm": "eager", "decode_dispatch_arm": "dense-eager"}
+RIGHT_CONTEXT = 6
+GEOMETRY = 3
+
+
+def ring(**overrides) -> OutputRing:
+    settings = dict(
+        slots=2, max_rows=3, row_bound=5, max_tokens=4, vocab_size=7, device="cpu"
+    )
+    settings.update(overrides)
+    return OutputRing(**settings)
+
+
+def batch(rows: int) -> SimpleNamespace:
+    return SimpleNamespace(num_reqs=rows, req_ids=[f"r{i}" for i in range(rows)])
+
+
+# ---------------------------------------------------------------------------
+# The output ring
+
+
+def test_real_steps_take_slots_round_robin_and_dummy_steps_take_none():
+    """REG-RING-003: the host counter advances once per real step; a dummy
+    step, the sampler warm-up's included, takes no slot."""
+    out = ring()
+    first = out.take()
+    out.take_none()  # a dummy step (core's sampler warm-up between steps)
+    second = out.take()
+    out.take_none()
+    third = out.take()
+    assert [first.index, second.index, third.index] == [0, 1, 0]
+    assert out.steps_taken == 3
+
+
+def test_a_sampler_call_after_a_dummy_step_reads_the_dummy_slot():
+    """REG-RING-003, REG-MEM-013: after a dummy step the sampler reports the dummy slot,
+    which no real step writes."""
+    out = ring()
+    slot = out.take()
+    slot.labels[0, 0] = 9
+    slot.num_sampled[0] = 1
+    out.take_none()
+    report = RingSampler(object(), out)(out.sample_logits(1), batch(1))
+    assert int(report.num_sampled[0]) == 0
+    assert int(report.sampled_token_ids[0, 0]) == 0
+    assert out.steps_taken == 1
+
+
+def test_ring_views_exclude_the_scratch_row():
+    """REG-RING-002, REG-RING-004: each slot holds P_max rows and one scratch row; a
+    report of P rows views rows ``0..P-1`` of the step's slot."""
+    out = ring(max_rows=3)
+    slot = out.take()
+    assert slot.labels.shape == (4, 5)
+    assert slot.rows == 3
+    slot.labels[3].fill_(7)  # the scratch row
+    slot.labels[:3].fill_(1)
+    report = RingSampler(object(), out)(out.sample_logits(3), batch(3))
+    assert report.sampled_token_ids.shape == (3, 5)
+    assert report.sampled_token_ids.untyped_storage().data_ptr() == (
+        slot.labels.untyped_storage().data_ptr()
+    )
+    assert bool((report.sampled_token_ids == 1).all())
+
+
+def test_ring_sampler_returns_core_sampler_output_views():
+    """REG-RING-004: the sampler returns core's ``SamplerOutput`` built from
+    views of the step's slot; ``token_values`` only when core carries it."""
+    from vllm.v1.worker.gpu.sample.output import SamplerOutput
+
+    out = ring()
+    slot = out.take()
+    slot.labels[0, :2] = torch.tensor([4, 5])
+    slot.num_sampled[:2] = torch.tensor([2, 0], dtype=torch.int32)
+    slot.failed[1] = True
+    slot.values[0, :2] = torch.tensor([[0.5, 0.0], [0.25, 1.0]])
+    report = RingSampler(object(), out)(out.sample_logits(2), batch(2))
+    assert isinstance(report, SamplerOutput)
+    assert report.sampled_token_ids[0, :2].tolist() == [4, 5]
+    assert report.num_sampled.tolist() == [2, 0]
+    assert report.num_rejected.tolist() == [0, 0]
+    assert report.failed.tolist() == [False, True]
+    assert report.logprobs_tensors is None
+    if core_carries_token_values():
+        assert report.token_values.shape == (2, 5, len(TOKEN_VALUE_NAMES))
+        assert report.token_values[0, :2].tolist() == [[0.5, 0.0], [0.25, 1.0]]
+    else:
+        assert "token_values" not in SamplerOutput.__dataclass_fields__
+
+
+def test_ring_sampler_delegates_every_other_attribute_to_cores_sampler():
+    base = h.RecordingSampler()
+    sampler = RingSampler(base, ring())
+    sampler.add_request(0, None)
+    sampler.apply_staged_writes()
+    assert base.calls == ["add_request", "apply_staged_writes"]
+
+
+def test_sample_logits_and_forward_output_are_fixed_buffers():
+    """REG-RING-006, REG-RING-007: ``compute_sample_logits`` returns rows of one fixed
+    ``[P_max, vocab]`` buffer; the forward returns a slice of one fixed
+    buffer, one element per token position."""
+    out = ring(max_rows=3, max_tokens=4, vocab_size=7)
+    assert out.sample_logits(2).shape == (2, 7)
+    assert out.sample_logits(2).data_ptr() == out.logits.data_ptr()
+    assert out.forward_output(4).shape == (4, 1)
+    with pytest.raises(ValueError, match="P_max"):
+        out.sample_logits(4)
+    with pytest.raises(ValueError, match="token positions"):
+        out.forward_output(5)
+
+
+# ---------------------------------------------------------------------------
+# Later-input planning (REG-STATE-008)
+
+
+def _feature(offset: int, *, width: int = 64) -> object:
+    request = h.new_request("r", 1, audio=torch.zeros(width))
+    (feature,) = request.mm_features
+    from vllm.multimodal.inputs import PlaceholderRange
+
+    return dataclasses.replace(
+        feature, mm_position=PlaceholderRange(offset=offset, length=1)
+    )
+
+
+@pytest.mark.parametrize(
+    ("features", "computed", "layout", "expected"),
+    [
+        ([1], 1, 2, None),
+        ([1], 0, 2, "not past its frontier"),
+        ([1], 1, 3, "2 tokens past its frontier"),
+        ([], 1, 2, "0 features"),
+        ([1, 2], 1, 2, "spans|2 features"),
+        ([0], 1, 2, "not on its carrier"),
+    ],
+)
+def test_later_input_is_one_unit_on_the_host(features, computed, layout, expected):
+    """REG-STATE-008: a later input is one carrier token with its one feature
+    past the frontier; features, offsets and the layout length are checked on
+    the host, the token on the device."""
+    from vllm_nemotron_asr_streaming.nemotron_asr.plan import later_input_fault
+
+    fault = later_input_fault(
+        [_feature(offset) for offset in features],
+        num_computed_tokens=computed,
+        layout_length=layout,
+        carrier_width=1024,
+    )
+    if expected is None:
+        assert fault is None
+    else:
+        assert fault is not None
+        import re
+
+        assert re.search(expected, fault), fault
+
+
+def test_later_input_with_an_envelope_wider_than_the_carrier_fails():
+    from vllm_nemotron_asr_streaming.nemotron_asr.plan import later_input_fault
+
+    fault = later_input_fault(
+        [_feature(1, width=2048)],
+        num_computed_tokens=1,
+        layout_length=2,
+        carrier_width=1024,
+    )
+    assert fault is not None and "carrier" in fault
+
+
+# ---------------------------------------------------------------------------
+# Streams end to end on the CPU harness
+
+
+@pytest.fixture
+def env(monkeypatch, tmp_path):
+    """The eager arms at lookahead 6 with two sequences, profiled and with a
+    bound pool of eight pages."""
+    torch.manual_seed(20261213)
+    card = h.write_runnable_card(tmp_path / "card")
+    vllm_config = h.build_vllm_config(
+        card, overrides=dict(EAGER), right_context=RIGHT_CONTEXT, max_num_seqs=2
+    )
+    model = h.build_model(vllm_config)
+    state = h.build_model_state(vllm_config, model)
+    runner = h.Runner(vllm_config, model, state)
+    runner.profile_run(core_embeds=False)
+    runner.bind_pool(h.real_bindings(h.model_spec(model), capacity=8))
+    return SimpleNamespace(model=model, state=state, runner=runner, config=model.config)
+
+
+def unit(env, req_id: str, sequence: int, *, final: bool = False, token=None):
+    from vllm_nemotron_asr_streaming.nemotron_asr.manifests import (
+        CADENCES,
+        RAW_SAMPLES_PER_CHUNK,
+    )
+
+    width = RAW_SAMPLES_PER_CHUNK[tuple(CADENCES)[GEOMETRY]]
+    return h.new_request(
+        req_id,
+        int(env.config.audio_chunk_token_id if token is None else token),
+        audio=h.stream_envelope(
+            env.config,
+            geometry=GEOMETRY,
+            sequence=sequence,
+            final=final,
+            valid_samples=width // 2 if final else None,
+        ),
+        identifier=f"uuid-{req_id}-{sequence}",
+    )
+
+
+def run_units(env, streams: dict[str, int], units: int, *, slots=None):
+    """Deliver ``units`` inputs to each stream, one per step, every stream's
+    unit in the same step; the last is a final tail. Returns each stream's
+    labels per unit and values per unit."""
+    labels = {r: [] for r in streams}
+    values = {r: [] for r in streams}
+    for sequence in range(units):
+        final = sequence == units - 1
+        new = tuple(unit(env, r, sequence, final=final) for r in streams)
+        env.runner.real_step(h.scheduler_output(new=new, handles=dict(streams)))
+        step = env.runner.label_log[-1]
+        step_values = env.runner.value_log[-1]
+        for r in streams:
+            labels[r].append(step[r])
+            values[r].append(step_values.get(r, []))
+    return labels, values
+
+
+@pytest.mark.engine
+def test_a_stream_reports_all_labels_of_each_unit_in_one_report(env):
+    """REG-INPUT, REG-RING-004: each unit is one row of one step, and the row
+    reports every label of the unit at once; later inputs reach the stream's
+    kept row with no model-state call."""
+    calls = []
+    add = env.state.add_request
+    env.state.add_request = lambda *a: (calls.append(a[1].req_id), add(*a))[1]
+    labels, values = run_units(env, {"s1": 1}, 3)
+    assert calls == ["s1"]
+    assert all(statuses == {"s1": 0} for statuses, _ in env.runner.commit_log)
+    assert all(not failed for _, failed in env.runner.commit_log)
+    assert env.runner.failed_log == [None, None, None]
+    assert all(len(u) > 1 for u in labels["s1"])
+    bound = int(env.model.persistent_state_max_row_output_tokens)
+    assert all(len(u) <= bound for u in labels["s1"])
+    if core_carries_token_values():
+        # One value row per label, the in-unit frame column non-negative for a
+        # label and the confidence column 0.0 without the stream's opt-in.
+        for unit_labels, unit_values in zip(labels["s1"], values["s1"]):
+            assert len(unit_values) == len(unit_labels)
+            assert all(v[0] == 0.0 for v in unit_values)
+    else:
+        assert values["s1"] == [[], [], []]
+    assert not hasattr(env.model, "token_value_names") or (
+        env.model.token_value_names == TOKEN_VALUE_NAMES
+    )
+
+
+@pytest.mark.engine
+def test_two_streams_in_one_step_report_what_each_reports_alone(env):
+    """Rows are independent: two streams of the same audio in one step
+    report the same labels as one stream alone."""
+    together, _ = run_units(env, {"a": 1, "b": 2}, 2)
+    assert together["a"] == together["b"]
+
+
+@pytest.mark.engine
+def test_a_non_carrier_unit_fails_alone_and_its_neighbour_commits(env):
+    """REG-STATE-008, REG-STATE-015: a later input whose token is not the
+    stream carrier fails on the device (``ROW_STATUS_ROLE_MISMATCH``) and
+    sets its failure flag; the step's other row commits its labels and
+    state, and nothing latches."""
+    from vllm_nemotron_asr_streaming.nemotron_asr.advance import (
+        BOOK_FAILURE_MARK,
+        ROW_STATUS_ROLE_MISMATCH,
+    )
+
+    streams = {"bad": 1, "good": 2}
+    env.runner.real_step(
+        h.scheduler_output(
+            new=tuple(unit(env, r, 0) for r in streams), handles=dict(streams)
+        )
+    )
+    # The reference stream's second unit is a regular unit, as "good"'s is.
+    reference, _ = run_units(env, {"ref": 3}, 3)
+    label = int(env.config.eos_token_id)
+    env.runner.real_step(
+        h.scheduler_output(
+            new=(unit(env, "bad", 1, token=label), unit(env, "good", 1)),
+            handles=dict(streams),
+        )
+    )
+    statuses, failed = env.runner.commit_log[-1]
+    assert failed == {"bad"}
+    assert statuses["bad"] & ROW_STATUS_ROLE_MISMATCH
+    assert statuses["good"] == 0
+    step = env.runner.label_log[-1]
+    assert step["bad"] == []
+    assert step["good"] == reference["ref"][1]
+    # The failed stream's page carries its failure mark, block 0 stays
+    # zero; the next unit of the stream fails too, the neighbour's continues.
+    from vllm_nemotron_asr_streaming.nemotron_asr.state_profile import (
+        project_nemotron_state_pools,
+    )
+
+    pools = project_nemotron_state_pools(
+        env.model._persistent_state_layer.component_pools,
+        env.model._state_spec,
+        n_layers=int(env.config.n_layers),
+    )
+    book = pools.replay_book
+    assert int(book[1, BOOK_FAILURE_MARK]) & ROW_STATUS_ROLE_MISMATCH
+    assert int(book[2, BOOK_FAILURE_MARK]) == 0
+    assert int(book[0].abs().sum()) == 0
+    env.runner.real_step(
+        h.scheduler_output(
+            new=(unit(env, "bad", 2), unit(env, "good", 2)), handles=dict(streams)
+        )
+    )
+    statuses, failed = env.runner.commit_log[-1]
+    assert failed == {"bad"}
+    assert statuses["good"] == 0
+
+
+@pytest.mark.engine
+def test_a_file_request_fails_at_planning_with_the_refusal(env):
+    """The file route is refused until core's transcription route splits a
+    file at exact sample positions; a request that carries a file anyway
+    fails at planning, alone."""
+    import numpy as np
+
+    from vllm_nemotron_asr_streaming.transcription import (
+        FILE_TRANSCRIPTION_UNSUPPORTED,
+    )
+
+    samples = np.zeros(4000, dtype=np.float32)
+    request = h.new_request(
+        "f1",
+        int(env.config.file_carrier_token_id),
+        samples=samples,
+        header=[GEOMETRY, 0, 4000],
+    )
+    env.runner.real_step(
+        h.scheduler_output(
+            new=(request, unit(env, "s1", 0)), handles={"f1": 1, "s1": 2}
+        )
+    )
+    assert env.state._requests["f1"].fault == FILE_TRANSCRIPTION_UNSUPPORTED
+    assert env.runner.failed_log[-1] == {"f1"}
+    statuses, failed = env.runner.commit_log[-1]
+    assert "f1" in failed and statuses["s1"] == 0
+    with pytest.raises(ValueError, match="exact-sample split"):
+        type(env.model).get_generation_prompt(SimpleNamespace())

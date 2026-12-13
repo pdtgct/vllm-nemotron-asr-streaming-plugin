@@ -434,7 +434,19 @@ CHUNKED_SETTINGS = {
         "max_num_seqs": 41,
     },
     "absent-4096-41": {"max_num_batched_tokens": 4096, "max_num_seqs": 41},
+    "None-80000-41": {
+        "enable_chunked_prefill": None,
+        "max_num_batched_tokens": 80000,
+        "max_num_seqs": 41,
+    },
+    "absent-80000-41": {"max_num_batched_tokens": 80000, "max_num_seqs": 41},
 }
+
+#: The settings core refuses for this model at ``max_model_len`` 77000:
+#: chunked prefill on, absent from a directly built ``SchedulerConfig``
+#: (whose default is on), or a budget below ``max_model_len`` that would need
+#: it.
+CORE_REFUSED = ("on-3000-37", "absent-4096-41", "absent-80000-41", "None-5000-41")
 
 
 def _limits(scheduler_config) -> tuple:
@@ -516,13 +528,13 @@ def test_the_hook_accepts_every_chunked_prefill_setting_and_changes_no_limit(
 
 
 #: The settings a ``SchedulerConfig`` takes (it refuses an explicit ``None``).
-_SCHEDULER_CONFIG_CASES = ["on-3000-37", "off-90000-37", "absent-4096-41"]
+_SCHEDULER_CONFIG_CASES = ["off-90000-37"]
 
 
 @pytest.mark.parametrize(
     "case, async_scheduling",
-    [(case, False) for case in _SCHEDULER_CONFIG_CASES] + [("on-3000-37", True)],
-    ids=[*_SCHEDULER_CONFIG_CASES, "on-3000-37-async"],
+    [(case, False) for case in _SCHEDULER_CONFIG_CASES] + [("off-90000-37", True)],
+    ids=[*_SCHEDULER_CONFIG_CASES, "off-90000-37-async"],
 )
 # @spec REG-ENG-033, REG-ENG-001
 def test_real_vllm_config_with_any_chunked_prefill_setting_constructs(
@@ -536,17 +548,14 @@ def test_real_vllm_config_with_any_chunked_prefill_setting_constructs(
     async_scheduling,
 ):
     """A real configuration at the README's ``--max-model-len 77000`` with
-    chunked prefill on (a 3000-token budget and 37 sequences, with
-    asynchronous scheduling requested or not), off (a 90,000-token budget) or
-    absent (``SchedulerConfig``'s default) and the
+    chunked prefill off (a 90,000-token budget and 37 sequences, with
+    asynchronous scheduling requested or not) and the
     given budget and sequence limit constructs, with the plugin's hook run:
     core keeps the given settings, and the hook sees them and changes none.
     The model state's construction, observed on its own, then accepts the
     configuration (with ``async_scheduling`` set to ``True`` where it was
     requested, since the CPU platform's own hook turns it off) and changes
-    none of the three. Without the model's
-    ``persistent_state_chunked_prefill`` declaration (REG-TASK-006), core
-    refuses chunked prefill on for this model."""
+    none of the three."""
     settings = CHUNKED_SETTINGS[case]
     given = _given(settings)
     config = make_vllm_config(
@@ -567,19 +576,40 @@ def test_real_vllm_config_with_any_chunked_prefill_setting_constructs(
     assert _limits(config.scheduler_config) == resolved
 
 
-@pytest.mark.parametrize("case", ["on-3000-37", "None-5000-41"])
+@pytest.mark.parametrize("case", CORE_REFUSED)
 # @spec REG-ENG-033
-def test_core_engine_arguments_with_chunked_prefill_on_or_unset_construct(
+def test_core_refuses_chunked_prefill_before_the_hook_runs(
+    make_model_config, make_vllm_config, card_dir, hook_calls, case
+):
+    """A model of input-driven streams declares no chunked prefill, so core
+    refuses chunked prefill on, or a budget below ``max_model_len`` that would
+    need it, before the plugin's configuration hook runs."""
+    settings = CHUNKED_SETTINGS[case]
+    with pytest.raises(
+        ValueError,
+        match=r"enable_chunked_prefill is not supported for this model"
+        r"|max_num_batched_tokens \(\d+\) is smaller than max_model_len",
+    ):
+        make_vllm_config(
+            make_model_config(card_dir, max_model_len=77000),
+            chunked_prefill=settings.get("enable_chunked_prefill"),
+            max_num_batched_tokens=settings["max_num_batched_tokens"],
+            max_num_seqs=settings["max_num_seqs"],
+        )
+    assert hook_calls == []
+
+
+@pytest.mark.parametrize("case", ["None-80000-41"])
+# @spec REG-ENG-033
+def test_core_engine_arguments_with_chunked_prefill_unset_construct(
     repo_root, card_dir, hook_calls, fresh_model_info, monkeypatch, case
 ):
     """Core's engine arguments on CPU (``EngineArgs.create_engine_config``,
-    which loads no weights) with ``enable_chunked_prefill`` on or explicitly
+    which loads no weights) with ``enable_chunked_prefill`` explicitly
     ``None`` (core resolves it from the model, REG-ENG-034) and an explicit
-    budget and sequence limit construct: core resolves chunked prefill on,
-    keeps the budget and the sequence limit, and the hook sees them and
-    changes none of the three. Without the model's
-    ``persistent_state_chunked_prefill`` declaration (REG-TASK-006), core
-    resolves an unset setting off and refuses it on."""
+    budget and sequence limit construct: core resolves chunked prefill off,
+    since the model declares none, keeps the budget and the sequence limit,
+    and the hook sees them and changes none of the three."""
     import os
 
     from vllm.engine.arg_utils import EngineArgs
@@ -612,7 +642,7 @@ def test_core_engine_arguments_with_chunked_prefill_on_or_unset_construct(
     ).create_engine_config()
     _assert_hook_changed_nothing(hook_calls, _given(settings))
     scheduler = config.scheduler_config
-    assert scheduler.enable_chunked_prefill is True
+    assert scheduler.enable_chunked_prefill is False
     assert _keeps_given_limits(_limits(scheduler), _given(settings))
 
 
@@ -646,13 +676,11 @@ def test_core_refuses_an_explicit_budget_below_max_num_seqs(
 #: (``support.model_harness.build_vllm_config``), so only the sequence limit
 #: is given.
 _MODEL_CASES = {
-    "on-3000-37": CHUNKED_SETTINGS["on-3000-37"],
     "off-4100-37": {
         "enable_chunked_prefill": False,
         "max_num_batched_tokens": 4100,
         "max_num_seqs": 37,
     },
-    "absent-41": {"max_num_seqs": 41},
 }
 
 
@@ -688,81 +716,6 @@ def test_model_construction_accepts_every_chunked_prefill_setting(
     assert _limits(config.scheduler_config) == resolved, (
         "the model state changed a limit"
     )
-
-
-# --------------------------------------------------------------------------
-# Native burst's configuration check
-#
-# REG-ENG-008 describes cores that support native burst; this build's core
-# (the state layer) refuses native burst outright (REG-ENG-019, in
-# test_runner_modes.py). These are unit tests of the check function only.
-# --------------------------------------------------------------------------
-
-
-def _native_burst_config(*, drop=(), **parallel):
-    from types import SimpleNamespace
-
-    values = {
-        "pipeline_parallel_size": 1,
-        "tensor_parallel_size": 1,
-        "data_parallel_size": 1,
-        "decode_context_parallel_size": 1,
-        "prefill_context_parallel_size": 1,
-        "enable_expert_parallel": False,
-    }
-    values.update(parallel)
-    return SimpleNamespace(
-        scheduler_config=SimpleNamespace(async_scheduling=False),
-        speculative_config=None,
-        parallel_config=SimpleNamespace(
-            **{k: v for k, v in values.items() if k not in drop}
-        ),
-        model_config=SimpleNamespace(logits_processors=None),
-    )
-
-
-def _validate_native_burst(config):
-    from vllm_nemotron_asr_streaming.nemotron_asr.native_burst import (
-        validate_native_burst_config,
-    )
-
-    validate_native_burst_config(config)
-
-
-# @spec REG-ENG-008
-def test_native_burst_accepts_the_single_device_configuration():
-    _validate_native_burst(_native_burst_config())
-
-
-@pytest.mark.parametrize(
-    "setting",
-    [*PARALLEL, "enable_expert_parallel"],
-)
-# @spec REG-ENG-008
-def test_native_burst_counts_an_undefined_parallel_setting_as_one_or_off(setting):
-    """A parallel size the build does not define counts as 1, and an
-    undefined expert-parallel setting as off (as REG-ENG-004 does)."""
-    _validate_native_burst(_native_burst_config(drop=(setting,)))
-
-
-# @spec REG-ENG-008
-def test_native_burst_with_every_parallel_setting_undefined_is_accepted():
-    _validate_native_burst(
-        _native_burst_config(drop=(*PARALLEL, "enable_expert_parallel"))
-    )
-
-
-@pytest.mark.parametrize("setting", PARALLEL)
-# @spec REG-ENG-008
-def test_native_burst_still_refuses_a_defined_parallel_size_other_than_one(setting):
-    with pytest.raises(ValueError, match="native burst"):
-        _validate_native_burst(_native_burst_config(**{setting: 2}))
-
-
-# @spec REG-ENG-008
-def test_native_burst_still_refuses_expert_parallelism():
-    with pytest.raises(ValueError, match="native burst"):
-        _validate_native_burst(_native_burst_config(enable_expert_parallel=True))
 
 
 # --------------------------------------------------------------------------

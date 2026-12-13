@@ -42,7 +42,15 @@ import pytest
 from support import served_clients as served
 from support.served_clients import FileResult, transcribe_file
 
-pytestmark = [pytest.mark.gpu, pytest.mark.card]
+pytestmark = [
+    pytest.mark.gpu,
+    pytest.mark.card,
+    pytest.mark.skip(
+        reason="file transcription is refused until core's transcription route "
+        "splits a file at exact sample positions "
+        "(transcription.FILE_TRANSCRIPTION_UNSUPPORTED)"
+    ),
+]
 
 RIGHT_CONTEXT = 6
 CHUNK = 1280 * (RIGHT_CONTEXT + 1)
@@ -306,14 +314,14 @@ def test_engine_stages_copies_and_encodes_at_most_one_chunk_per_file_step(
     from vllm.entrypoints.speech_to_text.transcription.protocol import (
         TranscriptionRequest,
     )
-
-    from vllm_nemotron_asr_streaming import register
-    from vllm_nemotron_asr_streaming.model import Nemotron3_5AsrStreamingForRNNT
-    from vllm_nemotron_asr_streaming.nemotron_asr import advance, file_rows
     from vllm_nemotron_asr_streaming.nemotron_asr.file_rows import (
         FileAction,
         FileHostBuffers,
     )
+
+    from vllm_nemotron_asr_streaming import register
+    from vllm_nemotron_asr_streaming.model import Nemotron3_5AsrStreamingForRNNT
+    from vllm_nemotron_asr_streaming.nemotron_asr import advance, file_rows
     from vllm_nemotron_asr_streaming.nemotron_asr.model_state_v2 import (
         NemotronASRModelState,
     )
@@ -691,8 +699,7 @@ def _assert_completed(engine, result: FileResult) -> None:
             "watermarking",
             marks=pytest.mark.skip(
                 reason="unverified on GPU: the module's engine configures no "
-                "watermark, so enabled and disabled runs cannot differ; the CPU "
-                "check (test_sampling_invariance.py) covers an additive bias"
+                "watermark, so enabled and disabled runs cannot differ"
             ),
         ),
     ],

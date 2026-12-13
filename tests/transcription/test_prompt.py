@@ -10,6 +10,11 @@ from support.card import BLANK, LOCALES
 GEOMETRIES = ((0, 0), (1, 1), (3, 2), (6, 3), (13, 4))  # (right context, index)
 RIGHT_CONTEXTS = [rc for rc, _ in GEOMETRIES]
 
+FILE_ROUTE_REFUSED = (
+    "file transcription is refused until core's transcription route splits a file "
+    "at exact sample positions (transcription.FILE_TRANSCRIPTION_UNSUPPORTED)"
+)
+
 
 def chunk_samples(rc: int) -> int:
     return 1280 * (rc + 1)
@@ -25,6 +30,7 @@ def queue_bound(rc: int) -> int:
 
 
 # @spec FILE-PROMPT-001
+@pytest.mark.skip(reason=FILE_ROUTE_REFUSED)
 @pytest.mark.engine
 @pytest.mark.parametrize("n_samples", [0, 1, 20_000])
 def test_prompt_is_one_file_carrier_token_and_one_audio_item(
@@ -41,6 +47,7 @@ def test_prompt_is_one_file_carrier_token_and_one_audio_item(
 
 
 # @spec FILE-PROMPT-002
+@pytest.mark.skip(reason=FILE_ROUTE_REFUSED)
 @pytest.mark.engine
 @pytest.mark.parametrize("right_context, geometry", GEOMETRIES)
 def test_header_is_geometry_locale_row_and_sample_count(
@@ -113,6 +120,7 @@ def test_embed_multimodal_file_item_is_a_placeholder(
 
 
 # @spec FILE-PROMPT-005
+@pytest.mark.skip(reason=FILE_ROUTE_REFUSED)
 @pytest.mark.engine
 def test_identical_samples_hash_differently(model_cls, stt_params):
     from vllm.multimodal.parse import MultiModalDataParser
@@ -154,6 +162,7 @@ def test_identical_samples_hash_differently(model_cls, stt_params):
 
 
 # @spec FILE-PROMPT-002
+@pytest.mark.skip(reason=FILE_ROUTE_REFUSED)
 @pytest.mark.engine
 def test_header_geometry_comes_from_the_one_served_lookahead_function(
     model_cls, stt_params, prompt_fields, monkeypatch
@@ -246,6 +255,7 @@ def test_processor_header_check_uses_the_served_lookahead_function(
 
 
 # @spec FILE-GRD-006
+@pytest.mark.skip(reason=FILE_ROUTE_REFUSED)
 @pytest.mark.engine
 @pytest.mark.parametrize("right_context", [0, 6, 13])
 def test_no_file_is_refused_for_its_length(model_cls, stt_params, right_context):

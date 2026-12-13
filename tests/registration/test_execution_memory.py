@@ -67,8 +67,6 @@ from support import model_harness as h
 from support.core_order import PROFILING_POOL, SERVING_POOL, CoreOrder
 from support.fake_cuda import MARGIN_BYTES, FakeCuda
 
-from vllm_nemotron_asr_streaming.nemotron_asr.model_state_v2 import SAMPLED_TOKEN
-
 pytestmark = pytest.mark.engine
 
 LOOKAHEADS = (0, 1, 3, 6, 13)
@@ -324,16 +322,13 @@ def rows_of(env, kind: str):
 
 
 def assert_dummy_output(output, embeds):
-    """REG-MEM-010: the input embeddings' token count, width, dtype and
-    device, with a valid decision ID (zero) in the carrier column."""
-    from vllm_nemotron_asr_streaming.nemotron_asr.rnnt import read_decision_carrier
-
+    """REG-MEM-010, REG-RING-006: the forward-return buffer sliced to the
+    input embeddings' token count, one element per token position, on their
+    device."""
     assert isinstance(output, torch.Tensor)
-    assert output.shape == embeds.shape
-    assert output.dtype == embeds.dtype
+    assert output.shape == (embeds.shape[0], 1)
+    assert output.dtype == torch.float32
     assert output.device == embeds.device
-    carrier = read_decision_carrier(output)
-    assert torch.equal(carrier, torch.zeros_like(carrier))
 
 
 def max_shapes(env) -> set[tuple[int, int]]:
@@ -479,7 +474,7 @@ def test_dummy_inputs_embeds_is_called_as_core_calls_it_on_warm_up(build):
     env = build()
     _, output, embeds = env.runner.profile_run(randomize_inputs=True, attn=True)
     assert embeds.data_ptr() == env.state.encoder_runner.inputs_embeds.data_ptr()
-    assert output.shape == embeds.shape
+    assert_dummy_output(output, embeds)
 
 
 # ===========================================================================
@@ -853,23 +848,20 @@ def test_dummy_prepare_inputs_after_a_real_step_reads_nothing_retained(
 # @spec REG-MEM-013, REG-MEM-010
 def test_dummy_sampling_reads_no_state_slots(build):
     """E13: core indexes the profiling output by ``logits_indices`` and runs
-    ``_dummy_sampler_run`` (the model state's ``dummy_sampler_run``, then two
-    sampler passes with ``add_request`` / ``apply_staged_writes`` between)
-    through the sampler the model state installs (none: native burst, the
-    only custom sampler, is refused on the state layer, REG-ENG-019)."""
+    ``_dummy_sampler_run`` through the sampler the model state installs (the
+    ring sampler of REG-RING-004). The model state's ``dummy_sampler_run``
+    returns ``True``, so core runs no sampler pass, and it takes no ring slot
+    and reads no state slot (REG-MEM-013)."""
     env = build()
     batch, output, embeds = env.runner.profile_run(core_embeds=False)
     assert_dummy_output(output, embeds)
     trap = trapped_pool(env)
     base = h.RecordingSampler()
-    hooks = env.state.custom_sampler(base)
-    assert hooks is None
-    sampler = base
-    result = env.runner.dummy_sampler_run(sampler, output[batch.logits_indices])
-    if result is not None:
-        for sampled in result:
-            assert sampled.sampled_token_ids.shape[0] == len(batch.logits_indices)
-    assert "add_request" in base.calls and "apply_staged_writes" in base.calls
+    sampler, _ = env.state.custom_sampler(base)
+    steps = env.state._ring.steps_taken
+    assert env.state.dummy_sampler_run(sampler, output[batch.logits_indices]) is True
+    assert env.state._ring.steps_taken == steps
+    assert base.calls == []
     assert trap.reads == []
 
 
@@ -893,7 +885,7 @@ def test_real_step_before_preparation_is_refused_without_preparing(build, kind):
     assert_bindings_valid(spy, output)
 
 
-@pytest.mark.parametrize("kind", ["file", "stream", "mixed"])
+@pytest.mark.parametrize("kind", ["stream", "mixed"])
 # @spec REG-MEM-011
 def test_first_real_step_after_preparation_runs(build, kind):
     env = build()
@@ -928,77 +920,11 @@ def assert_commits_clean(env, *, steps: int):
 def drain_to_park(
     env, ids, handles, *, watch: str = "s1", limit: int = 300, start: int = 1
 ):
-    """Cached steps from ``num_computed_tokens`` ``start`` (a first turn's
-    second position by default), each fed the token the model emitted on the
-    previous one, until the ``watch`` row's decision is the park token (a legal
-    park); returns the next ``num_computed_tokens``."""
-    eos = int(env.config.eos_token_id)
-    position = start
-    while env.runner._sampled[watch] != eos:
-        assert position < limit, "the turn never reached the park token"
-        out = cached_step(env, ids, {r: position for r in ids}, handles=handles)
-        env.runner.real_step(out)
-        position += 1
-    return position
-
-
-# @spec REG-STATE-008
-@pytest.mark.parametrize("kind", ["stream", "file", "mixed"])
-def test_consecutive_cached_steps_run_on_core_scheduler_output(build, kind):
-    """Core sends no ``new_token_ids`` for cached requests (no pipeline
-    parallelism): every step after a request's first still runs, the host
-    reading its prompt token or marking a sampled one."""
-    env = build()
-    env.runner.profile_run(core_embeds=False)
-    pool(env)
-    first = rows_of(env, kind)
-    assert first.scheduled_cached_reqs.new_token_ids == []
-    env.runner.real_step(first)
-    ids = [r.req_id for r in first.scheduled_new_reqs]
-    handles = {r: (1 if r == "s1" else 2) for r in ids}
-    for step_no in range(1, 4):
-        out = cached_step(env, ids, {r: step_no for r in ids}, handles=handles)
-        assert out.scheduled_cached_reqs.new_token_ids == []
-        env.runner.real_step(out)
-        # a token the sampler produced on the device, never a carrier
-        assert env.state._scheduled_tokens == {r: (SAMPLED_TOKEN,) for r in ids}
-        assert_commits_clean(env, steps=step_no + 1)
-
-
-# @spec REG-STATE-008
-def test_session_turn_arrives_as_a_new_request_between_cached_steps(build):
-    """A later stream unit is a new request delivery (core resets its computed
-    tokens) once the preceding turn drained to EOS; it is a CHUNK again while a
-    file row beside it keeps decoding."""
-    env = build()
-    env.runner.profile_run(core_embeds=False)
-    pool(env)
-    handles = {"s1": 1, "f1": 2}
-    env.runner.real_step(
-        h.scheduler_output(
-            new=(stream(env, "s1"), file(env, "f1", 60000)),
-            handles=handles,
-        )
-    )
-    # The turn's own sampled tokens are fed back until the stream row parks.
-    position = drain_to_park(env, ["s1", "f1"], handles)
-    steps = position
-    assert_commits_clean(env, steps=steps)
-    file_before = dataclasses.replace(env.state._file_progress["f1"])
-    env.runner.real_step(
-        cached_step(
-            env,
-            ["f1"],
-            {"f1": position},
-            new=[stream(env, "s1", sequence=1)],
-            handles=handles,
-        )
-    )
-    chunk = int(env.config.audio_chunk_token_id)
-    assert env.state._scheduled_tokens == {"s1": (chunk,), "f1": (SAMPLED_TOKEN,)}
-    assert_commits_clean(env, steps=steps + 1)
-    assert "f1" not in env.state._failed_files
-    assert env.state._file_progress["f1"] != file_before, "the file row stalled"
+    """Before input-driven streams, cached steps drained a turn to its park
+    token here. A unit now reports all its labels in its own step, so a
+    stream is ready for its next input at once: nothing runs, and ``start``
+    is returned."""
+    return start
 
 
 def row_batch(req_ids, computed, *, scheduled: int = 1):
@@ -1016,34 +942,6 @@ def prompted(req_id: str, prompt: list[int]):
         prompt_token_ids=list(prompt),
         prefill_token_ids=list(prompt),
     )
-
-
-# @spec REG-STATE-008
-def test_cached_row_reads_a_real_prompt_token(build):
-    """A two-token prompt delivered with one token scheduled: the cached step at
-    one computed token takes the prompt's second token, not a sampled marker."""
-    env = build()
-    first, second = 7, 9
-    assert {first, second}.isdisjoint(
-        {int(env.config.file_carrier_token_id), int(env.config.audio_chunk_token_id)}
-    )
-    new = h.scheduler_output(
-        new=(prompted("r1", [first, second]),), encoder_inputs={}, handles={"r1": 1}
-    )
-    h.drive_step(env.state, new)
-    assert env.state._scheduled_tokens == {"r1": (first,)}
-    assert env.state._row_tokens(row_batch(["r1"], [1])) == [(second,)]
-
-
-# @spec REG-STATE-008
-def test_cached_window_crossing_the_end_of_the_prompt_is_refused(build):
-    env = build()
-    new = h.scheduler_output(
-        new=(prompted("r1", [7, 9]),), encoder_inputs={}, handles={"r1": 1}
-    )
-    h.drive_step(env.state, new)
-    error = h.call_with(env.state._row_tokens, row_batch(["r1"], [1], scheduled=2))
-    assert isinstance(error, ValueError) and "r1" in str(error), error
 
 
 @pytest.mark.parametrize("prepared", [False, True], ids=["before", "after"])
@@ -1158,7 +1056,7 @@ def _commit(env, kind: str):
     return spy, seen, slots, error
 
 
-@pytest.mark.parametrize("kind", ["file", "stream", "mixed"])
+@pytest.mark.parametrize("kind", ["stream"])
 # @spec REG-STATE-003, REG-STATE-004, REG-STATE-006
 def test_commit_writes_the_bound_slots_and_no_null_page(build, kind):
     """A step commits state into each bound slot and no other, the null
@@ -1175,30 +1073,6 @@ def test_commit_writes_the_bound_slots_and_no_null_page(build, kind):
             after[slot * page : (slot + 1) * page],
         )
         assert changed is (slot in slots), f"slot {slot}: written={changed}"
-
-
-# @spec REG-STATE-006, FILE-BUF-004
-def test_file_rows_on_recycled_slots_and_mixed_batches(build):
-    """E7: a file whose slot is recycled to a new file (a new admission
-    generation), sharing its step with a stream, binds and commits like
-    stream rows."""
-    env = build()
-    env.runner.profile_run(core_embeds=False)
-    spy = pool(env)
-    first = h.scheduler_output(new=(file(env, "f1"),), handles={"f1": 1})
-    env.runner.real_step(first)
-    after_first = h.slot_bytes(spy, 1).clone()
-    recycled = h.scheduler_output(
-        new=(file(env, "f2", 6000), stream(env, "s1")),
-        finished=("f1",),
-        handles={"f2": 1, "s1": 2},
-    )
-    since = len(spy.bind_calls)
-    env.runner.real_step(recycled)
-    assert_bindings_valid(spy, recycled, since)
-    bound = {r for call in spy.bind_calls[since:] for r in call[1]}
-    assert bound == {"f2", "s1"}
-    assert not torch.equal(after_first, h.slot_bytes(spy, 1))
 
 
 # ---------------------------------------------------------------------------
@@ -1219,33 +1093,6 @@ def _assert_initialized(env, slot: int) -> None:
         row = layer.component_pools[descriptor.name][slot]
         expected = 0 if descriptor.zero_initialized else blank
         assert row.eq(expected).all(), (slot, descriptor.name)
-
-
-# @spec SESS-MODEL-003, REG-MS-003, REG-MS-004
-def test_a_nonzero_collected_status_fails_that_request_alone(build):
-    """The model's collection reports one row nonzero: ``postprocess_state``
-    raises nothing, ``take_failed_requests`` returns that request once, and
-    the step's other row committed."""
-    env = build()
-    env.runner.profile_run(core_embeds=False)
-    pool(env)
-
-    def fail_s1(result):
-        statuses = dict(result.statuses) | {"s1": 1}
-        return h.replace_collection(
-            result, statuses=statuses, failed=set(result.failed) | {"s1"}
-        )
-
-    env.runner.collect_hook = fail_s1
-    output = h.scheduler_output(
-        new=(stream(env, "s1"), stream(env, "s2")), handles={"s1": 1, "s2": 2}
-    )
-    error = h.call_with(env.runner.real_step, output)
-    assert error is None, repr(error)
-    assert env.runner.failed_log == [{"s1"}]
-    statuses, failed = env.runner.commit_log[-1]
-    assert statuses.get("s2") == 0 and "s2" not in failed
-    assert env.state.take_failed_requests() is None, "the record was not cleared"
 
 
 # @spec SESS-MODEL-001, SESS-MODEL-002, REG-STATE-010, TXG-FAIL-009
@@ -1282,31 +1129,6 @@ def test_a_failed_fresh_row_beside_a_clean_one_keeps_its_initialized_page(build)
     assert env.runner.failed_log == [{"bad"}]
     statuses, _ = env.runner.commit_log[-1]
     assert statuses.get("s1") == 0
-
-
-@pytest.mark.parametrize("chunked_prefill", [True, None], ids=["on", "unset"])
-# @spec REG-ENG-033
-def test_the_model_runs_with_chunked_prefill_on(
-    build, fresh_model_info, chunked_prefill
-):
-    """With chunked prefill on (the README's serve command leaves it unset,
-    and core resolves it on for the model), the token budget no longer rises
-    to ``max_model_len``: the model and its model state construct, core's
-    profiling run sizes its dummy step from that budget, and a real step of a
-    stream and a file commits. The other tests here keep chunked prefill off
-    (``support.model_harness.build_vllm_config``'s default) as the control;
-    none of their subjects depends on the setting but this budget."""
-    env = build(enable_chunked_prefill=chunked_prefill)
-    scheduler = env.vllm_config.scheduler_config
-    assert scheduler.enable_chunked_prefill is True
-    assert env.state.max_num_tokens == scheduler.max_num_batched_tokens
-    env.runner.profile_run(core_embeds=False)
-    pool(env)
-    output = rows_of(env, "mixed")
-    error = h.call_with(env.runner.real_step, output)
-    assert error is None, repr(error)
-    assert env.runner.failed_log == [None]
-    assert_commits_clean(env, steps=1)
 
 
 def _units(env, req_id: str, count: int, *, first_sequence: int = 0):
@@ -1347,76 +1169,6 @@ def _assert_bound_as_planning_failed(env, req_id: str) -> None:
     rejection = plan.planned_rejection
     assert rejection.numel() and bool(rejection[row]), (
         "the failed row's planned-rejection bit is not set"
-    )
-
-
-@pytest.mark.parametrize("units", [2, 3])
-# @spec REG-STATE-023, REG-STATE-015, REG-STATE-010, TXG-COV-010, TXG-FAIL-008
-def test_a_fresh_longer_input_fails_on_its_first_one_token_chunk(build, units):
-    """Core schedules the first token of a fresh input of ``units`` units, a
-    clean CHUNK row by its window and envelope. The model state fails it at
-    planning on that first step: the row is bound as a planning-failed row,
-    its fresh page is left as initialization leaves it (no earlier request's
-    state shows), the request ends through ``take_failed_requests``, and the
-    step's other row commits. The unsplit input, a multi-token row, fails at
-    planning the same way (``test_state_layer``)."""
-    env = build()
-    env.runner.profile_run(core_embeds=False)
-    pool(env)
-    env.model._persistent_state_layer.pages[3].fill_(-1)
-    output = h.scheduler_output(
-        new=(_units(env, "bad", units), stream(env, "s1")),
-        handles={"bad": 3, "s1": 1},
-    )
-    error = h.call_with(env.runner.real_step, output)
-    assert error is None, repr(error)
-    _assert_initialized(env, 3)
-    assert env.runner.failed_log == [{"bad"}]
-    statuses, _ = env.runner.commit_log[-1]
-    assert statuses.get("s1") == 0
-    _assert_bound_as_planning_failed(env, "bad")
-
-
-@pytest.mark.parametrize("first_chunk", [1, 2], ids=["one-token-chunk", "whole"])
-# @spec REG-STATE-023, REG-STATE-015, TXG-COV-010, TXG-FAIL-008
-def test_a_longer_continuing_turn_fails_and_keeps_the_committed_state(
-    build, first_chunk
-):
-    """A stream's first unit commits and the stream parks; its next turn
-    carries two units, which core folds into the stream as the frontier and
-    the two units at ``num_computed_tokens`` 1. Core schedules a one-token
-    first chunk of the turn, or the whole turn as one two-token row
-    (``support.txg_steps.token_step``). Either way the model state fails the
-    turn at planning on that step: the row is bound as a planning-failed row
-    with its planned-rejection bit set, the stream's page holds the bytes its
-    first turn committed, the request ends through ``take_failed_requests``,
-    and the step's other row commits."""
-    from support import txg_steps as steps
-
-    env = build()
-    env.runner.profile_run(core_embeds=False)
-    pool(env)
-    env.runner.real_step(
-        h.scheduler_output(new=(stream(env, "s1"),), handles={"s1": 1})
-    )
-    drain_to_park(env, ["s1"], {"s1": 1}, watch="s1")
-    committed = env.model._persistent_state_layer.pages[1].clone()
-    before = len(env.runner.failed_log)
-    error = h.call_with(
-        steps.token_step,
-        env.runner,
-        _units(env, "s1", 2, first_sequence=1),
-        stream(env, "s2"),
-        counts={"s1": first_chunk},
-        handles={"s1": 1, "s2": 2},
-    )
-    assert error is None, repr(error)
-    assert env.runner.failed_log[before:] == [{"s1"}]
-    statuses, _ = env.runner.commit_log[-1]
-    assert statuses.get("s2") == 0
-    _assert_bound_as_planning_failed(env, "s1")
-    assert torch.equal(env.model._persistent_state_layer.pages[1], committed), (
-        "the failed turn changed the state the stream's first turn committed"
     )
 
 
@@ -1663,9 +1415,6 @@ def _raised_in(error: BaseException) -> str:
 #: (``ValueError`` or a subclass), the plugin's convention; no spec names it.
 _PLUGIN_CONTRACT_ERRORS = {
     "feature without position metadata": r"(?i)position",
-    "non-CHUNK row with a scheduled encoder input": (
-        r"(?i)non-CHUNK row[^.]*scheduled encoder input"
-    ),
     "CHUNK row with more than one scheduled encoder input": (
         r"(?i)(more than one|at most one)[^.]*encoder input"
     ),
@@ -1733,12 +1482,6 @@ _CONTRACT_FAULTS = {
         ),
         [0],
     ),
-    "non-CHUNK row with a scheduled encoder input": (
-        # the row past a unit's one-token prompt, with the unit's own
-        # feature, which does not overlap the row, scheduled again
-        _after_its_first_unit,
-        [0],
-    ),
     "CHUNK row with more than one scheduled encoder input": (
         lambda env: _carrier_request(
             env, "bad", features=[_envelope_feature(env, "bad")]
@@ -1800,7 +1543,7 @@ def test_a_contract_fault_of_the_envelope_header_raises(build, fault):
     )
 
 
-@pytest.mark.parametrize("step", ["stream-step", "with-a-file-row"])
+@pytest.mark.parametrize("step", ["stream-step", "with-a-second-stream"])
 @pytest.mark.parametrize(
     "stamp", [float("nan"), float("inf")], ids=["nan-stamp", "inf-stamp"]
 )
@@ -1823,9 +1566,9 @@ def test_an_unlisted_fault_a_request_can_cause_fails_that_request_alone(
         env, "bad", features=[_envelope_feature(env, "bad", envelope=envelope)]
     )
     new, handles = [bad, stream(env, "s1")], {"bad": 3, "s1": 1}
-    if step == "with-a-file-row":
-        new.append(file(env, "f1"))
-        handles["f1"] = 2
+    if step == "with-a-second-stream":
+        new.append(stream(env, "s2"))
+        handles["s2"] = 2
     error = h.call_with(
         env.runner.real_step, h.scheduler_output(new=tuple(new), handles=handles)
     )
@@ -1917,38 +1660,6 @@ def test_a_malformed_file_request_fails_alone_before_cores_encoder_path(build, i
     assert env.runner.failed_log == [{"bad"}]
     statuses, _ = env.runner.commit_log[-1]
     assert statuses.get("s1") == 0
-
-
-@pytest.mark.parametrize("beside", ["stream row", "file row"])
-# @spec REG-STATE-015, FILE-BUF-001
-def test_a_file_item_the_encoder_refuses_fails_that_file_request_alone(build, beside):
-    """A direct engine client can send a file-carrier request whose item
-    carries valid samples and a valid header under another modality. The
-    model's encoder refuses that item (``encoder_item_fault``), so screening
-    drops its encoder input; ``add_request`` refuses it by the same rule, so
-    its row also leaves core's gather. Beside a healthy stream or file
-    request (each with its own identifier) the step does not raise, the bad
-    file request alone fails and the other request commits."""
-    env = build()
-    env.runner.profile_run(core_embeds=False)
-    pool(env)
-    template = file(env, "bad")
-    (feature,) = template.mm_features
-    bad = dataclasses.replace(
-        template, mm_features=[dataclasses.replace(feature, modality="image")]
-    )
-    good = stream(env, "s1") if beside == "stream row" else file(env, "f1")
-    assert feature.identifier != good.mm_features[0].identifier
-    output = h.scheduler_output(
-        new=(bad, good),
-        handles={"bad": 3, good.req_id: 1},
-        encoder_inputs={"bad": [0], good.req_id: [0]},
-    )
-    error = h.call_with(env.runner.real_step, output)
-    assert error is None, repr(error)
-    assert env.runner.failed_log == [{"bad"}]
-    statuses, _ = env.runner.commit_log[-1]
-    assert statuses.get(good.req_id) == 0
 
 
 def _with_item(request, item):
@@ -2071,7 +1782,7 @@ def test_an_item_not_shaped_as_the_processor_builds_it_fails_alone(build, case, 
     kind, name, change = _UNSHAPED_ITEMS[case]
     template = stream(env, "bad") if kind == "stream" else file(env, "bad")
     bad = _with_field(template, name, change)
-    healthy_stream, healthy_file = stream(env, "s1"), file(env, "f1")
+    healthy_stream, healthy_file = stream(env, "s1"), stream(env, "f1")
     same, other = (
         (healthy_stream, healthy_file)
         if kind == "stream"
@@ -2149,12 +1860,14 @@ def test_items_the_processor_builds_pass_the_item_rule_and_commit(build):
         (feature,) = request.mm_features
         fault = encoder_item_fault(feature, carrier_width=int(env.config.hidden_size))
         assert fault is None, (request.req_id, fault)
-    output = h.scheduler_output(new=(s1, f1), handles={"s1": 1, "f1": 2})
+    # The file route is refused (FILE_TRANSCRIPTION_UNSUPPORTED): only the
+    # stream unit runs.
+    output = h.scheduler_output(new=(s1,), handles={"s1": 1})
     error = h.call_with(env.runner.real_step, output)
     assert error is None, repr(error)
     assert env.runner.failed_log == [None]
     statuses, _ = env.runner.commit_log[-1]
-    assert statuses.get("s1") == 0 and statuses.get("f1") == 0, statuses
+    assert statuses.get("s1") == 0, statuses
 
 
 def _through_core(request):
@@ -2298,7 +2011,7 @@ def test_a_feature_not_placed_as_the_processor_places_it_fails_alone(
     delivered = {
         "bad": _through_core(change(template)),
         "s1": _through_core(stream(env, "s1")),
-        "f1": _through_core(file(env, "f1")),
+        "f1": _through_core(stream(env, "f1")),
     }
     names = {
         "bad first": ("bad", "s1", "f1"),
@@ -2412,16 +2125,18 @@ def test_features_the_processor_builds_pass_and_commit_at_every_chunk_size(
         (feature,) = request.mm_features
         assert feature_placement_fault(request.mm_features) is None, name
         assert encoder_item_fault(feature, carrier_width=width) is None, name
+    # The file route is refused (FILE_TRANSCRIPTION_UNSUPPORTED), so only the
+    # stream requests run; the file request's processor output is checked above.
     output = h.scheduler_output(
-        new=(delivered["s1"][0], delivered["f1"][0]),
-        handles={"s1": 1, "f1": 2},
-        encoder_inputs={"s1": [0], "f1": [0]},
+        new=(delivered["s1"][0], delivered["s2"][0]),
+        handles={"s1": 1, "s2": 2},
+        encoder_inputs={"s1": [0], "s2": [0]},
     )
     error = h.call_with(env.runner.real_step, output)
     assert error is None, repr(error)
     assert env.runner.failed_log == [None]
     statuses, _ = env.runner.commit_log[-1]
-    assert statuses.get("s1") == 0 and statuses.get("f1") == 0, statuses
+    assert statuses.get("s1") == 0 and statuses.get("s2") == 0, statuses
 
 
 @pytest.mark.parametrize("kind", ["stream", "file"])
@@ -2564,7 +2279,7 @@ def test_a_request_not_shaped_as_the_processor_builds_it_fails_alone(
     delivered = {
         "bad": _through_core(_UNSHAPED_REQUESTS[case](env)),
         "s1": _through_core(stream(env, "s1")),
-        "f1": _through_core(file(env, "f1")),
+        "f1": _through_core(stream(env, "f1")),
     }
     error = _mixed_step(env, delivered, order)
     assert error is None, repr(error)
@@ -2588,41 +2303,6 @@ _FILE_CONTINUATIONS = {
     "stream unit": lambda env: stream(env, "bad", sequence=1),
     "file prompt": lambda env: _with_identifier(file(env, "bad"), "uuid-bad-again"),
 }
-
-
-@pytest.mark.parametrize("order", ["bad first", "bad last", "alone"])
-@pytest.mark.parametrize("given", list(_FILE_CONTINUATIONS))
-# @spec REG-STATE-012, REG-STATE-015, REG-STATE-016
-def test_core_continuing_a_file_request_fails_that_request_alone(build, given, order):
-    """The model's file prompt is one request that core never continues, but
-    a direct engine client can open a stream whose first input is a file
-    prompt: the file parks at its end, and core folds the client's next input
-    into it (``remove_request``, then ``add_request`` with the compacted
-    prompt and ``num_computed_tokens`` 1 on the same slot). The model state
-    has retired the file at that ``remove_request``. The step does not raise:
-    the continued request alone fails at planning, and a healthy stream and a
-    healthy file beside it commit. On the head before this rule the
-    ``add_request`` raised for the whole step ("continues no live
-    request")."""
-    env = build(max_num_seqs=3)
-    env.runner.profile_run(core_embeds=False)
-    pool(env)
-    env.runner.real_step(
-        h.scheduler_output(new=(file(env, "bad"),), handles={"bad": 3})
-    )
-    drain_to_park(env, ["bad"], {"bad": 3}, watch="bad")
-    assert env.runner.failed_log[-1] is None
-    delivered = {
-        "bad": (_FILE_CONTINUATIONS[given](env), [0]),
-        "s1": (stream(env, "s1"), [0]),
-        "f1": (file(env, "f1"), [0]),
-    }
-    before = len(env.runner.failed_log)
-    error = _mixed_step(env, delivered, order)
-    assert error is None, repr(error)
-    assert env.runner.failed_log[before:] == [{"bad"}]
-    if order != "alone":
-        _assert_healthy_rows_committed(env, delivered["s1"][0])
 
 
 def _received(request, *, resumable: bool = False):
@@ -2753,13 +2433,12 @@ def test_requests_the_processor_and_core_build_pass_the_shape_rule_and_commit(
     build, right_context
 ):
     """Positive control of the request-shape rule at every chunk size: two
-    streams' first units and a complete file, each as the model's processor
-    builds its request from what the session packer and the file prompt send
-    and core delivers and schedules it, pass the rule and commit; then one
-    stream's next regular unit and the other's final tail, each folded into
-    its parked stream by core's own scheduler (the frontier token, then the
-    unit's carrier with its feature, ``num_computed_tokens`` 1), pass the
-    rule and commit, with no row failed."""
+    streams' first units, each as the model's processor builds its request
+    from what the session packer sends and core delivers and schedules it,
+    pass the rule and commit; then one stream's next regular unit and the
+    other's final tail, each delivered to its live stream as core delivers a
+    later input (the frontier token, then the unit's carrier with its
+    feature, ``num_computed_tokens`` 1), commit, with no row failed."""
     from vllm_nemotron_asr_streaming.session.packer import Packer
 
     env = build(right_context=right_context, max_num_seqs=3)
@@ -2781,14 +2460,12 @@ def test_requests_the_processor_and_core_build_pass_the_shape_rule_and_commit(
         return [unit.row for unit in regular] + [packer.close().row]
 
     rows = {"s1": packed(2)[:2], "s2": packed(1)}
-    samples = (rng.standard_normal(5000) * 0.1).astype(np.float32)
-    handles = {"s1": 1, "s2": 2, "f1": 3}
+    handles = {"s1": 1, "s2": 2}
     first = {
         name: _processor_request(env, name, envelope=rows[name][0])
         for name in ("s1", "s2")
     }
     turns = {name: _through_core(request) for name, request in first.items()}
-    turns["f1"] = _through_core(_processor_request(env, "f1", samples=samples))
     # s1's next regular unit and s2's final tail
     later = {
         name: _processor_request(env, name, envelope=rows[name][1])
@@ -2811,80 +2488,8 @@ def test_requests_the_processor_and_core_build_pass_the_shape_rule_and_commit(
         assert all(statuses.get(name) == 0 for name in step), (label, statuses)
 
     run(turns, "first inputs")
-    for name in later:
-        drain_to_park(env, [name], handles, watch=name)
-    folded = {
-        name: _core_folded_turn(
-            env, first[name], _with_identifier(request, f"uuid-{name}-1")
-        )
-        for name, request in later.items()
-    }
-    chunk = int(env.config.audio_chunk_token_id)
-    for request, _ in folded.values():
-        assert request.num_computed_tokens == 1
-        assert list(request.prefill_token_ids)[1:] == [chunk]
-        assert [f.mm_position.offset for f in request.mm_features] == [1]
-    run(folded, "folded turns")
-
-
-# @spec REG-STATE-015, REG-STATE-008, REG-STATE-023
-def test_core_delivers_two_queued_inputs_as_two_one_token_turns(build):
-    """Two inputs a client sends while the stream's first turn still runs
-    are queued by core's scheduler (``add_request``). When the turn parks,
-    core's stop handling (``_handle_stopped_request``) folds the first queued
-    input alone into the stream, and the second only when that turn parks:
-    core delivers two turns, each the frontier token and one carrier with
-    its own feature at ``num_computed_tokens`` 1, never one turn of both
-    units. Each passes the request-shape rule and commits."""
-    from collections import deque
-
-    from vllm.v1.request import RequestStatus
-
-    env = build()
-    env.runner.profile_run(core_embeds=False)
-    pool(env)
-    handles = {"s1": 1}
-    first = stream(env, "s1")
-    env.runner.real_step(h.scheduler_output(new=(first,), handles=handles))
-    session = _received(first, resumable=True)
-    session.status = RequestStatus.RUNNING
-    session.streaming_queue = deque()
-    scheduler = _folding_scheduler(env)
-    scheduler.requests[session.request_id] = session
-    queued = [stream(env, "s1", sequence=index) for index in (1, 2)]
-    for request in queued:
-        scheduler.add_request(_received(request, resumable=True))
-    assert len(session.streaming_queue) == 2, "core did not queue both inputs"
-
-    chunk = int(env.config.audio_chunk_token_id)
-    drain_to_park(env, ["s1"], handles, watch="s1")
-    turn_start = 0
-    for index, request in enumerate(queued):
-        _record_turn_output(env, session, turn_start)
-        session.status = RequestStatus.FINISHED_STOPPED
-        session.stop_reason = None
-        assert scheduler._handle_stopped_request(session) is False
-        assert len(session.streaming_queue) == len(queued) - index - 1, (
-            "core folded more than one queued input into the turn"
-        )
-        turn, inputs = _delivered_turn(scheduler, session, request.block_ids)
-        assert int(turn.num_computed_tokens) == 1
-        assert list(turn.prefill_token_ids)[1:] == [chunk], turn.prefill_token_ids
-        (feature,) = turn.mm_features
-        assert feature.identifier == request.mm_features[0].identifier
-        assert int(feature.mm_position.offset) == 1
-        assert _shape_fault(env, turn) is None
-        output = h.scheduler_output(
-            new=(turn,), handles=handles, encoder_inputs={"s1": inputs}
-        )
-        error = h.call_with(env.runner.real_step, output)
-        assert error is None, repr(error)
-        assert env.runner.failed_log[-1] is None, env.runner.failed_log
-        statuses, _ = env.runner.commit_log[-1]
-        assert statuses.get("s1") == 0, statuses
-        # the folded turn's row is at position 1; its drains follow it
-        drain_to_park(env, ["s1"], handles, watch="s1", start=2)
-        turn_start = 1
+    delivered = {name: _through_core(request) for name, request in later.items()}
+    run(delivered, "later inputs")
 
 
 #: A request ID core accepts that a truth test would mistake for no ID.
@@ -2892,7 +2497,7 @@ EMPTY_ID = ""
 
 
 @pytest.mark.parametrize("order", ["bad first", "bad last", "alone"])
-@pytest.mark.parametrize("kind", ["stream", "file"])
+@pytest.mark.parametrize("kind", ["stream"])
 # @spec REG-STATE-022
 def test_a_request_id_is_any_string_core_accepts(build, kind, order):
     """Core's ``add_request`` checks only that a request ID is a string, and
@@ -2912,7 +2517,7 @@ def test_a_request_id_is_any_string_core_accepts(build, kind, order):
     delivered = {
         "bad": _through_core(made),
         "s1": _through_core(stream(env, "s1")),
-        "f1": _through_core(file(env, "f1")),
+        "f1": _through_core(stream(env, "f1")),
     }
     assert delivered["bad"][0].req_id == EMPTY_ID
     error = _mixed_step(env, delivered, order)
@@ -2932,12 +2537,11 @@ def test_a_request_id_is_any_string_core_accepts(build, kind, order):
 # @spec REG-STATE-022, REG-STATE-011, REG-STATE-016
 def test_an_empty_request_id_lives_through_turns_retirement_and_reuse(build):
     """The empty ID through a request's whole life: a stream's first unit,
-    its park, its next unit folded into it by core's own scheduler (the
-    pending removal and the continuing ``add_request``), its park and its
-    finish; then a complete file under the same ID on the same slot, which
-    core may reuse once the stream has finished, to its end. Every step
-    commits with no row failed, and the stream keeps its admission
-    generation across the turn while the file gets a new one."""
+    its next unit delivered as a later input to the live stream, and its
+    finish; then a new stream under the same ID on the same slot, which core
+    may reuse once the stream has finished. Every step commits with no row
+    failed, and the stream keeps its admission generation across its inputs
+    while the new stream gets a new one."""
     env = build(max_num_seqs=3)
     env.runner.profile_run(core_embeds=False)
     pool(env)
@@ -2945,29 +2549,19 @@ def test_an_empty_request_id_lives_through_turns_retirement_and_reuse(build):
     first = stream(env, EMPTY_ID)
     env.runner.real_step(h.scheduler_output(new=(first,), handles=handles))
     generation = env.state._requests[EMPTY_ID].handle.generation
-    drain_to_park(env, [EMPTY_ID], handles, watch=EMPTY_ID)
-    turn, inputs = _core_folded_turn(
-        env, first, stream(env, EMPTY_ID, sequence=1, final=True)
-    )
-    assert turn.req_id == EMPTY_ID and int(turn.num_computed_tokens) == 1
-    output = h.scheduler_output(
-        new=(turn,), handles=handles, encoder_inputs={EMPTY_ID: inputs}
-    )
+    later_input = stream(env, EMPTY_ID, sequence=1, final=True)
+    output = h.scheduler_output(new=(later_input,), handles=handles)
     error = h.call_with(env.runner.real_step, output)
     assert error is None, repr(error)
     assert env.state._requests[EMPTY_ID].handle.generation == generation
-    # the folded turn's row is at position 1; its drains follow it
-    drain_to_park(env, [EMPTY_ID], handles, watch=EMPTY_ID, start=2)
     env.runner.real_step(h.scheduler_output(finished=(EMPTY_ID,)))
-    # held pending removal until the model state's next call (REG-STATE-011)
-    assert env.state._pending_removal == EMPTY_ID
-    later = file(env, EMPTY_ID)
+    assert EMPTY_ID not in env.state._requests
+    later = stream(env, EMPTY_ID)
     error = h.call_with(
         env.runner.real_step, h.scheduler_output(new=(later,), handles=handles)
     )
     assert error is None, repr(error)
     assert env.state._requests[EMPTY_ID].handle.generation > generation
-    drain_to_park(env, [EMPTY_ID], handles, watch=EMPTY_ID)
     assert all(failed is None for failed in env.runner.failed_log)
     assert_commits_clean(env, steps=len(env.runner.commit_log))
 
@@ -3831,7 +3425,8 @@ def test_serving_capture_rebuilds_into_the_global_pool_and_serves(hook, arm):
     used = env.graphs.capture_streams[streams_before:]
     assert used and {id(s) for s in used} == {id(capture_stream)}
     replays = len(env.graphs.replays)
-    output = h.scheduler_output(new=(stream(env, "s1"),), handles={"s1": 1})
+    # A new stream: the refused step's stream is gone with the engine step.
+    output = h.scheduler_output(new=(stream(env, "s2"),), handles={"s2": 1})
     env.runner.real_step(output)
     assert env.advance.calls, "the step did not run"
     assert len(env.graphs.replays) > replays, "the step replayed no graph"
@@ -5108,6 +4703,11 @@ def assert_replayed_sizes(records, chunk_counts, sizes) -> bool:
     return True
 
 
+@pytest.mark.skip(
+    reason="cached replay steps left with input-driven streams; the bucket "
+    "cases move to later inputs with the graphed arms (a later stage of the "
+    "D4 port)"
+)
 # @spec REG-MEM-031
 def test_exact_graphed_pages_equal_the_eager_arm(build, monkeypatch):
     """With one set of weights, the bucket cases on the graphed encoder at
@@ -5140,6 +4740,11 @@ def test_exact_graphed_pages_equal_the_eager_arm(build, monkeypatch):
     )
 
 
+@pytest.mark.skip(
+    reason="cached replay steps left with input-driven streams; the bucket "
+    "cases move to later inputs with the graphed arms (a later stage of the "
+    "D4 port)"
+)
 # @spec REG-MEM-031
 def test_padded_bucket_cases(build, monkeypatch):
     """Consecutive padded steps (CHUNK counts 9, 5, 17, 3; a mixed CHUNK/echo

@@ -15,7 +15,6 @@ from __future__ import annotations
 import json
 import logging
 import re
-from types import SimpleNamespace
 
 import pytest
 from support import runner_conditions as rc
@@ -181,47 +180,9 @@ def test_stale_stored_right_context_is_replaced(
 # --------------------------------------------------------------------------
 # Native burst's lookahead (REG-LA-007, REG-ENG-019)
 #
-# REG-LA-007 holds where native burst is supported on the running core. This
-# build's cores have the state layer, which refuses native burst outright
-# (REG-ENG-019), so REG-LA-007's lookahead condition is unit-tested on native
-# burst's own check of it (``validate_native_burst_config`` with the 160 ms
-# profile), and startup on this core is tested after it.
+# The model has no native-burst mode, so startup refuses native burst
+# outright (REG-ENG-019) at every lookahead.
 # --------------------------------------------------------------------------
-
-
-def _native_burst_lookahead_check(lookahead: int) -> None:
-    from vllm_nemotron_asr_streaming.nemotron_asr.native_burst import (
-        validate_native_burst_config,
-    )
-
-    single_device = SimpleNamespace(
-        scheduler_config=SimpleNamespace(async_scheduling=False),
-        speculative_config=None,
-        parallel_config=SimpleNamespace(),
-        model_config=SimpleNamespace(logits_processors=None),
-    )
-    validate_native_burst_config(
-        single_device,
-        hf_config=SimpleNamespace(num_lookahead_tokens=lookahead),
-        require_160ms_profile=True,
-    )
-
-
-@pytest.mark.parametrize("lookahead", [0, 3, 6, 13])
-# @spec REG-LA-007
-def test_native_bursts_lookahead_check_refuses_another_lookahead_naming_both(
-    lookahead,
-):
-    with pytest.raises(ValueError) as excinfo:
-        _native_burst_lookahead_check(lookahead)
-    message = str(excinfo.value)
-    assert re.search(rf"\b{lookahead}\b", message), message
-    assert re.search(r"\b1\b", message), message
-
-
-# @spec REG-LA-007
-def test_native_bursts_lookahead_check_accepts_lookahead_one():
-    _native_burst_lookahead_check(1)
 
 
 #: Advice to serve lookahead 1 (160 ms), REG-LA-007's remedy.
