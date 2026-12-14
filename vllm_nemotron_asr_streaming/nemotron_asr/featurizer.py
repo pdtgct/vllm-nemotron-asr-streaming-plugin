@@ -32,12 +32,16 @@ def synthesize_card_featurizer_buffers(
     tensors; its authoritative computation is the transformers feature
     extractor: ``librosa.filters.mel(sr, n_fft, n_mels, fmin=0,
     fmax=sr/2, norm="slaney")`` (slaney scale, slaney norm) and
-    ``torch.hann_window(win_length, periodic=False)``. The filterbank
-    below is that same slaney construction in float64, cast to float32
-    at the end like the extractor; the cross-check test asserts
-    equality against librosa wherever it is installed. The parity note
-    on :class:`MelFeaturizer` about persisted-buffer ulps applies: a
-    served artifact that ships buffers still wins over synthesis.
+    ``torch.hann_window(win_length, periodic=False)``. NeMo builds the
+    same buffers when it constructs a preprocessor from configuration, as
+    its cache-aware inference pipeline does. The filterbank below is that
+    slaney construction, rounded as ``librosa.filters.mel`` rounds it
+    (weights in float32, then scaled by the slaney norm in float64 and
+    stored in float32), so both buffers equal librosa's and NeMo's bitwise;
+    ``tests/registration/test_featurizer_buffers.py`` asserts it against
+    librosa where installed and against a committed digest everywhere. A
+    served artifact that ships its own buffers still wins over synthesis,
+    and its buffers need not equal these.
     """
     f_sp = 200.0 / 3.0
     min_log_hz = 1000.0
@@ -80,7 +84,11 @@ def synthesize_card_featurizer_buffers(
         torch.minimum(lower, upper),
     )
     enorm = 2.0 / (hz_edges[2 : n_mels + 2] - hz_edges[:n_mels])
-    fb = (weights * enorm.unsqueeze(1)).to(torch.float32)
+    # librosa stores the unnormalized weights in float32 before scaling by
+    # ``enorm``; rounding there first reproduces its bank bitwise.
+    fb = (weights.to(torch.float32).to(torch.float64) * enorm.unsqueeze(1)).to(
+        torch.float32
+    )
     window = torch.hann_window(win_length, periodic=False).to(torch.float32)
     return fb, window
 
