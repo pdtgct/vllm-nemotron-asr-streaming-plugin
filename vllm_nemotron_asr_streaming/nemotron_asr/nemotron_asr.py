@@ -1163,7 +1163,6 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
             if self._decode_graph_binding is not None:
                 self._decode_graph_binding.discard()
             self._segment_graphs = None
-            self._segment_capture_precision = None
             _synchronize_quietly(device, None)
 
     # @spec PORT-STATE-003, PORT-PERF-009
