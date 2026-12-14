@@ -112,3 +112,27 @@ def test_a_label_frame_converts_to_its_stream_frame(r):
     after = origin // s
     assert kept and max(kept) <= after
     assert all(i * s < m for i in range(padded.padded_b))
+
+
+# @spec SESS-SEG-004
+@pytest.mark.parametrize(
+    "r,k", [(r, k) for r in GEOMETRIES for k in range(1, r + 1) if k <= 3]
+)
+def test_the_padded_cut_keeps_a_frame_that_starts_in_real_audio(r, k):
+    """``m = 1280k + 80`` real samples: the band ``1280k < m < 1280k + 160``
+    where ``b = ceil(m / s) = k + 1`` and a cut by whole committed mel
+    frames, ``ceil(floor(m / 160) / 8) = k``, differ. A label's time is its
+    frame's start, so frame ``k`` starts at ``1280k``, inside the real audio,
+    and a label there is a delayed emission of real speech; keeping it obeys
+    the time contract (every kept label's time lies before the real audio
+    sent), and dropping it would lose content and gain nothing for that
+    contract."""
+    g = geometry(r)
+    s = g.frame_samples
+    m = 1280 * k + 80
+    assert m < g.unit_samples
+    b = TimeBase(g).padded_frames(m)
+    assert b == k + 1
+    assert -(-(m // 160) // 8) == k, "the band where the two cuts differ"
+    assert all(i * s < m for i in range(b))
+    assert b * s >= m, "the first frame not kept starts past the real audio"

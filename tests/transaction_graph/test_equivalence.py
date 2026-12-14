@@ -418,6 +418,7 @@ def encoder_inputs(monkeypatch):
     def spy(mel, caches, drop, enc_lengths, out_width, prompt_index, mel_len):
         calls.append(
             {
+                "width": int(mel.shape[-1]),
                 "drop": drop.detach().cpu().clone(),
                 "enc_lengths": enc_lengths.detach().cpu().clone(),
                 "mel_len": mel_len.detach().cpu().clone(),
@@ -441,23 +442,23 @@ def position_of(fixture) -> int:
     )
 
 
-def chunk_rows_160(env):
+def chunk_rows_160(env, lookahead: int = L):
     cont = env.accepted(("chunk", False))
     rows = [
         env.accepted(("chunk", True)),
         cont,
-        tx.final_tail(cont, 900, L),
-        tx.final_tail(cont, 0, L),
+        tx.final_tail(cont, 900, lookahead),
+        tx.final_tail(cont, 0, lookahead),
         # A fresh final tail under one hop commits no mel frame: the zero-frame
         # row TXG-EQ-009 needs (as does the empty continuing final above).
-        tx.final_tail(env.accepted(("chunk", True)), 100, L),
+        tx.final_tail(env.accepted(("chunk", True)), 100, lookahead),
     ]
     for fixture in rows:
         # Each row is accepted on its own before any frame arithmetic is read.
         assert env.status_of(fixture) == 0, fixture.name
     for fixture in rows[-3:]:
         assert int(fixture.embed[tx.H_FINAL]) == 1
-        assert int(fixture.embed[tx.H_SAMPLES]) < tx.chunk_samples(L)
+        assert int(fixture.embed[tx.H_SAMPLES]) < tx.chunk_samples(lookahead)
     return rows
 
 
@@ -491,26 +492,30 @@ def test_160_ms_final_tail_ignores_its_target(txn_env, monkeypatch):
 
 
 @pytest.mark.engine
+@pytest.mark.parametrize("lookahead", [0, L])
 # @spec TXG-EQ-008
-def test_160_ms_mel_prefix_and_pre_encode_drop(txn_env, monkeypatch):
+def test_mel_prefix_and_pre_encode_drop(txn_env, monkeypatch, lookahead):
+    """80 and 160 ms: every row, a stream's first included, takes the
+    geometry's prefix (8 frames at 80 ms, 9 at 160 ms; encoder input 16 and
+    25 frames wide) and the drop."""
     from vllm_nemotron_asr_streaming.nemotron_asr.advance import PRE_ENCODE_DROP
     from vllm_nemotron_asr_streaming.nemotron_asr.manifests import (
         pre_encode_prefix_frames,
     )
 
-    env = txn_env(L)
-    rows = chunk_rows_160(env)
+    p = pre_encode_prefix_frames(lookahead)
+    assert p == (8 if lookahead == 0 else 9)
+    env = txn_env(lookahead)
+    rows = chunk_rows_160(env, lookahead)
     fronts = frontend_calls(monkeypatch)
     encoders = encoder_inputs(monkeypatch)
     env.run(env.compose(rows))
     counts = fronts[0]["counts"]
     drop, mel_len = encoders[0]["drop"], encoders[0]["mel_len"]
-    assert pre_encode_prefix_frames(L) == 9
+    assert encoders[0]["width"] == p + 8 * (lookahead + 1)
     assert any(position_of(fixture) == 0 for fixture in rows)
     for j, fixture in enumerate(rows):
-        # Every row, a stream's first included, takes the nine-frame prefix
-        # and the drop.
-        assert int(mel_len[j]) == int(counts[j]) + 9, fixture.name
+        assert int(mel_len[j]) == int(counts[j]) + p, fixture.name
         assert int(drop[j]) == PRE_ENCODE_DROP, fixture.name
 
 

@@ -204,3 +204,47 @@ def test_the_counter_invariant_holds_for_every_finalized_stream(lookahead):
     old[started, frontend.CTR_COMMITTED_MEL_FRAMES] -= 7
     old[started, frontend.CTR_ENCODED_MEL_FRAMES] -= 7
     assert bool(bad(old)[started].all())
+
+
+# @spec PORT-FEAT-004
+@pytest.mark.parametrize("lookahead", (0, 3))
+def test_a_malformed_regular_row_is_masked_with_its_status(lookahead):
+    """A regular row must carry exactly one chunk of samples and target one
+    chunk past its committed frames; otherwise it commits nothing, leaves
+    its state unchanged and reports ``ROW_STATUS_CHUNK_SAMPLES`` or
+    ``ROW_STATUS_TARGET_ORDER``. A well-formed row in the same batch
+    commits."""
+    from vllm_nemotron_asr_streaming.nemotron_asr import frontend
+
+    cadence = 8 * (lookahead + 1)
+    unit = cadence * HOP
+    gen = torch.Generator().manual_seed(11)
+    samples = 0.1 * torch.randn(3, unit, generator=gen)
+    valid = torch.tensor([unit, unit - 1, unit])
+    final = torch.zeros(3, dtype=torch.bool)
+    target = torch.tensor([cadence, cadence, cadence - 1])
+    raw_tail = torch.zeros(3, HOP)
+    mel_tail = torch.zeros(3, 128, frontend.MEL_TAIL_FRAMES)
+    counters = torch.zeros(3, 8, dtype=torch.long)
+    before = (raw_tail.clone(), mel_tail.clone(), counters.clone())
+    _, committed, status = frontend.advance_frontend(
+        _featurizer(),
+        samples,
+        valid,
+        final,
+        target,
+        raw_tail=raw_tail,
+        mel_tail=mel_tail,
+        counters=counters,
+        cadence_frames=cadence,
+        pad_frames=cadence,
+    )
+    assert status.tolist() == [
+        0,
+        frontend.ROW_STATUS_CHUNK_SAMPLES,
+        frontend.ROW_STATUS_TARGET_ORDER,
+    ]
+    assert committed.tolist() == [cadence, 0, 0]
+    for now, then in zip((raw_tail, mel_tail, counters), before):
+        assert torch.equal(now[1:], then[1:])
+    assert int(counters[0, frontend.CTR_COMMITTED_MEL_FRAMES]) == cadence
