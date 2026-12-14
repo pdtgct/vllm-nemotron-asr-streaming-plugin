@@ -835,8 +835,8 @@ at the release core's commit, uses this event sequence:
    in `"audio"`.
 5. The client sends `input_audio_buffer.commit` with `"final": true` to end the input.
 6. The server sends `transcription.delta` events with text in `"delta"`, then one
-   `transcription.done` with the whole transcript in `"text"`. A failure arrives instead as one
-   `error` event, with no `transcription.done` after it.
+   `transcription.done` with the whole transcript in `"text"`. A generation failure arrives instead as one
+   `error` event with code `processing_error`, with no `transcription.done` for that transcription.
 
 On this route the model runs at the server's lookahead. It uses the locale `auto` when the card's
 locale table has it, and otherwise the table's only locale. Core's behaviour on this route
