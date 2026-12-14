@@ -1677,9 +1677,24 @@ about 2.3 × 10^10 years, so a stream has no length limit.
 
 The frontend and the encoder input follow the stream geometry of public NeMo's cache-aware
 streaming inference pipeline (NeMo `981fd4e`, `nemo/collections/asr/inference`, configured by
-`examples/asr/conf/asr_streaming_inference/cache_aware_rnnt.yaml`), and equal it bitwise on CPU at
-every geometry (`tests/registration/test_frontend_inference_pipeline.py`). At lookahead `L` a chunk
-is `C = 8(L + 1)` mel frames of `160C` samples:
+`examples/asr/conf/asr_streaming_inference/cache_aware_rnnt.yaml`), run unmodified on CPU in fp32.
+`tests/registration/test_frontend_inference_pipeline.py` checks this at every geometry against
+goldens captured from that pipeline. Under a torch release and machine the goldens hold a capture
+for (torch 2.14.0 and 2.15.0 on arm64), the encoder input is bitwise equal. Under any release, the
+`torch.stft` input, every valid length, drop and keep-all flag are equal, and the encoder input is
+within an elementwise tolerance measured between those two releases, because CPU `torch.stft` and
+`torch.hann_window` differ across torch releases in the last bits.
+
+The identity covers the synthesized featurizer buffers (`featurizer.synthesize_card_featurizer_buffers`):
+librosa's slaney filterbank, rounded as `librosa.filters.mel` rounds it, and
+`torch.hann_window(400, periodic=False)`. They equal bitwise the buffers NeMo builds from the
+configuration (`parts/preprocessing/features.py:310-335`), as the pipeline does
+(`streaming/buffering/cache_feature_bufferer.py:96`). An artifact that ships its own
+`featurizer.fb` and `featurizer.window`, such as one converted from a `.nemo` file, keeps them:
+shipped buffers win over synthesis (`nemotron_asr/nemotron_asr.py`, `load_core_from_dump` and
+`load_weights`). Its features are outside this identity.
+
+At lookahead `L` a chunk is `C = 8(L + 1)` mel frames of `160C` samples:
 
 - **Commit.** Chunk `k` (0-based) commits mel frames `[kC, (k + 1)C)` (`commit_rule`
   `inference-pipeline-chunk-window-v1`). It is featurized over the samples

@@ -7,15 +7,17 @@ The reference is public NeMo's cache-aware RNN-T inference pipeline at commit
 ``cache_aware_rnnt.yaml``), CPU fp32. For every pipeline step it records the
 encoder input it passes to the model (the feature buffer of ``P + C`` mel
 frames), its valid length, the pre-encode drop and the encoder's output
-length. ``tests/support/inference_pipeline.py`` captures those records with
-NeMo installed and commits them as digests in
-``tests/registration/data/frontend_inference_pipeline_goldens.json``; the
-golden tests need only torch and this package. The encoder-input digests hold
-under the torch release that captured them, the ``torch.stft`` input digests
-under every release (``tests/support/inference_pipeline.py`` says why). The
-live test reruns the pipeline and compares whole tensors bitwise under the
-running release; it runs only where NeMo and the checkpoint
-(``NEMOTRON_NEMO_FILE``) are present.
+length. ``tests/support/inference_pipeline.py`` captures those records from
+the unmodified pipeline with NeMo installed and commits them in
+``tests/registration/data/frontend_inference_pipeline_goldens.json`` and
+``frontend_inference_pipeline_tensors.npz`` beside it; the golden tests need
+only torch and this package. The encoder input is compared bitwise under every
+torch release and machine the goldens hold a capture for, and elementwise
+within the goldens' measured cross-release tolerance everywhere; the
+``torch.stft`` input, lengths, drops and flags are compared exactly everywhere
+(``tests/support/inference_pipeline.py`` says why). The live test reruns the
+pipeline and compares whole tensors bitwise under the running release; it runs
+only where NeMo and the checkpoint (``NEMOTRON_NEMO_FILE``) are present.
 
 The plugin side packs each stream as the session does (regular units of one
 chunk, then one final tail, possibly empty) and runs every stream of a geometry
@@ -91,7 +93,15 @@ def _plugin(lookahead: int):
 
 def test_the_goldens_name_the_reference_and_cover_every_case():
     goldens = _goldens()
-    assert goldens["nemo_commit"] == ip.NEMO_COMMIT
+    assert goldens["nemo_commit"].startswith(ip.NEMO_COMMIT)
+    assert len(goldens["nemo_commit"]) == 40
+    assert goldens["config"] == ip.CONFIG
+    assert goldens["checkpoint"]["sha256"].startswith("sha256:")
+    assert "unmodified" in goldens["reference"]
+    assert goldens["tensors"]["capture"] in goldens["captures"]
+    for key, cap in goldens["captures"].items():
+        assert key == f"{cap['torch']}/{cap['machine']}"
+        assert set(cap["digests"]) == {str(g) for g in ip.GEOMETRIES}
     assert sorted(goldens["geometries"]) == sorted(str(g) for g in ip.GEOMETRIES)
     for la in ip.GEOMETRIES:
         geometry = goldens["geometries"][str(la)]
@@ -130,30 +140,67 @@ def test_the_mel_tail_holds_the_widest_prefix():
     assert MEL_TAIL_FRAMES == MEL_TAIL_CAPACITY == widest == 9
 
 
+def test_the_buffers_are_the_pipelines():
+    """The synthesized filterbank is the pipeline's (release-independent);
+    the window is ``torch.hann_window(400, periodic=False)`` of the running
+    release, as the pipeline builds it."""
+    from vllm_nemotron_asr_streaming.nemotron_asr.featurizer import (
+        synthesize_card_featurizer_buffers,
+    )
+
+    goldens = _goldens()
+    fb, window = synthesize_card_featurizer_buffers(n_mels=128)
+    assert ip.digest(fb) == goldens["fb_sha256"]
+    assert torch.equal(window, torch.hann_window(400, periodic=False))
+    cap = goldens["captures"].get(ip.release_key())
+    if cap is not None:
+        assert ip.digest(window) == cap["window_sha256"]
+
+
 # @spec PORT-FEAT-004
 @pytest.mark.parametrize("lookahead", ip.GEOMETRIES)
 def test_the_stft_input_and_lengths_equal_the_pipeline(lookahead):
-    """Under any torch release: the ``torch.stft`` input bitwise, every
-    length, drop and keep-all flag exactly, and the encoder input's moments
-    within ``ip.MOMENT_RTOL``."""
+    """Under any torch release: the ``torch.stft`` input bitwise, and every
+    length, drop, keep-all flag and encoder output length exactly."""
     records, _ = _plugin(lookahead)
-    golden = _goldens()["geometries"][str(lookahead)]["cases"]
-    problems = ip.compare(lookahead, records, golden, tensors=False, bitwise=False)
+    steps = _goldens()["geometries"][str(lookahead)]["cases"]
+    problems = ip.compare_steps(lookahead, records, steps)
+    assert not problems, "\n".join(problems)
+
+
+_TENSORS: dict = {}
+
+
+# @spec PORT-FEAT-004
+@pytest.mark.parametrize("lookahead", ip.GEOMETRIES)
+def test_the_encoder_input_is_within_the_cross_release_tolerance(lookahead):
+    """Under any torch release: every step's encoder input elementwise
+    against the reference tensors, within the tolerance the goldens record
+    (measured between torch releases), with ``log(2**-24)`` fill columns and
+    padding columns exact."""
+    if not _TENSORS:
+        _TENSORS.update(ip.load_tensors())
+    meta = _goldens()["tensors"]
+    records, _ = _plugin(lookahead)
+    problems, _ = ip.compare_tensors(
+        lookahead, records, _TENSORS, atol=float(meta["atol"])
+    )
     assert not problems, "\n".join(problems)
 
 
 # @spec PORT-FEAT-004
 @pytest.mark.parametrize("lookahead", ip.GEOMETRIES)
 def test_the_encoder_input_equals_the_pipeline_bitwise(lookahead):
-    goldens = _goldens()
-    if torch.__version__ != goldens["torch"]:
+    """Under a torch release and machine the goldens hold a capture for."""
+    captures = _goldens()["captures"]
+    cap = captures.get(ip.release_key())
+    if cap is None:
         pytest.skip(
-            f"the goldens were captured under torch {goldens['torch']}; CPU "
-            "torch.stft differs across releases in the last bits"
+            f"no capture for {ip.release_key()} (captures: {sorted(captures)}); "
+            "CPU torch.stft and torch.hann_window differ across releases"
         )
     records, _ = _plugin(lookahead)
-    golden = goldens["geometries"][str(lookahead)]["cases"]
-    problems = ip.compare(lookahead, records, golden, tensors=False)
+    problems = ip.compare_digests(lookahead, records, cap["digests"][str(lookahead)])
     assert not problems, "\n".join(problems)
 
 
@@ -211,7 +258,8 @@ def test_the_encoder_input_equals_a_live_pipeline_run(lookahead):
     root = os.environ.get("NEMO_SPEECH_DIR")
     if not model or not root:
         pytest.skip("NEMOTRON_NEMO_FILE and NEMO_SPEECH_DIR name the reference")
-    captured = ip.capture(Path(root), model, (lookahead,))[lookahead]
+    ip.provenance(Path(root), model)
+    captured, _ = ip.capture(Path(root), model, (lookahead,))
     records, _ = _plugin(lookahead)
-    problems = ip.compare(lookahead, records, captured, tensors=True)
+    problems = ip.compare_live(lookahead, records, captured[lookahead])
     assert not problems, "\n".join(problems)

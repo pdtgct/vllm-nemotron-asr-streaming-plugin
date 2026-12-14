@@ -18,33 +18,45 @@ commit ``981fd4e0d2``. This module holds three things:
   ``torch.stft``, the encoder input the pipeline passes to the model (its
   feature buffer and valid length), the pre-encode drop, whether the step
   keeps all outputs, and the encoder's output length. ``python -m
-  support.inference_pipeline`` writes the committed goldens from it, or with
-  ``--check`` compares the plugin against it tensor by tensor. Nothing here
-  imports NeMo unless :func:`capture` runs.
+  support.inference_pipeline`` merges a capture into the committed goldens
+  (``--tensors`` also writes the tensor fixture from it), or with ``--check``
+  compares the plugin against it tensor by tensor. Nothing here imports NeMo
+  unless :func:`capture` runs.
 
-The pipeline builds its own preprocessor from the checkpoint configuration, so
-its filterbank comes from librosa; the capture installs the plugin's
-synthesized filterbank and window into that preprocessor instead, so that the
-comparison covers the frontend's computation and not the provenance of those
-buffers. The pipeline's language prompt does not reach the encoder input, so
-the capture needs no prompt handling.
+The pipeline runs unmodified: it builds its own preprocessor from the
+checkpoint configuration (librosa's slaney filterbank and
+``torch.hann_window(400, periodic=False)``), and the capture asserts that those
+buffers equal the plugin's synthesized buffers bitwise. The pipeline's language
+prompt does not reach the encoder input, so the capture needs no prompt
+handling. The capture also verifies its provenance: the imported ``nemo``
+package must come from the given checkout, whose ``HEAD`` must be
+``NEMO_COMMIT``; the goldens record the full commit, the configuration and
+checkpoint digests, and the torch, librosa and machine of each capture.
 
-CPU ``torch.stft`` differs between torch releases in the last bits (2.14 and
-2.15 differ by up to about 6e-6 on unit-variance input), so the encoder input is
-bitwise reproducible only under the torch release that captured it. The
-goldens therefore record that release and hold, per step, three things: the
-digest of the ``torch.stft`` input, which every release reproduces bitwise
-(it involves only the window gather, pre-emphasis and the time mask); the
-digest of the encoder input, compared bitwise under the capturing release; and
-three ``float64`` moments of the encoder input, compared within a relative
-``1e-6`` under any other release. A live run compares tensors bitwise under the
-running release.
+CPU ``torch.stft`` and ``torch.hann_window`` differ between torch releases in
+the last bits, so the encoder input is bitwise reproducible only under the
+release (and machine) that captured it. The goldens therefore hold:
+
+- per step, release-independent: the digest of the ``torch.stft`` input (the
+  window gather, pre-emphasis and time mask, before the window is applied),
+  the valid length, the drop, the keep-all flag and the encoder output length;
+- per capture, keyed ``"<torch>/<machine>"``: the digest of every step's
+  encoder input, compared bitwise when the running release and machine match;
+- the encoder-input tensors of one capture (``TENSORS``, valid columns only),
+  compared elementwise under any release within the goldens' measured
+  cross-release tolerance; columns past the valid length must be exactly 0
+  and prefix columns the reference fills with ``log(2**-24)`` must hold
+  exactly that value.
+
+A live run compares whole tensors bitwise under the running release.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import platform
+import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -58,16 +70,14 @@ SUBSAMPLING = 8
 #: NeMo's ``drop_extra_pre_encoded`` on every pipeline step.
 DROP = 2
 NEMO_COMMIT = "981fd4e0d2"
-GOLDENS = (
-    Path(__file__).resolve().parents[1]
-    / "registration"
-    / "data"
-    / "frontend_inference_pipeline_goldens.json"
-)
+CONFIG = "examples/asr/conf/asr_streaming_inference/cache_aware_rnnt.yaml"
+DATA = Path(__file__).resolve().parents[1] / "registration" / "data"
+GOLDENS = DATA / "frontend_inference_pipeline_goldens.json"
+TENSORS = DATA / "frontend_inference_pipeline_tensors.npz"
 #: The real samples of the padded unit in the ``padded`` case.
 PADDED_REAL = 700
-#: Relative tolerance of the encoder-input moments across torch releases.
-MOMENT_RTOL = 1e-6
+#: ``log(2**-24)``, the pipeline's feature-buffer fill.
+LOG_MEL_ZERO = -16.635532333438686
 
 
 def chunk_samples(lookahead: int) -> int:
@@ -146,18 +156,6 @@ def digest(t: Any) -> str:
 
     data = t.detach().to(torch.float32).contiguous().numpy().tobytes()
     return "sha256:" + hashlib.sha256(data).hexdigest()
-
-
-def moments(t: Any) -> list[float]:
-    """``float64`` sum of a ``(rows, cols)`` tensor, and its sums weighted by
-    column and by row index (both from 1), which a moved column or row
-    changes."""
-    import torch
-
-    x = t.detach().to(torch.float64)
-    cols = torch.arange(1, x.shape[-1] + 1, dtype=torch.float64)
-    rows = torch.arange(1, x.shape[-2] + 1, dtype=torch.float64).view(-1, 1)
-    return [float(x.sum()), float((x * cols).sum()), float((x * rows).sum())]
 
 
 class StftSpy:
@@ -326,15 +324,77 @@ def _build_pipeline(nemo_root: Path, model: str, lookahead: int):
     return PipelineBuilder.build_pipeline(cfg)
 
 
+def release_key() -> str:
+    """The key of the running torch release and machine in the goldens."""
+    import torch
+
+    return f"{torch.__version__}/{platform.machine()}"
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return "sha256:" + h.hexdigest()
+
+
+def provenance(nemo_root: Path, model: str) -> dict[str, Any]:
+    """Verify that the imported NeMo is the pinned checkout and describe the
+    reference. Raises when the imported package or the checkout's commit is
+    not the pinned one, or the checkout has changes to tracked files."""
+    import librosa
+    import nemo
+    import torch
+
+    root = nemo_root.resolve()
+    source = Path(nemo.__file__).resolve()
+    if root not in source.parents:
+        raise RuntimeError(f"nemo imported from {source}, not from {root}")
+    head = subprocess.run(
+        ["git", "-C", str(root), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    if not head.startswith(NEMO_COMMIT):
+        raise RuntimeError(f"NeMo checkout is at {head}, not {NEMO_COMMIT}")
+    dirty = subprocess.run(
+        ["git", "-C", str(root), "status", "--porcelain", "--untracked-files=no"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    if dirty:
+        raise RuntimeError(f"NeMo checkout has changes to tracked files:\n{dirty}")
+    checkpoint = Path(model)
+    return {
+        "nemo_commit": head,
+        "config": CONFIG,
+        "config_sha256": _sha256_file(root / CONFIG),
+        "checkpoint": {
+            "name": checkpoint.name,
+            "sha256": _sha256_file(checkpoint),
+        },
+        "capture": {
+            "torch": torch.__version__,
+            "machine": platform.machine(),
+            "librosa": librosa.__version__,
+        },
+    }
+
+
 def capture(
     nemo_root: Path,
     model: str,
     lookaheads: tuple[int, ...] = GEOMETRIES,
-) -> dict[int, dict[str, list[dict[str, Any]]]]:
-    """Run the pipeline over every case; return, per geometry and case, one
-    record per pipeline step (``stft``, the featurizer's ``torch.stft`` input;
-    ``signal`` ``(n_mels, width)``; ``length``, ``drop``, ``keep_all``,
-    ``enc_len``)."""
+) -> tuple[dict[int, dict[str, list[dict[str, Any]]]], dict[str, str]]:
+    """Run the unmodified pipeline over every case. Returns, per geometry and
+    case, one record per pipeline step (``stft``, the featurizer's
+    ``torch.stft`` input; ``signal`` ``(n_mels, width)``; ``length``,
+    ``drop``, ``keep_all``, ``enc_len``), and the digests of the pipeline's
+    filterbank and window, which must equal the plugin's synthesized buffers
+    bitwise."""
     import torch
     from nemo.collections.asr.inference.model_wrappers import (
         cache_aware_rnnt_inference_wrapper as wrapper,
@@ -393,14 +453,24 @@ def capture(
     mono_stream.read_audio = read_audio
     wrapper.CacheAwareRNNTInferenceWrapper.execute_step = execute_step
     out: dict[int, dict[str, list[dict[str, Any]]]] = {}
+    buffers: dict[str, str] = {}
     try:
         for la in lookaheads:
             pipe = _build_pipeline(nemo_root, model, la)
-            fb, window = synthesize_card_featurizer_buffers(n_mels=128)
             feat = pipe.bufferer.preprocessor.featurizer
-            with torch.no_grad():
-                feat.fb.copy_(fb.view_as(feat.fb))
-                feat.window.copy_(window)
+            n_mels = int(feat.fb.shape[-2])
+            fb, window = synthesize_card_featurizer_buffers(n_mels=n_mels)
+            pipe_fb = feat.fb.detach().reshape(n_mels, -1)
+            pipe_window = feat.window.detach()
+            if not (torch.equal(pipe_fb, fb) and torch.equal(pipe_window, window)):
+                raise RuntimeError(
+                    "the pipeline's filterbank or window differs from the "
+                    "plugin's synthesized buffers"
+                )
+            buffers = {
+                "fb_sha256": digest(pipe_fb),
+                "window_sha256": digest(pipe_window),
+            }
             out[la] = {}
             for name, x in cases(la).items():
                 key = f"synthetic://la{la}/{name}"
@@ -409,26 +479,26 @@ def capture(
                 spy.inputs.clear()
                 with spy:
                     pipe.run([key], options=[ASRRequestOptions(language_code="en-US")])
+                for rec in log:
+                    if bool((rec["signal"][:, rec["length"] :] != 0).any()):
+                        raise RuntimeError(f"la{la} {name}: nonzero padding column")
                 out[la][name] = list(log)
     finally:
         mono_stream.read_audio = original_read
         wrapper.CacheAwareRNNTInferenceWrapper.execute_step = original_step
-    return out
+    return out, buffers
 
 
-def golden_record(captured: dict[int, dict[str, list[dict[str, Any]]]]) -> dict:
-    import torch
-
+def _steps_record(captured: dict[int, dict[str, list[dict[str, Any]]]]) -> dict:
+    """The release-independent per-step records."""
     geometries = {}
     for la, by_case in captured.items():
-        width = None
         recs = {}
+        width = None
         for name, steps in by_case.items():
             recs[name] = [
                 {
                     "stft_digest": digest(s["stft"]),
-                    "digest": digest(s["signal"]),
-                    "moments": moments(s["signal"]),
                     "length": s["length"],
                     "drop": s["drop"],
                     "keep_all": s["keep_all"],
@@ -438,20 +508,66 @@ def golden_record(captured: dict[int, dict[str, list[dict[str, Any]]]]) -> dict:
             ]
             width = int(steps[0]["signal"].shape[-1])
         geometries[str(la)] = {"width": width, "cases": recs}
-    return {
+    return geometries
+
+
+def merge_goldens(
+    existing: dict | None,
+    captured: dict[int, dict[str, list[dict[str, Any]]]],
+    buffers: dict[str, str],
+    prov: dict[str, Any],
+) -> dict:
+    """Add one capture to the goldens. Every release-independent field must
+    equal the existing goldens'."""
+    common = {
         "reference": (
-            "NeMo cache-aware RNN-T inference pipeline (cache_aware_rnnt.yaml, "
-            "CPU fp32, batch 1)"
+            "NeMo cache-aware RNN-T inference pipeline, unmodified "
+            f"({CONFIG}, CPU fp32, batch 1)"
         ),
-        "nemo_commit": NEMO_COMMIT,
-        "torch": torch.__version__,
-        "featurizer_buffers": (
-            "the plugin's synthesize_card_featurizer_buffers(n_mels=128), "
-            "installed into the pipeline's preprocessor"
-        ),
+        "nemo_commit": prov["nemo_commit"],
+        "config": prov["config"],
+        "config_sha256": prov["config_sha256"],
+        "checkpoint": prov["checkpoint"],
+        "fb_sha256": buffers["fb_sha256"],
         "streams": "tests/support/inference_pipeline.py cases()",
-        "geometries": geometries,
+        "geometries": _steps_record(captured),
     }
+    record = dict(existing or {})
+    for key, value in common.items():
+        if existing is not None and key in existing and existing[key] != value:
+            raise RuntimeError(f"capture disagrees with the goldens on {key!r}")
+        record[key] = value
+    capture_key = f"{prov['capture']['torch']}/{prov['capture']['machine']}"
+    record.setdefault("captures", {})[capture_key] = {
+        **prov["capture"],
+        "window_sha256": buffers["window_sha256"],
+        "digests": {
+            str(la): {
+                name: [digest(s["signal"]) for s in steps]
+                for name, steps in by_case.items()
+            }
+            for la, by_case in captured.items()
+        },
+    }
+    return record
+
+
+def write_tensors(
+    path: Path, captured: dict[int, dict[str, list[dict[str, Any]]]]
+) -> None:
+    """Every step's encoder input, valid columns only (``la/case/step``)."""
+    arrays = {
+        f"{la}/{name}/{k}": s["signal"][:, : s["length"]].numpy()
+        for la, by_case in captured.items()
+        for name, steps in by_case.items()
+        for k, s in enumerate(steps)
+    }
+    np.savez_compressed(path, **arrays)
+
+
+def load_tensors(path: Path = TENSORS) -> dict[str, np.ndarray]:
+    with np.load(path) as data:
+        return {key: data[key] for key in data.files}
 
 
 def _plugin(lookahead: int):
@@ -480,80 +596,154 @@ def _plugin(lookahead: int):
     )[0]
 
 
-def compare(
+def _align(
+    lookahead: int,
+    name: str,
+    got: list[dict[str, Any]],
+    n_ref: int,
+    problems: list[str],
+) -> list[dict[str, Any]] | None:
+    """The plugin units that match the pipeline's steps: a stream that ends
+    on a chunk boundary has one more plugin unit, an empty final tail, which
+    must yield no encoder frame."""
+    if len(cases(lookahead)[name]) % chunk_samples(lookahead) == 0:
+        extra = got[-1]
+        if not (extra["final"] and extra["enc_len"] == 0):
+            problems.append(f"la{lookahead} {name}: empty final {extra['enc_len']}")
+        got = got[:-1]
+    if len(got) != n_ref:
+        problems.append(f"la{lookahead} {name}: {len(got)} units vs {n_ref} steps")
+        return None
+    return got
+
+
+def compare_steps(
     lookahead: int,
     plugin: dict[str, list[dict[str, Any]]],
-    reference: dict[str, list[dict[str, Any]]],
-    *,
-    tensors: bool,
-    bitwise: bool = True,
+    steps: dict[str, list[dict[str, Any]]],
 ) -> list[str]:
-    """Differences between the plugin's units and the pipeline's steps of one
-    geometry. ``reference`` holds captured records (``tensors``) or golden
-    records. ``bitwise`` false compares golden encoder inputs by their moments
-    (another torch release); ``torch.stft`` inputs are always compared
-    bitwise. A stream that ends on a chunk boundary has one more plugin unit,
-    an empty final tail, which must yield no encoder frame."""
-    import torch
-
-    problems = []
+    """Release-independent checks against golden step records: the
+    ``torch.stft`` input bitwise; lengths, drops, keep-all flags, encoder
+    lengths and row status exactly."""
+    problems: list[str] = []
     u = chunk_samples(lookahead)
-    for name, ref_steps in reference.items():
-        got = plugin[name]
-        n = len(cases(lookahead)[name])
-        if n % u == 0:
-            extra = got[-1]
-            if not (extra["final"] and extra["enc_len"] == 0):
-                problems.append(f"la{lookahead} {name}: empty final {extra}")
-            got = got[:-1]
-        if len(got) != len(ref_steps):
-            problems.append(
-                f"la{lookahead} {name}: {len(got)} units vs {len(ref_steps)} steps"
-            )
+    for name, ref_steps in steps.items():
+        got = _align(lookahead, name, plugin[name], len(ref_steps), problems)
+        if got is None:
             continue
+        n = len(cases(lookahead)[name])
         for k, (p, r) in enumerate(zip(got, ref_steps)):
             where = f"la{lookahead} {name} step {k}"
             if p["status"]:
                 problems.append(f"{where}: status {p['status']}")
-            if tensors:
-                if not torch.equal(p["stft"], r["stft"]):
-                    problems.append(f"{where}: torch.stft input differs")
-                if p["mel"].shape != r["signal"].shape:
-                    problems.append(
-                        f"{where}: width {tuple(p['mel'].shape)} vs "
-                        f"{tuple(r['signal'].shape)}"
-                    )
-                elif not torch.equal(p["mel"], r["signal"]):
-                    diff = (p["mel"] - r["signal"]).abs()
-                    cols = sorted({int(c) for c in diff.nonzero()[:, 1].tolist()})
-                    problems.append(
-                        f"{where}: encoder input differs, max {float(diff.max()):.3g} "
-                        f"in columns {cols}"
-                    )
-            else:
-                if digest(p["stft"]) != r["stft_digest"]:
-                    problems.append(f"{where}: torch.stft input digest differs")
-                if bitwise and digest(p["mel"]) != r["digest"]:
-                    problems.append(f"{where}: encoder input digest differs")
-                if not bitwise:
-                    got_m = moments(p["mel"])
-                    for a, b in zip(got_m, r["moments"]):
-                        if abs(a - b) > MOMENT_RTOL * max(abs(b), 1.0):
-                            problems.append(
-                                f"{where}: encoder input moments {got_m} vs "
-                                f"{r['moments']}"
-                            )
-                            break
-            for key, ref_key in (("mel_len", "length"), ("drop", "drop")):
+            if digest(p["stft"]) != r["stft_digest"]:
+                problems.append(f"{where}: torch.stft input digest differs")
+            for key, ref_key in (
+                ("mel_len", "length"),
+                ("drop", "drop"),
+                ("enc_len", "enc_len"),
+            ):
                 if p[key] != r[ref_key]:
                     problems.append(f"{where}: {key} {p[key]} vs {r[ref_key]}")
-            if p["enc_len"] != r["enc_len"]:
-                problems.append(f"{where}: enc_len {p['enc_len']} vs {r['enc_len']}")
             last = k == len(ref_steps) - 1
             if r["keep_all"] != last:
                 problems.append(f"{where}: pipeline keep_all {r['keep_all']}")
             if p["final"] != (last and n % u != 0):
                 problems.append(f"{where}: plugin final {p['final']}")
+    return problems
+
+
+def compare_digests(
+    lookahead: int,
+    plugin: dict[str, list[dict[str, Any]]],
+    digests: dict[str, list[str]],
+) -> list[str]:
+    """Every step's encoder input bitwise against one capture's digests."""
+    problems: list[str] = []
+    for name, ref in digests.items():
+        got = _align(lookahead, name, plugin[name], len(ref), problems)
+        if got is None:
+            continue
+        for k, (p, d) in enumerate(zip(got, ref)):
+            if digest(p["mel"]) != d:
+                problems.append(f"la{lookahead} {name} step {k}: digest differs")
+    return problems
+
+
+def compare_tensors(
+    lookahead: int,
+    plugin: dict[str, list[dict[str, Any]]],
+    tensors: dict[str, np.ndarray],
+    *,
+    atol: float,
+) -> tuple[list[str], float]:
+    """Every step's encoder input elementwise against the reference tensors:
+    valid columns within ``atol``, columns the reference fills with
+    ``log(2**-24)`` exactly, columns past the valid length exactly 0. Returns
+    the problems and the largest difference seen."""
+    problems: list[str] = []
+    worst = 0.0
+    by_case: dict[str, int] = {}
+    for key in tensors:
+        la, name, _ = key.split("/")
+        if int(la) == lookahead:
+            by_case[name] = by_case.get(name, 0) + 1
+    for name, count in by_case.items():
+        got = _align(lookahead, name, plugin[name], count, problems)
+        if got is None:
+            continue
+        for k, p in enumerate(got):
+            where = f"la{lookahead} {name} step {k}"
+            ref = tensors[f"{lookahead}/{name}/{k}"]
+            mel = p["mel"].numpy()
+            n = ref.shape[1]
+            if mel.shape[0] != ref.shape[0] or p["mel_len"] != n:
+                problems.append(f"{where}: shape {mel.shape} vs valid {ref.shape}")
+                continue
+            if (mel[:, n:] != 0).any():
+                problems.append(f"{where}: nonzero column past the valid length")
+            filled = (ref == np.float32(LOG_MEL_ZERO)).all(axis=0)
+            if (mel[:, :n][:, filled] != ref[:, filled]).any():
+                problems.append(f"{where}: a log(2**-24) fill column differs")
+            diff = float(np.abs(mel[:, :n].astype(np.float64) - ref).max())
+            worst = max(worst, diff)
+            if diff > atol:
+                problems.append(f"{where}: max difference {diff:.3g} > {atol:.3g}")
+    return problems, worst
+
+
+def compare_live(
+    lookahead: int,
+    plugin: dict[str, list[dict[str, Any]]],
+    captured: dict[str, list[dict[str, Any]]],
+) -> list[str]:
+    """Bitwise tensor comparison against a live capture, plus the step
+    checks."""
+    import torch
+
+    problems = compare_steps(
+        lookahead, plugin, _steps_record({lookahead: captured})[str(lookahead)]["cases"]
+    )
+    for name, ref_steps in captured.items():
+        got = _align(lookahead, name, plugin[name], len(ref_steps), [])
+        if got is None:
+            continue
+        for k, (p, r) in enumerate(zip(got, ref_steps)):
+            where = f"la{lookahead} {name} step {k}"
+            if not torch.equal(p["stft"], r["stft"]):
+                problems.append(f"{where}: torch.stft input differs")
+            if p["mel"].shape != r["signal"].shape:
+                problems.append(
+                    f"{where}: width {tuple(p['mel'].shape)} vs "
+                    f"{tuple(r['signal'].shape)}"
+                )
+            elif not torch.equal(p["mel"], r["signal"]):
+                diff = (p["mel"] - r["signal"]).abs()
+                cols = sorted({int(c) for c in diff.nonzero()[:, 1].tolist()})
+                problems.append(
+                    f"{where}: encoder input differs, max {float(diff.max()):.3g} "
+                    f"in columns {cols}"
+                )
     return problems
 
 
@@ -564,25 +754,41 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--nemo-root", required=True, type=Path)
     ap.add_argument("--model", required=True, help="the checkpoint's .nemo file")
     ap.add_argument("--lookaheads", default=",".join(map(str, GEOMETRIES)))
-    ap.add_argument(
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument(
         "--check",
         action="store_true",
         help="compare the plugin with a live run instead of writing goldens",
     )
+    mode.add_argument(
+        "--tensors",
+        type=Path,
+        help="also write every step's encoder input to this .npz file",
+    )
     args = ap.parse_args(argv)
     lookaheads = tuple(int(v) for v in args.lookaheads.split(","))
-    captured = capture(args.nemo_root, args.model, lookaheads)
+    prov = provenance(args.nemo_root, args.model)
+    captured, buffers = capture(args.nemo_root, args.model, lookaheads)
     if args.check:
         failures = []
         for la in lookaheads:
-            failures += compare(la, _plugin(la), captured[la], tensors=True)
+            failures += compare_live(la, _plugin(la), captured[la])
             steps = sum(len(v) for v in captured[la].values())
             print(f"la{la}: {len(captured[la])} cases, {steps} pipeline steps")
+        print(f"capture {release_key()}, NeMo {prov['nemo_commit']}")
         print("\n".join(failures) or "plugin equals the pipeline bitwise")
         return 1 if failures else 0
-    record = golden_record(captured)
+    if lookaheads != GEOMETRIES:
+        raise SystemExit("goldens cover every geometry; drop --lookaheads")
+    existing = json.loads(GOLDENS.read_text()) if GOLDENS.exists() else None
+    record = merge_goldens(existing, captured, buffers, prov)
+    if args.tensors is not None:
+        write_tensors(args.tensors, captured)
+        if args.tensors.resolve() == TENSORS:
+            record.setdefault("tensors", {})["capture"] = release_key()
+        print(f"wrote {args.tensors}")
     GOLDENS.write_text(json.dumps(record, indent=1, sort_keys=True) + "\n")
-    print(f"wrote {GOLDENS}")
+    print(f"wrote {GOLDENS} capture {release_key()}")
     return 0
 
 
