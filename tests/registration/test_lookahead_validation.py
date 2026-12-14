@@ -533,7 +533,7 @@ def test_arm_overrides_are_the_served_arms(
 # @spec REG-VAL-007
 def test_validation_keeps_the_translated_default_arms(make_model_config, card_dir):
     hf_config = make_model_config(card_dir).hf_config
-    assert hf_config.encoder_execution_arm == "eager-graphed"
+    assert hf_config.encoder_execution_arm == "dense-graphed"
     assert hf_config.decode_dispatch_arm == "dense-graphed"
 
 

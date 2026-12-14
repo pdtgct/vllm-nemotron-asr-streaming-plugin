@@ -2,6 +2,16 @@
 
 Design: [transcription-design.md](transcription-design.md). Prefix `FILE`.
 
+Release scope: in v0.2.0rc1 and v0.2.0rc2 the model refuses core's transcription route on every
+core. Its `get_generation_prompt` raises `ValueError(FILE_TRANSCRIPTION_UNSUPPORTED)` for every
+request, before any check below, and the frontend serves files through the session factory's
+`transcribe_file` instead. The requirements in this file are the core-route design that would lift
+the refusal once core splits a file at exact sample positions. `build_file_prompt` in
+`vllm_nemotron_asr_streaming/transcription.py` implements the refusals, language selection and
+prompt of the requirements below, and `tests/transcription` tests it directly, but
+`get_generation_prompt` does not call it in these releases, so every requirement that names
+`get_generation_prompt` stays unchecked.
+
 A file request is core's complete-file transcription request (`POST /v1/audio/transcriptions`, or
 the frontend's `Recognize` through the same service) for this model. Core's route transcribes each
 file through one admitted input-driven stream, whose inputs are the file's chunk prompts
@@ -21,7 +31,7 @@ none, with `is_final` true.
 - [x] **FILE-IF-001**: The model class shall implement `SupportsTranscription` with `supports_transcription_only = False`, `supports_segment_timestamp = False`, `supports_diarized_transcription = False` and `supports_explicit_language_detection = False`.
 - [x] **FILE-IF-002**: The model class's `supported_languages` shall be a static mapping whose keys are exactly the two-letter languages of the supported checkpoint's locale table that core's language map (Whisper's `LANGUAGES`) contains.
 - [ ] **FILE-IF-003**: The model's `get_speech_to_text_config` shall return `sample_rate = 16000` and `stream_chunk_samples = 1280 × (r + 1)`, with `r` from `served_lookahead` on the served configuration, and shall set `max_audio_clip_s = None` and `min_energy_split_window_size = None` explicitly; a startup test shall check that core's transcription route accepts that combination for the model at the server's geometry.
-- [x] **FILE-IF-004**: If a file request's task is not transcription, or it carries a text prompt, hotwords or a target language, then `get_generation_prompt` shall raise `ValueError` naming the unsupported field.
+- [ ] **FILE-IF-004**: If a file request's task is not transcription, or it carries a text prompt, hotwords or a target language, then `get_generation_prompt` shall raise `ValueError` naming the unsupported field.
 
 ## Core's route
 
@@ -57,11 +67,11 @@ absent (FILE-GRD-005).
 
 A guard field is *present* when its value is not `None` (and, for `use_beam_search`, true).
 
-- [x] **FILE-GRD-001**: If a file request's `use_beam_search` is true, whatever its `n`, then `get_generation_prompt` shall raise `ValueError` whose message begins with `use_beam_search is not supported for this model`.
-- [x] **FILE-GRD-002**: If a file request's `max_completion_tokens` is present (not `None`), including `0`, a negative number and any generous value, then `get_generation_prompt` shall raise `ValueError` whose message begins with `max_completion_tokens is not supported for this model`.
-- [x] **FILE-GRD-003**: When `use_beam_search` is false and `max_completion_tokens` is `None`, `get_generation_prompt` shall not refuse the request on those fields.
+- [ ] **FILE-GRD-001**: If a file request's `use_beam_search` is true, whatever its `n`, then `get_generation_prompt` shall raise `ValueError` whose message begins with `use_beam_search is not supported for this model`.
+- [ ] **FILE-GRD-002**: If a file request's `max_completion_tokens` is present (not `None`), including `0`, a negative number and any generous value, then `get_generation_prompt` shall raise `ValueError` whose message begins with `max_completion_tokens is not supported for this model`.
+- [ ] **FILE-GRD-003**: When `use_beam_search` is false and `max_completion_tokens` is `None`, `get_generation_prompt` shall not refuse the request on those fields.
 - [ ] **FILE-GRD-004**: When more than one refusal applies, `get_generation_prompt` shall evaluate them in this order and raise the first: FILE-IF-004, FILE-GRD-001, FILE-GRD-002, FILE-GRD-011, then the language refusals (FILE-LANG); it shall do so before it builds the chunk prompt.
-- [x] **FILE-GRD-005**: Where the `SpeechToTextParams` it receives has no `use_beam_search` or `max_completion_tokens` attribute, `get_generation_prompt` shall treat the missing field as false or `None` (FILE-GRD-003 then applies).
+- [ ] **FILE-GRD-005**: Where the `SpeechToTextParams` it receives has no `use_beam_search` or `max_completion_tokens` attribute, `get_generation_prompt` shall treat the missing field as false or `None` (FILE-GRD-003 then applies).
 - [ ] **FILE-GRD-006**: The model shall impose no limit on a file's length or size and shall not refuse a file on its duration or sample count; the only bounds on a file on core's transcription route shall be core's route limits (`VLLM_MAX_AUDIO_CLIP_FILESIZE_MB`, `VLLM_MAX_AUDIO_DECODE_DURATION_S`, `VLLM_MAX_AUDIO_DECODE_BYTES`), which are the operator's settings of core.
 - [ ] **FILE-GRD-007**: `get_generation_prompt` shall not refuse a file request for its sampling-shaping fields (`temperature`, `top_p`, `top_k`, `min_p`, `seed`, `watermarking`), and those fields shall not change the labels a file's stream emits.
 - [ ] **FILE-GRD-008**: Every request-field refusal listed here, namely FILE-IF-004, FILE-GRD-001, FILE-GRD-002, FILE-GRD-011 and the refusals of FILE-LANG, shall depend only on request fields and the served configuration, never on a chunk's samples or `is_final`, so that core's transcription route raises it while rendering chunk 0 (PSTATE-INPUT-037) and the client receives HTTP 400 in a JSON error body, with or without `stream`, before core admits the stream, with no state slot or other state attributable to the request. A malformed-chunk refusal (FILE-CHUNK-003) is not a request-field refusal: it depends on a chunk's sample count and `is_final`, so on chunk 0 it answers HTTP 400 before admission, and on a later chunk, which core renders after admitting the stream, it ends the stream as PSTATE-END-013 states for an exception of the input iterator, and the route ends the transcription as PSTATE-INPUT-037 and PSTATE-INPUT-030 state. Where core refuses a request itself before it calls `get_generation_prompt` (for example an oversized upload, an invalid language, over-limit or invalid audio, beam search, an unsupported response format), the model's message prefixes need not apply.
@@ -71,12 +81,12 @@ A guard field is *present* when its value is not `None` (and, for `use_beam_sear
 
 ## Language
 
-- [x] **FILE-LANG-001**: When a file request names a language that is itself a key of the served locale table (for example `en`), `get_generation_prompt` shall use that locale.
-- [x] **FILE-LANG-002**: When a file request names a language that is not a key of the served locale table, `get_generation_prompt` shall consider the locales whose language (the lowercase letters before the first `-` or uppercase letter, when there are two or three of them; `auto` has none) it is: if they all use one row, it shall use that row; otherwise it shall use the row of the locale that `language_locales` gives for the language, and if there is no entry, then it shall raise `ValueError` naming the language and the `language_locales` override.
-- [x] **FILE-LANG-003**: If a file request names a language that has no locale in the served locale table, then `get_generation_prompt` shall raise `ValueError` naming the language.
-- [x] **FILE-LANG-004**: When a file request names no language and no exact locale, `get_generation_prompt` shall use the locale `auto` if the served locale table has it, else the table's only locale; if neither exists, then it shall raise `ValueError`.
-- [x] **FILE-LANG-005**: When a file request's `extra_args` (core's `vllm_xargs`) has `locale` naming a key of the served locale table, `get_generation_prompt` shall use that locale, ahead of FILE-LANG-001 to FILE-LANG-004.
-- [x] **FILE-LANG-006**: If a file request's `extra_args` `locale` is not a key of the served locale table, or the request also names a language that is not that locale's language (as FILE-LANG-002 defines it), then `get_generation_prompt` shall raise `ValueError` naming both.
+- [ ] **FILE-LANG-001**: When a file request names a language that is itself a key of the served locale table (for example `en`), `get_generation_prompt` shall use that locale.
+- [ ] **FILE-LANG-002**: When a file request names a language that is not a key of the served locale table, `get_generation_prompt` shall consider the locales whose language (the lowercase letters before the first `-` or uppercase letter, when there are two or three of them; `auto` has none) it is: if they all use one row, it shall use that row; otherwise it shall use the row of the locale that `language_locales` gives for the language, and if there is no entry, then it shall raise `ValueError` naming the language and the `language_locales` override.
+- [ ] **FILE-LANG-003**: If a file request names a language that has no locale in the served locale table, then `get_generation_prompt` shall raise `ValueError` naming the language.
+- [ ] **FILE-LANG-004**: When a file request names no language and no exact locale, `get_generation_prompt` shall use the locale `auto` if the served locale table has it, else the table's only locale; if neither exists, then it shall raise `ValueError`.
+- [ ] **FILE-LANG-005**: When a file request's `extra_args` (core's `vllm_xargs`) has `locale` naming a key of the served locale table, `get_generation_prompt` shall use that locale, ahead of FILE-LANG-001 to FILE-LANG-004.
+- [ ] **FILE-LANG-006**: If a file request's `extra_args` `locale` is not a key of the served locale table, or the request also names a language that is not that locale's language (as FILE-LANG-002 defines it), then `get_generation_prompt` shall raise `ValueError` naming both.
 
 ## Admission, completion and memory
 

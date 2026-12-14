@@ -141,12 +141,15 @@ def test_text_is_the_tokenizers_decoding_and_keeps_its_spacing():
     check_words(report)
 
 
-# @spec SESS-WORD-003
-def test_cjk_pieces_separated_by_bare_spaces_are_two_words():
-    seg = segmenter(words=True)
+# @spec SESS-WORD-003, SESS-SEG-017
+@pytest.mark.parametrize("cleanup, text", [(False, "你  好"), (True, "你 好")])
+def test_cjk_pieces_separated_by_bare_spaces_are_two_words(cleanup, text):
+    """T10: ``你 ▁ ▁ 好`` keeps both spaces without cleanup and one with it
+    (W1); the words are the same."""
+    seg = segmenter(words=True, cleanup=cleanup)
     unit(seg, L("你", "▁", "▁", "好"))
     report = seg.terminal()
-    assert report.text == "你  好"
+    assert report.text == text
     assert [w.word for w in report.words] == ["你", "好"]
     check_words(report)
 
@@ -430,6 +433,35 @@ def test_c_lead_applies_after_each_boundary_and_ignores_locale_tags():
     assert report.text == " go"
 
 
+# @spec SESS-SEG-009
+@pytest.mark.parametrize("spoken", [False, True])
+def test_c_lead_removes_every_space_before_a_removed_mark(spoken):
+    """A15: ``? ▁ <es-US> ▁ ¿ P or`` reads ``Por``. Every ``▁`` label before
+    the last removed leading mark goes, not only the one directly before
+    it; the locale tag stays for the frame move."""
+    seg = segmenter(cleanup=True, words=True)
+    if spoken:
+        unit(seg, L("▁we"), eou=True)
+    reports = unit(
+        seg,
+        at(("?", 1), ("▁", 2), (LOCALE_TAG, 3), ("▁", 4), ("¿", 5), ("ing", 6)),
+    )
+    assert texts_of(reports) == ["ing"]
+    assert piece_id(LOCALE_TAG) in seg._segment.ids
+    final = seg.terminal()
+    assert final.text == "ing"
+    assert [w.word for w in final.words] == ["ing"]
+
+
+# @spec SESS-SEG-009
+def test_c_lead_keeps_a_space_after_the_last_removed_mark():
+    """``, ▁ no`` reads `` no`` after the stream's first final."""
+    seg = segmenter(cleanup=True)
+    unit(seg, L("▁we"), eou=True)
+    (report,) = unit(seg, L(",", "▁", "ing"))
+    assert report.text == " ing"
+
+
 # @spec SESS-SEG-010
 def test_c_run_keeps_one_label_of_adjacent_marks():
     seg = segmenter(cleanup=True)
@@ -442,7 +474,8 @@ def test_c_run_keeps_one_label_of_adjacent_marks():
     "pieces, first, last",
     [
         (("?", "▁", "¿", "ing"), "we? ing", "we ¿ing"),
-        ((".", "▁", ",", "▁", "▁go"), "we.   go", "we ,  go"),
+        # W1 collapses the spaces the run keeps.
+        ((".", "▁", ",", "▁", "▁go"), "we. go", "we , go"),
         ((".", "▁,", "▁go"), "we. go", "we , go"),
         (("...", "▁go"), "we... go", "we... go"),
     ],
@@ -461,7 +494,8 @@ def test_a_run_spans_bare_spaces_and_keeps_them(pieces, first, last):
 def test_a_content_label_ends_the_run():
     seg = segmenter(cleanup=True)
     unit(seg, L("▁we", ".", "▁go", ",", "▁", "?"))
-    assert seg.terminal().text == "we. go, "
+    # W2: the closed report drops the trailing ``▁``.
+    assert seg.terminal().text == "we. go,"
 
 
 # @spec SESS-SEG-010
@@ -524,8 +558,9 @@ def test_under_last_an_interim_shows_the_runs_latest_mark():
 @pytest.mark.parametrize(
     "keep, text, word, mean",
     [
-        # The ``▁`` before ``▁go`` is a word of its own, empty, so dropped.
-        ("first", "we?  go", "we?", (0.2 + 0.9) / 2),
+        # The ``▁`` before ``▁go`` is a word of its own, empty, so dropped;
+        # W1 collapses the text's two spaces.
+        ("first", "we? go", "we?", (0.2 + 0.9) / 2),
         ("last", "we . go", "we.", (0.2 + 0.0 + 0.4) / 3),
     ],
 )
@@ -917,3 +952,153 @@ def test_control_tokens_after_the_eou_do_not_move_the_boundary():
     values = np.vstack([values, np.array([[0.0, -1.0]], np.float32)])
     (closed,) = seg.take(ids, values, UnitFrames(n_u=1, real_samples=0))
     assert (closed.reason, closed.text) == ("model", "we")
+
+
+# ------------------------------------------------------- whitespace (A15)
+
+
+# @spec SESS-SEG-017
+@pytest.mark.parametrize("cleanup, text", [(True, "we? go"), (False, "we?  go")])
+def test_w1_collapses_a_run_of_spaces_only_with_cleanup(cleanup, text):
+    """``▁Really ? ▁ <en-US> ▁Yes`` reads ``Really? Yes`` with cleanup and
+    ``Really?  Yes`` without."""
+    seg = segmenter(cleanup=cleanup)
+    (interim,) = unit(seg, L("▁we", "?", "▁", LOCALE_TAG, "▁go"))
+    assert interim.text == text
+    assert seg.terminal().text == text
+
+
+# @spec SESS-SEG-017
+def test_w1_runs_before_the_first_final_loses_its_space():
+    """The stream's first final ``▁ <en-US> ▁Hello`` reads ``Hello``."""
+    seg = segmenter(cleanup=True)
+    (interim,) = unit(seg, L("▁", LOCALE_TAG, "▁go"))
+    assert interim.text == "go"
+    assert seg.terminal().text == "go"
+
+
+def _second_segment(seg, lead):
+    """``lead``, ``2`` and ``0`` in separate units, then a model EOU; the
+    interims and the final."""
+    reports = unit(seg, at(*[(p, 3) for p in lead], ("2", 4)))
+    reports += unit(seg, at(("0", 5)))
+    reports += unit(seg, eou=True)
+    return reports
+
+
+# @spec SESS-SEG-017
+@pytest.mark.parametrize("boundary", ["model", "forced"])
+@pytest.mark.parametrize("lead", [(), (".",)])
+def test_w2_carries_a_closed_reports_trailing_space_to_the_next_segment(boundary, lead):
+    """``▁costs ▁``, a boundary, then ``2 0`` or ``. 2 0`` gives ``costs`` and
+    `` 20``, and the second segment's interims begin with the space too. The
+    carry is text only: the words and times equal a stream without it."""
+    seg = segmenter(cleanup=True, words=True)
+    (interim,) = unit(seg, at(("▁we", 1), ("▁", 2)))
+    assert interim.text == "we "  # an open report keeps its space
+    if boundary == "model":
+        (first,) = unit(seg, eou=True)
+    else:
+        first = seg.force()
+    assert first.text == "we"
+    reports = _second_segment(seg, lead)
+    assert texts_of(reports) == [" 2", " 20", " 20"]
+    assert reports[-1].reason == "model"
+
+    plain = segmenter(cleanup=True, words=True)
+    unit(plain, at(("▁we", 1)))
+    if boundary == "model":
+        (plain_first,) = unit(plain, eou=True)
+    else:
+        plain_first = plain.force()
+    plain_reports = _second_segment(plain, lead)
+    assert texts_of(plain_reports) == ["2", "20", "20"]
+    assert first.words == plain_first.words
+    assert reports[-1].words == plain_reports[-1].words
+    assert reports[-1].processed_samples == plain_reports[-1].processed_samples
+
+
+# @spec SESS-SEG-017
+@pytest.mark.parametrize("lead", [(), (".",)])
+def test_w2_an_empty_closed_report_leaves_the_carry_set(lead):
+    """``hello ?``, a forced EOU after ``. ▁``, an empty forced final, then
+    ``2 0`` (or ``. 2 0``) gives `` 20``; the carry then ends."""
+    seg = segmenter(cleanup=True)
+    unit(seg, L("▁go", "?", ".", "▁"))
+    assert seg.force().text == "go?"
+    assert seg.force().text == ""
+    assert texts_of(unit(seg, L(*lead, "2", "0"), eou=True)) == [" 20"]
+    assert texts_of(unit(seg, L("2", "0"), eou=True)) == ["20"]
+
+
+# @spec SESS-SEG-017
+def test_w2_a_whitespace_only_forced_segment_sets_the_carry():
+    """A forced segment of ``▁`` labels only is empty, and its dropped
+    ``▁`` still reaches the next segment's text."""
+    seg = segmenter(cleanup=True)
+    unit(seg, L("▁we"), eou=True)
+    unit(seg, L("▁"))
+    assert seg.force().text == ""
+    assert texts_of(unit(seg, L("ing"), eou=True)) == [" ing"]
+
+
+# @spec SESS-SEG-017, SESS-SEG-012
+def test_w2_the_first_final_rule_wins_over_the_carry():
+    """A stream that starts ``▁``, an empty forced final, then ``Hello``
+    gives ``Hello``."""
+    seg = segmenter(cleanup=True)
+    unit(seg, L("▁"))
+    assert seg.force().text == ""
+    assert texts_of(unit(seg, L("▁go"), eou=True)) == ["go"]
+
+
+# @spec SESS-SEG-017, SESS-SEG-012
+def test_w2_leading_space_false_wins_over_the_carry():
+    seg = segmenter(cleanup=True, leading_space=False)
+    unit(seg, L("▁we", "▁"), eou=True)
+    assert texts_of(unit(seg, L("2", "0"), eou=True)) == ["20"]
+
+
+# @spec SESS-SEG-017
+@pytest.mark.parametrize("reason", ["model", "terminal"])
+def test_w2_drops_trailing_spaces_across_locale_tags(reason):
+    """``ten . ▁ <en-US>`` reads ``ten.``; a model EOU sets the carry, the
+    terminal report sets none."""
+    seg = segmenter(cleanup=True)
+    labels = L("▁we", ".", "▁", LOCALE_TAG)
+    if reason == "model":
+        (final,) = unit(seg, labels, eou=True)
+    else:
+        unit(seg, labels)
+        final = seg.terminal()
+    assert final.text == "we."
+    assert seg._carry is (reason == "model")
+
+
+# @spec SESS-SEG-017
+def test_w2_then_c_lead_gives_a_spaced_continuation():
+    """``? ▁ <es-US>`` closed by a model EOU, then ``▁ ¿ P or``, gives
+    ``...?`` and `` Por``."""
+    seg = segmenter(cleanup=True)
+    (first,) = unit(seg, L("▁we", "?", "▁", LOCALE_TAG), eou=True)
+    assert first.text == "we?"
+    assert texts_of(unit(seg, L("▁", "¿", "ing"), eou=True)) == [" ing"]
+
+
+# @spec SESS-SEG-017
+@pytest.mark.parametrize("cjk", ["你", "ギ"])
+@pytest.mark.parametrize("carry", [False, True])
+def test_w3_a_cjk_first_word_has_no_leading_space(cjk, carry):
+    """A later segment ``, ▁ 今 天`` reads ``今天``; W3 wins over the
+    carry."""
+    seg = segmenter(cleanup=True)
+    unit(seg, L("▁we", *(("▁",) if carry else ())), eou=True)
+    reports = unit(seg, L(",", "▁", cjk, "好"), eou=True)
+    assert texts_of(reports) == [cjk + "好"]
+
+
+# @spec SESS-SEG-017
+def test_w3_does_not_apply_without_cleanup():
+    seg = segmenter()
+    unit(seg, L("▁we"), eou=True)
+    assert texts_of(unit(seg, L("▁", "你"), eou=True)) == [" 你"]

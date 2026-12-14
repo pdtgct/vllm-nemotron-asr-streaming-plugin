@@ -22,18 +22,19 @@ class FrameGeometry:
     """The front end and pre-encode subsampling of the served model.
 
     ``hop_samples`` is the feature hop; one encoder frame spans
-    ``hop_samples * subsampling_factor`` samples. ``mel_tail_frames`` is the
-    pre-encode cache depth a unit after the first prepends, and
-    ``pre_encode_drop`` the encoder frames such a unit drops.
+    ``hop_samples * subsampling_factor`` samples. ``prefix_frames`` (``P``)
+    is the pre-encode prefix every unit's encoder input carries before its
+    own feature frames, and ``pre_encode_drop`` the encoder frames every unit
+    drops.
     """
 
     right_context: int
+    prefix_frames: int
     hop_samples: int = 160
     sample_rate: int = 16_000
     subsampling_kernel: int = 3
     subsampling_stride: int = 2
     subsampling_stages: int = 3
-    mel_tail_frames: int = 9
     pre_encode_drop: int = 2
 
     @property
@@ -74,14 +75,13 @@ class FrameGeometry:
             out = (out + pad - self.subsampling_kernel) // self.subsampling_stride + 1
         return out
 
-    def encoder_frames(self, feature_frames: int, *, first: bool) -> int:
-        """``n_u`` for a unit that commits ``feature_frames`` feature frames."""
+    def encoder_frames(self, feature_frames: int) -> int:
+        """``n_u`` for a unit that commits ``feature_frames`` feature frames:
+        the pre-encode length of ``P + feature_frames`` frames less the drop."""
         if feature_frames <= 0:
             return 0
-        if first:
-            return max(self.pre_encode_length(feature_frames), 0)
         return max(
-            self.pre_encode_length(self.mel_tail_frames + feature_frames)
+            self.pre_encode_length(self.prefix_frames + feature_frames)
             - self.pre_encode_drop,
             0,
         )
@@ -95,39 +95,26 @@ class TimeBase:
 
     def __init__(self, geometry: FrameGeometry) -> None:
         self.geometry = geometry
-        #: Feature frames the front end has committed.
-        self._committed = 0
-        #: Samples the front end has received, padding included.
-        self._samples = 0
 
     def regular(self) -> int:
-        """Account a regular unit (padded or not); return its ``n_u``."""
-        g = self.geometry
-        first = self._samples == 0
-        feature = g.cadence_frames - 7 if first else g.cadence_frames
-        n_u = g.encoder_frames(feature, first=first)
-        self._committed += feature
-        self._samples += g.unit_samples
-        return n_u
+        """Account a regular unit (padded or not); return its ``n_u``. Every
+        regular unit, the stream's first included, commits ``C`` feature
+        frames."""
+        return self.geometry.encoder_frames(self.geometry.cadence_frames)
 
     def final_tail(self, valid_samples: int) -> int:
-        """Account the final tail of ``valid_samples``; return its ``n_u``."""
+        """Account the final tail of ``valid_samples``; return its ``n_u``.
+        The tail commits ``floor(valid_samples / hop)`` feature frames: the
+        model zero-pads it to one unit and keeps every encoder frame it
+        yields."""
         g = self.geometry
-        c = g.cadence_frames
-        first = self._committed == 0
-        n_final = (self._samples + valid_samples) // g.hop_samples
-        if first:
-            feature = min(n_final, c - 7)
-        else:
-            remaining = n_final - self._committed
-            feature = min(remaining, c) if remaining >= 7 else 0
-        self._samples += valid_samples
-        n_u = g.encoder_frames(feature, first=first)
-        self._committed += max(feature, 0)
-        return n_u
+        return g.encoder_frames(valid_samples // g.hop_samples)
 
     def padded_frames(self, real_samples: int) -> int:
-        """``b = ceil(m / s)``: the frames of a padded unit that hold real
-        audio."""
+        """``b = ceil(m / s)``: the frames of a padded unit whose time lies
+        within the ``m`` real samples, ``frame · s < m``. A label's time is
+        its frame's start, ``frame · s`` into the unit, whichever sample the
+        frame's evidence ends at, so the cut does not depend on the encoder's
+        frame phase."""
         s = self.geometry.frame_samples
         return -(-real_samples // s)

@@ -254,6 +254,48 @@ def test_a_stream_that_ends_before_its_first_ordinary_unit(build):
     assert [(w.word, w.start_ms) for w in final.words] == [("hello", 0)]
 
 
+# @spec SESS-SEG-004, SESS-FLUSH-002
+def test_a_final_tail_of_100_samples_yields_no_frame(build):
+    """80 ms: after one unit, a final tail of 100 samples commits no mel frame
+    and yields no encoder frame (``n_u = 0``). Its empty report reads no rows
+    and ``O`` still advances by its 100 valid samples."""
+
+    async def scenario():
+        engine = FakeEngine(
+            outcomes=[labelled(("▁hello",), (0,)), Park((), park_token=False)]
+        )
+        _, lease = await opened(build, engine, word_time_offsets=True)
+        await feed(lease, audio(FRAME + 100))
+        final = await lease.flush()
+        return engine, lease, final
+
+    engine, lease, final = run(scenario())
+    units = [unit_of(i) for i in engine.inputs]
+    assert [(u.final_tail, u.valid_samples) for u in units] == [(0, FRAME), (1, 100)]
+    assert lease._timebase.final_tail(100) == 0
+    assert (final.reason, final.text) == ("terminal", "hello")
+    assert final.processed_samples == FRAME + 100
+    assert lease._segmenter.processed_samples == FRAME + 100
+
+
+# @spec SESS-SEG-003, SESS-SEG-004
+def test_a_label_on_a_final_tail_of_100_samples_fails_the_stream(build):
+    async def scenario():
+        engine = FakeEngine(
+            outcomes=[labelled(("▁hello",), (0,)), labelled(("▁world",), (0,))]
+        )
+        _, lease = await opened(build, engine)
+        await feed(lease, audio(FRAME + 100))
+        try:
+            await lease.flush()
+        except Exception as error:  # noqa: BLE001
+            return error
+        return None
+
+    error = run(scenario())
+    assert getattr(error, "reason", None) == "abnormal_end", repr(error)
+
+
 # @spec SESS-SEG-004
 def test_an_empty_report_reads_no_rows(build):
     async def scenario():
@@ -561,11 +603,12 @@ def test_a_label_after_the_eou_token_fails_the_stream(build):
 
 
 # @spec SESS-SEG-004, SESS-SEG-008
-@pytest.mark.parametrize("tail", [5119, 1120, 960, 100])
+@pytest.mark.parametrize("tail", [5119, 2560, 1120, 960])
 def test_a_later_final_tail_accepts_labels_on_every_frame_it_commits(build, tail):
-    """320 ms: after one unit, the final tail of ``tail`` samples commits
-    ``n_u`` frames (4, 2, 2, 1); a label on its last frame is valid."""
-    n_u = {5119: 4, 1120: 2, 960: 2, 100: 1}[tail]
+    """320 ms: after one unit, the final tail of ``tail`` samples yields
+    ``n_u = g(9 + floor(tail / 160)) − 2`` encoder frames (4, 2, 1, 1); a
+    label on its last frame is valid."""
+    n_u = {5119: 4, 2560: 2, 1120: 1, 960: 1}[tail]
 
     async def scenario():
         engine = FakeEngine(outcomes=[Park(), labelled(("▁hello",), (n_u - 1,))])

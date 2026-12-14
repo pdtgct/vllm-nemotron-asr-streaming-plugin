@@ -15,6 +15,7 @@ Importing this module needs only the standard library and NumPy.
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -35,6 +36,9 @@ PunctRunKeep = Literal["first", "last"]
 PUNCT_RUN_KEEP: PunctRunKeep = "first"
 
 Reason = Literal["model", "forced", "terminal"]
+
+#: A run of two or more U+0020, which W1 collapses (4.3).
+_SPACE_RUN = re.compile(" {2,}")
 
 
 @dataclass(frozen=True)
@@ -67,7 +71,8 @@ class SegmentReport:
     #: 0-based index of the segment in the stream.
     generation: int
     #: The tokenizer's decoding of the segment's kept text labels, with the
-    #: leading space of SESS-SEG-012.
+    #: leading space of SESS-SEG-012 and, with cleanup, the whitespace rules
+    #: of SESS-SEG-017.
     text: str
     #: ``None``: the segment is open.
     reason: Reason | None
@@ -99,7 +104,8 @@ def join_finals(finals: Sequence[SegmentReport]) -> str:
     """The finals' texts concatenated in order. On a stream opened with
     ``leading_space=True`` every final after the stream's first with text
     keeps its leading space, so the concatenation is the stream's transcript
-    (SESS-SEG-012)."""
+    (SESS-SEG-012); with cleanup, a final's dropped trailing space begins the
+    next final instead (SESS-SEG-017)."""
     return "".join(report.text for report in finals)
 
 
@@ -144,8 +150,6 @@ class _Segment:
         "pieces",
         "text_bytes",
         "has_content",
-        "prev_kind",
-        "last_space_stored",
         "run_mark",
         "in_run",
         "separator_pending",
@@ -162,10 +166,6 @@ class _Segment:
         self.text_bytes = 0
         #: A content label has arrived: C-LEAD has nothing more to remove.
         self.has_content = False
-        #: Kind of the last text label that arrived (kept or not), or None.
-        self.prev_kind: int | None = None
-        #: The last arriving text label was a ``▁`` label that is stored.
-        self.last_space_stored = False
         #: A punctuation run is open: since its first mark only marks and
         #: ``▁`` labels arrived (C-RUN).
         self.in_run = False
@@ -229,6 +229,11 @@ class Segmenter:
         self._segment = _Segment()
         #: The stream has returned a closed report with non-empty text.
         self._spoken = False
+        #: W2's carry: with cleanup, an earlier non-terminal closed report
+        #: dropped trailing ``▁`` labels, and no segment has closed with
+        #: non-empty text since; the open segment's reports begin with one
+        #: U+0020 (4.3).
+        self._carry = False
         #: Stream frame, after the frame move, of the stream's last text
         #: label that is not ``▁`` in a closed segment.
         self._last_frame: int | None = None
@@ -355,15 +360,12 @@ class Segmenter:
                 space = vocab.space_id
                 assert space is not None
                 self._store(space, frame, None, text=True)
-        prev_kind = seg.prev_kind
-        prev_space_stored = seg.last_space_stored
-        seg.prev_kind = kind
-        seg.last_space_stored = False
         if self.cleanup and kind == PUNCT:
             if not seg.has_content:
-                # C-LEAD: no segment begins with punctuation; a ``▁`` label
-                # directly before a removed mark goes with it.
-                if prev_space_stored and prev_kind == SPACE:
+                # C-LEAD: no segment begins with punctuation. Before the first
+                # content label every stored text label is a ``▁`` label, and
+                # each goes with the removed mark; special-token labels stay.
+                while seg.text_positions:
                     self._remove_text(len(seg.text_positions) - 1)
                 return
             if seg.in_run:
@@ -377,9 +379,7 @@ class Segmenter:
             seg.run_mark = len(seg.text_positions) - 1
             return
         self._store(token, frame, confidence, text=True)
-        if kind == SPACE:
-            seg.last_space_stored = True
-        elif kind == CONTENT:
+        if kind == CONTENT:
             seg.has_content = True
             seg.in_run = False
             seg.run_mark = None
@@ -426,11 +426,33 @@ class Segmenter:
     def _empty(self) -> bool:
         return not self._raw().strip()
 
-    # @spec SESS-SEG-012
-    def _text(self) -> str:
+    def _trailing_spaces(self) -> int:
+        """The number of ``▁`` labels that end the segment's text labels."""
+        seg = self._segment
+        kinds = self._vocab.kinds
+        count = 0
+        for position in reversed(seg.text_positions):
+            if kinds[seg.ids[position]] != SPACE:
+                break
+            count += 1
+        return count
+
+    def _first_content_is_cjk(self) -> bool:
+        seg = self._segment
+        vocab = self._vocab
+        for position in seg.text_positions:
+            token = seg.ids[position]
+            if vocab.kinds[token] == CONTENT:
+                return bool(vocab.cjk[token])
+        return False
+
+    # @spec SESS-SEG-012, SESS-SEG-017
+    def _text(self, *, closed: bool = False) -> str:
         seg = self._segment
         if not seg.pieces:
             return ""
+        if self.cleanup:
+            return self._cleaned_text(closed)
         if not self.leading_space:
             text = self._raw().lstrip(" ")
         elif self._spoken:
@@ -440,6 +462,25 @@ class Segmenter:
             # space of the first label: its decoding as the first label.
             first = seg.ids[seg.text_positions[0]]
             text = self._vocab.lead[first] + "".join(seg.pieces[1:])
+        return text.lower() if self.strip else text
+
+    def _cleaned_text(self, closed: bool) -> str:
+        """The text of a report with cleanup on (4.3): W1, then W2 on a
+        closed report, then the leading space per N3, W2's carry,
+        ``leading_space`` and W3. W2's labels are dropped before W1 collapses
+        the spaces; no text label but ``▁`` decodes to a trailing space, so
+        the order does not change the text."""
+        pieces = self._segment.pieces
+        if closed:
+            # W2: a closed report drops its trailing ``▁`` labels.
+            pieces = pieces[: len(pieces) - self._trailing_spaces()]
+        text = _SPACE_RUN.sub(" ", "".join(pieces))  # W1
+        if self._carry:
+            text = " " + text.lstrip(" ")
+        # After W1 a text has at most one leading space. N3's first final,
+        # ``leading_space=False`` and W3 remove it, and win over the carry.
+        if not (self._spoken and self.leading_space) or self._first_content_is_cjk():
+            text = text.lstrip(" ")
         return text.lower() if self.strip else text
 
     # @spec SESS-SEG-002
@@ -455,6 +496,7 @@ class Segmenter:
             )
         ]
 
+    # @spec SESS-SEG-017
     def _close(self, reason: Reason) -> SegmentReport:
         empty = self._empty()
         words: tuple[WordTiming, ...] | None = None
@@ -462,13 +504,17 @@ class Segmenter:
             words = () if empty else self._words()
         report = SegmentReport(
             generation=self.generation,
-            text="" if empty else self._text(),
+            text="" if empty else self._text(closed=True),
             reason=reason,
             processed_samples=self.processed_samples,
             words=words,
         )
         if not empty:
             self._spoken = True
+            self._carry = False
+        if self.cleanup and reason != "terminal" and self._trailing_spaces():
+            # W2: the next segment's reports begin with the dropped space.
+            self._carry = True
         self.generation += 1
         self._segment = _Segment()
         return report

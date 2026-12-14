@@ -48,6 +48,68 @@ def find(text: str, *needles: str) -> list[str]:
     return [p for p in passages(text) if all(n.lower() in p.lower() for n in needles)]
 
 
+def stale_realtime(text: str) -> list[str]:
+    """Sentences that list the Riva Realtime WebSocket among routes with no
+    stage 2 record (the v0.2.0rc2 round recorded it)."""
+    return [
+        s
+        for p in passages(text)
+        for s in re.split(r"(?<=[.;])\s+", p)
+        if re.search(r"Riva Realtime WebSocket", s)
+        and re.search(r"(have|has) no stage 2 record", s)
+        and not re.search(r"has one from", s)
+    ]
+
+
+#: Claims the v0.2.0rc2 facts contradict, rejected anywhere in a document:
+#: name -> (pattern a sentence matches, pattern that clears it).
+STALE_CLAIMS: dict[str, tuple[str, str | None]] = {
+    # The rc2 round recorded the Realtime WebSocket.
+    "realtime without a record": (
+        r"Riva Realtime WebSocket[^.;]*\b(have|has) no stage 2 record",
+        r"has one from",
+    ),
+    # The historical stage 2 round is not the only GPU round: the v0.2.0rc2
+    # round ran on the release core.
+    "only round historical": (
+        r"\bonly\b[^.;]*\b(A40|GPU|stage 2)\b[^.;]*\brounds?\b[^.;]*historical"
+        r"|historical[^.;]*\bonly\b[^.;]*\b(A40|GPU|stage 2)\b[^.;]*\brounds?\b",
+        r"v0\.2\.0rc2|release core",
+    ),
+    # The release core refuses chunked prefill for this model.
+    "chunked prefill on by default": (r"chunked prefill is on by default", None),
+    # No acceptance tier ran for the current pair.
+    "qualified for the current pair": (r"qualified for the current pair", None),
+    # The model refuses core's file route on every core.
+    "max-model-len holds a file": (r"holds a 600 s file", None),
+    # On the release core --max-model-len bounds no stream, a file included.
+    "max-model-len holds the longest file": (r"holds the longest file", None),
+    "raise max-model-len with the file": (r"raise `--max-model-len` with", None),
+    "core stops a file at max-model-len": (r"stops a file request at", None),
+    # A generation exception ends a realtime stream with one processing_error
+    # event and no transcription.done (core's realtime route at fab1cba836).
+    "done whatever the finish reason": (
+        r"whatever (?:the|its) finish reason|regardless of (?:the )?finish reason",
+        None,
+    ),
+    "stage 1 serves the release": (r"\bstage 1 serves the model\b", None),
+}
+
+
+def stale_claims(text: str) -> list[str]:
+    """Every sentence of ``text`` that makes a claim of ``STALE_CLAIMS``,
+    labelled with the claim's name."""
+    found = []
+    for p in passages(text):
+        for s in re.split(r"(?<=[.;])\s+", p):
+            for name, (pattern, clear) in STALE_CLAIMS.items():
+                if re.search(pattern, s, re.I) and not (
+                    clear and re.search(clear, s, re.I)
+                ):
+                    found.append(f"{name}: {s}")
+    return found
+
+
 def qualification(text: str, *needles: str) -> list[str]:
     """Passages that state the factory is qualified (the whole word,
     never "unqualified") and carry every needle."""
@@ -69,7 +131,7 @@ def section(text: str, title: str) -> str:
 def test_readme_defines_stage_1(readme):
     """Stage 1 is ``pdtgct/vllm`` at ``9503e3b878`` alone: RFC 1's state
     layer with vllm#67583's model-state hooks and the state-group layout
-    accessor."""
+    accessor, without input-driven streams."""
     assert find(
         readme,
         "stage 1",
@@ -79,17 +141,27 @@ def test_readme_defines_stage_1(readme):
         "state layer",
         "67583",
         "ModelState.state_group_layouts",
+        "without input-driven streams",
     ), (
         "no passage defines stage 1 as pdtgct/vllm at 9503e3b878 alone, with "
-        "RFC 1's state layer, vllm#67583's hooks and the state-group layout accessor"
+        "RFC 1's state layer, vllm#67583's hooks and the state-group layout "
+        "accessor, without input-driven streams"
     )
 
 
-# @spec REG-DOC-001, REG-DOC-003
-def test_readme_says_stage_1_carries_neither_stt_fix_so_the_limits_apply(readme):
-    assert find(readme, "neither", "67144", "67151", "limits"), (
-        "no passage states that stage 1 carries neither vllm#67144 nor #67151 and "
-        "that the limits of a core without them therefore apply"
+# @spec REG-DOC-001
+def test_readme_says_v020rc2_is_not_supported_on_stage_1_or_stage_2(readme):
+    assert find(
+        readme,
+        "not supported on stage 1 or stage 2",
+        "register()",
+        "does not refuse them by name",
+    ), (
+        "no passage states that v0.2.0rc2 is not supported on stage 1 or stage 2 "
+        "and that register() does not refuse them by name"
+    )
+    assert not find(readme, "stage 1 serves the model"), (
+        "a passage presents stage 1 as a build that serves this release"
     )
 
 
@@ -109,24 +181,26 @@ def test_readme_defines_stage_2_with_its_commit(readme):
 
 # @spec REG-DOC-001
 def test_readme_separates_pin_historical_record_and_current_qualification(readme):
-    """Three things, kept apart: the current pin (v0.5.0rc1 at 6cd0a5c), the
-    historical record (5f1ca15 with v0.4.0b4, 2026-12-08) and the current
-    pair's tier 1 qualification; the GPU rounds are historical."""
+    """Kept apart: the current pin (v0.5.0rc1 at 6cd0a5c), the historical
+    record (5f1ca15 with v0.4.0b4, 2026-12-08), the v0.2.0rc1 tier 1
+    qualification, not rerun for v0.2.0rc2, and the v0.2.0rc2 A40 round."""
     assert find(
         readme,
         "factory",
         "v0.5.0rc1",
         "6cd0a5c",
         "current compatibility pin",
-        "qualified for that pair by tier 1",
-        "no GPU round",
+        "qualified the factory for plugin v0.2.0rc1",
+        "not rerun for v0.2.0rc2",
+        "no acceptance tier has run on the release core",
+        "#v020rc2-on-an-a40",
         "v0.4.0b4",
         "5f1ca15",
         "2026-12-08",
         "historical",
     ), (
-        "no passage separates the current pin, the current pair's tier 1 "
-        "qualification and the historical 2026-12-08 record"
+        "no passage separates the current pin, the v0.2.0rc1 tier 1 "
+        "qualification, the v0.2.0rc2 round and the historical 2026-12-08 record"
     )
 
 
@@ -138,7 +212,6 @@ def test_readme_states_which_stage_2_routes_have_no_record(readme):
             readme,
             "exercised",
             "`StreamingRecognize`",
-            "Riva Realtime WebSocket",
             "file route",
             "mixed concurrent traffic",
             "shutdown with open streams",
@@ -147,9 +220,19 @@ def test_readme_states_which_stage_2_routes_have_no_record(readme):
         if re.search(r"`Recognize`", p)
     ]
     assert covered, (
-        "no passage states the stage 2 round's coverage (`StreamingRecognize` and "
-        "`Recognize`) and the routes without a stage 2 record (Riva Realtime "
-        "WebSocket, file route, mixed concurrent traffic, shutdown with open streams)"
+        "no passage states the stage 2 rounds' coverage (`StreamingRecognize` and "
+        "`Recognize`) and the routes without a stage 2 record (file route, mixed "
+        "concurrent traffic, shutdown with open streams)"
+    )
+    assert find(readme, "Riva Realtime WebSocket", "v0.2.0rc2", "#v020rc2-on-an-a40"), (
+        "the Riva Realtime WebSocket's v0.2.0rc2 record is not cited"
+    )
+    assert not stale_realtime(readme), (
+        "a passage lists the Riva Realtime WebSocket among routes with no "
+        "stage 2 record"
+    )
+    assert not find(readme, "qualified for the current pair"), (
+        "a passage says the factory is qualified for the current pair"
     )
     assert not find(readme, "Riva Realtime WebSocket", "qualified"), (
         "a passage pairs the Riva Realtime WebSocket with qualification"
@@ -375,16 +458,25 @@ def test_manual_builds_section_separates_pin_historical_record_and_qualification
         "v0.5.0rc1",
         "6cd0a5c",
         "current compatibility pin",
-        "qualified for the pair",
+        "qualified for the pair `v0.2.0rc1`",
         "tier 1 on CPU",
-        "no GPU round",
+        "not rerun for v0.2.0rc2",
+        "#v020rc2-on-an-a40",
         "historical qualification record",
         "v0.4.0b4",
         "5f1ca15",
         "2026-12-08",
     ), (
-        "the builds section does not separate the current pin, the current "
-        "pair's tier 1 qualification and the historical 2026-12-08 record"
+        "the builds section does not separate the current pin, the v0.2.0rc1 "
+        "tier 1 qualification, the v0.2.0rc2 round and the historical "
+        "2026-12-08 record"
+    )
+    assert not find(manual, "qualified for the current pair"), (
+        "a passage says the factory is qualified for the current pair"
+    )
+    assert not stale_realtime(manual), (
+        "a passage lists the Riva Realtime WebSocket among routes with no "
+        "stage 2 record"
     )
 
 
@@ -396,7 +488,7 @@ def test_manual_install_offers_no_historical_core_with_the_release_plugin(manual
 
 
 # @spec SESS-FAC-008
-def test_evidence_records_tier_1_for_the_current_pair(evidence):
+def test_evidence_records_tier_1_for_the_rc1_pair(evidence):
     record = section(evidence, "Tier 1 on plugin `v0.2.0rc1` with frontend `v0.5.0rc1`")
     assert "6cd0a5c9e22971b560363959ed207922e72bcd7b" in record
     assert find(record, "Achieved", "tier 1", "SESS-FAC-007", "none skipped")
@@ -405,7 +497,7 @@ def test_evidence_records_tier_1_for_the_current_pair(evidence):
 
 # @spec REG-DOC-006
 def test_manual_installs_the_plugin_at_the_release_tag(manual):
-    tag = "v0.2.0rc1"
+    tag = "v0.2.0rc2"
     install = section(manual, "Installation")
     assert f"vllm-nemotron-asr-streaming-plugin.git@{tag}" in install, (
         "the installation does not pin the plugin at the release tag"
@@ -415,7 +507,7 @@ def test_manual_installs_the_plugin_at_the_release_tag(manual):
 
 # @spec REG-DOC-006
 def test_quickstart_installs_the_plugin_at_the_release_tag(quickstart):
-    tag = "v0.2.0rc1"
+    tag = "v0.2.0rc2"
     assert f"vllm-nemotron-asr-streaming-plugin.git@{tag}" in quickstart, (
         "the quick start's install command does not pin the plugin release tag"
     )
@@ -427,8 +519,8 @@ def test_quickstart_installs_the_plugin_at_the_release_tag(quickstart):
 # @spec REG-DOC-006
 def test_manual_opening_names_the_release_and_its_core(manual):
     opening = manual.split("\n## ", 1)[0]
-    assert "v0.2.0rc1" in opening
-    assert "19abffca4fda2491040886167d8d3e03f100d191" in opening
+    assert "v0.2.0rc2" in opening
+    assert "fab1cba8362a36f888c1fccd2c4e9f6c5b881782" in opening
     assert "at `main`" not in opening
 
 
@@ -632,17 +724,26 @@ def test_manual_says_how_num_lookahead_tokens_selects_another_geometry(manual):
 
 
 # @spec REG-ENG-010
-def test_manual_says_how_max_model_len_scales_with_the_lookahead(manual):
-    found = find_re(
-        manual, r"--max-model-len", _number(77000), _number(82513), _number(78773)
+def test_manual_says_max_model_len_does_not_bound_a_stream(manual):
+    """On the release core ``--max-model-len`` bounds no stream's length,
+    a file streamed through ``transcribe_file`` included; the 600 s sizing
+    of core's file route is historical."""
+    assert find_re(
+        manual,
+        r"release core",
+        r"`--max-model-len` does not bound",
+        r"transcribe_file",
+        r"\b143\b",
+    ), (
+        "no passage states that on the release core --max-model-len bounds no "
+        "stream or transcribe_file file, with the plugin's floor of 143"
     )
-    assert found, (
-        "no passage states the 600 s bounds: 77,000 for lookahead 3, 6 and 13; "
-        "82,513 at 0 and 78,773 at 1"
+    assert find_re(
+        manual, r"sized `--max-model-len`", r"core's transcription route", r"historical"
+    ), "the 600 s sizing of core's file route is not marked historical"
+    assert not find_re(manual, r"holds a 600 s file"), (
+        "a passage says --max-model-len holds a 600 s file"
     )
-    passage = found[0]
-    assert re.search(r"\b3\b", passage) and re.search(r"\b6\b", passage)
-    assert re.search(r"\b13\b", passage), passage
 
 
 # @spec REG-ENG-010
@@ -674,12 +775,16 @@ def test_manual_names_the_eager_arm_overrides_and_their_runner(manual):
 
 
 # @spec REG-ENG-010
-def test_manual_names_the_compiled_encoder_override_under_the_serve_command(manual):
-    """The override that selects the compiled encoder, said to run under the
-    serve command (no ``--enforce-eager`` needed), and its startup compile of
-    a singleton frame and one batch-dynamic frame."""
-    found = find(manual, '{"encoder_execution_arm": "dense-graphed"}')
-    assert found, "the manual gives no override selecting the compiled encoder"
+def test_manual_names_the_compiled_default_encoder_and_the_uncompiled_override(manual):
+    """The compiled default encoder, said to run under the serve command (no
+    ``--enforce-eager`` needed), its startup compile of a singleton frame and
+    one batch-dynamic frame, and the override that selects the uncompiled
+    graphed encoder."""
+    found = find(manual, '{"encoder_execution_arm": "eager-graphed"}')
+    assert found, "the manual gives no override selecting the uncompiled encoder"
+    assert find_re(manual, r"default encoder", r"dense-graphed", r"compiles"), (
+        "no passage says the default encoder is the compiled dense-graphed"
+    )
     assert find_re(manual, r"compiled", r"serve command", r"--enforce-eager"), (
         "no passage says the compiled encoder runs under the serve command"
     )
@@ -884,10 +989,17 @@ def budget_claims(text: str) -> list[str]:
 
 
 # @spec REG-DOC-007
-def test_manual_says_chunked_prefill_is_on_by_default(manual):
-    assert find_re(serving(manual), ON_BY_DEFAULT), (
+def test_manual_says_chunked_prefill_is_off_and_refused(manual):
+    """On the release core chunked prefill is off for this model and core
+    refuses ``--enable-chunked-prefill`` with its own message."""
+    assert find_re(
+        serving(manual),
+        r"chunked prefill is off for this model",
+        r"refuses\s+(an explicit\s+)?`--enable-chunked-prefill`",
+        r"enable_chunked_prefill is not supported for this model",
+    ), (
         "the Serving configurations section does not say that chunked prefill "
-        "is on by default"
+        "is off for this model and that core refuses --enable-chunked-prefill"
     )
 
 
@@ -1121,3 +1233,54 @@ _BUDGET_CLAIM_WORDING = {
 # @spec REG-DOC-008
 def test_budget_claim_wording(text):
     assert (not budget_claims(text)) is _BUDGET_CLAIM_WORDING[text]
+
+
+# --------------------------------------------------------------------------
+# Stale v0.2.0rc2 claims, rejected document-wide
+# --------------------------------------------------------------------------
+
+STALE_DOCUMENTS = (
+    "README.md",
+    "docs/quickstart.md",
+    "docs/manual.md",
+    "docs/evidence.md",
+    "docs/compatibility.md",
+)
+
+
+# @spec REG-DOC-001, REG-DOC-007
+@pytest.mark.parametrize("name", STALE_DOCUMENTS)
+def test_no_document_makes_a_stale_release_claim(repo_root, name):
+    found = stale_claims((repo_root / name).read_text())
+    assert not found, f"{name} makes claims v0.2.0rc2 contradicts:\n" + "\n".join(found)
+
+
+#: One sentence per claim family, appended outside the canonical paragraphs.
+STALE_MUTATIONS = {
+    "realtime without a record": "The Riva Realtime WebSocket has no stage 2 record.",
+    "only round historical": "The only A40 stage 2 round is historical.",
+    "chunked prefill on by default": "Chunked prefill is on by default for this model.",
+    "qualified for the current pair": "The factory is qualified for the current pair.",
+    "max-model-len holds a file": "`--max-model-len 77000` holds a 600 s file.",
+    "max-model-len holds the longest file": (
+        "Send files to a server whose `--max-model-len` holds the longest file."
+    ),
+    "raise max-model-len with the file": (
+        "For long files, raise `--max-model-len` with the duration."
+    ),
+    "core stops a file at max-model-len": (
+        "Core stops a file request at the `--max-model-len`."
+    ),
+    "done whatever the finish reason": (
+        "Core sends `transcription.done` whatever the finish reason."
+    ),
+    "stage 1 serves the release": "Stage 1 serves the model alone.",
+}
+
+
+@pytest.mark.parametrize("name", STALE_DOCUMENTS)
+@pytest.mark.parametrize("claim", sorted(STALE_MUTATIONS))
+def test_stale_claim_check_rejects_an_appended_sentence(repo_root, name, claim):
+    text = (repo_root / name).read_text() + "\n" + STALE_MUTATIONS[claim] + "\n"
+    found = stale_claims(text)
+    assert any(f.startswith(f"{claim}: ") for f in found), (claim, found)

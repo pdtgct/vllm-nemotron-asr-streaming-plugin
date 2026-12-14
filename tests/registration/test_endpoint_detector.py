@@ -1,15 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 """Window end-of-utterance detector (PORT-SEG-002; design T3 and T1, unit lane).
 
-At the end of a regular unit the detector fires when a label arrived since the
-last end of utterance (EOU), at least ``T`` frames passed since it, and at
-least ``K = ceil(0.98 T)`` of the trailing ``T`` frames emitted no label; an
-EOU resets the window. Every scenario runs through both the host reference
-(``observe_chunk``) and the tensor form that the transaction runs
-(``observe_chunk_tensors``), which must agree on every decision and every
-book. The T1 replay compares the tensor form on NeMo label goldens with a
-replay written here from the design's rule as a list of frames, sharing no
-code with the model.
+At the end of a regular unit the detector fires when a counted label arrived
+since the last end of utterance (EOU), at least ``T`` frames passed since it,
+and at least ``K = ceil(0.98 T)`` of the trailing ``T`` frames emitted no
+counted label; an EOU resets the window. A counted label is any label except a
+punctuation label without an opening mark (A14); the scenarios here that use
+one label kind count it, and ``test_endpoint_punctuation`` covers the kinds.
+Every scenario runs through both the host reference (``observe_chunk``) and
+the tensor form that the transaction runs (``observe_chunk_tensors``), which
+must agree on every decision and every book. The T1 replay compares the
+tensor form on NeMo label goldens with a replay written here from the design's
+rule as a list of frames, sharing no code with the model.
 """
 
 from __future__ import annotations
@@ -20,6 +22,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from support.served_punctuation import SERVED_PUNCTUATION
 
 from vllm_nemotron_asr_streaming.nemotron_asr.endpointing import (
     BOOK_HAS_LABEL,
@@ -35,11 +38,14 @@ from vllm_nemotron_asr_streaming.nemotron_asr.endpointing import (
     observe_chunk_tensors,
     policy_table,
     popcount64,
+    punctuation_table,
     valid_policy_columns,
     window_mask,
 )
 
 EOU = 13090
+#: A punctuation table that marks no label: every label counts.
+NO_PUNCTUATION = punctuation_table((), EOU + 1)
 #: Encoder frames per regular unit of the five served geometries.
 GEOMETRY_FRAMES = (1, 2, 4, 7, 14)
 #: The windows the design's oracle T3 names.
@@ -69,6 +75,7 @@ def _tensor_step(
     tokens=None,
     token_lengths=None,
     values=None,
+    punctuation=None,
 ):
     rows, width = counts.shape
     if tokens is None:
@@ -89,6 +96,7 @@ def _tensor_step(
         min_blank_frames=columns[:, 1],
         mask=columns[:, 2],
         policy_table=policy_table(),
+        punctuation_table=NO_PUNCTUATION if punctuation is None else punctuation,
         eou_token_id=EOU,
         row_clean=torch.ones(rows, dtype=torch.bool) if clean is None else clean,
     )
@@ -114,7 +122,11 @@ class Stream:
         labels = [[self.frame + i] if ch == "x" else [] for i, ch in enumerate(pattern)]
         self.frame += len(pattern)
         ref = observe_chunk(
-            self.host, labels, policy=self.policy, final_tail=final_tail
+            self.host,
+            labels,
+            policy=self.policy,
+            punctuation=frozenset(),
+            final_tail=final_tail,
         )
         width = max(len(pattern), 1)
         counts = torch.zeros(1, width, dtype=torch.int32)
@@ -168,7 +180,7 @@ def test_the_page_ends_with_the_schema_v3_book():
     """The state manifest ends with the three ``int64`` endpoint book
     entries, 8-byte aligned and adjacent, so the book projects as one
     ``[blocks, 3]`` write-through matrix; the published checkpoint's page is
-    6,314,896 bytes (24 for the book)."""
+    6,307,720 bytes (24 for the book)."""
     from vllm_nemotron_asr_streaming.nemotron_asr.configuration_nemotron_asr import (
         NemotronASRConfig,
     )
@@ -190,7 +202,7 @@ def test_the_page_ends_with_the_schema_v3_book():
     ]
     assert all(e["dtype"] == "int64" and e["shape"] == [1] for e in tail)
     assert all(e["init"] == "zeros" for e in tail)
-    assert manifest["total_page_bytes"] == 6_314_896
+    assert manifest["total_page_bytes"] == 6_307_720
     layout = build_nemotron_state_layout(config)
     offsets = [d.offset_bytes for d in layout.descriptors[-3:]]
     assert offsets[0] % 8 == 0 and offsets == [offsets[0] + 8 * i for i in range(3)]
@@ -487,9 +499,29 @@ def test_disabled_policy_never_fires_and_keeps_its_book():
 # The tensor form against the host reference
 
 
+#: Label IDs of the random streams: two punctuation labels without an opening
+#: mark (the table's IDs), an opening mark, a ``▁`` label, a special token and
+#: two content labels. Only the table's IDs leave a frame blank.
+RANDOM_PUNCTUATION = (3, 8)
+RANDOM_LABELS = (3, 8, 6, 2, 1, 7, 7, 14)
+
+
+def _random_frame_labels(rng: random.Random, count: int) -> list[int]:
+    """``count`` labels of one frame; a frame of marks only is common."""
+    if rng.random() < 0.4:
+        return [rng.choice(RANDOM_PUNCTUATION) for _ in range(count)]
+    return [rng.choice(RANDOM_LABELS) for _ in range(count)]
+
+
+# @spec PORT-SEG-002
 @pytest.mark.parametrize("frames", GEOMETRY_FRAMES)
 def test_tensor_form_equals_host_reference(frames):
+    """Random streams whose frames emit content labels, marks, opening
+    marks, ``▁`` and special labels, alone or mixed: the tensor form's
+    decisions and books equal the host reference's, with the punctuation
+    table of the same IDs."""
     rng = random.Random(frames)
+    punctuation = punctuation_table(RANDOM_PUNCTUATION, EOU + 1)
     rows, units = 16, 40
     policies = [
         rng.choice(
@@ -507,24 +539,41 @@ def test_tensor_form_equals_host_reference(frames):
         tails = [rng.random() < 0.1 for _ in range(rows)]
         quiet = rng.random() < 0.6
         counts = torch.zeros(rows, frames, dtype=torch.int32)
+        tokens = torch.zeros(rows, frames * 10, dtype=torch.int32)
+        unit_labels: list[list[list[int]]] = []
         for r in range(rows):
+            row_labels: list[list[int]] = []
             for f in range(lengths[r]):
+                count = 0
                 if rng.random() < (density[r] * (0.05 if quiet else 1.0)):
-                    counts[r, f] = rng.randint(1, 3)
+                    count = rng.randint(1, 3)
+                row_labels.append(_random_frame_labels(rng, count))
             # Garbage past the valid length must be ignored.
-            for f in range(lengths[r], frames):
-                counts[r, f] = 5
+            garbage = [
+                [rng.choice(RANDOM_LABELS)] * 5 for _ in range(lengths[r], frames)
+            ]
+            flat = [label for labels in row_labels + garbage for label in labels]
+            for f, labels in enumerate(row_labels + garbage):
+                counts[r, f] = len(labels)
+            tokens[r, : len(flat)] = torch.tensor(flat, dtype=torch.int32)
+            unit_labels.append(row_labels)
         step = _tensor_step(
             book,
             counts,
             torch.tensor(lengths),
             policies=policies,
             final_tail=torch.tensor(tails),
+            tokens=tokens,
+            token_lengths=counts.sum(1).to(torch.int32),
+            punctuation=punctuation,
         )
         for r in range(rows):
-            frames_r = [[7] * int(counts[r, f]) for f in range(lengths[r])]
             ref = observe_chunk(
-                host[r], frames_r, policy=policies[r], final_tail=tails[r]
+                host[r],
+                unit_labels[r],
+                policy=policies[r],
+                punctuation=frozenset(RANDOM_PUNCTUATION),
+                final_tail=tails[r],
             )
             host[r] = ref.next_book
             assert bool(step.is_eou[r]) == ref.is_eou, (unit, r)
@@ -556,6 +605,7 @@ def test_cuda_tensor_form_equals_the_cpu_tensor_form(frames):
     ]
     columns = torch.tensor([p.columns() for p in policies], dtype=torch.int64)
     table = policy_table()
+    punctuation = punctuation_table(RANDOM_PUNCTUATION, EOU + 1)
     book = torch.tensor(
         [
             [rng.getrandbits(64) - (1 << 63), rng.randint(0, 64), rng.randint(0, 1)]
@@ -568,14 +618,17 @@ def test_cuda_tensor_form_equals_the_cpu_tensor_form(frames):
     for _ in range(units):
         lengths = torch.tensor([rng.randint(0, frames) for _ in range(rows)])
         counts = torch.zeros(rows, frames, dtype=torch.int32)
+        tokens = torch.zeros(rows, frames * 10, dtype=torch.int32)
         for r in range(rows):
             for f in range(frames):
                 counts[r, f] = 5 if f >= int(lengths[r]) else int(rng.random() < 0.05)
+            flat = _random_frame_labels(rng, int(counts[r].sum()))
+            tokens[r, : len(flat)] = torch.tensor(flat, dtype=torch.int32)
         kwargs = dict(
             frame_emission_counts=counts,
             valid_frame_lengths=lengths,
-            token_ids=torch.zeros(rows, frames * 10, dtype=torch.int32),
-            token_lengths=counts.clamp(max=1).sum(1).to(torch.int32),
+            token_ids=tokens,
+            token_lengths=counts.sum(1).to(torch.int32),
             token_values=torch.zeros(rows, frames * 10, 2, dtype=torch.float32),
             final_tail=torch.tensor([rng.random() < 0.1 for _ in range(rows)]),
             window_frames=columns[:, 0],
@@ -584,11 +637,16 @@ def test_cuda_tensor_form_equals_the_cpu_tensor_form(frames):
             row_clean=torch.tensor([rng.random() < 0.95 for _ in range(rows)]),
         )
         cpu = observe_chunk_tensors(
-            book=book, policy_table=table, eou_token_id=EOU, **kwargs
+            book=book,
+            policy_table=table,
+            punctuation_table=punctuation,
+            eou_token_id=EOU,
+            **kwargs,
         )
         gpu = observe_chunk_tensors(
             book=book.cuda(),
             policy_table=table.cuda(),
+            punctuation_table=punctuation.cuda(),
             eou_token_id=EOU,
             **{k: v.cuda() for k, v in kwargs.items()},
         )
@@ -667,6 +725,7 @@ def _flagged(triples, *, counts=None, book=None):
         min_blank_frames=columns[:, 1],
         mask=columns[:, 2],
         policy_table=policy_table(),
+        punctuation_table=NO_PUNCTUATION,
         eou_token_id=EOU,
         row_clean=torch.ones(rows, dtype=torch.bool),
     )
@@ -744,6 +803,7 @@ def test_a_policy_table_of_another_shape_is_refused():
             min_blank_frames=torch.zeros(1, dtype=torch.int64),
             mask=torch.zeros(1, dtype=torch.int64),
             policy_table=policy_table()[:64],
+            punctuation_table=NO_PUNCTUATION,
             eou_token_id=EOU,
             row_clean=torch.ones(1, dtype=torch.bool),
         )
@@ -781,12 +841,16 @@ T1_WINDOWS = {160: 2, 800: 10, 4500: 56}
 
 
 def _independent_replay(
-    unit_labels: list[list[tuple[int, int]]], unit_frames: int, window: int
+    unit_labels: list[list[tuple[int, int]]],
+    unit_frames: int,
+    window: int,
+    punctuation: frozenset[int],
 ) -> tuple[list[bool], list[list[int]]]:
     """Design 4.1 restated as a list of frames: per unit end, fire when the
-    segment holds a label, at least ``window`` frames passed since the last
-    EOU (or the start), and at least ``ceil(0.98 * window)`` of the last
-    ``window`` of them emitted no label; the final tail never fires; an EOU
+    segment holds a counted label, at least ``window`` frames passed since
+    the last EOU (or the start), and at least ``ceil(0.98 * window)`` of the
+    last ``window`` of them emitted no counted label; a label in
+    ``punctuation`` is not counted (A14); the final tail never fires; an EOU
     starts a new list. Returns the per-unit decisions and the segments."""
     need = -(-98 * window // 100)
     since: list[bool] = []  # one entry per frame since the last EOU: blank?
@@ -794,7 +858,11 @@ def _independent_replay(
     segments: list[list[int]] = [[]]
     last = len(unit_labels) - 1
     for u, labels in enumerate(unit_labels):
-        label_frames = {frame - u * unit_frames for _, frame in labels}
+        label_frames = {
+            frame - u * unit_frames
+            for token, frame in labels
+            if token not in punctuation
+        }
         since += [f not in label_frames for f in range(unit_frames)]
         segments[-1] += [token for token, _ in labels]
         has = not all(since)
@@ -809,7 +877,10 @@ def _independent_replay(
 
 
 def _model_replay(
-    unit_labels: list[list[tuple[int, int]]], unit_frames: int, window: int
+    unit_labels: list[list[tuple[int, int]]],
+    unit_frames: int,
+    window: int,
+    punctuation: torch.Tensor,
 ) -> tuple[list[bool], list[list[int]]]:
     """The tensor form, as the transaction runs it, one unit at a time."""
     policy = EndpointPolicy.window(window)
@@ -833,6 +904,7 @@ def _model_replay(
             final_tail=torch.tensor([u == last]),
             tokens=tokens,
             token_lengths=torch.tensor([len(labels)], dtype=torch.int32),
+            punctuation=punctuation,
         )
         book = step.book
         emitted = step.token_ids[0, : int(step.token_lengths[0])].tolist()
@@ -845,11 +917,32 @@ def _model_replay(
     return decisions, segments
 
 
+def _golden_units() -> tuple[int, dict[str, list[list[tuple[int, int]]]]]:
+    doc = json.loads(GOLDENS.read_text())
+    unit_frames = doc["unit_frames"]
+    units: dict[str, list[list[tuple[int, int]]]] = {}
+    for name, fixture in sorted(doc["fixtures"].items()):
+        unit_labels: list[list[tuple[int, int]]] = [
+            [] for _ in range(fixture["n_units"])
+        ]
+        for token, frame in fixture["labels"]:
+            unit_labels[frame // unit_frames].append((token, frame))
+        units[name] = unit_labels
+    return unit_frames, units
+
+
 # @spec PORT-SEG-002, PORT-SEG-003
-def test_t1_goldens_replay_equal_through_the_detector_and_an_independent_replay():
+@pytest.mark.parametrize("counted", ["a14", "every-label"])
+def test_t1_goldens_replay_equal_through_the_detector_and_an_independent_replay(
+    counted,
+):
     """T1, local leg: the detector's tensor form over the golden lookahead-1
-    labels equals an independent replay of the rule. The leg on the plugin's
-    own labels, and T15, run on the GPU lane."""
+    labels equals an independent replay of the rule, with the served
+    vocabulary's punctuation labels without an opening mark blank (A14), and
+    also with every label counted, the rule before A14. The leg on the
+    plugin's own labels, and T15, run on the GPU lane."""
+    ids = frozenset(SERVED_PUNCTUATION) if counted == "a14" else frozenset()
+    table = punctuation_table(ids, EOU + 1)
     doc = json.loads(GOLDENS.read_text())
     unit_frames = doc["unit_frames"]
     fixtures = doc["fixtures"]
@@ -864,8 +957,8 @@ def test_t1_goldens_replay_equal_through_the_detector_and_an_independent_replay(
             unit_labels[frame // unit_frames].append((token, frame))
         for stop_ms, window in T1_WINDOWS.items():
             assert max(1, (stop_ms + 40) // 80) == window
-            model = _model_replay(unit_labels, unit_frames, window)
-            independent = _independent_replay(unit_labels, unit_frames, window)
+            model = _model_replay(unit_labels, unit_frames, window, table)
+            independent = _independent_replay(unit_labels, unit_frames, window, ids)
             fires += sum(model[0])
             if model != independent:
                 differences.append((name, stop_ms))
@@ -875,3 +968,28 @@ def test_t1_goldens_replay_equal_through_the_detector_and_an_independent_replay(
             ]
     assert differences == []
     assert fires > 100, fires
+
+
+# @spec PORT-SEG-002
+def test_t1_goldens_a14_closes_earlier_and_never_later():
+    """On the golden lookahead-1 labels, A14 changes the detector's
+    decisions (the comparison above is not vacuous), and on these goldens it
+    never delays a close: each fixture's first EOU comes no later than with
+    every label counted. That is an observation on these labels, not a
+    property of A14: A14 also stops a mark from setting ``has_label``, so in
+    general a stream that opens with marks alone could reach its first EOU
+    later than with every label counted."""
+    unit_frames, units = _golden_units()
+    served = punctuation_table(SERVED_PUNCTUATION, EOU + 1)
+    changed = 0
+    for name, unit_labels in units.items():
+        for window in T1_WINDOWS.values():
+            a14 = _model_replay(unit_labels, unit_frames, window, served)[0]
+            before = _model_replay(unit_labels, unit_frames, window, NO_PUNCTUATION)[0]
+            changed += a14 != before
+            if True in before:
+                assert True in a14 and a14.index(True) <= before.index(True), (
+                    name,
+                    window,
+                )
+    assert changed > 0

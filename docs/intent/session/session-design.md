@@ -404,9 +404,10 @@ stream's applied inputs is an `int64`, which at 80 ms per unit lasts about 2.3 �
 `admission_ms_mod` wraps every 2^24 ms by design.
 
 **Producers.** Three callers drive the one packer: the session factory, `pack_realtime` for core's
-`/v1/realtime`, and `get_generation_prompt` for the chunk prompts of core's transcription route
-(the `transcription` design, Chunk prompts), which builds one unit per chunk with a fresh packer
-and closes it on the final chunk.
+`/v1/realtime`, and, in the proposed core-route design, `get_generation_prompt` for the chunk
+prompts of core's transcription route (the `transcription` design, Chunk prompts), which would build
+one unit per chunk with a fresh packer and close it on the final chunk. In v0.2.0rc2
+`get_generation_prompt` refuses every file, and `transcribe_file` is the factory's file producer.
 
 ## Server geometry
 
@@ -502,7 +503,9 @@ The counterpart release is `vllm-riva-frontend` v0.5.0rc1 (`6cd0a5c`), whose sui
 states the above and the utterance finals protocol; the pin and the README's compatibility line name it. Ordered read-ahead within a feed
 leaves the protocol unchanged, but an unchanged signature does not establish compatibility, so
 the pair is requalified on this design: tier 1's seam conformance suite with nothing skipped, and
-a stage 2 round on `Recognize` and `StreamingRecognize`. The frontend maps both `rejected_input`
+a stage 2 round on `Recognize` and `StreamingRecognize`. For v0.2.0rc2 neither has run: tier 1
+ran for v0.2.0rc1 with v0.5.0rc1 and is not rerun, and the v0.2.0rc2 A40 round replayed
+`StreamingRecognize` and the Riva Realtime WebSocket but not `Recognize`. The frontend maps both `rejected_input`
 and `abnormal_end` to `internal` (its ING-ERR-013), so a failed row reaches its clients as it did
 before. The suite of v0.4.0b3 holds and fails a retirement
 wait apart from the generation task, which the target core offers no way to arrange, so v0.4.0b3 is
@@ -527,7 +530,7 @@ one `error` event with code `processing_error` and no `transcription.done` (PSTA
 
 `transcribe_file(samples, *, locale, endpointing=None, word_time_offsets=False,
 punctuation_cleanup=False, strip_punctuation=False)` transcribes a complete file as one
-input-driven stream. It is the interim file path on cores whose transcription route cannot split a file at exact sample
+input-driven stream. It is the file path on every core in v0.2.0rc2, until core's transcription route can split a file at exact sample
 positions: core's route chunks a file with its own splitter and calls the model's
 `get_generation_prompt` once per chunk, and that hook cannot tell which chunk is the last, so the
 route cannot send a final tail. The model therefore refuses core's `/v1/audio/transcriptions`,
@@ -573,7 +576,9 @@ of its first label's `▁`, except while the stream has returned no closed repor
 stream's first final and its interims begin without it and the finals concatenate into the
 stream's transcript (SESS-SEG-012). With `False` every report loses all its leading spaces, and the
 finals no longer concatenate. A later segment that begins with a continuation piece, a Han
-character or a piece left by C-LEAD has no leading space. The session
+character or a piece left by C-LEAD has no leading space. With `punctuation_cleanup` the
+whitespace rules below apply first: W2's carry gives such a segment one leading space, and W3
+removes the leading space before a CJK first word. The session
 reads the tokenizer once at startup and classes each label (SESS-TOK-001): special (locale tags,
 `<unk>`), `▁`, punctuation (NeMo's model set: every Unicode P character except the apostrophe) or
 content, with CJK pieces marked. A tokenizer with byte-fallback pieces is refused, since one label
@@ -589,11 +594,16 @@ after a regular unpadded unit, `n_u` being the unit's encoder frame count, the `
 a padded unit, never its padding, and the final tail's valid samples, so the terminal report's
 `processed_samples` is all the real audio. A label kept from a padded unit has
 `frame < b = ceil(m / s)`, so after any number of forced EOUs a word time lags its position in the
-real audio by less than one frame and never leads it. `n_u` follows the model's
-front end at the server's geometry: the first unit commits `C − 7` feature frames, later units
-`C = 8(r + 1)`, and three causal stride-2 convolutions with the model's mel tail and pre-encode
-drop give `r + 1` encoder frames per regular unit; the final tail commits its remaining frames
-(none when fewer than 7). The factory reads the front-end constants from the model package.
+real audio by less than one frame and never leads it. A label's time is its frame's start,
+`frame · s` into the unit, whatever sample its frame's evidence ends at, so `b` does not depend on
+the encoder's frame phase. `n_u` follows the model's front end at the server's geometry (the
+`registration` design, Frontend geometry): every regular unit, the stream's first included,
+commits `C = 8(r + 1)` feature frames, and three causal stride-2 convolutions over the geometry's
+`P`-frame prefix and the unit's frames, less the pre-encode drop of 2, give `r + 1` encoder frames
+per regular unit; the final tail of `v` valid samples commits `floor(v / 160)` frames and keeps
+every encoder frame they yield. `token_values.frame` is the unit-local index of the decoded frame,
+so unit `k`'s frame `i` of an unpadded stream is the model's stream frame `k(r + 1) + i`. The
+factory reads the front-end constants from the model package.
 
 **Boundaries.** An EOU token (`blank + 3`) in an unpadded unit closes a non-empty segment with
 `reason="model"`; an empty segment (no text, or whitespace only) drops the boundary and keeps its
@@ -626,7 +636,26 @@ separator.
 punctuation (C-LEAD), and a run, a mark and the marks and `▁` labels directly after it up to the
 next content label, keeps one mark (C-RUN, the first unless `PUNCT_RUN_KEEP` says last) and all its
 `▁` labels, within the open segment only, so `, ▁ ¿ cómo` reads `, cómo` and a final is never
-revised. The black-box NIM run (T6 of the utterance finals design) settles the targets.
+revised. C-LEAD also removes every `▁` label before the last removed leading mark, so
+`? ▁ <es-US> ▁ ¿ P or` reads `Por`; a `▁` after it stays (`, ▁ no` reads ` no` after the first
+final). The black-box NIM run (T6 of the utterance finals design) settles the targets.
+
+**Whitespace (utterance finals design revision 12.2, A15).** With `punctuation_cleanup` the
+session builds each report's text in a fixed order (SESS-SEG-017), matching the NIM's observed
+texts: no run of two spaces, no final ending with a space, and no leading space before a CJK
+first word. W1 collapses every run of U+0020 to one, before the first final loses its leading
+space, so `▁ <en-US> ▁Hello` reads `Hello`. W2 drops a closed report's trailing `▁` labels from its
+text; when it drops any on a non-terminal close, it sets a carry, one flag per stream, and every
+report of the next segments with text begins with one U+0020 until a segment closes with text:
+`▁costs ▁`, a boundary, then `2 0` gives `costs` and ` 20`, and its interims ` 2`, ` 20`. The
+first-final rule, `leading_space=False` and W3 win over the carry. W3 removes the leading space
+before a Han, Hiragana or Katakana first word. The rules change text only; words, times and
+confidence are those of the labels, and an open report keeps its trailing space. With cleanup off
+the text keeps the tokenizer's spacing. A mark belongs to the segment open when its label arrives,
+and the session writes no mark that no label carries. With cleanup on, a mark that arrives after
+its sentence's end of utterance opens the next segment, where C-LEAD removes it, so a final
+without the NIM's closing mark is a known difference
+([manual](../../manual.md#transcript-differences-from-the-speech-nim)).
 
 ## Words
 
@@ -653,7 +682,7 @@ so a `stop_history` from 5160 ms refuses the `open` with `unsupported_capability
 one with `invalid_config_field`, both with reason `endpointing` and the Riva field
 (SESS-OPEN-009). The other five `EndpointingConfig` fields are accepted and ignored whatever
 their value, as the NIM ignores them; the blank fraction is the model's constant 0.98.
-`buffer_realtime_audio` and the file prompt set no policy, so core `/v1/realtime` and core's transcription route run with endpointing disabled.
+`buffer_realtime_audio` and the file prompt set no policy, so core `/v1/realtime` runs with endpointing disabled, as core's transcription route would in the proposed core-route design.
 
 **Forced EOU (Pete, 2026-12-13).** A Riva `StreamingRecognizeRequest` carries `force_eou`
 (`"true"`) in its `runtime_config` (`nvidia-riva/common`), and the public Riva realtime client
@@ -731,8 +760,8 @@ state.
 - Envelope and geometries: `nemotron_asr/advance.py`, `nemotron_asr/manifests.py`; unit timestamps:
   `nemotron_asr/advance.py` (`admission_ms_mod` in the envelope header), `nemotron_asr/plan.py`;
   endpointing:
-  `nemotron_asr/endpointing.py`; front-end constants: `nemotron_asr/frontend.py`
-  (`MEL_TAIL_FRAMES`), `nemotron_asr/advance.py` (`PRE_ENCODE_DROP`).
+  `nemotron_asr/endpointing.py`; front-end constants: `nemotron_asr/manifests.py`
+  (`pre_encode_prefix_frames`), `nemotron_asr/advance.py` (`PRE_ENCODE_DROP`).
 - NeMo (public, `NVIDIA-NeMo/Speech`): the frame move
   (`pipeline_utils.update_punctuation_and_language_tokens_timestamps`), word grouping
   (`timestamp_utils`), and the punctuation set (`tokenizer_utils`).

@@ -38,10 +38,12 @@ mode below do not exist and core rejects `--config-format nemotron_asr_streaming
    `take_failed_requests`; `MambaManager.layer_config` accepts `recomputable`, the parameter
    through which a state layer declares a KV-cache group that its tokens cannot rebuild;
    `MambaAttentionBackendEnum` has the member `PERSISTENT_STATE`;
-   `vllm.model_executor.models.interfaces` defines `SupportsPersistentState` with the setting
-   `persistent_state_stream_mode`; and `SpeechToTextConfig` has the field `stream_chunk_samples`,
-   which the class's forbidden extra fields would otherwise refuse when the model builds it (the
-   `transcription` design, Core's route contract). None of these checks
+   and `vllm.model_executor.models.interfaces` defines `SupportsPersistentState` with the setting
+   `persistent_state_stream_mode`. v0.2.0rc2 checks every item but the last; the check of
+   `persistent_state_stream_mode`, which would refuse stage 1 and stage 2 cores by name, waits for
+   the next plugin release (README, Future roadmap). The core-route design (the `transcription`
+   design) would add `SpeechToTextConfig`'s field `stream_chunk_samples`, which the release core
+   lacks. None of these checks
    imports a model class module. A missing item raises, naming each and stating that the plugin
    needs a vLLM build with RFC 1's state layer, its input-driven stream mode and vllm#67583's
    model-state hooks. The whole
@@ -189,7 +191,7 @@ Translation of a card:
   card's encoder configuration and `--hf-overrides` choose the geometry; the copy of the default
   in `processor_config.json` is not read;
 - declares the default segment arms (Segment arms, below): `encoder_execution_arm =
-  "eager-graphed"` and `decode_dispatch_arm = "dense-graphed"`.
+  "dense-graphed"` and `decode_dispatch_arm = "dense-graphed"`.
 
 Every component (the session, the packer, the chunk prompts and the model) takes control-token
 IDs from the served configuration, never from constants. The row bound, the most tokens one row
@@ -648,9 +650,10 @@ geometries, the derivation of `--max-model-len` above, and that, under `--enforc
 graph memory grows faster than linearly with `--max-num-seqs` (core's split limit in the profiling
 step), while under the serve command retained memory grows about linearly and startup time faster
 than linearly; the
-`--hf-overrides` that select the eager arms and the `--enforce-eager` they need; the override
-that selects the compiled encoder (`encoder_execution_arm` `dense-graphed`) under the serve
-command, and that it compiles a singleton frame and one batch-dynamic frame at startup; and that a fixed
+`--hf-overrides` that select the eager arms and the `--enforce-eager` they need; that the
+default compiled encoder (`dense-graphed`) runs under the serve command and compiles a singleton
+frame and one batch-dynamic frame at startup, and the override that selects the uncompiled
+graphed encoder (`encoder_execution_arm` `eager-graphed`); and that a fixed
 `--kv-cache-memory-bytes` must leave room for the segment graphs. The transaction-graph section of
 the user manual belongs to that component. The README carries the overview, the build definitions, this serve
 command and a performance summary; acceptance claims and their figures are in `docs/evidence.md` (REG-DOC-002, REG-DOC-004).
@@ -669,8 +672,8 @@ and `decode_dispatch_arm` in the served configuration:
 - decoder: `dense-eager` and `dense-graphed` (captured at padded population tiers), and the
   `compact-eager` dispatch.
 
-Translation declares the default arms, `eager-graphed` and `dense-graphed`, the fastest pair
-measured with equal transcripts (HLD, Approach section 5). Core applies `--hf-overrides` after the
+Translation declares the default arms, the compiled `dense-graphed` encoder and the
+`dense-graphed` decoder: the pair measured fastest with equal transcripts (HLD, Approach section 5). Core applies `--hf-overrides` after the
 parser, so an override of either key selects another arm, and validation keeps it. The eager arms
 (`eager` and `dense-eager`) are the reference the graphed arms are tested against; they capture
 nothing and so need `--enforce-eager` (Engine settings). An already-translated configuration is
@@ -1414,20 +1417,44 @@ repository) defines, for `EndpointingConfig`, a window of `stop_history` millise
 `stop_threshold`; its comment states the end-of-utterance condition as that fraction of the window's
 acoustic-model output having non-blank tokens, says the decoder is then reset, and gives no value
 for either field. This detector reads the condition as a blank fraction and uses 0.98: both the
-reading and the value come from measured behaviour of the public Speech NIM, whose finals the
-harness experiment `experiments/2026-12-13-t6-nim-blackbox` (`replay/rev12_replay.py`) matches on 42
-of 63 separating runs with them, where 0.5 mispredicts. On firing this plugin resets only the
+reading and the value come from measured behaviour of the public Speech NIM. With that reading and
+value and every label counted, the harness experiment `experiments/2026-12-13-t6-nim-blackbox`
+(`replay/rev12_replay.py`) matches the NIM's finals on 42 of 63 separating runs; with the counted
+labels below, its detector matches 43 (the utterance finals design, revision 12.2, E34, measured in
+the harness's `experiments/2026-12-14-e2e-utterance-finals-a40/analysis/rev12-2/`); 0.5
+mispredicts. On firing this plugin resets only the
 detector's window state (`hist`, `seen`, `has_label`), never the decoder or encoder state; the
 final-tail rule is also this plugin's choice. The
 rule is restated for one unit at a time (PORT-SEG-002); NeMo's cache-aware RNN-T streaming (public
 NVIDIA-NeMo/Speech) supplies the labels.
-A frame is blank when its decode trip emitted no label; a label is any non-blank output, special
-tokens included. The page's endpoint book, schema v3, holds `hist`, whose bit `i` is 1 iff the
-`(i + 1)`-th newest encoder frame since the last reset was blank, `seen`, the frames since the last
-reset saturating at 64, and `has_label`, set by a label; all three start at 0. After each unit of
+A frame is blank when its decode trip emitted no counted label. A counted label is any non-blank
+output except a punctuation label without an opening mark: `▁` labels, special-token labels and
+opening marks count. The punctuation set is NeMo's model set (public NVIDIA-NeMo:
+`extract_punctuation_from_vocab` and the ASR inference wrapper's `supported_punctuation`): every
+character of Unicode category P in a vocabulary piece that is not a special token and that NeMo
+does not skip (no leading `▁`), minus the apostrophe. A punctuation label is a piece that, with a
+leading `▁` removed, consists of one or more marks of the set (`...` is one); an opening mark is
+`¿`, `¡` or a character of Unicode category Ps or Pi. The public Speech NIM's sentence mark does
+not delay its end of utterance, and with these labels blank the window rule matches one more
+separating run of the harness replay (43 of 63, the utterance finals design, revision 12.2, E34) and
+loses none. The model builds the per-ID table
+once per vocabulary when it is constructed (REG-STATE-025): it reads the served tokenizer's `tokenizer.json` (the
+tokenizer path and revision of the model configuration, through `transformers.utils.cached_file`
+and the `tokenizers` library, no vLLM symbol), refuses a tokenizer without that file or with fewer
+than `blank` pieces, and keeps the table as a non-persistent `bool` buffer over every ID the decode
+emits, the blank included, which is never punctuation. On the served vocabulary the table holds 21
+IDs (`.`, `,`, `?`, `!`, `"`, `-`, `...`, `▁.`, `▁,` and the Arabic, Devanagari, CJK and fullwidth
+marks); `¿`, the apostrophe, `▁` and the locale tags count. The model logs the table's digest
+(`sha256` over its size and sorted IDs) when it is built, and the geometry manifest names the
+counted labels (`counted_labels`). The device gathers a unit's labels through the table, takes a
+prefix sum over the row's labels and reads it at each frame's label bounds (the frames' emission
+counts), so the lookup is a fixed-shape gather inside the captured cell. The page's endpoint book,
+schema v3, holds `hist`, whose bit `i` is 1 iff the `(i + 1)`-th newest encoder frame since the
+last reset was blank, `seen`, the frames since the last reset saturating at 64, and `has_label`,
+set by a counted label; all three start at 0. After each unit of
 `n_u` frames, `hist = (hist << n_u) | blank`, keeping the low 64 bits (bit `j` of `blank` is 1 iff
 frame `n_u − 1 − j` was blank; `hist` is never shifted right), `seen = min(seen + n_u, 64)` and
-`has_label` records a label. A clean regular unit fires when `has_label`, `seen >= T` and
+`has_label` records a counted label. A clean regular unit fires when `has_label`, `seen >= T` and
 `popcount(hist & mask) >= K`: the row emits the EOU token after its labels and resets `hist`, `seen`
 and `has_label` to 0, so the next EOU waits for `T` frames after this one. The popcount is the SWAR
 form on `int64`, whose right shifts are masked to clear bit 63 and whose multiply wraps, so every
@@ -1505,7 +1532,7 @@ caches (`encoder.layers.*`), `frontend.raw_tail`, `frontend.mel_tail`, the label
 eight `int64` frontend counters, the predictor's `h` and `c` (`predictor.layers.0.lstm_state.*`)
 and the three-field `int64` endpoint book `endpoint.book.{hist, seen, has_label}`, schema v3
 (Endpoint policy), 24 bytes that start 8-byte aligned and end the page (the published checkpoint's
-page is 6,314,896 bytes):
+page is 6,307,720 bytes):
 - **Book.** `decode.layers.0.replay.book.{queue_head, queue_length, last_label, prompt, geometry,
   pending_echo, expected_label}` at book indices 0 to 6: `last_label` is predictor state,
   initialized to the blank label; `prompt` is the admitted prompt row and `geometry` the admitted
@@ -1518,7 +1545,7 @@ page is 6,314,896 bytes):
   scalars, as the state profile's adjacent-matrix view requires
   (`nemotron_asr/state_profile.py:173`, `:254`).
 - **Alignment.** The counters start 8-byte aligned. The manifest computes the `int32` padding
-  over every component before the counters, which is 0 bytes at the published card (`n_layers` 24; `manifests.py:288-291`), and
+  over every component before the counters, which is 0 bytes at the published card (`n_layers` 24; `manifests.py:370-379`), and
   publishes no padding descriptor when the padding is empty.
 
 The page size is the manifest's `total_page_bytes`; `tests/registration/test_state_layer.py:181`
@@ -1595,8 +1622,8 @@ The step writes its outputs into an **output ring** on the device, which this de
   deferred).
 - **Forward return.** Core indexes the forward's return by token position (`logits_indices`)
   before the sampler runs, so the return is one fixed, dense buffer of shape
-  `[max_num_batched_tokens, 1]`, one element per token position (768 bytes in `float32` at the
-  README's budget of 192 tokens), allocated with the ring. Every path returns a slice of it: the
+  `[max_num_batched_tokens, 1]`, one element per token position (308,000 bytes in `float32` at the
+  README serve command's budget of 77,000 tokens, with chunked prefill off), allocated with the ring. Every path returns a slice of it: the
   graphs-off step, a covered step, a fallback, and dummy and profiling steps. No path returns a
   view of a ring slot, whose `P_max + 1` rows a step with a multi-token fault row can exceed, and
   no step allocates a return tensor. The request rows' outputs stay in the ring slot. A `gpu` test
@@ -1655,9 +1682,9 @@ The model keeps each stream's position on the device, in the page: the count of 
 `frontend_counters[:, CTR_EXPECTED_CHUNK_SEQUENCE]` (`int64`, one row per slot;
 `nemotron_asr/advance.py:225`). The fresh-page initializer zeroes it (State-slot access, Fresh
 page), so a new stream on a reused slot counts from 0. Each row that commits advances the count by
-one (`advance.py:1381`). The row's frontend reads it: a row with count 0 is the stream's first and
-takes no pre-encode prefix and no drop, and every other row's frontend target is
-`(8L + 1) + count × C` for lookahead `L` and cadence `C`.
+one (`advance.py:1381`). The row's frontend reads it: every row, a stream's first included,
+takes the geometry's `P`-frame pre-encode prefix and drops two pre-encode outputs, and its frontend
+target is `(count + 1) × C` for cadence `C` (Frontend geometry).
 
 For a stream whose earlier rows all committed, the count equals the number of inputs the stream
 applied, so the host's freshness (a row at `num_computed_tokens` 0) and the device's (a count of
@@ -1672,6 +1699,55 @@ header's reserved slot, and the envelope version is 3. For the transition the mo
 accepts version 2, whose header has the same layout, and fails a row of any other version at
 planning (`nemotron_asr/plan.py:524-528`; Future roadmap, item 18). An `int64` count at 80 ms per unit lasts
 about 2.3 × 10^10 years, so a stream has no length limit.
+
+### Frontend geometry
+
+The frontend and the encoder input follow the stream geometry of public NeMo's cache-aware
+streaming inference pipeline (NeMo `981fd4e`, `nemo/collections/asr/inference`, configured by
+`examples/asr/conf/asr_streaming_inference/cache_aware_rnnt.yaml`), run unmodified on CPU in fp32.
+`tests/registration/test_frontend_inference_pipeline.py` checks this at every geometry against
+goldens captured from that pipeline. Under a torch release and machine the goldens hold a capture
+for (torch 2.14.0 and 2.15.0 on arm64), the encoder input is bitwise equal. Under any release, the
+`torch.stft` input, every valid length, drop and keep-all flag are equal, and the encoder input is
+within an elementwise tolerance measured between those two releases, because CPU `torch.stft` and
+`torch.hann_window` differ across torch releases in the last bits.
+
+The identity covers the synthesized featurizer buffers (`featurizer.synthesize_card_featurizer_buffers`):
+librosa's slaney filterbank, rounded as `librosa.filters.mel` rounds it, and
+`torch.hann_window(400, periodic=False)`. They equal bitwise the buffers NeMo builds from the
+configuration (`parts/preprocessing/features.py:310-335`), as the pipeline does
+(`streaming/buffering/cache_feature_bufferer.py:96`). An artifact that ships its own
+`featurizer.fb` and `featurizer.window`, such as one converted from a `.nemo` file, keeps them:
+shipped buffers win over synthesis (`nemotron_asr/nemotron_asr.py`, `load_core_from_dump` and
+`load_weights`). Its features are outside this identity.
+
+At lookahead `L` a chunk is `C = 8(L + 1)` mel frames of `160C` samples:
+
+- **Commit.** Chunk `k` (0-based) commits mel frames `[kC, (k + 1)C)` (`commit_rule`
+  `inference-pipeline-chunk-window-v1`). It is featurized over the samples
+  `[160kC − 160, 160(k + 1)C)`, zeros before the stream starts, with pre-emphasis restarted at the
+  window start; the centered STFT of the window has `C + 2` columns, and columns `1..C` are the
+  chunk's frames (`streaming/buffering/cache_feature_bufferer.py:128-148`, `:199-219`). Frames are
+  never recomputed: the first frame of a later chunk and the last frame of every chunk see zeros
+  where a whole-signal STFT would see samples. The page keeps the hop of samples before the next
+  chunk (`frontend.raw_tail`, 160 samples).
+- **Encoder input.** Every chunk, a stream's first included, is a `P`-frame prefix followed by the
+  chunk's frames, and its encoder output drops two pre-encode outputs
+  (`pipelines/cache_aware_rnnt_pipeline.py:440`). The prefix is the last `P` committed frames; a
+  prefix column with no committed frame behind it holds `log(2**-24)`, the value NeMo's feature
+  buffer is reset to (`cache_feature_bufferer.py:73-94`, `inference/utils/constants.py:21`). `P` is
+  9, and 8 at 80 ms, where the pipeline's float arithmetic truncates its buffer from 17 to 16 frames
+  (`cache_aware_rnnt_pipeline.py:144-172`, `cache_feature_bufferer.py:87`;
+  `manifests.PRE_ENCODE_PREFIX_FRAMES`). The encoder input is `P + C` frames wide: 16, 25, 41, 65 and
+  121 at 80, 160, 320, 560 and 1120 ms. A regular chunk yields `L + 1` encoder frames.
+- **Final tail.** A final tail of `v < 160C` valid samples is zero-padded to one chunk; its
+  pre-emphasised samples at and past the stream's end are zero
+  (`parts/preprocessing/features.py:430-434`). It commits `floor(v / 160)` frames (`final_tail_rule` `zero-padded-chunk-keep-all-v1`), its
+  encoder length is `output_lengths(P + floor(v / 160)) − 2`, and every frame it yields is decoded
+  (`streaming/framing/mono_stream.py:84-95`, `cache_aware_rnnt_pipeline.py:513-518`, `:589`). A
+  stream that ends on a chunk boundary sends an empty final tail, which yields no frame; the
+  pipeline marks that last full chunk final instead, which changes nothing because its output
+  length is already `L + 1`.
 
 ## Model-adapter dependencies
 
@@ -1754,7 +1830,7 @@ adding it here and to the import-time check.
 | Context ceiling | Translation sets `max_position_embeddings` to 2^24 | Requiring `VLLM_ALLOW_LONG_MAX_MODEL_LEN` | The model has no positional limit; the value only lifts core's derived ceiling, and the operator's `max_model_len` is the effective bound |
 | Where model execution memory is prepared | Long-lived working memory in `prepare_execution_memory`; the profile transaction on core's first profiling dummy step (classified in `prepare_inputs`); segment graphs on that step under `--enforce-eager` and in `capture_cudagraphs` under the hook configuration | `initialize_kv_cache` or first serving step: graphs created after core sized the KV cache, so their memory is unbudgeted. Capturing in `prepare_execution_memory`: the hook's contract forbids capture there. Capturing on the profiling step under the hook configuration too: core's estimate would not see those graphs as graph memory, and the profiling and serving captures would differ | Each stage runs where #67583 budgets it. A failed preparation ends worker startup and the engine is restarted: partial preparation is not safely retryable in the worker, and no serving state outlives the failure |
 | Served geometry | One per server, fixed at startup: `num_lookahead_tokens` when given, else the card's `default_num_lookahead_tokens`; any of the five implemented lookaheads; `supported_num_lookahead_tokens` refused | A served set with a default (every geometry warmed and captured, multiplying graph memory and startup time); requiring the override (ignores what the checkpoint declares); ignoring `supported_num_lookahead_tokens` silently (an old serve command would start at a geometry its operator did not choose); only the card's four lookaheads (drops the tested 160 ms geometry) | One geometry keeps graph memory and capture time to one set of segment graphs, and matches how a Hugging Face Transformers model fixes its lookahead |
-| Default segment arms | `eager-graphed` encoder and `dense-graphed` decoder, declared at translation; overrides kept | The eager arms by default; the compiled `dense-graphed` encoder | The pair measured fastest with equal transcripts (HLD, Key Design Decisions); the eager arms stay selectable as the reference |
+| Default segment arms | Compiled `dense-graphed` encoder and `dense-graphed` decoder, declared at translation; overrides kept | The eager arms by default; the `eager-graphed` encoder (the default before v0.2.0rc2) | The pair measured fastest with equal transcripts (HLD, Key Design Decisions); the eager arms stay selectable as the reference |
 | Arms under the hook configuration | Every graphed arm: the `eager-graphed` and compiled `dense-graphed` encoders and the `dense-graphed` decoder (and transaction graphs), each captured through the hook | Refuse the compiled encoder there; capture it on the profiling step | The compiled encoder compiles in `prepare_execution_memory`, before core profiles or captures, so its hook capture stages and captures already compiled frames by the same procedure as `eager-graphed`, with the same memory accounting; the HLD forbids profiling-step capture in the hook configuration. An A40 round under `--enforce-eager` (Future roadmap 4) gave transcripts equal to `eager-graphed` |
 | Compiled encoder frames | One singleton frame per geometry, plus one batch-dynamic frame (population axes dynamic from 2 to `max_num_seqs`) when `max_num_seqs` is at least 2, with batch-invariant mode on or off; a further frame fails warm-up and another inventory fails sealing | One static specialization per encoder capture size outside batch-invariant mode; a dynamic frame without the singleton | Two frames bound the number of compilations at any `max_num_seqs`, where one specialization per size compiles once per listed size (the first compiled server of the 2026-11-30 round started in 811.9 s against 55.8 s for `eager-graphed`; how much of that was compilation is unmeasured); batch-invariant mode already compiled this way. Dynamo specializes a size-1 axis, so the singleton needs its own frame. The startup check compares every captured graph with the frame it captures at its size |
 | `chunk_bucket_graph_populations` | Retired: a non-empty value refused, naming transaction graphs; an empty value accepted | Keep the binding under `--enforce-eager`; refuse an empty value too | Transaction graphs capture the whole CHUNK transaction through the hook; the binding covered three exact counts at 160 ms, needed `"exact"` and never ran under the hook configuration. An empty value selects nothing, so accepting it costs nothing and keeps configurations written for the old remedy text valid |
@@ -1773,7 +1849,7 @@ adding it here and to the import-time check.
 | Row bound | 141 for every geometry, one definition in the manifest | A per-geometry bound | Core reads one class attribute; the bound sizes the sampler output, and a smaller geometry's rows fit within it |
 | Output ring | `max_concurrent_batches` device slots of `P_max` rows plus a scratch row, taken once per real step at `prepare_inputs`, the slot index written as device data, one slot layout for every path (Input-driven streams, Output ring) | One output buffer with a host wait per step; a host status path that reserves, stages and collects each step's status; a slot layout per path | Core copies outputs on its own stream while later steps launch, so a shared buffer races; with one slot per step in flight no step's outputs race another's, and the host never waits. One layout makes graphs on and off report identically |
 | Row-bound check | The model reports a count above the bound with its failure flag (PSTATE-DECL-023); core's runner derives the invalid-count flag and ends the stream with `row_bound_exceeded` | A model-side clamp; a model-side invalid-count flag | A clamp hides lost labels; core already derives the flag and zeroes the count before any copy, so a model-side flag duplicates core's check |
-| Forward return | One fixed, dense `[max_num_batched_tokens, 1]` buffer allocated with the ring; every path returns a slice of it | A view of the step's ring slot; a tensor allocated per step; a return of width `H`, the hidden width | Core gathers the return by token position before the sampler runs, and a step with a multi-token fault row can have more token positions than a slot's `P_max + 1` rows when the budget exceeds `P_max + 1`; a per-step allocation breaks the covered step's no-allocation rule and adds allocator work to every step; core passes the gathered rows only to `compute_sample_logits`, which reads none of them, so a width of `H` (17,927) would spend about 14 MB at 192 tokens on values nothing reads |
+| Forward return | One fixed, dense `[max_num_batched_tokens, 1]` buffer allocated with the ring; every path returns a slice of it | A view of the step's ring slot; a tensor allocated per step; a return of width `H`, the hidden width | Core gathers the return by token position before the sampler runs, and a step with a multi-token fault row can have more token positions than a slot's `P_max + 1` rows when the budget exceeds `P_max + 1`; a per-step allocation breaks the covered step's no-allocation rule and adds allocator work to every step; core passes the gathered rows only to `compute_sample_logits`, which reads none of them, so a width of `H` (17,927) would spend about 5.5 GB at the README serve command's 77,000 tokens on values nothing reads |
 | Sampled logits | `compute_sample_logits` returns rows of one fixed, dense, writable `[P_max, vocab_size]` buffer and computes nothing | The inherited projection through the model's `compute_logits`; returning the gathered hidden states; a buffer allocated per step | The inherited projection reaches `forced_logits_rows`, whose range check reads device values on the host (`nemotron_asr/rnnt.py:552`) and so waits for the device on every step; the gathered hidden states are not logits-shaped; a dense, writable buffer keeps any in-place logits operation by core well formed, as defence in depth, since the plugin refuses `masked_token_ids`; a per-step allocation adds allocator work and an unprofiled peak. The custom sampler ignores logits, so a fixed buffer is enough |
 | `max_model_len` | Floor 3, and the README value derived from its own flags (Pete, 2026-12-12) | A large value for whole files and a small one for streams, on separate servers | No token count limits an input-driven stream, so the length does not depend on file duration, and one server serves both |
 | State group type | `MambaSpec` with `mamba_type` `PERSISTENT_STATE` | `SHORT_CONV`, the short-convolution type with the same KV-cache shape handling; another Mamba type | Core refuses a group its tokens cannot rebuild unless its spec is a `MambaSpec` of `mamba_type` `PERSISTENT_STATE`. The model builds no attention metadata, so the backend the type selects changes nothing else for it |
@@ -1842,19 +1918,12 @@ Each item names what is deferred, the trigger that reopens it and the shape of t
    capture's own transient peak, and no record isolates the larger profiling KV cache (more temporary
    state pages) when a graphed mode reduces to NONE. Trigger: a measurement that records them. Shape: the user manual's
    Serving configurations cites it.
-4. **Compiled encoder as the default.** The compiled `dense-graphed` encoder is captured through
-   core's hook (Segment arms, Compiled encoder frames). It was measured against `eager-graphed`
-   on 2026-11-30 (one A40, 320 ms, 64 rows, both under `--enforce-eager --async-scheduling`, two
-   servers per arm, with one static specialization per encoder capture size;
-   `pdtgct/nemotron-omni-port` `experiments/2026-11-30-plugin-compiled-encoder-ab-9503e3b878/`,
-   results `73f05ca`, claim check `bfe7146`): transcripts equal; final latency p50 lower at 32
-   sessions, but at 64 sessions within the spread between the two `eager-graphed` servers; final
-   p90 lower at both session counts; the first server's startup 811.9 s against 55.8 s, 295 MiB
-   more segment-graph memory and 0.43 GiB less KV cache. Pete decided that it becomes the default
-   arm after an A40 check. Trigger: an A40 round of the two-frame compile under the README's serve
-   command that shows transcripts equal to `eager-graphed`, its startup time and its segment-graph
-   memory and KV cache. Shape: card translation declares `dense-graphed` as the default encoder
-   arm (REG-CARD-008), and the README, user manual and evidence follow.
+4. **Compiled encoder as the default.** Done in v0.2.0rc2: card translation declares
+   `dense-graphed` (REG-CARD-008) after an A40 round under the README's serve command showed
+   transcripts equal to `eager-graphed` at every chunk size and no higher p95 or p99 latency beyond
+   run-to-run variation (`docs/evidence.md`, Default encoder arm on an A40). The earlier 2026-11-30 comparison under
+   `--enforce-eager` (`pdtgct/nemotron-omni-port`
+   `experiments/2026-11-30-plugin-compiled-encoder-ab-9503e3b878/`) is superseded.
 5. **Runner piecewise graphs through breakable CUDA graphs.** Core capturing the dense work
    between the model's stateful operations, with the model's graphs replayed inside core's eager
    breaks. Trigger: a bounded prototype shows a step-time gain over the model's own graphs at a

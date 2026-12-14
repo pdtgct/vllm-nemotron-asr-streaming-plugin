@@ -63,7 +63,8 @@ from support.txg_api import Sizing, sizing_settings
 
 OPTION = "transaction_graph_populations"
 LOOKAHEADS = (0, 1, 3, 6, 13)
-#: The default segment arms, which transaction graphs require (TXG-CFG-008),
+#: The segment arms transaction graphs were measured with (TXG-CFG-008 also
+#: accepts the dense-graphed encoder),
 #: at the default encoder capture sizes (no ``encoder_capture_sizes`` key).
 DEFAULT_ARMS = {
     "encoder_execution_arm": "eager-graphed",
@@ -1105,9 +1106,20 @@ def set_scheduler(vllm_config: Any, **values: Any) -> None:
 
 
 def _set_env_attr(monkeypatch: Any, name: str, value: Any) -> None:
+    """Pin ``vllm.envs.<name>`` for the test, in case core's environment cache
+    is on. ``vllm.envs`` serves its settings through the module
+    ``__getattr__``, so the module has no attribute of that name:
+    ``monkeypatch.setattr`` would record the value ``__getattr__`` returns as
+    the old attribute and restore it as a real one, which then shadows
+    ``__getattr__`` for every later test. Set and remove the entry in the
+    module dictionary instead, so the undo deletes what the test added."""
     import vllm.envs as envs
 
-    monkeypatch.setattr(envs, name, value, raising=False)
+    namespace = vars(envs)
+    if name in namespace:
+        monkeypatch.setattr(envs, name, value)
+    else:
+        monkeypatch.setitem(namespace, name, value)
 
 
 def set_estimate(monkeypatch: Any, enabled: bool) -> None:

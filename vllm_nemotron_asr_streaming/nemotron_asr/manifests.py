@@ -125,9 +125,37 @@ FRONTEND_COUNTER_FIELDS: tuple[str, ...] = (
     "finalized",
 )
 
-#: Frontend constants and boundary formulas (design §Exact Bounded
-#: Frontend) — authored into the geometry manifest so a checkpoint
-#: whose featurizer differs cannot silently reuse another profile.
+#: The pre-encode prefix width ``P`` of each geometry, in mel frames: the
+#: committed frames before the chunk that every encoder input carries
+#: (registration design, Frontend geometry). NeMo's
+#: cache-aware inference pipeline (public NeMo ``981fd4e``,
+#: ``nemo/collections/asr/inference/pipelines/cache_aware_rnnt_pipeline.py``
+#: lines 144-172) sizes its feature buffer as
+#: ``int((9 * 0.01 + C * 0.01) / 0.01)`` frames, ``9`` being the encoder's
+#: pre-encode cache and ``C = 8(r + 1)`` the chunk. Float truncation gives 16
+#: rather than 17 at ``C = 8``, so the 80 ms geometry carries an 8-frame
+#: prefix; every other geometry carries 9. The port reproduces the pipeline
+#: at every geometry.
+PRE_ENCODE_PREFIX_FRAMES: dict[str, int] = {
+    "80ms": 8,
+    "160ms": 9,
+    "320ms": 9,
+    "560ms": 9,
+    "1120ms": 9,
+}
+
+#: Frontend constants and boundary formulas — authored into the geometry
+#: manifest so a checkpoint whose featurizer differs cannot silently reuse
+#: another profile. ``commit_rule``: chunk ``k`` of a stream commits mel
+#: frames ``[kC, (k + 1)C)``, featurized over the samples
+#: ``[160kC − 160, 160(k + 1)C)`` with pre-emphasis restarted at the window
+#: start. ``final_tail_rule``: the final chunk is zero-padded to one chunk,
+#: commits ``floor(v / 160)`` frames for ``v`` valid samples, and keeps every
+#: encoder output. ``final_tail_min_new_mel_frames``: a final tail commits
+#: mel frames only from one whole hop of valid samples; it bounds the mel
+#: frames committed, not the frames decoded (a one-frame final tail decodes
+#: none at 80 ms). The raw tail holds the one hop of samples before the next
+#: chunk.
 FRONTEND_CONSTANTS: dict[str, Any] = {
     "sample_rate": 16_000,
     "preemphasis": 0.97,
@@ -136,14 +164,27 @@ FRONTEND_CONSTANTS: dict[str, Any] = {
     "hop_length": 160,
     "n_mels": 128,
     "log_guard": "2**-24",
-    "pre_encode_cache_frames": 9,
+    "pre_encode_cache_frames": PRE_ENCODE_PREFIX_FRAMES,
+    "prefix_fill": "log(2**-24)",
     "subsampling_factor": 8,
-    "raw_tail_capacity": 1_953,
-    "raw_tail_formula": "pre_encode_cache_frames*hop_length + n_fft + 1",
-    "commit_rule": "stable-stft-window-v1",
-    "final_tail_rule": "centered-stft-actual-residual-v1",
-    "final_tail_min_new_mel_frames": 8,
+    "raw_tail_capacity": 160,
+    "raw_tail_formula": "hop_length",
+    "commit_rule": "inference-pipeline-chunk-window-v1",
+    "final_tail_rule": "zero-padded-chunk-keep-all-v1",
+    "final_tail_min_new_mel_frames": 1,
 }
+
+#: The mel tail's capacity: the widest prefix of any geometry.
+MEL_TAIL_CAPACITY: int = max(PRE_ENCODE_PREFIX_FRAMES.values())
+
+
+def pre_encode_prefix_frames(right_context: int) -> int:
+    """The prefix width ``P`` of the geometry with this right context."""
+    for label, (_, right) in CADENCES.items():
+        if right == right_context:
+            return PRE_ENCODE_PREFIX_FRAMES[label]
+    raise ValueError(f"no geometry has right context {right_context}")
+
 
 #: The component-scoped precision-policy identity for FP32 bring-up
 #: (A8: weight/compute precision changes never implicitly change the
@@ -233,17 +274,20 @@ def author_state_manifest(config: Any) -> dict[str, Any]:
       ``[d_model, conv_kernel - 1]`` float32 zeros;
       ``encoder.layers.{i}.window.valid`` ``[1]`` int32 zeros;
     - ``frontend.raw_tail`` ``[FRONTEND_CONSTANTS["raw_tail_capacity"]]``
-      float32 zeros; ``frontend.mel_tail`` ``[n_mels, 9]`` float32
-      zeros; then one ``frontend.counters.{name}`` ``[1]`` int64 zeros
-      per :data:`FRONTEND_COUNTER_FIELDS` name, in tuple order;
-    - ``predictor.layers.0.lstm_state.h`` and ``....c``, each
-      ``[pred_rnn_layers, pred_hidden]`` float32 zeros;
+      float32 zeros; ``frontend.mel_tail`` ``[n_mels, MEL_TAIL_CAPACITY]``
+      float32 zeros;
     - ``decode.layers.0.replay.queue``
       ``[SESSION_LIMITS["queue_capacity"]]`` int32 zeros; then one
       ``decode.layers.0.replay.book.{name}`` ``[1]`` int32 entry per
       :data:`BOOK_FIELDS` pair, in tuple order, each with ITS OWN
       ``init`` (the pair's second element — the book never initializes
       wholesale);
+    - ``padding.frontend_counters_alignment``, int32 zeros, only when the
+      counters would otherwise start off an 8-byte boundary;
+    - one ``frontend.counters.{name}`` ``[1]`` int64 zeros per
+      :data:`FRONTEND_COUNTER_FIELDS` name, in tuple order;
+    - ``predictor.layers.0.lstm_state.h`` and ``....c``, each
+      ``[pred_rnn_layers, pred_hidden]`` float32 zeros;
     - one ``endpoint.book.{name}`` ``[1]`` int64 zeros per
       :data:`~vllm_nemotron_asr_streaming.nemotron_asr.endpointing.ENDPOINT_BOOK_FIELDS`
       name (``hist``, ``seen``, ``has_label``: the window detector's
@@ -252,7 +296,7 @@ def author_state_manifest(config: Any) -> dict[str, Any]:
     ``init`` vocabulary: ``"zeros"`` | ``"blank_label"`` |
     ``"admitted_prompt"`` | ``"admitted_geometry"``.
     ``total_page_bytes`` is the exact sum over entries (the A8 pin:
-    6,314,896 for the published checkpoint's geometry).
+    6,307,720 for the published checkpoint's geometry).
 
     Args:
         config: the checkpoint's ``NemotronASRConfig`` (or equivalent),
@@ -301,15 +345,14 @@ def author_state_manifest(config: Any) -> dict[str, Any]:
     entries.append(
         {
             "name": "frontend.mel_tail",
-            "shape": [config.n_mels, FRONTEND_CONSTANTS["pre_encode_cache_frames"]],
+            "shape": [config.n_mels, MEL_TAIL_CAPACITY],
             "dtype": "float32",
             "init": "zeros",
         }
     )
-    # The replay group precedes the int64 frontend counters deliberately.
-    # The 141-slot queue plus 28-byte scalar book leave the page four bytes
-    # short of the counters' 8-byte alignment, so that padding is published
-    # and initialized explicitly rather than hidden in allocator arithmetic.
+    # The replay group precedes the int64 frontend counters. The counters
+    # start 8-byte aligned: any shortfall is published as explicit int32
+    # padding, and no padding entry exists when there is none (REG-STATE-024).
     entries.append(
         {
             "name": "decode.layers.0.replay.queue",
@@ -327,14 +370,16 @@ def author_state_manifest(config: Any) -> dict[str, Any]:
                 "init": init,
             }
         )
-    entries.append(
-        {
-            "name": "padding.frontend_counters_alignment",
-            "shape": [1],
-            "dtype": "int32",
-            "init": "zeros",
-        }
-    )
+    shortfall = -sum(_entry_bytes(e) for e in entries) % 8
+    if shortfall:
+        entries.append(
+            {
+                "name": "padding.frontend_counters_alignment",
+                "shape": [shortfall // _DTYPE_BYTES["int32"]],
+                "dtype": "int32",
+                "init": "zeros",
+            }
+        )
     for counter in FRONTEND_COUNTER_FIELDS:
         entries.append(
             {
@@ -427,6 +472,10 @@ def author_geometry_manifest(config: Any) -> dict[str, Any]:
             "frame_stride_ms": 80,
             "max_window_frames": MAX_WINDOW_FRAMES,
             "blank_fraction": [BLANK_FRACTION_NUMERATOR, BLANK_FRACTION_DENOMINATOR],
+            # A frame whose labels are all punctuation labels without an
+            # opening mark is blank; the per-ID table comes from the served
+            # tokenizer, and the model reports its digest when it is built.
+            "counted_labels": "all-but-punctuation-without-opening-mark",
         },
     }
 
@@ -438,8 +487,8 @@ def author_transition_manifest(config: Any) -> dict[str, Any]:
     "advance_session-v1", "roles": ["CHUNK", "REPLAY", "FLUSH"],
     "chunk_roles_entering_transition": ["CHUNK"],
     "session_first_init": "metadata-books-zero-scratch",
-    "encode_overlap": "pre-encode-cache-on-non-first-chunks",
-    "final_tail": "actual-residual-final-stft",
+    "encode_overlap": "pre-encode-prefix-on-every-chunk",
+    "final_tail": "zero-padded-final-chunk-keep-all",
     "echo_policy": "mrv1-echo-verify"}`` — the fixed contract every
     native/fallback/probe caller invokes through (PORT-ADV-001/003).
     ``config`` is accepted for signature uniformity; the transition
@@ -452,8 +501,8 @@ def author_transition_manifest(config: Any) -> dict[str, Any]:
         "roles": ["CHUNK", "REPLAY", "EOU", "FLUSH"],
         "chunk_roles_entering_transition": ["CHUNK"],
         "session_first_init": "metadata-books-zero-scratch",
-        "encode_overlap": "pre-encode-cache-on-non-first-chunks",
-        "final_tail": "actual-residual-final-stft",
+        "encode_overlap": "pre-encode-prefix-on-every-chunk",
+        "final_tail": "zero-padded-final-chunk-keep-all",
         "echo_policy": "mrv1-echo-verify",
     }
 

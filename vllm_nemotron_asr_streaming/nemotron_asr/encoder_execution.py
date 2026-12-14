@@ -309,11 +309,14 @@ def encoder_geometry_shape(
         raise ValueError("encoder geometry id must be an integer")
     if not 0 <= geometry < len(labels):
         raise ValueError(f"unknown encoder geometry id {geometry}")
-    _, right_context = CADENCES[labels[geometry]]
+    label = labels[geometry]
+    _, right_context = CADENCES[label]
     cadence_frames = int(FRONTEND_CONSTANTS["subsampling_factor"]) * (
         int(right_context) + 1
     )
-    mel_width = int(FRONTEND_CONSTANTS["pre_encode_cache_frames"]) + cadence_frames
+    # The P-frame pre-encode prefix of this geometry, then one chunk.
+    prefix_frames = int(FRONTEND_CONSTANTS["pre_encode_cache_frames"][label])
+    mel_width = prefix_frames + cadence_frames
     length = torch.tensor(
         [mel_width],
         dtype=torch.int64,

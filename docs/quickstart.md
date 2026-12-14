@@ -1,15 +1,21 @@
 # Quick start
 
-This page installs `vllm-nemotron-asr-streaming` v0.2.0rc1 on the release core (the versions table below), serves
+This page installs `vllm-nemotron-asr-streaming` v0.2.0rc2 on the release core (the versions table below), serves
 [`nvidia/nemotron-3.5-asr-streaming-0.6b`](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b)
 from one `vllm serve` process, and checks that the server answers. Without a frontend, the plugin
-runs alone: core's `/v1/realtime` and `POST /v1/audio/transcriptions` serve requests directly.
+runs alone: core's `/v1/realtime` serves live streams directly. The model
+refuses core's `POST /v1/audio/transcriptions` on every core
+([manual, Limits](manual.md#limits-and-the-support-boundary)).
 
 The release pairs with the Riva frontend v0.5.0rc1, whose streaming routes use this plugin's
-session factory. The factory is qualified for that pair by tier 1 (CPU)
-([evidence](evidence.md#tier-1-on-plugin-v020rc1-with-frontend-v050rc1)). The only GPU round on record is the earlier, historical one, of plugin `5f1ca15` with v0.4.0b4 on stage 2 build `bd06e77e05` through gRPC
-`StreamingRecognize`. That round also exercised gRPC `Recognize`, which uses the frontend's file
-path to core's transcription service
+session factory. The factory is qualified for v0.2.0rc1 with that frontend by tier 1 (CPU)
+([evidence](evidence.md#tier-1-on-plugin-v020rc1-with-frontend-v050rc1)); tier 1 is not rerun for
+v0.2.0rc2. One A40 round ran v0.2.0rc2's code with that frontend on the release core
+([evidence](evidence.md#v020rc2-on-an-a40)). The earlier qualification's GPU round is the
+historical one, of plugin `5f1ca15` with v0.4.0b4 on stage 2 build `bd06e77e05` through gRPC
+`StreamingRecognize`. That round also exercised gRPC `Recognize`, which then used the frontend's
+file path to core's transcription service; `Recognize` now runs through the session factory's
+`transcribe_file`
 ([manual, Builds and compatibility](manual.md#builds-and-compatibility)). This page does not
 install the frontend.
 
@@ -17,19 +23,23 @@ The [user manual](manual.md) covers every setting, the clients, operations and t
 
 ## What has been measured
 
-On the target core, tier 2's serving checks pass for this page's serve command at every chunk size
-with `--max-num-seqs 64` on one A40 at FP32
-([evidence](evidence.md#second-round-split-limit-and-plain-default)). Those runs, and every record in the evidence
+On the target core, tier 2's serving checks passed for this page's serve command at every chunk
+size with `--max-num-seqs 64` on one A40 at FP32
+([evidence](evidence.md#second-round-split-limit-and-plain-default)), with the `eager-graphed`
+encoder (the default before v0.2.0rc2) and chunked prefill on; this install selects the
+`dense-graphed` encoder, and the release configuration has had no acceptance-tier run. Those runs, and every record in the evidence
 document that names the target core, were measured on the earlier stage 1 build `9503e3b878` with
 earlier development revisions of the plugin (the split-limit round, for example, ran `4dbbc2c`), not on the release build; each record in the
 [evidence document](evidence.md) names its own plugin revision, and none of these GPU measurements ran
-v0.2.0rc1. Tier 1 for v0.2.0rc1 with frontend `v0.5.0rc1` is a CPU record in the same document.
+v0.2.0rc2. One A40 round ran v0.2.0rc2's code on the release core
+([evidence](evidence.md#v020rc2-on-an-a40)). Tier 1 for v0.2.0rc1 with frontend `v0.5.0rc1` is a CPU
+record in the same document.
 The previous release, `v0.1.0b2`, ran on the
 earlier state-pool build, where it partly met tier 2, the installed-engine acceptance tier, on one
 NVIDIA A40 at FP32 at 320 ms in the hook configuration
 ([evidence](evidence.md#tier-2-on-the-state-pool-build)). `v0.1.0b2` requires the earlier state-pool
-build and does not run on the release core. The current release, plugin `v0.2.0rc1`, requires the
-release core, `pdtgct/vllm` `19abffca4fda2491040886167d8d3e03f100d191` (branch
+build and does not run on the release core. The current release, plugin `v0.2.0rc2`, requires the
+release core, `pdtgct/vllm` `fab1cba8362a36f888c1fccd2c4e9f6c5b881782` (branch
 `stage2-d4-token-values-20261214`: RFC 1 persistent state, input-driven streams (D4), `token_values`
 ([vllm#74077](https://github.com/vllm-project/vllm/pull/74077)) and RFC 2), and no other RFC 1
 build
@@ -42,9 +52,9 @@ The install and serve commands below have not been run as written. The
 
 | Component | Repository | Revision |
 | --- | --- | --- |
-| This plugin | `pdtgct/vllm-nemotron-asr-streaming-plugin` | tag `v0.2.0rc1` (release `v0.2.0rc1`) |
-| vLLM, the release core | `pdtgct/vllm`, branch `stage2-d4-token-values-20261214` | `19abffca4fda2491040886167d8d3e03f100d191` |
-| vLLM, stage 1 (the earlier target core, where the recorded measurements ran) | `pdtgct/vllm`, branch `pstate-impl-20261122` | `9503e3b878f3b0c8e2ce4a308721971bbd524a91` |
+| This plugin | `pdtgct/vllm-nemotron-asr-streaming-plugin` | tag `v0.2.0rc2` (release `v0.2.0rc2`) |
+| vLLM, the release core | `pdtgct/vllm`, branch `stage2-d4-token-values-20261214` | `fab1cba8362a36f888c1fccd2c4e9f6c5b881782` |
+| vLLM, stage 1 (the earlier target core, where most recorded measurements ran) | `pdtgct/vllm`, branch `pstate-impl-20261122` | `9503e3b878f3b0c8e2ce4a308721971bbd524a91` |
 
 No released vLLM provides the interfaces the plugin needs. The release core and the earlier stage 1
 core are each upstream vLLM `main` at `842f74fa8dff2c6792bd68b021c92d8fbf2b93bc` with the RFC 1 and
@@ -53,7 +63,7 @@ precompiled wheel of that upstream commit.
 
 ## Requirements
 
-- One NVIDIA GPU with a driver that supports CUDA 13.2. The target core pins torch `2.14.0`; the
+- One NVIDIA GPU with a driver that supports CUDA 13.2. The release core pins torch `2.14.0`; the
   commands below select vLLM's precompiled wheel variant `cu132`, which the A40 rounds ran with
   this commit. No record executes this page's commands verbatim.
 - Python 3.11 or 3.12.
@@ -70,14 +80,14 @@ pip install --upgrade pip
 
 git clone --branch stage2-d4-token-values-20261214 --single-branch https://github.com/pdtgct/vllm.git
 cd vllm
-git checkout 19abffca4fda2491040886167d8d3e03f100d191
+git checkout fab1cba8362a36f888c1fccd2c4e9f6c5b881782
 VLLM_USE_PRECOMPILED=1 \
 VLLM_PRECOMPILED_WHEEL_COMMIT=842f74fa8dff2c6792bd68b021c92d8fbf2b93bc \
 VLLM_PRECOMPILED_WHEEL_VARIANT=cu132 \
     pip install -e .
 cd ..
 
-pip install "git+https://github.com/pdtgct/vllm-nemotron-asr-streaming-plugin.git@v0.2.0rc1"
+pip install "git+https://github.com/pdtgct/vllm-nemotron-asr-streaming-plugin.git@v0.2.0rc2"
 ```
 
 `VLLM_PRECOMPILED_WHEEL_COMMIT` must be the full 40-character commit. Do not install
@@ -94,12 +104,15 @@ vllm serve nvidia/nemotron-3.5-asr-streaming-0.6b \
     --max-model-len 77000
 ```
 
-This is the README's serve command. It sets no runner flag and no scheduling flag. On the target
+This is the README's serve command. It sets no runner flag and no scheduling flag. On the release
 core, an unset runner flag resolves to the hook configuration for this model, so core captures the
 model's segment graphs through vllm#67583's capture hook, and an unset `--async-scheduling` means
-asynchronous scheduling. Tier 2's serving checks pass for it with `--max-num-seqs 64` on one A40 at
-every chunk size ([evidence](evidence.md#second-round-split-limit-and-plain-default)); no latency
-tier has qualified. The command serves the checkpoint's default lookahead: 3 (320 ms) on the
+asynchronous scheduling. On the earlier target core `9503e3b878`, tier 2's serving checks passed
+for this command with `--max-num-seqs 64` on one A40 at every chunk size, with the
+`eager-graphed` encoder (the default before v0.2.0rc2) and chunked prefill on
+([evidence](evidence.md#second-round-split-limit-and-plain-default)). On the release core this
+command selects the `dense-graphed` encoder and chunked prefill is off; no acceptance tier has run
+on that configuration, and no latency tier has qualified. The command serves the checkpoint's default lookahead: 3 (320 ms) on the
 published card.
 
 To run the reference configuration instead, add `--enforce-eager --no-async-scheduling`. The model
@@ -108,37 +121,44 @@ then captures its own segment graphs on core's memory-profiling step
 
 If `VLLM_PLUGINS` is set, it must include `nemotron_asr_streaming`.
 
-Check the server. The target core has no `/ready` route; use `/health` and `/v1/models`:
+Check the server with `/health` and `/v1/models` (the release core carries RFC 2, which also adds
+`/ready`):
 
 ```bash
 curl -sf localhost:8000/health && echo healthy
 curl -s localhost:8000/v1/models
 ```
 
-`/v1/models` lists `nvidia/nemotron-3.5-asr-streaming-0.6b`. Then transcribe a 16 kHz mono PCM16
-WAV file:
+`/v1/models` lists `nvidia/nemotron-3.5-asr-streaming-0.6b`. Then stream a 16 kHz mono PCM16 WAV
+file to `/v1/realtime` with the release core's example client
+[`openai_realtime_client.py`](https://github.com/pdtgct/vllm/blob/fab1cba8362a36f888c1fccd2c4e9f6c5b881782/examples/speech_to_text/realtime/openai_realtime_client.py).
+Run it in the vLLM environment, from the directory that holds the `vllm` checkout of the
+installation step:
 
 ```bash
-curl -s localhost:8000/v1/audio/transcriptions \
-    -F model=nvidia/nemotron-3.5-asr-streaming-0.6b \
-    -F file=@sample.wav
+python vllm/examples/speech_to_text/realtime/openai_realtime_client.py --model nvidia/nemotron-3.5-asr-streaming-0.6b --audio_path sample.wav
 ```
 
-The response is JSON with the transcript in `text`.
+The example reads the file through vLLM's `load_audio`, which needs the packages of vLLM's
+`audio` extra, such as `soundfile` or `av` (FFmpeg). If they are not installed, use the manual's
+client ([Clients](manual.md#core-v1realtime)) instead, which needs only `websockets`.
+
+The client prints the transcript as `transcription.delta` events arrive and the whole transcript
+from `transcription.done`. The [manual's Clients section](manual.md#core-v1realtime) gives the
+event sequence and a client that needs only `websockets`.
 
 ## Next
 
 - [Serving configurations](manual.md#serving-configurations): lookahead, `--max-model-len`,
   `--max-num-seqs`, graph memory and transaction graphs.
-- [Clients](manual.md#clients): realtime and file transcription examples.
+- [Clients](manual.md#clients): realtime examples, and file transcription through a frontend.
 - [Troubleshooting](manual.md#troubleshooting): what each startup refusal means.
 
 ## Future roadmap
 
-- **A measured quick start.** Tier 2's serving checks ran this page's serve flags on the target core, but no record
+- **A measured quick start.** Tier 2's serving checks ran this page's serve flags on the earlier target core, and the v0.2.0rc2 round ran its engine arguments on the release core, but no record
   runs the page's install commands as written. Trigger: an evidence record of this page's install
   and serve commands. Shape: the evidence document records them, and this page links it.
-- **Stage 2.** This page installs no frontend. Trigger: a measured install of the stage 2 build
-  and the frontend, as the [manual's Stage 2 section](manual.md#stage-2-the-frontends-routes)
-  gives it. Shape: an optional step installs the stage 2 build and the frontend and checks a
-  streaming route.
+- **A frontend step.** This page installs no frontend. Trigger: a measured install of the release
+  core and frontend v0.5.0rc1, as the [manual's Stage 2 section](manual.md#stage-2-the-frontends-routes)
+  gives it. Shape: an optional step installs the frontend and checks a streaming route.

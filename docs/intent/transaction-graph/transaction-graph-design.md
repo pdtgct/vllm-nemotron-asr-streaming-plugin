@@ -155,7 +155,7 @@ that core reduces to NONE and the geometry are not conditions of the option.
 | Populations | A list of `int` values (not `bool`), distinct, each in `1 … min(max_num_seqs, max_num_batched_tokens)`. A limit core has not yet resolved when the configuration hook runs bounds nothing there; model-state construction applies the full bound. |
 | Admission limit | Every entry is at most the number of requests core's scheduler admits into RUNNING: `max_num_active_seqs` when set, otherwise `max_num_seqs` (`vllm/v1/core/sched/scheduler.py:154-161`). A larger entry declares a population that can never run. Remedies: a largest population of at most the limit, or a larger `--max-num-active-seqs` (at most `max_num_seqs`) or none. |
 | Block count | Under `num_gpu_blocks_override`, `override − 1` (the non-null pages) is at least the admission limit. Core's scheduler refuses to start when the cache holds fewer state pages than requests that can be active, with "Lower max_num_seqs or enlarge the cache." (`scheduler.py:168-179`), but core builds it after both captures. Under every other KV-cache sizing the serving capture's pool-access check makes the comparison with the layout's page count (Rules of the capture call). |
-| Segment arms | The encoder arm is graphed (`eager-graphed`, the default, or `dense-graphed`, the compiled arm) and the decoder arm is `dense-graphed`, configured or written by card translation (REG-CARD-008). An unset key resolves to an eager arm and is refused, as is every other arm. |
+| Segment arms | The encoder arm is graphed (`dense-graphed`, the compiled arm and the default from v0.2.0rc2, or `eager-graphed`) and the decoder arm is `dense-graphed`, configured or written by card translation (REG-CARD-008). An unset key resolves to an eager arm and is refused, as is every other arm. |
 | Runner | `enforce_eager` off. The hook configuration's `cudagraph_mode`, compilation-mode and platform conditions are `registration`'s (REG-ENG-005, REG-ENG-006); this function does not repeat them. |
 | State layer | The running core's `ModelState` defines `state_group_layouts`. Refused on a core without it (remedy: remove `transaction_graph_populations`). |
 
@@ -507,13 +507,14 @@ transaction of the same row plan bit for bit.
 ## Geometry rows
 
 At lookahead `L`, a regular chunk is `C = 8(L + 1)` mel frames of `1280(L + 1)` samples. Each CHUNK
-row's frontend target is `(8L + 1) + c · C` for the stream's applied-input count `c`, which the
+row's frontend target is `(c + 1) · C` for the stream's applied-input count `c`, which the
 model keeps on the page (the `registration` design, sequence rule); a final tail ignores its
 target, and a final tail of `1280(L + 1)` samples or more is rejected with
-`ROW_STATUS_FINAL_OVERSIZE`. A stream's first row (`c = 0`) takes no mel-tail prefix and drops
-nothing; a continuing row takes the nine-frame prefix and drops the configured pre-encode outputs;
-each row's encoder length is its own, clamped at zero, and zero when the row produced no new
-frames. Decode reads at most the first `L + 1` encoder frames. These are per-row device values
+`ROW_STATUS_FINAL_OVERSIZE`. Every row, a stream's first (`c = 0`) included, takes the geometry's
+`P`-frame mel-tail prefix (8 frames at 80 ms, 9 otherwise) and drops the configured pre-encode
+outputs (the `registration` design, Frontend geometry); each row's encoder length is its own,
+clamped at zero, and zero when the row produced no new frames. Decode reads at most the first
+`L + 1` encoder frames. These are per-row device values
 within one cell. They are the acoustic transition's behaviour with the option off; this component
 states them because its cells must reproduce them at every geometry, and they add no requirement
 on the transition. A row that arrives after its stream's final tail fails on the device and is
@@ -908,7 +909,7 @@ judged on net effect, with no fixed ceiling (Pete, 2026-12-12).
 The HLD's tier 5 (Success Metrics) owns the acceptance contract (Pete, 2026-12-12); this section
 gives the procedures that implement it. Tier 5 is met per geometry and per numerical mode (FP32
 with batch-invariant mode off, and FP32 with it on; the HLD names both), on an A40, on the
-stage 1 build, under the README's plain serve command at that geometry (asynchronous scheduling, no
+build the release supports (the release core for v0.2.0rc2; tier 5 has not run there), under the README's plain serve command at that geometry (asynchronous scheduling, no
 runner flag, core's default KV-cache sizing), with every comparison against `B_hook`. Geometries
 qualify one at a time, in the order 320 ms (the README default), then 160 and 80 ms, then 560 and
 1120 ms. A claim names the geometry, the numerical mode and the clauses it met.
@@ -934,8 +935,8 @@ same-configuration runs. Ready time, graph memory and KV blocks are reported for
   option-on duration and, when no stream holds an input, jumps to the next arrival. Each step holds
   every stream with a held input, one row per stream (PSTATE-INPUT-007).
 - **Mixed workload `M`.** `N` streams in flight at the transaction level: `max(1, ⌊N/4⌋)` file
-  slots and the rest `Q`'s streams. A file slot drives a file as core's transcription route
-  delivers it: its decoded samples split into exact chunks of the geometry's chunk samples, all
+  slots and the rest `Q`'s streams. A file slot drives a file as the session factory's
+  `transcribe_file` feeds it: its decoded samples split into exact chunks of the geometry's chunk samples, all
   available at once, with a last chunk shorter than a chunk and possibly empty, read ahead within
   `max_pending_stream_inputs`. Each file slot takes the next file when its file ends, until every
   file has completed and at least 2,000 steps have run. The files are, in order: one with leading
@@ -1336,8 +1337,9 @@ judged by net effect.
   kernels.
 - **M4: RNN-T greedy decode as one kernel.** Trigger: the decoder's share of device time after M3.
   Shape: a fused decode kernel; it changes numerics and needs a precision review.
-- **M5: the compiled encoder by default.** Trigger: the compiled arm's transcripts pass Pete's
-  transcript rule. Shape: a default change of the encoder arm, already captured through the hook.
+- **M5: the compiled encoder by default.** Done in v0.2.0rc2 for the segment arms; transaction
+  graphs accept it, measured with it at 160 ms in v0.2.0rc2 (evidence: v0.2.0rc2 on an A40); 80 ms
+  is owed.
 - **M6: a persistent decoder kernel, then a step megakernel.** Trigger: launch gaps dominate after
   M5. Shape: one persistent kernel per step, measured on the A40 and on Hopper-class devices.
 - **Default-on per geometry.** Trigger: that geometry meets tier 5 in full and tier 4 with the

@@ -407,3 +407,29 @@ def test_block_accesses_reuse_or_defer_values_they_cannot_read():
         rec._rows(pool.view(4, 8), fresh)
     rec._unreadable = lambda index: False
     assert rec._rows(pool.view(4, 8), torch.tensor([7])) == {0, 1, 2, 3}
+
+
+def test_pinning_a_vllm_setting_leaves_no_module_attribute_after_the_test():
+    """``txgcap_harness._set_env_attr`` pins a ``vllm.envs`` setting for one
+    test. The module serves its settings through ``__getattr__``; after the
+    undo the module must hold no attribute of that name, or the pinned value
+    would shadow the environment for every later test in the process."""
+    import vllm.envs as envs
+    from _pytest.monkeypatch import MonkeyPatch
+    from support.txgcap_harness import set_estimate
+
+    name = "VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS"
+    assert name not in vars(envs)
+    patch = MonkeyPatch()
+    try:
+        set_estimate(patch, True)
+        assert envs.VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS is True
+    finally:
+        patch.undo()
+    assert name not in vars(envs)
+    patch = MonkeyPatch()
+    try:
+        patch.setenv(name, "0")
+        assert envs.VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS is False
+    finally:
+        patch.undo()

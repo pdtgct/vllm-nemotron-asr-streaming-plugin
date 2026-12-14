@@ -48,9 +48,13 @@ SCHEMA_FIELDS: tuple[str, ...] = (
     "card_default_num_lookahead_tokens",
 )
 
-#: The default segment arms translation declares (the fastest pair measured
-#: with equal transcripts); ``--hf-overrides`` may select others.
-DEFAULT_ENCODER_ARM = "eager-graphed"
+#: The default segment arms translation declares; ``--hf-overrides`` may
+#: select others. The compiled ``dense-graphed`` encoder is the default
+#: because, on an A40 at every chunk size from 80 to 1120 ms, its transcripts
+#: equal the ``eager-graphed`` encoder's and its p95 and p99 latencies (time
+#: to first segment and final) are no higher beyond run-to-run variation; it
+#: compiles at startup, which ``eager-graphed`` does not.
+DEFAULT_ENCODER_ARM = "dense-graphed"
 DEFAULT_DECODER_ARM = "dense-graphed"
 
 #: The model has no positional limit; this lifts only core's derived context

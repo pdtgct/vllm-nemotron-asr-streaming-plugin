@@ -32,6 +32,9 @@ pytestmark = pytest.mark.engine
 
 LOCALE = "en-US"
 UNIT = 1280
+#: The shortest final tail that yields an encoder frame at 80 ms: two hops,
+#: ``g(8 + 2) − 2 = 1``.
+TAIL = 320
 
 
 def audio(n: int) -> np.ndarray:
@@ -119,7 +122,7 @@ def test_the_transcript_joins_the_finals_in_order(build):
         Park(ids("▁wor") + (eou(engine),)),
         Park(ids("ld")),
     ]
-    result = transcribe(build, engine, audio(UNIT * 3 + 10))
+    result = transcribe(build, engine, audio(UNIT * 3 + TAIL))
     assert isinstance(result, FileTranscript)
     assert [r.reason for r in result.finals] == ["model", "model", "terminal"]
     assert [r.text for r in result.finals] == ["hello", " wor", "ld"]
@@ -150,7 +153,7 @@ def test_the_transcript_is_the_decoding_of_every_label(build):
         Park(ids("▁hello", "▁") + (eou(engine),)),
         Park(ids("▁world")),
     ]
-    result = transcribe(build, engine, audio(UNIT + 10))
+    result = transcribe(build, engine, audio(UNIT + TAIL))
     assert [r.text for r in result.finals] == ["hello ", " world"]
     assert result.text == "hello  world"
 
@@ -182,7 +185,7 @@ def test_words_are_the_finals_words_in_stream_time(build):
         labelled(("▁hello",), (0,), eou_id=eou(engine)),
         labelled(("▁world",), (0,)),
     ]
-    result = transcribe(build, engine, audio(UNIT + 10), word_time_offsets=True)
+    result = transcribe(build, engine, audio(UNIT + TAIL), word_time_offsets=True)
     assert [w.word for w in result.words] == ["hello", "world"]
     assert result.words[1].start_ms > result.words[0].start_ms
     assert result.words == tuple(w for r in result.finals for w in r.words)

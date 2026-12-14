@@ -14,7 +14,8 @@ The [high-level design](high-level-design.md) (Success Metrics) defines the five
    transcript.
 4. Mixed load: the latency goal holds in unprofiled serving measurements.
 5. Transaction graphs: the opt-in option meets its exactness, speed and memory criteria, separately
-   at 80 ms and at 160 ms, on the A40 at FP32, on stage 1.
+   at 80 ms and at 160 ms, on the A40 at FP32, on the build the release supports (the release core
+   for v0.2.0rc2; the records below that ran on stage 1 are historical).
 
 The raw evidence is in the public harness repository `pdtgct/nemotron-omni-port`, under the
 experiment directories named below. The [README](../README.md#expected-performance) summarizes the
@@ -47,23 +48,39 @@ the record states; the README's current serve command sets neither flag.
 - [Tier 3 with the offline plugin on plugin `964867d`](#tier-3-with-the-offline-plugin-on-plugin-964867d)
 - [Tier 1 on plugin `v0.2.0rc1` with frontend `v0.5.0rc1`](#tier-1-on-plugin-v020rc1-with-frontend-v050rc1)
 - [Tier 1 and the stage 2 `Recognize` round on plugin `5f1ca15`](#tier-1-and-the-stage-2-recognize-round-on-plugin-5f1ca15)
+- [cuDNN FP32 precision and repeatability on an A40](#cudnn-fp32-precision-and-repeatability-on-an-a40)
+- [Default encoder arm on an A40](#default-encoder-arm-on-an-a40)
+- [v0.2.0rc2 on an A40](#v020rc2-on-an-a40)
+- [Labels against NeMo's cache-aware inference pipeline](#labels-against-nemos-cache-aware-inference-pipeline)
 - [Owed](#owed)
 - [Historical entries](#historical-entries)
 - [Future roadmap](#future-roadmap)
 
 ## Builds
 
-- Stage 2: `pdtgct/vllm` `stage2-build-20261208` @ `bd06e77e058fc7baf019087e119d9a5b37551423`
+- Release core (v0.2.0rc2): `pdtgct/vllm` `stage2-d4-token-values-20261214` @
+  `fab1cba8362a36f888c1fccd2c4e9f6c5b881782` (`fab1cba836`): RFC 1 persistent state with
+  input-driven streams (D4), `token_values` (vllm#74077) and RFC 2, over the precompiled wheel of
+  upstream `842f74fa8d` (cu132). Chunked prefill is off for this model and core refuses
+  `--enable-chunked-prefill`. Its GPU records are
+  [v0.2.0rc2 on an A40](#v020rc2-on-an-a40), which ran v0.2.0rc2's code, and pre-release plugin
+  builds `5b582ed` and `83a24c9`, recorded in
+  [cuDNN FP32 precision and repeatability on an A40](#cudnn-fp32-precision-and-repeatability-on-an-a40),
+  [Default encoder arm on an A40](#default-encoder-arm-on-an-a40) and
+  [Labels against NeMo's cache-aware inference pipeline](#labels-against-nemos-cache-aware-inference-pipeline)
+  (whose TF32 leg ran v0.2.0rc2's code). No acceptance tier has run on it.
+- Stage 2 (historical): `pdtgct/vllm` `stage2-build-20261208` @ `bd06e77e058fc7baf019087e119d9a5b37551423`
   (`bd06e77e05`), stage 1 (`9503e3b878`) plus RFC 2 applied without moving the upstream base:
   vllm#65546 as merged upstream (`33d6db79bc`) and vllm#67294's own changes (its head `59a263c92b`
   against its main parent). It leaves out #67294's `/health_generate` changes, which need upstream
   code newer than the base. It installs over the same precompiled wheel as stage 1 (`842f74fa8d`,
-  cu132) and carries neither vllm#67144 nor #67151. The session factory is qualified on it
-  ([Tier 1 and the stage 2 `Recognize` round](#tier-1-and-the-stage-2-recognize-round-on-plugin-5f1ca15)).
-- Stage 1 (target core): `pdtgct/vllm` `pstate-impl-20261122` @ `9503e3b878`, the persistent-state
-  layer with the #67583 model-state hooks. Tier 2 is met on it with chunked prefill off
+  cu132) and carries neither vllm#67144 nor #67151. The session factory was qualified on it for
+  plugin `5f1ca15` (historical;
+  [Tier 1 and the stage 2 `Recognize` round](#tier-1-and-the-stage-2-recognize-round-on-plugin-5f1ca15)).
+- Stage 1 (target core, historical): `pdtgct/vllm` `pstate-impl-20261122` @ `9503e3b878`, the persistent-state
+  layer with the #67583 model-state hooks. Tier 2 was met on it with chunked prefill off
   ([Tier 2 on the target core](#tier-2-on-the-target-core)); with chunked prefill on, the README
-  command's default now, tier 2 is met at 320 ms for `--enforce-eager --no-async-scheduling` and
+  command's default from plugin `4dbbc2c` until the input-driven port, tier 2 was met at 320 ms for `--enforce-eager --no-async-scheduling` and
   tier 3's core-route file and stream equivalence leg at 320 and 80 ms
   ([Tiers 1 to 4 on plugin `61ffe98`](#tiers-1-to-4-on-plugin-61ffe98)) and at 160, 560 and
   1120 ms ([Tier 3 at 160, 560 and 1120 ms](#tier-3-at-160-560-and-1120-ms-on-plugin-7f77fab)), and
@@ -73,8 +90,9 @@ the record states; the README's current serve command sets neither flag.
   the parent of `cbf13fed4a`, which differs only in core's persistent-state detokenizer. Plugin
   revisions before `4dbbc2c` did not declare `persistent_state_chunked_prefill`, so this core kept
   chunked prefill off for the model, raised the unset token budget to at least `--max-model-len`
-  and refused an explicit `enable_chunked_prefill`. From `4dbbc2c` on (REG-TASK-006), core turns
-  chunked prefill on by default; each record below states the configuration it measured.
+  and refused an explicit `enable_chunked_prefill`. From plugin `4dbbc2c` until the input-driven
+  port, core turned chunked prefill on by default for the model; each record below states the
+  configuration it measured.
   Cores `cbf13fed4a` and `de0b0bccdb` predate that refusal and ran the model with chunked prefill
   on.
 - State-pool build (historical; the baseline for retiring the state pool, with plugin `v0.1.0b2`):
@@ -235,8 +253,8 @@ server of this round ran on `9503e3b878` with chunked prefill off (Builds).
   encoder cache and graph memory. Initialization times differ. With chunked prefill off, at
   `--max-model-len 77000` core raises the token budget to the context length, which takes about
   14 GiB of available KV cache memory on the A40 (`experiments/2026-11-26-plugin-budget-9503e3b878/`).
-  With chunked prefill on, the default now that the plugin declares it, the budget does not follow
-  `--max-model-len`
+  With chunked prefill on, the default on that core for the plugin revisions that declared it, the
+  budget did not follow `--max-model-len`; the release core refuses chunked prefill for this model
   ([Chunked prefill on and off on the target core](#chunked-prefill-on-and-off-on-the-target-core)).
 - One unprofiled run per setting with no repeats: no latency claim rests on this round.
 
@@ -288,7 +306,8 @@ README's configuration (`--enforce-eager --no-async-scheduling`) and in the hook
 chunked prefill off: plugin `f64c83a` did not declare `persistent_state_chunked_prefill`, so core
 kept chunked prefill off and raised the token budget to the manual's `--max-model-len` (Builds).
 The README's serve command, then `--enforce-eager --no-async-scheduling` (the command until
-2026-11-29), is unchanged since, but core now resolves chunked prefill on for it; at 320 ms
+2026-11-29), was unchanged after it, but core on `9503e3b878` then resolved chunked prefill on for
+the plugin revisions that declared it; at 320 ms
 that configuration gave the same transcripts as chunked prefill off
 ([Chunked prefill on and off on the target core](#chunked-prefill-on-and-off-on-the-target-core)),
 and tier 2 was not rerun with it.
@@ -401,8 +420,9 @@ result is inconclusive; the hook configuration exceeded the bound in one block.
 
 ## Segment-graph memory and `--max-num-seqs` on the target core
 
-The second round's tier 2 serving checks pass for the plain default serve command at every chunk
-size; this section claims no other tier. The first round measures how the segment graphs' retained memory grows with
+The second round's tier 2 serving checks passed for the plain default serve command at every
+chunk size, on the target core with the `eager-graphed` encoder and chunked prefill on (historical);
+this section claims no other tier. The first round measures how the segment graphs' retained memory grows with
 `--max-num-seqs` under `--enforce-eager`. The second round changed the cause of that growth alone,
 which confirms it, and it measured the plain default (no runner flag, `--async-scheduling`) at
 64 to 512 rows.
@@ -776,7 +796,7 @@ The tier 5 run used one NVIDIA A40 at FP32, the state-pool build `hook-build-202
 (`pdtgct/vllm` @ `9c40a6ffd66ce4019ebcc6a0efac126bdbb4f6ee`), card revision `ea30d66d`, `N = 63`
 and `--max-num-seqs 64`, at 80 ms and at 160 ms. Three plugin revisions ran its parts:
 
-- `adfb24b`, whose production code equals this release's: the transaction-level checks, the capture
+- `adfb24b`, whose production code equals release `v0.1.0b2`'s: the transaction-level checks, the capture
   figures, the body check and the revised served comparison of TXG-QUAL-008.
 - `8166d85`: the first served runs, the inventory and `U_api`. This revision predates the change in
   `adfb24b` to how fresh rows take their zero initial state.
@@ -1023,7 +1043,7 @@ protocol.
 
 - **Achieved, tier 1 (CPU conformance, SESS-FAC-007), on plugin `v0.2.0rc1`** (tree `3bd2372` plus
   the documentation and test fixes of the release review that followed it, which change no plugin
-  code), with the release core (stage 2 plus D4 and `token_values`), `pdtgct/vllm`
+  code), with the v0.2.0rc1 release core (stage 2 plus D4 and `token_values`), `pdtgct/vllm`
   `19abffca4fda2491040886167d8d3e03f100d191`, from its source tree on `PYTHONPATH`, on macOS arm64
   with Python 3.12.10, against non-editable VCS installs of both frontend distributions at the pinned
   commit (`uv pip install --no-deps --target`, from the GitHub URLs of the pin; both report version
@@ -1034,15 +1054,15 @@ protocol.
   failed or expected to fail. `tests/session` alone reported 1,866 passed, 32 skipped under the same
   environment. The full suite was not rerun for this record. The GPU rounds of the earlier sections
   stay historical for this release.
-- This record covers no GPU round (tier 2 to tier 5) of `v0.2.0rc1` on the release core. No
+- This record covers no GPU round (tier 2 to tier 5) of `v0.2.0rc1` on the v0.2.0rc1 release core. No
   stage 2 round of the pair `v0.2.0rc1` with `v0.5.0rc1` is recorded.
 
 ## Tier 1 and the stage 2 `Recognize` round on plugin `5f1ca15`
 
-Recorded 2026-12-08, historical for v0.2.0rc1 (the pair qualified here is plugin `5f1ca15` with `v0.4.0b4`): it ran plugin `5f1ca15` with frontend `v0.4.0b4` on the
-stage 2 build `bd06e77e05`, and this document records no GPU or stage 2 round of v0.2.0rc1 with
-frontend `v0.5.0rc1` on the release core (`19abffca4fda2491040886167d8d3e03f100d191`); tier 1 for that pair
-is the CPU record above. The test
+Recorded 2026-12-08, historical (the pair qualified here is plugin `5f1ca15` with `v0.4.0b4`): it
+ran plugin `5f1ca15` with frontend `v0.4.0b4` on the stage 2 build `bd06e77e05`. Tier 1 for
+v0.2.0rc1 with frontend `v0.5.0rc1` is the CPU record above; the GPU round of v0.2.0rc2's code
+with that frontend is [v0.2.0rc2 on an A40](#v020rc2-on-an-a40). The test
 dependency group then pinned `vllm-riva-frontend` and
 `vllm-riva-frontend-dev` at `b62588698939afbcc2d237083aabf9047d78a0c6`, the commit of frontend
 release tag `v0.4.0b4`; v0.2.0rc1 pins `v0.5.0rc1` (`6cd0a5c9e22971b560363959ed207922e72bcd7b`). The `v0.4.0b4` seam conformance suite follows the session design: the factory determines retirement from how the generation task ends; an end that does not establish retirement records a cleanup fault and closes admission. The plugin's conftest does not skip the
@@ -1073,9 +1093,14 @@ suite.
   run of the same round that compared different locales is not valid.
 - With the tier 1 run, this round completes the session factory's qualification as the plugin's
   docs define it: a tier 1 run against the frontend release after `v0.4.0b3` and an A40 stage 2
-  round. gRPC `StreamingRecognize` uses the factory; gRPC `Recognize` runs through the frontend's
-  file path to core's transcription service. The round exercised gRPC `Recognize` and `StreamingRecognize` only; the Riva Realtime WebSocket, the frontend's file route, mixed concurrent traffic and shutdown with open streams have no stage 2 record.
-- Not met by this record: tier 4 on stage 2 (`bd06e77e05`), which stays deferred until input-driven streams land.
+  round. gRPC `StreamingRecognize` used the factory; gRPC `Recognize` then ran, on that build,
+  through the frontend's file path to core's transcription service (it now runs through the
+  session factory's `transcribe_file`). This round exercised gRPC `Recognize` and `StreamingRecognize` only; it recorded nothing for
+  the Riva Realtime WebSocket, the frontend's file route, mixed concurrent traffic or shutdown with
+  open streams. The Realtime WebSocket's stage 2 record is
+  [v0.2.0rc2 on an A40](#v020rc2-on-an-a40).
+- Not met by this record: tier 4 on stage 2 (`bd06e77e05`). Tier 4 was deferred until input-driven
+  streams landed; they have, in the release core, where tier 4 awaits measurement.
   The record claims no stage 2 latency figure.
 - Build: `pdtgct/vllm` `stage2-build-20261208` @ `bd06e77e05`, precompiled wheel `842f74fa8d`
   (cu132); plugin `feat/core-graphs-20261123` @ `5f1ca15`; frontend `v0.4.0b4` (runtime
@@ -1086,14 +1111,191 @@ suite.
   `--enforce-eager --no-async-scheduling --no-enable-prefix-caching`. The plugin's serve command
   is the README's plain serve command, with no runner or scheduling flags, and the frontend repository owns that guide.
 
+## cuDNN FP32 precision and repeatability on an A40
+
+Recorded 2026-12-14. One A40 (Secure Cloud) ran a pre-release plugin build (`5b582ed`, which set
+cuDNN FP32 precision from a configuration value that v0.2.0rc2 does not ship) on core
+`fab1cba8362a36f888c1fccd2c4e9f6c5b881782`, float32, under the README serve command with
+`--max-num-seqs 64`, without `VLLM_BATCH_INVARIANT`. Each server played the 200-utterance
+LibriSpeech test-clean set twice through 31 paced lanes, so the two passes ran the same inputs in
+different batch compositions.
+
+- **With cuDNN convolutions and RNNs in TF32 (PyTorch's default, which the plugin keeps).** Pass 1
+  and pass 2 reported every label in the same input for 196 of 200 utterances at 80 ms, 199 at
+  160 ms, 198 at 320 ms and 200 at 560 and 1120 ms (compiled encoder; 199 at 160 ms with
+  `eager-graphed`). Every transcript text was equal in every server.
+- **With cuDNN convolutions and RNNs in IEEE FP32.** All 200 were equal at every chunk size, and
+  median GPU time per step was about 4 to 9 % higher at 160 to 1120 ms.
+- **Label confidences.** A second A40 round ran another pre-release build with cuDNN in IEEE FP32
+  (plugin `83a24c9`, same core, `eager-graphed` encoder) and compared each utterance served among
+  31 and among 63 sessions with the same utterance served alone. Every label id, frame and
+  end-of-utterance label was equal on 200 of 200 at every chunk size. The largest confidence difference on an equal label was 4.87e-5 / 5.31e-5
+  (31 / 63 sessions) at 80 ms, 7.41e-5 / 4.30e-5 at 160 ms, 2.46e-4 / 2.47e-4 at 320 ms, 7.50e-5 /
+  6.62e-5 at 560 ms and 1.02e-4 / 3.19e-4 at 1120 ms. An earlier A40 round (plugin `9b35673`,
+  core `dae15daae7a8e0190042cc8b937323d0eaa62add`, `eager-graphed` encoder) served 8 utterances and
+  files up to 60 s in five request variants at 320 ms, together at concurrency 63 and alone. In
+  TF32, labels were equal on 75 of 80 rows, and the same label in the same frame differed in
+  confidence by up to 4.5e-3. With cuDNN in IEEE FP32, labels were equal on 80 of 80 and
+  confidences differed by up to 2.1e-5. Under `VLLM_BATCH_INVARIANT=1`, every row was bitwise equal
+  (80 of 80), confidences included on the 48 rows that request them.
+- **Not covered.** One server per configuration and chunk size, two passes each. Bitwise batch
+  invariance is checked only under `VLLM_BATCH_INVARIANT=1`: by final transcripts at 32, 8 and 1
+  sessions (REG-ENG-015;
+  [Runner-mode matrix on the target core](#runner-mode-matrix-on-the-target-core)), and at 320 ms
+  by labels and confidences served together at concurrency 63 and alone (above).
+
+Evidence: `pdtgct/nemotron-omni-port` branch `lab/plugin-d4-a40-20261213` at `477d5a6` (driver
+`d4_driver.py`, analysis `experiments/2026-12-14-plugin-rc2-r2/analyze_r2.py`), and branch
+`lab/plugin-rc2-r1-pod1-20261214` at `771e8ff` (the second round's pod scripts and NeMo references);
+the rounds' packets are not yet published.
+
+## Default encoder arm on an A40
+
+Recorded 2026-12-14 for v0.2.0rc2. One A40 (Secure Cloud) ran plugin `5b582ed` on core
+`fab1cba8362a36f888c1fccd2c4e9f6c5b881782`, float32, with cuDNN convolutions and RNNs in IEEE FP32
+(set through a pre-release configuration value that v0.2.0rc2 does not ship; v0.2.0rc2 keeps
+PyTorch's TF32 default), under the README serve command (`--max-num-seqs 64`, `--max-model-len 77000`, no runner flag, asynchronous
+scheduling), one server per encoder arm and chunk size. Each server played the 200-utterance
+LibriSpeech test-clean set twice through 31 paced lanes (400 streams, each input at its real-time
+arrival, endpointing off), measured in the driver on `AsyncLLM`, without a profiler.
+
+- **Transcripts.** `dense-graphed` and `eager-graphed` gave equal label ids per input, text and
+  end-of-utterance positions on 400 of 400 streams at 80, 160, 320, 560 and 1120 ms. WER was 3.24,
+  2.78, 2.70, 2.61 and 2.57 % with either arm. At 160 ms, the eager reference
+  (`--enforce-eager --no-async-scheduling`, `eager` encoder) gave the same transcripts.
+- **Latency.** `dense-graphed` minus `eager-graphed`, in ms (TTFS p95 / TTFS p99 / final p95 /
+  final p99): 80 ms -19.9 / -3.2 / -11.7 / -20.5; 160 ms -11.3 / -15.3 / -10.1 / -173.5; 320 ms
+  +0.1 / -5.6 / -7.6 / -9.7; 560 ms -2.0 / +0.3 / -7.9 / -13.8; 1120 ms +5.8 / -5.6 / -8.3 / -8.4.
+  Every positive difference is below that chunk size's largest difference, for the same percentile,
+  between a server's two passes, over every server at that chunk size, the servers with cuDNN TF32 included (56.3, 8.0
+  and 27.5 ms for the three). At 80 to 560 ms most runs paused once while streams ran, for about 0.45 to 0.5 s (no such pause
+  fell while streams ran at 1120 ms); the pause was a full
+  garbage collection in the measuring driver's process, which a later driver avoids by freezing
+  its startup heap. It set final p99 in both arms at 80 ms and produced the -173.5 ms difference
+  at 160 ms.
+- **With PyTorch's default cuDNN TF32, at 160 ms.** The two arms' label sequences were equal on
+  400 of 400 streams (on 398 every label was in the same input), and `dense-graphed` was lower at
+  every percentile: TTFS p95 / p99 1,371.3 / 1,674.1 against 1,385.8 / 1,679.8 ms, final p95 / p99
+  104.8 / 123.4 against 116.9 / 127.4 ms. The other chunk sizes ran only `dense-graphed` with TF32.
+- **Startup and memory.** Startup took 183 to 192 s with `dense-graphed` (compilation) and 15 to
+  23 s with `eager-graphed`. Retained segment-graph memory, `eager-graphed` to `dense-graphed`, was
+  740 to 1,096, 822 to 1,132, 994 to 1,204, 1,242 to 1,350 and 1,828 to 1,698 MiB at 80, 160,
+  320, 560 and 1120 ms: higher with `dense-graphed` except at 1120 ms. Peak GPU memory during the
+  run was 110 to 690 MiB lower with `dense-graphed`.
+- **Not covered.** Transaction graphs were off. Latency was not measured through the realtime
+  endpoint. Each server ran two passes, so the run-to-run variation may be larger than measured.
+
+Evidence: `pdtgct/nemotron-omni-port` branch `lab/plugin-d4-a40-20261213` at `9e14833` (driver
+`d4_driver.py`); the round's packet and analysis are not yet published.
+
+## v0.2.0rc2 on an A40
+
+Recorded 2026-12-14. One A40 (Secure Cloud) ran plugin `5daf67cc2b584b33f00cd596142ebc96b5a60b5f`
+(the v0.2.0rc2 candidate's code), core `fab1cba8362a36f888c1fccd2c4e9f6c5b881782` and frontend
+`v0.5.0rc1` (`6cd0a5c9e22971b560363959ed207922e72bcd7b`), float32, with the card's segment arms
+(the `dense-graphed` encoder and decoder), cuDNN FP32 at PyTorch's default (TF32), compiled with
+graphs and asynchronous scheduling, no `--enforce-eager`.
+
+- **Against the Speech NIM 1.5.1 through the frontend at 160 ms (lookahead 1).** One `vllm serve`
+  with the plugin and the frontend replayed the probes recorded from the Speech NIM 1.5.1 over
+  gRPC `StreamingRecognize` (143 runs) and the Riva Realtime WebSocket (155), every run ending
+  OK.
+  - *Session leg (on the Mac, CPU):* the plugin's session, fed the NeMo reference's labels for each
+    probe, produced finals equal to the NIM's recorded finals on 102 of 102 gated runs. The gate
+    substitutes the words where the NeMo reference and the NIM transcribe differently; 30 runs were
+    byte-equal without substitution.
+  - *Model leg:* on 128 of 128 runs whose served labels equal the NeMo reference's, the server's
+    finals equalled the session leg's raw (unsubstituted) finals byte for byte.
+  - *Partition:* on 63 runs whose finals separate windowing and transcript policies, the server's
+    finals split as the NIM's did on 43. The harness's replay of the detector with every label
+    counted (`replay/rev12_replay.py` of `experiments/2026-12-13-t6-nim-blackbox`), run over the
+    NeMo reference's labels at lookahead 1, matches 42, the figure the manual's window rule
+    gives.
+  - Response structure passed on every gRPC and Realtime run, the two routes agreed on 140 of 140,
+    and word lists passed on every run checked (12 Realtime runs excluded).
+- **Transaction graphs with the `dense-graphed` encoder at 160 ms.** The D4 driver on `AsyncLLM`
+  (startup heap frozen) ran the manual's command's engine arguments with `--max-model-len 77000`
+  in place of 78,773 (`--max-num-seqs 64`, `--num-gpu-blocks-override 65`, populations `[63]`;
+  the test set's utterances are far shorter than either bound). The engine captured 63 cells
+  (profiling capture 3,180 MiB in all with a transient peak of 2,616 MiB, 31.3 s; serving
+  capture 1,414 MiB in all, 434 MiB of it the transaction graphs, 29.1 s), and
+  3,813 steps replayed with no fallback over one pass of 31 paced sessions on the 200-utterance
+  LibriSpeech test-clean set. Transcripts and end-of-utterance positions equalled the same server
+  without transaction graphs on 200 of 200 (on one stream two labels came one input later). TTFS
+  p50 / p95 / p99 1,012.4 / 1,338.0 / 1,657.1 ms against 1,029.7 / 1,365.5 / 1,672.9 ms; final
+  latency 57.0 / 75.4 / 81.3 ms against 79.4 / 108.0 / 124.0 ms; startup 279 s against 214 s. At
+  560 ms the server refuses transaction graphs (lookahead 0 and 1 only); 80 ms was not run.
+- **Labels against NeMo's inference pipeline.** See
+  [Labels against NeMo's cache-aware inference pipeline](#labels-against-nemos-cache-aware-inference-pipeline).
+- **Paced latency.** Measured in the D4 driver on `AsyncLLM` (startup heap frozen), 31 paced
+  sessions, two passes, transaction graphs off: TTFS p99 1,692.0 ms and final latency p50 / p95 /
+  p99 86.9 / 114.0 / 128.0 ms at 160 ms; 1,800.4 ms and 100.5 / 130.7 / 139.2 ms at 560 ms. The driver recorded no generation-2 garbage collection.
+- **Not covered.** One server per configuration. Transaction graphs with the `dense-graphed`
+  encoder at 80 ms. gRPC `Recognize` through `transcribe_file`, the frontend's file route, mixed
+  concurrent traffic and shutdown with open streams. Tiers 1 to 5 were not rerun.
+
+Evidence: `pdtgct/nemotron-omni-port` branch `lab/plugin-rc2-final-20261214` at `d650e65`
+(`experiments/2026-12-14-plugin-rc2-r2/final/`); the round's packet is not yet published.
+
+## Labels against NeMo's cache-aware inference pipeline
+
+Recorded 2026-12-14. The reference is public NeMo at commit
+`981fd4e0d2cb2eeff6106baaa9c6918a013e9f7b`, its cache-aware RNN-T inference pipeline
+(`nemo.collections.asr.inference` with `examples/asr/conf/asr_streaming_inference/cache_aware_rnnt.yaml`),
+with the harness's prompt patch (`nemo_reference.install_prompt_fix`) for the reference runs, on CPU at fp32 with the en-US prompt,
+one stream at a time, at the lookahead of each chunk size.
+
+- **Front end, bitwise.** The plugin's features and encoder input (the feature buffer, its valid
+  length, the pre-encode drop and the encoder's output length per step) equal the pipeline's bit
+  for bit at all five chunk sizes on CPU under torch 2.14.0 and 2.15.0 (arm64), for streams that
+  mix first, continuing and final rows in one batch
+  (`tests/registration/test_frontend_inference_pipeline.py`, goldens captured from the unmodified
+  pipeline).
+- **Labels, IEEE FP32.** One A40 ran a pre-release build with cuDNN in IEEE FP32 (plugin
+  `83a24c9`, core `fab1cba8362a36f888c1fccd2c4e9f6c5b881782`, `eager-graphed` encoder), each of the
+  200 LibriSpeech test-clean utterances streamed alone. Label ids, end-of-utterance labels and
+  frames equalled the pipeline's on 200 of 200 at 80, 160, 320, 560 and 1120 ms. The largest
+  confidence difference was 5.04e-5, 1.40e-4, 3.05e-4, 8.71e-5 and 5.92e-4. The plugin's WER was
+  3.06, 2.74, 2.76, 2.59 and 2.57 %; the pipeline's own text scored 3.52, 3.39, 3.45, 3.26 and
+  2.96 % from the same labels, so the difference comes from how each assembles text from labels.
+  These WERs come from a different configuration from those in
+  [Default encoder arm on an A40](#default-encoder-arm-on-an-a40), where each utterance ran among
+  31 paced sessions on an earlier build (`5b582ed`); the effect of each difference is not
+  isolated.
+- **Labels, v0.2.0rc2 as served (TF32).** One A40 ran plugin
+  `5daf67cc2b584b33f00cd596142ebc96b5a60b5f` on the same core with the card's arms (`dense-graphed`
+  encoder), each utterance streamed alone. Label ids equalled the pipeline's on 199 of 200 at 80 ms and 200 of 200 at 160, 320, 560 and
+  1120 ms; ids and frames together on 196, 198, 197, 199 and 197 (each frame difference one
+  frame). The one differing label sequence, at 80 ms (`121-123859-0001`), holds 128 labels
+  against the pipeline's 122, among them punctuation and capitalisation the pipeline does not
+  emit. WER equalled the IEEE run's at every chunk size.
+- **Not covered.** CUDA bitwise equality of the front end; a bound on confidences under TF32
+  (the largest difference measured against the pipeline was 0.37 to 0.60 across the five chunk
+  sizes; Limits and the support boundary in the manual).
+
+Evidence: `pdtgct/nemotron-omni-port` branch `lab/plugin-rc2-r1-pod1-20261214` at `771e8ff`
+(`experiments/2026-12-14-plugin-rc2-r2/`, the reference recorder `r1_reference.py` and its
+references) and branch `lab/plugin-rc2-final-20261214` at `d650e65`
+(`experiments/2026-12-14-plugin-rc2-r2/final/`); the rounds' packets are not yet published.
+
 ## Owed
 
+No acceptance tier has run on the release core. The tier results below ran on the target core
+(stage 1, `9503e3b878`), which v0.2.0rc2 does not support, with earlier plugin revisions; they are
+historical, and each is owed again on the release core.
+
+- The compiled `dense-graphed` encoder became the default in v0.2.0rc2. Every tier result above,
+  met or not, was measured with the `eager-graphed` encoder; none is yet rerun with the compiled
+  default
+  ([Default encoder arm on an A40](#default-encoder-arm-on-an-a40)). Transaction graphs with the
+  compiled encoder are measured at 160 ms only ([v0.2.0rc2 on an A40](#v020rc2-on-an-a40)); an
+  80 ms run is owed (manual Future roadmap).
 - Tier 4 at 320 ms is not met with
   chunked prefill off ([Tier 4 at 320 ms on the target core](#tier-4-at-320-ms-on-the-target-core)).
   Tier 2 is met for `--enforce-eager --no-async-scheduling` and the hook configuration with chunked
   prefill off ([Tier 2 on the target core](#tier-2-on-the-target-core)). For the README's serve
   command since 2026-11-29 (no runner flag, asynchronous scheduling, chunked prefill on, outside the
-  batch-invariant configuration), tier 2's serving checks pass at every chunk size
+  batch-invariant configuration), tier 2's serving checks passed at every chunk size
   ([Second round: split limit and plain default](#second-round-split-limit-and-plain-default)).
   `--enforce-eager --no-async-scheduling` with chunked prefill on meets tier 2 at 320 ms only; the
   other chunk sizes are not rerun
@@ -1104,16 +1306,18 @@ suite.
   `Recognize` leg on stage 2 at 320 ms. Tier 4 at 320 ms with chunked prefill on stayed
   inconclusive with five blocks: per-block p95 of 200 sessions varies more between repeats than
   the rule's 10 % bound, so a claim needs a rule with lower variance, fixed before the round.
-  Tier 4 is deferred, as of 2026-12-06, until input-driven streams land (Future roadmap).
+  Tier 4 was deferred on 2026-12-06 until input-driven streams landed; they have, and tier 4
+  awaits measurement on the release core (Future roadmap).
   The same comparison (chunked prefill unset against `--no-enable-chunked-prefill`, streams and two
   files) for the plain command as written passed on 2026-11-30
   ([Encoder capture sizes on the target core](#encoder-capture-sizes-on-the-target-core)). Served transcript
   equality across runner modes, scheduling and batch invariance is measured
   ([Runner-mode matrix on the target core](#runner-mode-matrix-on-the-target-core)).
-- Served latency on the target core, with repeats, at chunk sizes other than 320 ms (Served
+- Served latency on the release core, with repeats, at chunk sizes other than 320 ms (Served
   accuracy on the target core gives one unprofiled run per chunk size; 320 ms has five repeats on
   one server in [Tiers 1 to 4 on plugin `61ffe98`](#tiers-1-to-4-on-plugin-61ffe98)).
-- Tier 5 for transaction graphs at 80 and 160 ms on the target core, under the plain serve
+- Tier 5 for transaction graphs at 80 and 160 ms on the release core (the v0.2.0rc2 round compared
+  them at 160 ms outside any tier, [v0.2.0rc2 on an A40](#v020rc2-on-an-a40)), under the plain serve
   command's scheduling and runner settings, which the plugin accepts with transaction graphs on
   since 2026-12-01 (TXG-CFG-018, REG-MS-007). Under the plain command, the round of 2026-12-01
   ([The transaction-graph option under the plain serve command](#the-transaction-graph-option-under-the-plain-serve-command))
@@ -1174,28 +1378,30 @@ about the current plugin on the target core or on stage 2.
 
 ## Future roadmap
 
-Owed lists the records due on the target core now. These records wait on a trigger:
+Owed lists the records due on the release core now. These records wait on a trigger:
 
-- **Tier 4 (mixed load).** Deferred on 2026-12-06. Input-driven streams, a planned mode of
-  core's persistent state layer, change how each step is scheduled, so a tier 4 result now would
-  describe scheduling that the mode replaces and would be rerun. Besides a tier 4 claim itself,
-  only latency parity with NVIDIA's NIM below waits on tier 4. Trigger: input-driven streams
-  land in the plugin. Shape: one tier 4 round at 320 ms under a lower-variance rule fixed before
+- **Tier 4 (mixed load).** Deferred on 2026-12-06 until input-driven streams landed, because
+  they change how each step is scheduled. They have landed: the release core carries them and
+  v0.2.0rc2 runs on them, and tier 4 awaits measurement there. Besides a tier 4 claim itself,
+  only latency parity with NVIDIA's NIM below waits on tier 4. Trigger: a tier 4 round on the
+  release core. Shape: one tier 4 round at 320 ms under a lower-variance rule fixed before
   the round, for example the upper bound of a block-bootstrap interval for the pooled p95 ratio
   at most 1.10, with more blocks than the five of
   [Tiers 1 to 4 on plugin `61ffe98`](#tiers-1-to-4-on-plugin-61ffe98).
-- **Stage 2 routes without a record.** The Riva Realtime WebSocket, the frontend's file route,
-  mixed concurrent traffic and shutdown with open streams have no stage 2 record. Trigger: a stage
+- **Stage 2 routes without a record.** gRPC `Recognize` through `transcribe_file`, the frontend's
+  file route, mixed concurrent traffic and shutdown with open streams have no stage 2 record (the Riva Realtime WebSocket has one from
+  [v0.2.0rc2 on an A40](#v020rc2-on-an-a40)). Trigger: a stage
   2 round that covers them. Shape: an entry for that round on a recorded stage 2 commit.
-- **Stage 2 records beyond 320 ms.** The stage 2 round ran at 320 ms. Trigger: a deployment serves
+- **Stage 2 records beyond 320 ms.** The historical stage 2 qualification round ran at 320 ms; the
+  v0.2.0rc2 round ran probes at 160 ms only. Trigger: a deployment serves
   a frontend at another chunk size, or tier 4 runs on stage 2. Shape: tier 2 and tier 3 entries for
   the frontend's routes at that chunk size, and a tier 4 entry, on a recorded stage 2 commit.
-- **Latency parity with NVIDIA's NIM.** Trigger: tier 4 met on stage 1 with transaction graphs off
+- **Latency parity with NVIDIA's NIM.** Trigger: tier 4 met on the release core with transaction graphs off
   and on, and a NIM that serves this checkpoint available. Shape: an entry comparing final latency
   and time to the first transcript on one GPU, naming both builds.
 - **Transaction graphs at 320, 560 and 1120 ms.** Trigger: their cells are specified (the
   `transaction-graph` design, Deferred 5). Shape: a tier 5 entry per geometry.
-- **The state-pool comparison.** Trigger: tier 2 and tier 5 met on the target core. Shape: an
+- **The state-pool comparison.** Trigger: tier 2 and tier 5 met on the release core. Shape: an
   entry that compares them with the state-pool build's records above, by which RFC 1 retires the
   state pool.
 - **Segment-graph memory under batch invariance.** At 80 and 320 ms with chunked prefill on, since

@@ -41,7 +41,8 @@ pytestmark = pytest.mark.engine
 BREAKABLE_ENV = "VLLM_USE_BREAKABLE_CUDAGRAPH"
 COMPILE_DISABLE_ENV = "TORCH_COMPILE_DISABLE"
 
-#: The card's default segment arms (REG-CARD-008), both hook-captured.
+#: The card's default segment arms before v0.2.0rc2, both hook-captured;
+#: given explicitly, so these tests do not depend on the card default.
 DEFAULT_ARMS = {
     "encoder_execution_arm": "eager-graphed",
     "decode_dispatch_arm": "dense-graphed",

@@ -153,8 +153,8 @@ REFUSALS: dict[str, tuple[dict[str, Any], tuple[re.Pattern[str], ...]]] = {
         (c.BLOCKS_OVERRIDE,),
     ),
     "eager-encoder": (dict(hf={"encoder_execution_arm": "eager"}), (ARMS,)),
-    "dense-graphed-encoder": (
-        dict(hf={"encoder_execution_arm": "dense-graphed"}),
+    "compiled-static-encoder": (
+        dict(hf={"encoder_execution_arm": "compiled-static"}),
         (ARMS,),
     ),
     "eager-decoder": (dict(hf={"decode_dispatch_arm": "compact-eager"}), (ARMS,)),
