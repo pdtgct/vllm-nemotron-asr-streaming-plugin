@@ -3,7 +3,7 @@
 
 The model state's isolation of a malformed file request from its
 neighbours left with the file-row path; a file request now fails at planning
-with ``transcription.FILE_TRANSCRIPTION_UNSUPPORTED`` beside a clean stream
+with ``transcription.FILE_CARRIER_UNSUPPORTED`` beside a clean stream
 (``tests/registration/test_input_driven.py``).
 """
 

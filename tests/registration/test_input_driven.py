@@ -354,13 +354,13 @@ def test_a_non_carrier_unit_fails_alone_and_its_neighbour_commits(env):
 
 @pytest.mark.engine
 def test_a_file_request_fails_at_planning_with_the_refusal(env):
-    """The file route is refused until core's transcription route splits a
-    file at exact sample positions; a request that carries a file anyway
-    fails at planning, alone."""
+    """Core's transcription route is refused until it splits a file at exact
+    sample positions, and a direct engine request whose prompt is the file
+    carrier fails at planning, alone."""
     import numpy as np
 
     from vllm_nemotron_asr_streaming.transcription import (
-        FILE_TRANSCRIPTION_UNSUPPORTED,
+        FILE_CARRIER_UNSUPPORTED,
     )
 
     samples = np.zeros(4000, dtype=np.float32)
@@ -375,7 +375,7 @@ def test_a_file_request_fails_at_planning_with_the_refusal(env):
             new=(request, unit(env, "s1", 0)), handles={"f1": 1, "s1": 2}
         )
     )
-    assert env.state._requests["f1"].fault == FILE_TRANSCRIPTION_UNSUPPORTED
+    assert env.state._requests["f1"].fault == FILE_CARRIER_UNSUPPORTED
     assert env.runner.failed_log[-1] == {"f1"}
     statuses, failed = env.runner.commit_log[-1]
     assert "f1" in failed and statuses["s1"] == 0

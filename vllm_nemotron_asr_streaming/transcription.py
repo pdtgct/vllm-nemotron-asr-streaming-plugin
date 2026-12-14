@@ -23,11 +23,21 @@ from vllm_nemotron_asr_streaming.lookahead import geometry_index, served_lookahe
 #: input-driven stream of one unit per input; a complete file needs core's
 #: transcription route to split it into units at exact sample positions,
 #: which this vLLM build's route does not do. The model's
-#: ``get_generation_prompt`` raises it for the transcription route, and the
-#: model state fails a request that carries a file anyway.
+#: ``get_generation_prompt`` raises it for the transcription route, not the
+#: engine: a direct engine client's file-carrier prompt fails with
+#: :data:`FILE_CARRIER_UNSUPPORTED`.
 FILE_TRANSCRIPTION_UNSUPPORTED = (
     "file transcription is not supported for this model on this vLLM build: "
     "it requires the transcription route's exact-sample split"
+)
+
+#: The model state's refusal of a fresh request whose prompt is the file
+#: carrier. The model serves every request as an input-driven stream of
+#: units, so a client sends a file as a stream of units with a final tail
+#: (the session factory's ``transcribe_file`` does).
+FILE_CARRIER_UNSUPPORTED = (
+    "a file-carrier prompt is not supported for this model: send the file "
+    "as an input-driven stream of units"
 )
 
 

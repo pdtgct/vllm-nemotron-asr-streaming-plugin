@@ -385,10 +385,9 @@ def request_shape_fault(
     (:func:`feature_placement_fault`), and:
 
     - a fresh request (``num_computed_tokens`` 0) whose first token is the
-      file carrier is a file. This vLLM build cannot serve one (its
-      transcription route does not split a file at exact sample positions),
-      so the rule refuses it with
-      :data:`~vllm_nemotron_asr_streaming.transcription.FILE_TRANSCRIPTION_UNSUPPORTED`;
+      file carrier is a file. The model serves only streams of units, so the
+      rule refuses it with
+      :data:`~vllm_nemotron_asr_streaming.transcription.FILE_CARRIER_UNSUPPORTED`;
     - any other request is a stream. A fresh stream's first token is the
       stream carrier, so its first row is a CHUNK, which registers the
       stream with the session registry. From ``num_computed_tokens`` on, no
@@ -416,10 +415,10 @@ def request_shape_fault(
     tokens = [int(token) for token in prompt]
     if start == 0 and tokens[:1] == [file_carrier]:
         from vllm_nemotron_asr_streaming.transcription import (
-            FILE_TRANSCRIPTION_UNSUPPORTED,
+            FILE_CARRIER_UNSUPPORTED,
         )
 
-        return FILE_TRANSCRIPTION_UNSUPPORTED
+        return FILE_CARRIER_UNSUPPORTED
     if start == 0 and tokens[:1] != [chunk]:
         return "a fresh stream request's first token is not the stream carrier"
     rest = tokens[start:]
