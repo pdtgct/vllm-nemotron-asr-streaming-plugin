@@ -47,6 +47,7 @@ the record states; the README's current serve command sets neither flag.
 - [Tier 3 with the offline plugin on plugin `964867d`](#tier-3-with-the-offline-plugin-on-plugin-964867d)
 - [Tier 1 on plugin `v0.2.0rc1` with frontend `v0.5.0rc1`](#tier-1-on-plugin-v020rc1-with-frontend-v050rc1)
 - [Tier 1 and the stage 2 `Recognize` round on plugin `5f1ca15`](#tier-1-and-the-stage-2-recognize-round-on-plugin-5f1ca15)
+- [cuDNN FP32 precision and repeatability on an A40](#cudnn-fp32-precision-and-repeatability-on-an-a40)
 - [Owed](#owed)
 - [Historical entries](#historical-entries)
 - [Future roadmap](#future-roadmap)
@@ -1085,6 +1086,28 @@ suite.
 - Frontend documentation: the frontend's `docs/deployment.md` at `v0.4.0b4` shows
   `--enforce-eager --no-async-scheduling --no-enable-prefix-caching`. The plugin's serve command
   is the README's plain serve command, with no runner or scheduling flags, and the frontend repository owns that guide.
+
+## cuDNN FP32 precision and repeatability on an A40
+
+Recorded 2026-12-14. One A40 (Secure Cloud) ran a pre-release plugin build (`5b582ed`, which set
+cuDNN FP32 precision from a configuration value that v0.2.0rc2 removes) on core
+`fab1cba8362a36f888c1fccd2c4e9f6c5b881782`, float32, under the README serve command with
+`--max-num-seqs 64`, without `VLLM_BATCH_INVARIANT`. Each server played the 200-utterance
+LibriSpeech test-clean set twice through 31 paced lanes, so the two passes ran the same inputs in
+different batch compositions.
+
+- **With cuDNN convolutions and RNNs in TF32 (PyTorch's default, which the plugin keeps).** Pass 1
+  and pass 2 reported every label in the same input for 196 of 200 utterances at 80 ms, 199 at
+  160 ms, 198 at 320 ms and 200 at 560 and 1120 ms (compiled encoder; 199 at 160 ms with
+  `eager-graphed`). Every transcript text was equal in every server.
+- **With cuDNN convolutions and RNNs in IEEE FP32.** All 200 were equal at every chunk size, and
+  GPU time per step was 4 to 9 % higher at 160 to 1120 ms.
+- **Not covered.** One server per configuration and chunk size, two passes each. Bitwise batch
+  invariance is checked only under `VLLM_BATCH_INVARIANT=1`
+  ([Runner-mode matrix on the target core](#runner-mode-matrix-on-the-target-core)).
+
+Evidence: `pdtgct/nemotron-omni-port` branch `lab/plugin-d4-a40-20261213` at `9e14833` (driver
+`d4_driver.py`); the round's packet and analysis are not yet published.
 
 ## Owed
 
