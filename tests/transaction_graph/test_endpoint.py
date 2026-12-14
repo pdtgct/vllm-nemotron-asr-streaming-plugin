@@ -544,3 +544,36 @@ def test_every_transaction_of_a_real_step_receives_the_endpoint_arguments(
         assert book is not None, name
         assert book.data_ptr() == views["endpoint.book.hist"].data_ptr(), name
         assert book.shape[1] == 3, name
+
+
+@pytest.mark.parametrize("marked", [True, False], ids=["marked", "unmarked"])
+@pytest.mark.parametrize("on", [True, False], ids=["option-on", "b-hook"])
+# @spec PORT-SEG-002, TXG-COV-012
+def test_labels_the_punctuation_table_marks_open_no_utterance(
+    on_cpu, monkeypatch, on, marked
+):
+    """The transaction reads the model's punctuation table (A14) inside the
+    cell and in the graphs-off transaction alike. Unmarked, a policy stream's
+    labels open an utterance and blank units fire its end of utterance; with
+    every label marked in the table (an in-place value change, so the
+    captured address stays) the labels set no ``has_label`` and the same
+    blank units fire none."""
+    env, core, _cells = start(on_cpu, monkeypatch, on=on)
+    table = env.model.core.endpoint_punctuation_table
+    saved = table.clone()
+    schedule = Schedule(env, core)
+    with torch.no_grad():
+        table.fill_(marked)
+    try:
+        first = schedule.step(schedule.unit("c", policy=True))
+        assert first["labels"]["c"], "the premise: the unit emitted labels"
+        fired = False
+        with blank_bias(env):
+            for _ in range(3):
+                record = schedule.step(schedule.unit("c", policy=True))
+                assert record["statuses"]["c"] == 0, record["statuses"]
+                fired = fired or schedule.eou in record["labels"]["c"]
+        assert fired is not marked
+    finally:
+        with torch.no_grad():
+            table.copy_(saved)

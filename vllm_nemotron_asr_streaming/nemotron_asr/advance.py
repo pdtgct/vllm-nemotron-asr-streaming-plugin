@@ -3187,6 +3187,7 @@ def model_rows_body(
                 min_blank_frames=vectors.endpoint_min_blank.index_select(0, rows_dev),
                 mask=vectors.endpoint_mask.index_select(0, rows_dev),
                 policy_table=core.endpoint_policy_table,
+                punctuation_table=core.endpoint_punctuation_table,
                 eou_token_id=int(eou_token_id),
                 row_clean=result.row_status == 0,
             )

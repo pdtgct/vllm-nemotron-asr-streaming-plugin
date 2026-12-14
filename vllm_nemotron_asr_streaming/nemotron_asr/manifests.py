@@ -472,6 +472,10 @@ def author_geometry_manifest(config: Any) -> dict[str, Any]:
             "frame_stride_ms": 80,
             "max_window_frames": MAX_WINDOW_FRAMES,
             "blank_fraction": [BLANK_FRACTION_NUMERATOR, BLANK_FRACTION_DENOMINATOR],
+            # A frame whose labels are all punctuation labels without an
+            # opening mark is blank; the per-ID table comes from the served
+            # tokenizer, and the model reports its digest when it is built.
+            "counted_labels": "all-but-punctuation-without-opening-mark",
         },
     }
 
