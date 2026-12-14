@@ -2865,12 +2865,20 @@ def _session_sampling_params(stop_history_ms: int | None):
     factory handed to ``generate()``."""
     from support.fake_engine import FakeEngine, make_hf_config
     from support.fake_engine import run as run_session
+    from support.vocab import make_vocabulary
 
     from vllm_nemotron_asr_streaming.session.factory import StreamingSessionFactory
 
     engine = FakeEngine()
     hf = make_hf_config()
-    factory = StreamingSessionFactory(engine, hf)
+    # No stop_history: endpointing off. The server default is 800 ms (T = 10),
+    # so "off" is the startup setting "disabled", not an absent option.
+    factory = StreamingSessionFactory(
+        engine,
+        hf,
+        vocabulary=make_vocabulary(hf.blank_token_id),
+        default_stop_history_ms="disabled" if stop_history_ms is None else None,
+    )
     locale = sorted(factory.locales)[0]
     kwargs = {}
     if stop_history_ms is not None:

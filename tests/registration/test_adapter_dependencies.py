@@ -145,14 +145,17 @@ EXCLUDED = {
 #: ``AsyncLLM``, ``StreamingInput``, ``SamplingParams``, ``RequestOutputKind``,
 #: and the errors by which the session design reads how a stream's
 #: ``generate()`` task ended: ``StreamAdmissionError``, ``EngineDeadError`` and
-#: ``EngineGenerateError`` from ``vllm.v1.engine.exceptions``, and the request
-#: and queue-limit errors and ``EngineFaultedError`` from ``vllm.exceptions``);
-#: outside the adapter, so only these files may use it.
+#: ``EngineGenerateError`` from ``vllm.v1.engine.exceptions``, the request
+#: and queue-limit errors and ``EngineFaultedError`` from ``vllm.exceptions``,
+#: and ``cached_tokenizer_from_config``, by which the session factory reads the
+#: served tokenizer, SESS-TOK-001); outside the adapter, so only these files
+#: may use it.
 CLIENT_SURFACE_FILES = ("plugin.py", "session/")
 CLIENT_SURFACE = {
     "vllm.v1.engine.async_llm": {"AsyncLLM"},
     "vllm.engine.protocol": {"StreamingInput"},
     "vllm.sampling_params": {"RequestOutputKind", "SamplingParams"},
+    "vllm.tokenizers": {"cached_tokenizer_from_config"},
     "vllm.v1.engine.exceptions": {
         "StreamAdmissionError",
         "EngineDeadError",
