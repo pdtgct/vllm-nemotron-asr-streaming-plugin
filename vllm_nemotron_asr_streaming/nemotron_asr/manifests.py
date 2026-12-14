@@ -147,16 +147,18 @@ FRONTEND_CONSTANTS: dict[str, Any] = {
 #: state manifest).
 PRECISION_POLICY_ID = "fp32-bringup-v1"
 
-#: Safe session limits: every envelope header integer must stay
-#: exactly FP32-representable, so the chunk-sequence ceiling is
-#: ``2**24 - 1``; per-cadence maximum session duration derives from it
-#: and ``CADENCES`` — it is not an independent knob. Queue/emission
-#: limits are the PORT-INT-002 inputs.
+#: Session limits, the PORT-INT-002 inputs. A stream's position is its
+#: page's int64 input counter, never an envelope header value (Input-driven
+#: streams, Sequence rule; slot 5 of the header is reserved), so no header
+#: value bounds a stream's length. ``carrier_sequence_modulus`` is the
+#: exact-FP32 range of an envelope header integer (``2**24``), which bounds
+#: the header values the model reads, such as ``admission_ms_mod``.
 SESSION_LIMITS: dict[str, int] = {
     "max_symbols_per_step": 10,
     "max_frames_per_chunk": 14,
-    # Full checkpoint label capacity plus one optional semantic EOU control.
-    # Park is emitted directly and never enters the replay queue.
+    # The row bound: the full checkpoint label capacity of one unit at the
+    # largest geometry, 14 frames of at most 10 labels, plus one optional
+    # EOU (Input-driven streams, Row bound).
     "queue_capacity": 141,
     "carrier_sequence_modulus": 2**24,
 }
@@ -172,7 +174,9 @@ def max_emission_tokens(right_context: int) -> int:
 #: The one definition of the per-unit emission bound: the largest bound of
 #: any implemented geometry. The model class's ``realtime_max_tokens``, the
 #: session's ``max_tokens`` and the startup threshold all take this value.
-REALTIME_MAX_TOKENS: int = max(max_emission_tokens(right) for _, right in CADENCES.values())
+REALTIME_MAX_TOKENS: int = max(
+    max_emission_tokens(right) for _, right in CADENCES.values()
+)
 
 
 def canonical_json(obj: Any) -> str:

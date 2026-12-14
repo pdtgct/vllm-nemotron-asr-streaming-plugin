@@ -358,3 +358,44 @@ def test_cells_match_the_graphs_off_transaction_bit_for_bit(arms):
     )
     assert on["covered"] == 1
     assert arms.cells.runs, "no cell ran"
+
+
+@pytest.mark.engine
+# @spec TXG-FI-010, TXG-CHAIN-004, REG-FAIL-005, REG-FAIL-001
+def test_an_over_bound_row_writes_the_same_bits_graphs_off_and_in_a_cell(
+    arms, monkeypatch
+):
+    """A row whose decode reports one label more than the row bound (forced
+    through a test-only override of the decode's result) writes the same
+    output ring bits, reports and pages graphs-off and in a cell: its count
+    above the bound, unclamped, its failure flag and the burst-overflow
+    status, no label, and its failure mark; its neighbours commit."""
+    import dataclasses
+
+    from vllm_nemotron_asr_streaming.nemotron_asr import advance
+
+    env = arms.env
+    bound = int(env.model.persistent_state_max_row_output_tokens)
+    units = [("p", _unit(env)), ("q", _unit(env)), ("r", _unit(env))]
+    arms.round(units)
+    real = advance.advance_session
+
+    def forced(*args, **kwargs):
+        result = real(*args, **kwargs)
+        lengths = result.token_lengths.clone()
+        if lengths.shape[0] > 1:
+            lengths[1] = bound + 1
+        return dataclasses.replace(result, token_lengths=lengths)
+
+    monkeypatch.setattr(advance, "advance_session", forced)
+    later = [(name, _unit(env, sequence=1)) for name in "pqr"]
+    _, on = arms.round(later)
+    assert on["covered"] == 1
+    assert on["slot"]["num_sampled"][1] == bound + 1
+    assert on["slot"]["failed"].tolist() == [False, True, False]
+    assert on["statuses"]["q"] & advance.ROW_STATUS_BURST_OVERFLOW
+    assert on["statuses"]["p"] == 0 and on["statuses"]["r"] == 0
+    assert on["failed"] == {"q"} and not on["taken"]
+    assert on["labels"]["q"] == [] and on["labels"]["p"] and on["labels"]["r"]
+    book = _pages(env, arms.handles["on"]["q"])["replay_book"]
+    assert int(book[advance.BOOK_FAILURE_MARK]) == on["statuses"]["q"]

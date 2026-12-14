@@ -534,6 +534,10 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
             graph_binding=self._decode_graph_binding,
         )
         self._host_staging: HostStaging | None = None
+        #: The forward's own staging ring, for the copies it issues before
+        #: the transaction (the fresh rows' slots, a multi-token step's row
+        #: ends): ``B + 1`` buffer sets under the same event fence.
+        self._page_staging: HostStaging | None = None
         self._vllm_config = vllm_config
         #: The first profiling dummy step's preparation succeeded
         #: (REG-MEM-002, REG-MEM-016) or failed (REG-MEM-004) in this worker.
@@ -1146,6 +1150,7 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
         self._working_memory_prepared = True
         try:
             self._ensure_host_staging()
+            self._ensure_page_staging()
             self._prepare_working_memory(device)
         except Exception as error:
             self._fail_preparation(device, error)
@@ -1672,6 +1677,18 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
             )
         return self._host_staging
 
+    # @spec REG-STAGE-001, REG-STAGE-002
+    def _ensure_page_staging(self) -> HostStaging:
+        """The forward's staging ring for the copies it issues before the
+        transaction: ``B + 1`` buffer sets of ``P_max`` rows, allocated with
+        the transaction's ring (purposes ``fresh_slots`` and ``row_ends``)."""
+        if self._page_staging is None:
+            in_flight = int(getattr(self._vllm_config, "max_concurrent_batches", 1))
+            self._page_staging = HostStaging(
+                self._max_num_seqs, depth=max(in_flight, 1) + 1
+            )
+        return self._page_staging
+
     # @spec FILE-PROMPT-004
     def embed_multimodal(self, **kwargs: Any) -> Any:
         header = kwargs.get("file_header")
@@ -1815,10 +1832,18 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
         # bytes (core does not clear a reused block): initialize it on the
         # current stream before the transaction reads it, whether or not the
         # row failed at planning, an all-failed step included.
-        state_batch.initialize_fresh_pages()
-        row_ids, row_embeds, multi_token = self._rows_by_position(
-            input_ids, inputs_embeds, projection.input_batch
-        )
+        # REG-STAGE-001: the slot indices and a multi-token step's row ends
+        # reach the device through the forward's pinned staging ring, with no
+        # host wait; the step's buffer set is fenced even if staging raises.
+        page_staging = self._ensure_page_staging()
+        page_staging.begin_step()
+        try:
+            state_batch.initialize_fresh_pages(staging=page_staging)
+            row_ids, row_embeds, multi_token = self._rows_by_position(
+                input_ids, inputs_embeds, projection.input_batch, page_staging
+            )
+        finally:
+            page_staging.end_step(inputs_embeds.device)
         if planning_failed and len(planning_failed) == len(context.request_ids):
             # @spec TXG-FAIL-009, TXG-COV-013: no transaction runs; every row
             # reports its failure flag. Where transaction graphs are on, the
@@ -1904,7 +1929,10 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
     # @spec REG-STATE-014, TXG-TXN-010
     @staticmethod
     def _rows_by_position(
-        input_ids: torch.Tensor, inputs_embeds: torch.Tensor, input_batch: Any
+        input_ids: torch.Tensor,
+        inputs_embeds: torch.Tensor,
+        input_batch: Any,
+        staging: HostStaging | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, bool]:
         """Each row's runner inputs at its last token position, and whether a
         row scheduled several tokens. In a one-token step row ``i`` is
@@ -1912,12 +1940,21 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
         that failed at planning for scheduling several tokens) each row's
         ``input_ids`` and ``inputs_embeds`` are gathered from
         ``query_start_loc[i + 1] - 1``. A row's outputs go to its step
-        position ``i`` in the output slot, whatever its token count."""
+        position ``i`` in the output slot, whatever its token count. The
+        row ends reach the device through ``staging`` (purpose ``row_ends``)
+        when given, else through a fresh pinned buffer and a non-blocking
+        copy on CUDA: no host wait either way (REG-STAGE-001)."""
         counts = getattr(input_batch, "num_scheduled_tokens", None)
         if counts is None or all(int(c) == 1 for c in counts):
             return input_ids.long(), inputs_embeds, False
         ends = torch.as_tensor(counts, dtype=torch.int64).cumsum(0) - 1
-        last = ends.to(inputs_embeds.device)
+        device = inputs_embeds.device
+        if staging is not None:
+            last = staging.stage("row_ends", ends, device)
+        elif device.type == "cuda":
+            last = ends.pin_memory().to(device, non_blocking=True)
+        else:
+            last = ends.to(device)
         return input_ids.long()[last], inputs_embeds[last], True
 
     # @spec TXG-FAIL-008

@@ -58,7 +58,6 @@ from vllm_nemotron_asr_streaming.nemotron_asr.advance import (
     ENV_VALID_SAMPLES,
     ENV_VERSION,
     ENVELOPE_HEADER_SLOTS,
-    ENVELOPE_VERSION,
     PreparedRowBinding,
     RowPlan,
 )
@@ -524,7 +523,8 @@ def check_envelope_header(
     if _header_int(header, ENV_VERSION, "version") not in ACCEPTED_ENVELOPE_VERSIONS:
         raise RequestRowFault(
             f"envelope header for {request_id!r} carries version "
-            f"{header[ENV_VERSION]!r}, expected {ENVELOPE_VERSION}"
+            f"{header[ENV_VERSION]!r}, expected one of "
+            f"{', '.join(str(v) for v in ACCEPTED_ENVELOPE_VERSIONS)}"
         )
     if _header_int(header, ENV_VALID_SAMPLES, "valid_samples") < 0:
         raise RequestRowFault(

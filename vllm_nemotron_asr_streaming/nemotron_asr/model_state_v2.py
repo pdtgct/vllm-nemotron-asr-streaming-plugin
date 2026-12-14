@@ -122,6 +122,9 @@ class _Request:
 
     handle: SlotHandle
     metadata: NewRequestData
+    #: The ``req_index`` core gave the stream at ``add_request``: every row
+    #: of the stream must carry it in ``idx_mapping_np`` (REG-STATE-004).
+    req_index: int = -1
     fault: str | None = None
     #: A row of the stream failed at planning: every later row fails at
     #: planning too, and the stream is recorded once (REG-FAIL-003).
@@ -219,11 +222,15 @@ class StateBatch:
             )
         self.pools = project_nemotron_state_pools(views, layout, n_layers=n_layers)
 
-    def initialize_fresh_pages(self) -> None:
+    def initialize_fresh_pages(self, staging: Any = None) -> None:
         """Initialize the pages of the step's fresh rows, as a newly taken
         page must be (core does not clear a reused block): the model's
-        forward calls this before its transaction, on the current stream."""
-        self.layer.initialize_pages(self.fresh_slots)
+        forward calls this before its transaction, on the current stream,
+        with its staging ring for the slot indices (REG-STAGE-001)."""
+        if staging is None:
+            self.layer.initialize_pages(self.fresh_slots)
+        else:
+            self.layer.initialize_pages(self.fresh_slots, staging=staging)
 
 
 class NemotronASRModelState(ModelState):
@@ -443,7 +450,6 @@ class NemotronASRModelState(ModelState):
         """Record a stream's first input: core adds an input-driven stream
         once and delivers every later input to the same row with no
         model-state call (REG-STATE-008)."""
-        del req_index
         req_id = new_req_data.req_id
         groups = new_req_data.block_ids
         if len(groups) != 1 or len(groups[0]) != 1:
@@ -468,6 +474,7 @@ class NemotronASRModelState(ModelState):
         self._requests[req_id] = _Request(
             SlotHandle(slot, self._generation),
             new_req_data,
+            req_index=int(req_index),
             fault=self._request_shape_fault(tokens, new_req_data),
         )
 
@@ -729,7 +736,7 @@ class NemotronASRModelState(ModelState):
                 runnable[req_id] = kept
         return runnable
 
-    # @spec REG-MEM-001, REG-MEM-012, REG-STATE-002, REG-STATE-003
+    # @spec REG-MEM-001, REG-MEM-012, REG-STATE-002, REG-STATE-003, REG-STATE-004
     # @spec REG-STATE-007, REG-STATE-010, REG-STATE-014, REG-RING-003
     def prepare_inputs(
         self,
@@ -777,6 +784,9 @@ class NemotronASRModelState(ModelState):
             if screen is None or screen.input_batch is not input_batch:
                 screen = self._screen_rows(input_batch, self._scheduled_encoder_inputs)
             assert screen is not None
+            # Before any page is read or written: each row is the request
+            # its add_request recorded (REG-STATE-004).
+            self._check_row_identity(input_batch, req_ids)
             layer = self._state_layer()
             bindings = tuple(
                 RowBinding(
@@ -817,6 +827,29 @@ class NemotronASRModelState(ModelState):
         self._features = None
         self._snapshot = snapshot
         return {"persistent_state_projection": snapshot}
+
+    # @spec REG-STATE-004
+    def _check_row_identity(self, input_batch: Any, req_ids: tuple[str, ...]) -> None:
+        """Raise unless every row ``i`` of the step carries, in core's host
+        mapping ``idx_mapping_np[i]``, the ``req_index`` its request recorded
+        at ``add_request``: a row bound to another request's index would
+        read and write that request's page."""
+        mapping = getattr(input_batch, "idx_mapping_np", None)
+        if mapping is None or len(mapping) < len(req_ids):
+            raise RuntimeError(
+                "the step's input batch carries no idx_mapping_np for its "
+                f"{len(req_ids)} rows: the model state cannot check row identity"
+            )
+        for row, req_id in enumerate(req_ids):
+            recorded = self._requests[req_id].req_index
+            given = int(mapping[row])
+            if given != recorded:
+                raise RuntimeError(
+                    f"row {row} (request {req_id!r}) has idx_mapping_np "
+                    f"{given}, but its add_request recorded req_index "
+                    f"{recorded}: core's row mapping and the model state's "
+                    "records disagree"
+                )
 
     # @spec SESS-MODEL-003, TXG-FAIL-008, REG-MS-003, REG-MS-006, REG-MS-008
     # @spec REG-FAIL-003

@@ -317,6 +317,7 @@ def build_option_on(
     verify: bool = True,
     overrides: dict[str, Any] | None = None,
     monkeypatch: Any = None,
+    async_scheduling: bool = False,
 ) -> GpuEnv:
     """See the module docstring. ``max_num_seqs`` defaults to ``n``
     (``N = P_max``); ``max_num_active_seqs`` sets the admission limit
@@ -331,7 +332,10 @@ def build_option_on(
     configuration hooks see it; the built configuration must select it.
     ``startup`` runs ``core.startup(profiling=profile, verify=verify)``:
     ``profile`` ``None`` runs the profiling capture exactly when core's
-    estimate runs under the sizing."""
+    estimate runs under the sizing. ``async_scheduling`` sets core's
+    asynchronous scheduling before the model state is built, so the output
+    ring has ``B = max_concurrent_batches = 2`` slots and the staging rings
+    ``B + 1`` buffer sets."""
     patches = monkeypatch or pytest.MonkeyPatch()
     events = h.Events()
     advance = h.AdvanceSpy(events).install(patches)
@@ -366,6 +370,9 @@ def build_option_on(
             scheduler.max_num_active_seqs = max_num_active_seqs
         except Exception:  # noqa: BLE001 - validated dataclass
             object.__setattr__(scheduler, "max_num_active_seqs", max_num_active_seqs)
+    if async_scheduling:
+        vllm_config.scheduler_config.async_scheduling = True
+        assert vllm_config.max_concurrent_batches >= 2
     torch.manual_seed(0)
     model = h.build_model(vllm_config)
     state = h.build_model_state(vllm_config, model)

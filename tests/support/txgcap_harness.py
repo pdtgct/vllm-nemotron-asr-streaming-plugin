@@ -1282,8 +1282,8 @@ def _after_initialization(env: Any, take: Any) -> None:
     layer = state_layer_of(env)
     original = layer.initialize_pages
 
-    def initialize_pages(slots: Any) -> Any:
-        result = original(slots)
+    def initialize_pages(slots: Any, **kwargs: Any) -> Any:
+        result = original(slots, **kwargs)
         take()
         layer.initialize_pages = original
         return result

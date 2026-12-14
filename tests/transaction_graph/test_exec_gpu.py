@@ -185,6 +185,90 @@ def test_a_covered_step_writes_the_ring_slot_its_step_took(on_cuda):
         assert record.outcome is not None and not record.problems
 
 
+# @spec TXG-EXEC-004, REG-RING-002, REG-RING-003
+def test_covered_steps_in_flight_visit_distinct_slots_and_keep_their_outputs(
+    on_cuda,
+):
+    """With asynchronous scheduling the ring has ``B >= 2`` slots, chosen
+    before allocation and capture. Covered steps visit several distinct
+    slots, and each covered step's slot, copied only after the next step's
+    cell replayed (as core's delayed device-to-host copy reads it), still
+    holds the outputs the step wrote: a later replay writes only its own
+    slot."""
+    from support import txg_transaction as tx
+
+    env = on_cuda(startup=True, lookahead=0, n=N, async_scheduling=True)
+    ring = env.state._ring
+    slots = int(ring.num_slots)
+    assert slots >= 2, slots
+    records = env.compare()
+    d = g.Driver(env)
+    d.add_stream("s1", [{}, {}, {}, {}])
+    d.add_stream("s2", [{}, {}, {}])
+    checked = 0
+    for _ in range(20):
+        if all(s.done for s in d.streams.values()):
+            break
+        before = len(records)
+        d.step()
+        torch.cuda.synchronize()
+        if len(records) <= before or before == 0:
+            continue
+        # The step issued before this one: its slot, read now (the delayed
+        # copy), after this step's replay.
+        earlier = records[before - 1]
+        if not earlier.covered or earlier.outcome is None:
+            continue
+        population = len(earlier.plan.request_ids)
+        index = int(earlier.slot_index)
+        assert index != records[-1].slot_index
+        for name in tx.OUTPUTS:
+            now = getattr(ring, name)[index, :population]
+            assert tx.same_bits(now, getattr(earlier.outcome, name)), name
+        checked += 1
+    covered = [r for r in records if r.covered]
+    assert checked >= 2, checked
+    visited = {r.slot_index for r in covered}
+    assert len(visited) >= 2, visited
+    assert all(0 <= i < slots for i in visited), visited
+    for record in covered:
+        assert record.outcome is not None and not record.problems, record.problems
+
+
+# @spec REG-RING-006, REG-STATE-014, TXG-COV-014
+def test_a_multi_token_fault_row_beyond_p_max_positions_fails_alone(on_cuda):
+    """A step of more than ``P_max + 1`` token positions: a stream's one-token
+    row beside a direct client's three-token row, at ``P_max = 2``, on a
+    server whose ``max_model_len`` admits the multi-token input. The forward
+    returns a slice of the fixed forward-return buffer, one element per token
+    position; core's sampling gather (``logits_indices``) picks each row's
+    last position, and only the multi-token row's request fails."""
+    from support import txg_steps as steps
+    from support import txgcap_harness as t
+
+    env = on_cuda(startup=True, lookahead=0, n=2, max_num_seqs=2)
+    assert int(env.vllm_config.model_config.max_model_len) >= 4
+    ring = env.state._ring
+    p_max = int(ring.max_rows)
+    assert p_max == 2
+    stream = t.stream_unit(env, "one")
+    wide = steps.with_tokens(
+        t.stream_unit(env, "wide"),
+        int(env.config.audio_chunk_token_id),
+        int(env.config.audio_chunk_token_id),
+    )
+    hidden, _ = steps.token_step(
+        env.runner, stream, wide, counts={"wide": 3}, handles={"one": 1, "wide": 2}
+    )
+    assert hidden.shape[0] == 4 > p_max + 1
+    assert hidden.data_ptr() == ring.forward_return.data_ptr()
+    statuses, failed = env.runner.commit_log[-1]
+    assert failed == {"wide"}, failed
+    assert statuses["one"] == 0
+    assert env.runner.failed_log[-1] == {"wide"}
+    assert env.runner.label_log[-1]["one"], "the one-token row emitted nothing"
+
+
 # @spec TXG-EXEC-006, TXG-EXEC-007, TXG-EXEC-011
 def test_one_host_to_device_copy_per_covered_step(on_cuda, monkeypatch):
     env = on_cuda(startup=True, lookahead=0, n=N)

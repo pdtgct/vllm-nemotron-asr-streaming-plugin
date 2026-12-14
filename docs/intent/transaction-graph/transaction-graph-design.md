@@ -14,20 +14,26 @@ decoder already replay their own segment graphs, captured at the encoder capture
 decoder tiers (`registration`, Segment arms). The step stays bound by host dispatch around them:
 the gathers, the frontend, the staging into the segment graphs' inputs, the projection of the
 decoder's labels into the step's outputs and the scatters back to the pages run as eager
-operations. This component captures that glue as CUDA graphs and runs each step as a **step
-chain** of four graph launches with no host work between them:
+operations. This component captures that glue, with the segments' kernels, as one CUDA graph per
+live CHUNK-row count, a **cell**, and runs each covered step as one launch with no host work
+around it beyond the arena upload and two static-input copies. The cell keyed `(g, "chunk", K)`,
+for the server's geometry `g` and a count `K` from 1 to `N` (Cells), records the whole streaming
+transaction over exactly `K` CHUNK rows:
 
-| Launch | Graph | Work |
-| --- | --- | --- |
-| 1 | `Pre(S)` | gathers each row's state from its page (a fresh row's zero-initial state from the null page), reads the stream's failure mark, runs the frontend, stages the bucket's rows into the encoder entry of size `S`, and stages the decoder's inputs other than its frames |
-| 2 | `E(S)` | the encoder segment graph of size `S`, which also writes its valid frame prefix into the decoder's frame input |
-| 3 | `D(t(S))` | the decoder segment graph at tier `t(S)` |
-| 4 | `Post(S)` | the projection and the step's per-row outputs (the label payload, `num_sampled`, the failure flag and the status) written into the step's output slot, then the predicated scatters |
+| Work, in order | Detail |
+| --- | --- |
+| prepare-to-encoder glue | gathers each row's state from its page (a fresh row's zero-initial state from the null page), reads the stream's failure mark, runs the frontend, and stages the rows into the storage of the encoder entry of size `S(K)`, with masked rows `K` to `S(K) − 1` |
+| encoder segment | the encoder's kernels over that entry's storage, recorded flat in the cell |
+| decoder segment | the dense decoder's kernels over the storage of the entry at tier `t(K)`, staged by the decoder's own staging and recorded flat in the cell |
+| decoder-to-scatter glue | the projection and the step's per-row outputs (the label payload, `num_sampled`, the failure flag and the status) written into the step's output slot, then the predicated scatters |
 
-`Pre(S)` and `Post(S)` form one **cell**, keyed by the server's geometry and the encoder capture
-size `S` (Cells). `E(S)` and `D(t(S))` are the segment graphs that `registration` captures; the
-chain replays them unchanged, so the encoder kernels are recorded once, by the segment graph,
-rather than once per cell, and both graphed encoder arms run under the option.
+The cell launches no nested graph; the segment entries `E(S(K))` and `D(t(K))` that
+`registration` captures serve the graphs-off step and the cell's eager capture reference. A cell
+holds no pad row. The four-launch structure the design chose on 2026-12-12, per-S cells with
+`Pre(S)` and `Post(S)` graphs around the segment graphs and pad rows, is Future roadmap item
+*per-S cells* (lead ruling, 2026-12-13). Sections below that still name `Pre`, `Post`, `E(S)`,
+`D(t(S))` launches, inter-launch buffers or pad rows describe that item; for the landed code read
+the cell at `K`, `E(S(K))` and `D(t(K))`.
 
 The option is `transaction_graph_populations`, off by default. The cells are captured through
 vllm#67583's model-state capture hook (`capture_cudagraphs`), into core's graph pool, on core's
@@ -59,7 +65,7 @@ flag in `SamplerOutput` (`interface.py:359-366`), the runner zeroes on the devic
 row outside the row bound (`vllm/v1/worker/gpu/model_runner.py:2445-2452`), and the runner copies
 the failure flags to the host on its output-copy stream after `postprocess_state` returns
 (`model_runner.py:2550-2552`; `vllm/v1/worker/gpu/async_utils.py:199-213`). This component writes
-those outputs inside `Post(S)` into the slot that contract assigns the step, and adds no host
+those outputs inside the cell into the slot that contract assigns the step, and adds no host
 transport of its own.
 
 **Evidence.** The quantitative figures in this design are unpublished project measurements; the
@@ -106,8 +112,8 @@ computed, so a malformed value such as `63` or `null` is refused, never silently
 function, `transaction_graphs_on`, in the module of the configuration checks, implements this
 predicate; `registration`'s checks, hooks, dependency gate and memory contributors call it too.
 
-The largest entry, `N`, fixes the cell inventory: one cell at every encoder capture size `S` up to
-`S(N)`, the smallest capture size at least `N` (Cells). The other entries change no capture; they
+The largest entry, `N`, fixes the cell inventory: one cell at every count from 1 to `N`
+(Cells). The other entries change no capture; they
 are validated and recorded in the configuration identity, so `[63]` and `[1, 31, 63]` capture the
 same cells. Example (320 ms, `max_num_seqs` 64):
 
@@ -194,106 +200,62 @@ option changes exactly one setting.
 
 ### Launches
 
-A covered step of `K` CHUNK rows at the server's geometry replays the cell at `S = S(K)` with the
-segment graphs `E(S)` and `D(t(S))` between its two graphs. `t(S)` is the decoder tier the
-graphs-off step uses for `K` rows: the smallest tier at least `K`
-(`vllm_nemotron_asr_streaming/nemotron_asr/decode_graph.py:23-33`). The bucket holds the step's
-`n = K` live CHUNK rows in bucket rows `0` to `n − 1`; its pad rows are bucket rows `K` to `S − 1`.
-This design writes `n` for the live rows of a bucket and `K` for the step's CHUNK count.
+A covered step of `K` CHUNK rows at the server's geometry replays one cell, the cell keyed
+`(g, "chunk", K)`, `g` being the geometry index of the server's lookahead. The cell is one CUDA
+graph of the whole streaming transaction over exactly `K` CHUNK rows (`advance.model_rows_body`
+and its predicated scatters), captured flat: the encoder and decoder segments run inside it as
+their kernels, over the storage of the entries the graphs-off step replays for `K` rows, `E(S(K))`
+and `D(t(K))`, and the cell launches no nested graph. `t(K)` is the decoder tier the graphs-off
+step uses for `K` rows: the smallest tier at least `K`
+(`vllm_nemotron_asr_streaming/nemotron_asr/decode_graph.py:23-33`). The cell's work, in order:
 
-- **`Pre(S)`** reads the step arena (Step arena). For each of the `S` bucket rows it gathers the
-  row's state by its block ID (a fresh row's zero-initial state from the null page; a pad row's
-  from block 0), reads the failure mark on the row's page, runs the frontend, and stages the rows
-  into the encoder entry of size `S` in the geometry's encoder bank: live rows into rows `0` to
-  `n − 1`, pad rows `n` to `S − 1` written as REG-MEM-031's masked rows (zero mel, caches, output
-  offsets and prompt index; `valid` 0; `out_lengths` 0; `mel_lengths` the full mel width). It
-  stages every decoder input other than the frames for all `t(S)` decoder rows: the gathered
-  predictor state and last label for the live rows, and for rows `n` to `t(S) − 1` the values the
-  dense decoder's own staging writes for its pad rows (zero lengths, zero `h` and `c`, the blank
-  label; `decode_graph.py:534-546`). It zeroes rows `S` to `t(S) − 1` of the decoder's frame input
-  (Pad rows).
-- **`E(S)`** is the encoder segment graph of size `S`. With the option on, its captured output copy
-  (`vllm_nemotron_asr_streaming/nemotron_asr/encoder_execution.py:1460-1461`) also writes the valid
-  frame prefix, `conditioned[:, :L + 1]` for lookahead `L`
-  (`vllm_nemotron_asr_streaming/nemotron_asr/advance.py:1455-1461`), into rows `0` to `S − 1` of
-  `D(t(S))`'s frame input (Encoder-to-decoder handoff).
-- **`D(t(S))`** is the dense decoder's segment graph at tier `t(S)`, replayed unchanged.
-- **`Post(S)`** reads the decoder's outputs and the encoder's updated caches, builds each live row's
-  projection and outputs, writes the label payload, `num_sampled` (a count above the row bound
-  for an over-bound row), the failure flag and the status of every row of the step into the step's output slot, writes the
-  rejected-row output for each planning-failed row, and runs the predicated scatters (Failure
-  mark).
+- reads the step arena (Step arena) and, for each of its `K` rows, gathers the row's state by its
+  block ID (a fresh row's zero-initial state from the null page), reads the failure mark on the
+  row's page and runs the frontend over the `K` rows;
+- stages the rows into rows `0` to `K − 1` of the storage of `E(S(K))` and rows `K` to `S(K) − 1`
+  as REG-MEM-031's masked rows, by the code a served padded replay of that entry runs, and runs
+  the encoder's kernels;
+- stages the decoder's inputs for all `t(K)` decoder rows by the dense decoder's own staging (the
+  live rows' gathered predictor state, last label and frames; for rows `K` to `t(K) − 1` zero
+  lengths, zero `h` and `c` and the blank label, `decode_graph.py:534-546`), which writes the frame
+  input in full, and runs the decoder's kernels;
+- builds each live row's projection and outputs, writes the label payload, `num_sampled` (a count
+  above the row bound for an over-bound row), the failure flag and the status of every row of the
+  step into the step's output slot, writes the rejected-row output for each planning-failed row,
+  and runs the predicated scatters (Failure mark).
 
-No host work runs between the launches: the host issues the arena upload, the two static-input
-copies and the four launches on the runner stream in that order, and returns. The graphs join by
-sequential replay, not by nesting, because a graph launch nested inside a capture fails to
-capture (an unpublished project measurement on an earlier copy of this model).
+No host work runs between the arena upload, the two static-input copies and the launch: the host
+issues them on the runner stream in that order and returns. The cell has no pad row: its rows are
+exactly the step's `K` CHUNK rows, and the only padding is the encoder's masked rows and the
+decoder's padding rows, which the graphs-off step stages for `K` rows in the same way.
 
-**`t(S) = t(n)`.** Under `encoder_capture_sizes` `"vllm"` the capture sizes are 1, 2, 4, the
-multiples of 8 below 256 and of 16 from 256, each below `max_num_seqs`, and `max_num_seqs`
-(`vllm_nemotron_asr_streaming/capture_sizes.py:72-73`); the decoder tiers are the powers of two
-below `max_num_seqs` and `max_num_seqs` (`decode_graph.py:23-33`). Every tier is therefore a
-capture size, so for `n` live rows `n ≤ S(n) ≤ t(n)`, and `t(S(n)) = t(n)`. Under `"exact"`,
-`S(n) = n`. The chain therefore runs the decoder tier the graphs-off step runs, for every `n`.
+Cells keyed by encoder capture size, with a prepare-to-encoder graph and a decoder-to-scatter
+graph around the segment graphs and pad rows filling the bucket to `S(K)`, are Future roadmap
+item *per-S cells*.
 
-### Encoder-to-decoder handoff
-
-The encoder graph writes its own stable `conditioned` buffer
-(`encoder_execution.py:1444-1461`), and the decoder graph reads a separate frame input that the
-graphs-off path zeroes and refills before every call (`decode_graph.py:300-306, 534-546`). `Pre`
-cannot copy a result that `E` has not produced. With the option on, `E(S)`'s captured copy also
-writes the valid frame prefix into rows `0` to `S − 1` of `D(t(S))`'s frame input; `D` is not
-recaptured and the chain gains no launch. `E(S)` keeps writing its bank as well, which the
-graphs-off path and the eager reference read. When the graphs-off path runs with the option on,
-the decoder's staging overwrites the frame input in full before its replay, so the extra copy
-changes no graphs-off result. Decisions & Alternatives records the rejected handoffs.
-
-### Pad rows
-
-| Rows of the decoder's frame input | Value | Written by |
-| --- | --- | --- |
-| `0` to `n − 1` | the live rows' valid frame prefix | `E(S)` |
-| `n` to `S − 1` | zero | `E(S)`: the transition zeroes every frame at or past `out_lengths`, which is 0 for a masked row (`encoder_execution.py:1950-1955`) |
-| `S` to `t(S) − 1` | zero | `Pre(S)` |
-
-One `D(t)` serves every `S` with `t(S) = t`, so a larger `S'` with the same tier leaves its rows
-`S` to `S' − 1` nonzero; `D` cannot zero them, because it does not know `S`. `Pre(S)` and `E(S)`
-both know `S` at capture. `Pre(S)` owns the zeroing, so `E`'s change stays one copy. The other
-decoder inputs (`enc_lengths`, `h`, `c`, `last_label`) are staged by `Pre(S)` for all `t(S)` rows.
-
-### Step arena, static inputs and inter-launch buffers
+### Step arena and static inputs
 
 The binding owns, outside the graph pool, buffers that every cell reads or writes at fixed
 addresses. `P_max` is `registration`'s largest planned step, `min(max_num_seqs,
 max_num_batched_tokens)` (`registration`, Output ring); this component uses that one definition.
 
-- **Step arena.** One device buffer holding, for the `S(N)` bucket rows, every int64 and bool
-  vector `Pre` and `Post` read: each row's input position, output position, block ID (block 0 for a
-  pad row), fresh bit, live bit, admitted prompt row, per-row cadence frames and endpoint fields;
-  for the `P_max` step positions, the planned-rejection mask; and the step's output-slot index
-  (Output ring). A cell at `S` reads the first `S` bucket rows. The host packs the arena into a
-  pinned host buffer and uploads it with one host-to-device copy (Host arena ring).
-- **Input and output positions.** A live row's input position and output position are both its
-  step position. A pad row's input position is the first live CHUNK row's step position, and its
-  output position is the slot's scratch row `P_max`. A covered step has at least one CHUNK row, so
-  that position exists. It is a valid CHUNK envelope, so the masked pad row's frontend runs on
-  well-formed input. The frontend's gathers clamp their indices
-  (`vllm_nemotron_asr_streaming/nemotron_asr/frontend.py:128, 133`), but nothing tests their
-  values on arbitrary envelope bits such as a planning-failed row's. The output position is
-  defined in `registration`, Output ring. The two fields stay separate, so the scratch index never
-  becomes a gather index. `Post` selects the rejected-row constants for every pad row before it
-  stores, so every store to the scratch row writes the same bits; the sampler's views exclude
-  that row.
+- **Step arena.** One device `int64` buffer holding, for up to `N` arena rows (the step's live
+  CHUNK rows in ascending step position), every per-row vector the cell reads: block ID, step
+  position, fresh bit, geometry, admitted and prior prompt rows, per-row cadence frames, endpoint
+  fields and the label-confidence bit, then the rows' initial books; the step's output-slot index
+  (Output ring); and, for the `P_max` step positions, the planned-rejection mask. The cell at `K`
+  reads the first `K` arena rows. The host packs the arena into a pinned host buffer and uploads it
+  with one host-to-device copy (Host arena ring).
 - **Step static inputs.** `ids_static[P_max]` and `embeds_static[P_max, H]`, `H` being the carrier
-  width. Before the launches, two device copies write the step's `input_ids` and `inputs_embeds`
-  into their first `P` rows; `Pre` gathers the bucket rows by the arena's input positions.
-- **Inter-launch buffers.** Every tensor one launch writes and a later launch reads is
-  binding-owned or segment-binding-owned storage at a fixed address: the encoder bank and the
-  decoder's inputs and outputs belong to the segment bindings; the gathered state, failure marks
-  and frontend results that `Post` reads are binding-owned, sized at `S(N)` rows. No graph-pool
-  intermediate is live across a launch boundary.
+  width. Before the launch, two device copies write the step's `input_ids` and `inputs_embeds`
+  into their first `P` rows; the cell gathers its rows by the arena's step positions.
+- **Constant row vectors.** The all-true CHUNK mask, the all-false rejection mask and the row
+  index, each of `N` rows, which the cell at `K` reads in their first `K` rows.
+- **Intermediates.** A cell's gathered state, failure marks and frontend results are internal
+  allocations of its one graph; no graph-pool intermediate is live across a launch boundary, and
+  the encoder bank and the decoder's inputs and outputs belong to the segment bindings.
 
-The device arena, the static inputs and the inter-launch buffers are single. **Runner-stream
+The device arena and the static inputs are single. **Runner-stream
 ordering invariant:** every write and read of them, by a covered step's upload, copies and launches
 or by a graphs-off step's segment-graph staging, is issued on the runner stream, so each step's
 accesses follow every earlier step's. A graphs-off step does not read the arena, and it writes the
@@ -313,17 +275,17 @@ every step's outputs and pages to equal the same steps run one at a time.
 5. the prepare phase over the whole row plan, which packs the arena into the next pinned host
    buffer after waiting on that buffer's event;
 6. the signature of the needed cell;
-7. the cell's graph objects and the segment graph entries `E(S)` and `D(t(S))`;
+7. the cell's graph object;
 8. the arena upload and the static-input copies;
-9. the launches `Pre(S)`, `E(S)`, `D(t(S))`, `Post(S)`;
+9. the cell's launch;
 10. the counters.
 
 A call declined at step 4 or 6 increments its fallback counter and returns for the graphs-off
 transaction. A call while the binding is latched raises at step 1 (Failure containment), leaving
 the latch set and running neither path. A call before verification passed raises at step 2, naming
 the lifecycle defect and running neither path, without latching the binding. An exception at step
-3 or 7 latches the binding and propagates; a missing `E(S)` or `D(t(S))` entry at step 7 is one such case, as is a
-missing entry found by post-warmup check 3. At step 4, 5, 6 or 8 an exception propagates with
+3 or 7 latches the binding and propagates; a cell graph lost after classification at step 7 is one such case, as is a
+missing graph found by post-warmup check 3. At step 4, 5, 6 or 8 an exception propagates with
 resident state unchanged and the binding unlatched; from step 9 on it latches the binding and
 propagates. On the target core every exception that leaves the forward or a model-state method
 ends the engine (`registration`, Exceptions), so "unlatched" describes the binding, never a
@@ -336,8 +298,8 @@ launch, and a covered step allocates no device memory.
 
 The arena lists the bucket's live rows in ascending step position, which is the order of the
 graphs-off transaction's CHUNK bucket, so the frontend, encoder and decoder see the same rows in
-the same order. `Post` writes each live row's outputs at its output position in the output slot,
-and each pad row's at the scratch row, so the slot is in row order when the chain finishes. A planning-failed row's position receives the
+the same order. The cell writes each live row's outputs at its step position in the output slot,
+so the slot is in row order when the cell finishes. A planning-failed row's position receives the
 rejected-row output and a set failure flag through an elementwise select on the arena's
 planned-rejection mask over all `P_max` positions, a fixed-shape operation.
 
@@ -345,58 +307,52 @@ planned-rejection mask over all `P_max` positions, a fixed-shape operation.
 
 ### Cells
 
-A cell is `(geometry, S)`: `geometry` is the server's lookahead (0, 1, 3, 6 or 13 for 80, 160,
-320, 560 or 1120 ms) and `S` an encoder capture size at most `S(N)` (REG-MEM-029). The model
-captures one cell at each such size. Under the default `"vllm"` sizes and `N = max_num_seqs`, that
-is 11 cells at 64 rows and 51 at 512; under `"exact"` it is one cell at every count from 1 to `N`.
-A cell at `S` serves every step whose `K` has `S(K) = S`; the live bit in the arena marks bucket
-rows `K` to `S − 1` as pad rows.
+A cell is keyed `(g, "chunk", K)`: `g` is the geometry index of the server's lookahead (0 to 4 for
+lookahead 0, 1, 3, 6 and 13, that is 80, 160, 320, 560 and 1120 ms), `"chunk"` the one cell kind,
+and `K` a live CHUNK-row count. The model captures one cell at each count from 1 to `N`, whatever
+the served `encoder_capture_sizes`: 64 cells at `N` 64. The cell at `K` serves every step with `K`
+CHUNK rows, whatever its planning-failed rows; it writes the output ring slot its step took, and
+the planning-failed rows' positions through its rejected-row select.
 
 ### Equality with the graphs-off step
 
-**Claim.** For a one-token row plan `R` of `K` CHUNK rows and any planning-failed rows, the chain
-with the cell at `S(K)` and the graphs-off transaction `T(R)` agree bit for bit at every row: the
+**Claim.** For a one-token row plan `R` of `K` CHUNK rows and any planning-failed rows, a replay
+of the cell at `K` and the graphs-off transaction `T(R)` agree bit for bit at every row: the
 outputs in the output slot and every resident page of the row's slot.
 
 **Proof sketch.**
 1. The prepare phase runs once on `R` in both paths and produces the same host vectors.
-2. The encoder runs the entry of size `S(K)` with the same live rows and the same masked rows in
-   both paths (REG-MEM-031), in the same graph, so it receives identical tensors and runs the same
-   kernels.
-3. The decoder runs `D(t(K))` in both paths (`t(S(K)) = t(K)`), with identical frames (Pad rows)
-   and identical other inputs: the live rows' state, and the pad values the dense decoder's own
-   staging writes.
+2. The encoder runs over the storage of the entry of size `S(K)` with the same live rows and the
+   same masked rows in both paths (REG-MEM-031), staged by the same code, so it receives identical
+   tensors and runs the same kernels.
+3. The decoder runs over the storage of `D(t(K))` in both paths, staged in full by the dense
+   decoder's own staging, so it receives identical frames and identical other inputs: the live
+   rows' state, and the padding values that staging writes.
 4. The gathers, the failure-mark read, the projection, status and the label payload are row-local:
    a gather by the row's own block ID or of the null page, an elementwise operation along the row
    axis, or a reduction along a non-row axis.
 5. Each predicated scatter writes a row's own page under its own status. Pages are unique across
    `R`, so the scatters touch disjoint pages.
-6. The frontend runs over `S` rows in `Pre(S)` and over `K` rows in the graphs-off transaction.
-   Its batched operations, the short-time Fourier transform and the mel filter-bank product
-   (`vllm_nemotron_asr_streaming/nemotron_asr/frontend.py:358-369`), must give each live row the
-   same bits at both row counts. This design requires that property, and the oracle tests below
-   check it at every cell size; it is not established outside batch-invariant mode
-   (Open Questions, Deferred 1).
+6. The frontend runs over the same `K` rows in both paths.
 
 The argument fails if the glue gains a cross-row operation, if the decoder tier is keyed by
-anything but the CHUNK count, if two rows could share a page, or if the frontend's per-row bits
-depend on the row count; the tests below detect each. `encoder_capture_sizes` `"exact"` (`S = K`)
+anything but the CHUNK count, or if two rows could share a page; the tests below detect each. `encoder_capture_sizes` `"exact"` (`S = K`)
 is a padding-free reference: its transcripts equal the `"vllm"` run's, but it is not a bitwise
 control for it, because the encoder runs at another size (REG-MEM-034 governs that comparison under
 batch-invariant mode).
 
 **Tests.**
-- *Cell equals graphs-off step.* At every `S` up to `S(N)`, for `K = S` and for every `K` with
-  `S(K) = S` and `K < S`, a replay equals `T` of the same plan with block indices, row orders,
+- *Cell equals graphs-off step.* At every `K` from 1 to `N`, a replay equals `T` of the same plan with block indices, row orders,
   prompts and freshness that differ from the capture rows, outputs and pages compared bit for bit.
-- *Cell equals the exact-count reference.* At the same plans, a replay equals the chain run with
-  the encoder and decoder segment graphs replayed by the uncaptured glue at `K` rows, which is the
-  arithmetic of an exact-count cell.
-- *Decoder handoff.* After `E(S)`, rows `0` to `n − 1` of `D(t(S))`'s frame input hold `E`'s valid
-  prefix and rows `n` to `t(S) − 1` hold zero, when a larger cell sharing the tier ran first and
-  left those rows nonzero.
-- *Live rows only.* `Post(S)` scatters only live rows: pad rows and planning-failed rows leave every
-  page as `Post` found it, and block 0 is never written.
+- *Cell equals its eager reference.* At the same plans, a replay equals the same work run eagerly
+  at `K` rows with the encoder and decoder segment graphs replayed by their bindings.
+- *Decoder frames.* After the encoder runs in the cell at `K`, rows `0` to `K − 1` of the decoder's
+  frame input hold the valid prefix and rows `K` to `t(K) − 1` hold zero, when a larger cell
+  sharing the tier ran first and left those rows nonzero.
+- *Live rows only.* The cell scatters only live rows: planning-failed rows leave every page as the
+  cell found it, and block 0 is never written.
+- *Split steps.* A step whose CHUNK rows sit beside planning-failed rows equals `T`: the cell at
+  `K` writes the rejected-row output at the planning-failed rows' positions.
 - *Fresh rows.* With the recycled pages of fresh rows filled with sentinel patterns (NaN, ±Inf,
   random bits) as the transaction starts, the failure mark among them set, every output and status
   equals the run with zeroed pages.
@@ -405,14 +361,15 @@ batch-invariant mode).
 
 `classify` reads the CPU row plan and returns the cell the step needs, or the reason it has none.
 A scheduled step with at least one CHUNK row, not in the memory-profile mode, is **covered** when
-it is a one-token step, `K ≤ S(N)` and the cell at `S(K)` holds a graph whose signature matches the
+it is a one-token step, `K ≤ N` and the cell at `K` holds a graph whose signature matches the
 step. A step that is not covered runs wholly as the graphs-off transaction and is counted under
-`(reason, K)`:
+`(reason, kind, count)`, with `kind` `"chunk"` and `count` `K` for `chunk-uncovered`, `uncaptured`
+and `signature`, and `None` for both otherwise:
 
 | Reason | Meaning |
 | --- | --- |
 | `multi-token` | the step holds a multi-token row, which planning failed; assigned before every other reason. The cells address rows by step position, which equals the token position only in a one-token step. Only a direct engine client produces such a step |
-| `chunk-uncovered` | `K > S(N)`; reachable only with `N` below the admission limit |
+| `chunk-uncovered` | `K > N`; reachable only with `N` below the admission limit |
 | `signature` | the cell's structural inputs differ from the captured ones (named field) |
 | `uncaptured`, `empty`, `memory-profile` | a needed cell with no graph, no real rows, or the profile transaction; defensive and unreachable: startup captures every cell, the model state runs no transaction for a cleanup-only or all-failed step, and the profile transaction runs on a profiling dummy step, which never calls `execute` |
 
@@ -538,8 +495,9 @@ transaction of the same row plan bit for bit.
 - **Valid-input cases**, which plugin-packed streams and route-delivered files produce: a stream's
   first row among continuing rows; a regular chunk; a silent chunk that emits no label; a final
   tail with samples; an empty final tail (zero samples, `final_tail` set); a one-chunk stream
-  (first and final in one row); and, at every cell with `S > 1`, a step with `K < S` pad rows.
-  Qualification workloads cover them (Workloads).
+  (first and final in one row); and a split step, whose `K` CHUNK rows sit beside planning-failed
+  rows. Qualification workloads cover them (Workloads); on input-driven streams their split steps
+  take the planning-failed rows from a test-only injection (Workloads, Minimum case coverage).
 - **Fault cases**, which valid input never produces: a final tail of at least one chunk's samples,
   rejected while the other rows commit; a row whose page carries the failure mark; a row after its
   stream's final tail; planning-failed rows beside CHUNK rows. The fault-injection procedure
@@ -909,10 +867,10 @@ the scratch it reads in full before reading it, the pad rows included (TXG-FAIL-
   `VLLM_ALLOW_INSECURE_SERIALIZATION=1` in the engine's environment). It raises if it cannot reach
   the model, so an unreachable model is never mistaken for the option being off.
 - **Capture record** (per worker): the configuration identity, which names the geometry, the
-  resolved `encoder_capture_sizes`, `S(N)` and `B`; the figures and settings of Measurement for
+  resolved `encoder_capture_sizes`, `N` and `B`; the figures and settings of Measurement for
   both captures; the effective cache values that decided whether a profiling capture was
   required; the margin's figures; and capture and verification seconds.
-- **Log lines**: one INFO line per capture (cells, `N`, `S(N)`, call and transaction totals,
+- **Log lines**: one INFO line per capture (cells, `N`, call and transaction totals,
   transient peak, capture time); the WARNING lines of Graph memory and of the first `signature`
   fallback; one INFO line when post-warmup verification passes; one INFO line at shutdown with
   replays and fallbacks by reason.
@@ -926,23 +884,21 @@ option adds only:
 
 | Part | Size | Status |
 | --- | --- | --- |
-| `Pre(S)` and `Post(S)` per cell | gathers, frontend, staging, projection and scatters at `S` rows; no encoder or decoder kernels | unmeasured; cross-cell reuse under largest-first capture unknown |
-| `E(S)`'s handoff copy | one captured copy per encoder capture size | negligible against the encoder graph |
-| Inter-launch buffers | the glue's fixed tensors at `S(N)` rows | allocated in each capture, inside its call total |
+| One graph per cell | gathers, frontend, staging, the encoder's and decoder's kernels, projection and scatters at `K` rows | unmeasured; cross-cell reuse under largest-first capture unknown |
 | Output ring | `B` slots of `P_max` rows (`registration`'s contract) | owned by `registration`; allocated with the option on or off |
-| Step arena, static inputs | the arena at `S(N)` and `P_max` rows; `B + 1` pinned host buffers; `ids_static[P_max]`, `embeds_static[P_max, H]` | allocated in each capture |
+| Step arena, static inputs | the arena at `N` and `P_max` rows; `B + 1` pinned host buffers; `ids_static[P_max]`, `embeds_static[P_max, H]` | allocated in each capture |
 | Charged margin `m` (profiling capture only) | 64 MiB starting value | design value |
 
-Because the encoder and decoder kernels are recorded once, by the segment graphs, a cell holds
-only glue. A flat cell per count, which records the encoder's kernels again in every cell, held
-about 1.96 GB for nine cells at 80 ms in the prototype.
+A cell records the encoder's and decoder's kernels again, so graph memory grows with `N`: a flat
+cell per count held about 1.96 GB for nine cells at 80 ms in the prototype. The first A40
+measurement decides whether Future roadmap item per-S cells is needed.
 
 **Measurement plan.** The first A40 run at 320 ms records, for both captures, the call and
 transaction totals, per-cell growth, the transient peak, `m`, `r`, the absorbed rounding and the
 capture time, at `max_num_seqs` 64 with `N` 32 and 64.
 
 **Choosing `N`.** Tier 5 runs with `N` equal to the admission limit, so no served step is
-`chunk-uncovered`. A deployment may choose a smaller `N` to save graph memory; steps above `S(N)`
+`chunk-uncovered`. A deployment may choose a smaller `N` to save graph memory; steps above `N`
 then run graphs-off and are counted. Graph memory and the KV blocks it costs are reported and
 judged on net effect, with no fixed ceiling (Pete, 2026-12-12).
 
@@ -986,8 +942,15 @@ same-configuration runs. Ready time, graph memory and KV blocks are reported for
   zero-sample file, one shorter than one chunk, then test-clean utterances from the same
   permutation.
 - **Minimum case coverage.** The record counts steps by case. `Q` at concurrency `N` needs every
-  cell replayed, every cell with `S` above its predecessor size by more than one replayed at least
-  once with `K < S`, and at least 50 steps with a fresh row among continuing rows; `M` needs at
+  cell replayed, at least 200 split steps, and at least 50 steps with a fresh row among continuing
+  rows. Every plugin-packed row of an input-driven stream is a CHUNK row, so `Q` and `M` take
+  their split steps' planning-failed rows from a test-only planning-failure injection
+  (`tests/support/planning_faults.py`): under a preregistered rule, the last row of every step
+  whose index is a multiple of the injection period (6) and that holds at least two rows fails at
+  planning as a fault of its own request does, that request alone fails, its stream retires and a
+  fresh stream takes its slot. The rule reads only the schedule, so a `B_hook` replay of the run's
+  clock injects the same rows. Only tests construct the injection; no serve option, environment
+  variable or `extra_args` field reaches it, and a test checks that no plugin module names it; `M` needs at
   least 100 steps containing a file's row and at least one step of each valid-input case of
   Exactness obligations for masked rows. Fault cases are not drawn from seeds; the fault-injection
   procedure constructs them. A run lacking a required case is void: it is reported, and the next
@@ -1026,7 +989,7 @@ figure comes from a run with that headroom.
   plan bit for bit, in outputs and resident state, and the run records zero fallbacks.
 - **(ii) Exactness on `M`.** The same, with files in flight.
 - **(iii) Uncovered steps.** On a server with `max_num_seqs` 64 and `N` preregistered as 48
-  (`S(48) = 48` under `"vllm"` sizes, so `K` from 49 to 64 is uncovered), steps with `K > S(N)`
+  (so `K` from 49 to 64 is uncovered), steps with `K > N`
   fall back with `chunk-uncovered`, with the expected fallback count and outputs equal
   to the graphs-off transaction's. These steps hold only CHUNK rows.
 - **(iv) Memory and installed-engine checks** under three engine configurations: a fixed
@@ -1055,7 +1018,7 @@ evidence for the failure rules. They add no tier 5 clause. A failure in either i
 blocks release, as any failing test does. Both run at each qualified geometry on the qualification
 build.
 
-**Recovery.** A test-only fault hook raises after `Pre(S)` returns, while another step is
+**Recovery.** A test-only fault hook raises after a covered step's cell launch returns, while another step is
 outstanding under asynchronous scheduling. The binding latches and the client sees
 `EngineDeadError`. A fresh engine with the same configuration then captures, passes post-warmup
 verification and serves a stream whose transcript equals `B_hook`'s. Phase 4 builds the hook as
@@ -1092,8 +1055,10 @@ the transaction and a continuing row's page receives no write before it. Error c
 
 **Row-bound overflow** is not constructed here. One row emits at most the row bound's 141 labels
 at every geometry (`registration`, Row bound), so no input at the captured shapes exceeds it. A
-unit test forces `Post`'s `num_sampled` above the bound through a test-only override. It expects the
-stream to end with `row_bound_exceeded` and core to set the row's count to 0.
+unit test forces one row's label count above the bound (142 at 141) through a test-only override,
+graphs-off and in a cell, and expects identical bits, the count unclamped in `num_sampled` with
+the failure flag and mark set, the stream to end with `row_bound_exceeded` and core to set the
+row's count to 0.
 
 ### Preregistration
 
@@ -1146,7 +1111,7 @@ This component owns the option's sections of the user manual (`docs/manual.md`) 
 `--max-num-seqs` and `N` that geometry's tier 5 run used. It states that a fixed budget must leave
 room for the graphs, which the startup log reports, and that under core's default sizing the KV
 cache is sized after the captures; the limits (one geometry per server; `N` bounded by
-`max_num_seqs` and the admission limit; steps above `S(N)` CHUNK rows and steps with a
+`max_num_seqs` and the admission limit; steps above `N` CHUNK rows and steps with a
 multi-token row run graphs-off and are counted, while steps with an endpoint policy replay their
 cells; refused under
 `--enforce-eager` and with an eager segment arm); that the option is opt-in at every geometry; and
@@ -1260,23 +1225,23 @@ engine.
 | Decision | Chosen | Alternatives Considered | Rationale |
 |----------|--------|------------------------|-----------|
 | Graph hook | #67583's model-state capture hook, with core's runner at NONE (Pete, 2026-12-12) | Core's runner graphs (FULL_DECODE_ONLY) in this port; PIECEWISE through breakable graphs | #67583 is core's graph hook for model state, and keeping it open to graph optimizations is a standing direction (Pete, 2026-11-14). The model state reports `AttentionCGSupport.NEVER`, a decision in force for this port; core's runner graphs need a capture-capable `prepare_dummy_inputs` and `prepare_attn`, and `prepare_dummy_inputs` raises (`model_state_v2.py:1314-1320`), and they follow as M2 (Future roadmap) |
-| Step structure | Four launches: `Pre(S)`, `E(S)`, `D(t(S))`, `Post(S)`, with separate encoder and decoder graphs (Pete, 2026-12-12) | One flat cell per step shape that records the encoder and decoder kernels inside it; nested graph launches | A flat cell records the encoder's kernels again in every cell (about 1.96 GB for nine prototype cells at 80 ms) and cannot hold the compiled encoder; nested launches fail capture. The chain replays the segment graphs unchanged and admits both graphed encoder arms, at the cost of three more launches than a flat cell |
-| Cell key | The encoder capture size `S` | Exact CHUNK count `K` | The graphs-off step already pads its encoder to `S(K)` and its decoder to `t(K) = t(S(K))`, so an `S`-keyed cell runs the same arithmetic. Exact-count keys need up to 512 cells at 512 streams against 51 at `S`; their one advantage, independence from the glue's row-count behaviour, is checked by test instead (Equality with the graphs-off step) |
-| Encoder-to-decoder handoff | `E(S)`'s captured copy also writes the valid frame prefix into rows `0..S−1` of `D(t(S))`'s frame input | `D` reads `E`'s bank directly as the strided prefix `conditioned[:, :L+1]`; a separate copy as a fifth launch | The retargeted copy needs no recapture of `D` and no extra launch. Reading the bank directly would recapture `D` over the bank's address and strides for the option alone, so the graphs-off decoder and the chain's would differ. A fifth launch adds host dispatch, the cost this component exists to remove |
-| Pad rows `S..t(S)−1` of the decoder's frames | Zeroed by `Pre(S)` | Zeroed by `E(S)`; by `D` | One `D(t)` serves every `S` with that tier, so it cannot know `S`. `E(S)` could zero them, but that adds a second change to a segment graph that `registration` owns; `Pre(S)` is this component's graph and already stages the decoder's other inputs. Rows `n..S−1` need no zeroing: the transition masks every frame at or past `out_lengths` |
+| Step structure | This release: one flat cell per live CHUNK-row count, the encoder and decoder kernels recorded inside it, one launch per covered step (lead ruling, 2026-12-13, on Stage 3 of the input-driven port as built). Target: four launches `Pre(S)`, `E(S)`, `D(t(S))`, `Post(S)` (Pete, 2026-12-12), now Future roadmap item per-S cells | Nested graph launches | Stage 3 built and verified count-exact cells; the per-S structure was not built, and a stale design is a defect. Nested launches fail capture. The per-S case stands as recorded: a flat cell records the encoder's kernels again in every cell (about 1.96 GB for nine prototype cells at 80 ms) and may not hold the compiled encoder, while the chain replays the segment graphs unchanged; the roadmap item's trigger is that cost measured |
+| Cell key | This release: the exact CHUNK count `K`, keyed `(g, "chunk", K)`; fallbacks keyed `(reason, kind, count)` | The encoder capture size `S` (per-S cells, Future roadmap) | Exact-count cells run the graphs-off step's arithmetic with no pad rows and the frontend at the same row count. They need up to 512 cells at 512 streams against 51 at `S`, which the per-S item answers once measured |
+| Encoder-to-decoder handoff (per-S cells) | `E(S)`'s captured copy also writes the valid frame prefix into rows `0..S−1` of `D(t(S))`'s frame input | `D` reads `E`'s bank directly as the strided prefix `conditioned[:, :L+1]`; a separate copy as a fifth launch | The retargeted copy needs no recapture of `D` and no extra launch. Reading the bank directly would recapture `D` over the bank's address and strides for the option alone, so the graphs-off decoder and the chain's would differ. A fifth launch adds host dispatch, the cost this component exists to remove |
+| Pad rows `S..t(S)−1` of the decoder's frames (per-S cells) | Zeroed by `Pre(S)` | Zeroed by `E(S)`; by `D` | One `D(t)` serves every `S` with that tier, so it cannot know `S`. `E(S)` could zero them, but that adds a second change to a segment graph that `registration` owns; `Pre(S)` is this component's graph and already stages the decoder's other inputs. Rows `n..S−1` need no zeroing: the transition masks every frame at or past `out_lengths` |
 | Geometry | One per server, any of the five, captured at startup; no lookahead refusal (Pete, 2026-12-12) | Cells only at 80 and 160 ms, refusing 320 ms and above; several geometries per server | The published checkpoint's default is 320 ms, so refusing 320 ms and above leaves the README command without graphs. Cells are keyed by geometry, and a geometry qualifies when its server does. Several geometries per server multiply the cells for a configuration no server runs |
 | Output and status transport under async | `registration`'s ring of `max_concurrent_batches` output slots, written inside `Post`, the slot index as device data; no commit wait; pinned host arena ring of `B + 1` | Wait for each step's commit before preparing the next (one step in flight); fixed output buffers; a per-step copy as a fifth launch | The commit wait serializes the worker and defeats asynchronous scheduling. The runner masks `num_sampled` in place and copies outputs on another stream, so a fixed buffer races the next replay. A slot index baked per cell would multiply cells by `B` |
 | Late failure | A failure mark on the page, read by `Pre`; `Post` predicates the scatter and writes only the mark for a failed row; never to block 0 | Host-only failure tracking | Under asynchronous scheduling a stream's next row can launch before the host learns of a failure, and PSTATE-FAIL-005 forbids it to commit. The block-0 predicate keeps capture and pad rows from writing the null page |
 | Row kinds | One: CHUNK. Planning-failed rows stay outside the bucket; `Post` writes their rejected output by a fixed-shape select | Echo cells for REPLAY, park echo and FLUSH rows; planning-failed rows as masked bucket rows; falling back on any step with a planning-failed row | Every input-driven row returns all of its labels, so no step carries a REPLAY, park or FLUSH row and echo cells would capture shapes no step reaches. Masked bucket rows would key the step by `S(P)` instead of `S(K)` and change the encoder entry against the graphs-off step. Falling back would make a direct client's malformed input slow every co-scheduled stream |
-| Pad-row positions | Separate input and output positions: input position the first live CHUNK row's, output position the scratch row `P_max` | One step-position field that holds `P_max` for pad rows; input position 0; dropping pad-row stores by a predicate | One field would make the scratch index a gather index one past `ids_static`. Position 0 can hold a planning-failed row's malformed envelope, while the first live CHUNK row's envelope is always well formed. A predicated store per output adds a select to every output write, where a fixed scratch row keeps `Post`'s stores unconditional and identical in bits |
+| Pad-row positions (per-S cells) | Separate input and output positions: input position the first live CHUNK row's, output position the scratch row `P_max` | One step-position field that holds `P_max` for pad rows; input position 0; dropping pad-row stores by a predicate | One field would make the scratch index a gather index one past `ids_static`. Position 0 can hold a planning-failed row's malformed envelope, while the first live CHUNK row's envelope is always well formed. A predicated store per output adds a select to every output write, where a fixed scratch row keeps `Post`'s stores unconditional and identical in bits |
 | Fault and malformed-input evidence | A separate fault-injection procedure with constructed cases, beside the CHUNK-only clauses | Requiring the fault cases in the seeded workloads | Valid packer input and route-delivered files never produce an oversized final tail, a failed page or a planning-failed row, so a seeded workload could never satisfy that requirement. The acceptance clauses judge CHUNK-only steps (Pete, 2026-12-12) |
-| Option value | A list of populations whose largest entry `N` bounds the inventory at `S(N)` | A boolean that captures every size up to `max_num_seqs`; a single maximum | The list is the option's form in the plugin's v0.1 releases, so existing configurations stay valid, and `N` lets a deployment trade coverage of large steps for graph memory |
-| Encoder arms | Both graphed arms: `eager-graphed` and `dense-graphed` | `eager-graphed` only | The chain replays `E(S)` unchanged, so the compiled encoder needs no flat capture and no evidence of its own beyond the chain's exactness tests |
+| Option value | A list of populations whose largest entry `N` bounds the inventory at `N` cells | A boolean that captures every size up to `max_num_seqs`; a single maximum | The list is the option's form in the plugin's v0.1 releases, so existing configurations stay valid, and `N` lets a deployment trade coverage of large steps for graph memory |
+| Encoder arms | Both graphed arms: `eager-graphed` and `dense-graphed` | `eager-graphed` only | A cell runs the served arm's kernels over its entry's storage, and the cells' exactness tests against the graphs-off step cover each arm |
 | Default | Opt-in; default-on per geometry after that geometry's qualification and Pete's approval (Pete, 2026-12-12) | Default-on at qualified geometries in this release | Default-on changes every deployment's startup memory and time; each geometry carries its own evidence |
 | Tier 5 performance criterion | Served final latency p50/p90 and TTFS, graphs on against graphs off, at 32 and 64 sessions, judged on net effect (Pete, 2026-12-12) | A transaction-level step-time rule; a feed-to-park admission-demand rule with its U(1) calibration | Served latency under the plain asynchronous command is the quantity users see. The step rule and feed-to-park rule timed synchronous transactions and parked outputs, neither of which exists under input-driven asynchronous streams |
 | Graph-memory ceiling | None fixed; graph memory and KV blocks reported and judged on net effect (Pete, 2026-12-12) | A fixed ceiling for the 512-stream target | No measurement yet relates graph memory to the KV blocks a deployment needs |
 | Qualification order | 320 ms, then 160 and 80 ms, then 560 and 1120 ms (Pete, 2026-12-12) | Every geometry in one round | 320 ms is the README default; one geometry at a time bounds each round |
-| Frontend in `Pre` | Runs over the `S` bucket rows, pad rows masked | Run the frontend outside the cell; pad the graphs-off frontend to `S` | A captured graph needs a fixed shape, so the frontend inside `Pre` runs at `S`. Running it outside the cell adds host dispatch back. Padding the graphs-off frontend changes the default path; it is the remedy if the row-count test fails (Deferred 1) |
+| Frontend in `Pre` (per-S cells) | Runs over the `S` bucket rows, pad rows masked | Run the frontend outside the cell; pad the graphs-off frontend to `S` | A captured graph needs a fixed shape, so the frontend inside `Pre` runs at `S`. Running it outside the cell adds host dispatch back. Padding the graphs-off frontend changes the default path; it is the remedy if the row-count test fails (Deferred 1) |
 | Capture rows' page | Every capture row names block 0 | Pages `1 … k`; model-owned scratch pages | Core guarantees memory only behind block 0 at every capture. Scratch pages would need a per-step copy of every row's state. Capture rows are rejected, so naming one page `S` times stores nothing |
 | Preflight of capture rows | A capture-only mode that requires every row to name the null block ID and an empty live set, and waives exactly three row checks | Drop those refusals for every plan; a second preflight function | Dropping the refusals removes the protection real plans need; a second function would duplicate every other check |
 | Graph-memory accounting | Core's: its estimate through the profiling capture when it runs, or its reading of free memory after the captures under the extensible KV cache | A model-owned admission inventory and graph pool | Core already measures the same graphs before it sizes the state pages |
@@ -1297,12 +1262,8 @@ engine.
 
 ### Deferred
 
-1. **Frontend row-count independence.** Equality with the graphs-off step requires the frontend's
-   batched short-time Fourier transform and mel product to give each row the same bits at `S` rows
-   as at `K` rows, outside batch-invariant mode. The oracle test at every cell size decides it.
-   If it fails at any size, the graphs-off transaction stages its frontend at `S(K)` rows as
-   well, so both paths run one shape; that changes the default path, which must then stay
-   transcript-equal to the previous release.
+1. **Frontend row-count independence.** Belongs to Future roadmap item *per-S cells*; count-exact
+   cells run the frontend over the same `K` rows as the graphs-off step.
 2. **Margin size.** Whether the flat 64 MiB margin absorbs the serving rounding at the deployed
    inventory; the first A40 measurement of `r` and the absorbed rounding sets it.
 3. **Fit.** Each cell's glue memory and both transient peaks at each geometry, and the cross-cell
@@ -1335,6 +1296,29 @@ engine.
 
 Each step toward fewer launches keeps the bitwise rule against the graphs-off transaction and is
 judged by net effect.
+
+- **Per-S cells.** Trigger: the capture time or graph memory of `N` count-exact cells blocks a
+  needed `N` (for example `N` 512) at a qualified geometry, measured on the A40. Shape: one cell
+  per encoder capture size `S` up to `S(N)` (11 cells at `max_num_seqs` 64 and 51 at 512 under
+  `"vllm"`), keyed `(g, S)` and serving every step with `S(K) = S`. Each cell holds two graphs, a
+  prepare-to-encoder graph `Pre(S)` and a decoder-to-scatter graph `Post(S)`, and a covered step
+  runs `Pre(S)`, `E(S)`, `D(t(S))`, `Post(S)` by sequential replay. `Pre(S)` zeroes rows `S` to
+  `t(S) − 1` of the decoder's frame input, `E(S)`'s captured output copy writes the valid frame
+  prefix into rows `0` to `S − 1`, and inter-launch buffers of `S(N)` rows hold what `Post(S)`
+  reads after `Pre(S)` writes it. Bucket rows `K` to `S − 1` are *pad rows*: each has an input
+  position equal to the step position of the step's first live CHUNK row and an output position
+  equal to the output slot's scratch row `P_max`, held as separate fields, so the scratch index is
+  never a gather index and a planning-failed row's envelope is never a pad row's input; every pad
+  row stores the rejected-row constants, and nothing reads the scratch row. A test puts a
+  planning-failed row at step position 0, followed by live CHUNK rows whose launch needs padding,
+  and checks the live rows' outputs and the scratch row's bits (`registration`'s REG-RING-005,
+  deferred). The frontend then runs over `S` rows in `Pre(S)` and over `K` rows in the
+  graphs-off step, so an oracle at every cell size and every `K < S` with `S(K) = S` must show
+  each live row's frontend bits equal at both counts outside batch-invariant mode (TXG-EQ-013);
+  if it fails at any size, the graphs-off step stages its frontend at `S(K)` rows too
+  (TXG-DEF-003), and its transcripts must stay equal to the previous release's. The qualification
+  then adds, per cell whose `S` exceeds the next smaller capture size by more than one, a replay
+  with `K < S`.
 
 - **M2: core FULL_DECODE_ONLY.** Trigger: the step chain qualified at a geometry. Shape: the model
   state reports `UNIFORM_SINGLE_TOKEN_DECODE` with a capture-capable `prepare_dummy_inputs` and

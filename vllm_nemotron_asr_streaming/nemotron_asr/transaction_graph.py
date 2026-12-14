@@ -1590,6 +1590,15 @@ class TransactionGraphBinding:
                         "state allocates it in prepare_execution_memory, before "
                         "any capture (REG-RING-008)"
                     )
+                # The cells select over P_max positions of a slot and write
+                # rows at step positions below P_max: the ring's request rows
+                # must be exactly the binding's P_max (REG-RING-002).
+                if int(ring.max_rows) != self.p_max:
+                    raise RuntimeError(
+                        f"the output ring holds {int(ring.max_rows)} request "
+                        f"rows per slot, but the transaction graphs are built "
+                        f"for P_max {self.p_max}"
+                    )
                 self._ring = ring
                 self._allocate_buffers(call.device)
                 work.transaction_before = self._reading(work)

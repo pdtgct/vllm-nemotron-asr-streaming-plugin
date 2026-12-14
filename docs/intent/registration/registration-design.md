@@ -1559,15 +1559,11 @@ The step writes its outputs into an **output ring** on the device, which this de
 - **Slot index as data.** The host writes the step's slot index into the step's device inputs, so
   a captured graph selects its slot without recapture. For a step of `P` rows the sampler returns
   views of rows `0..P-1` of that slot; no view includes the scratch row.
-- **Pad rows.** In a launch padded from `K` CHUNK rows to size `S`, the pad rows are bucket rows
-  `K..S-1`. Each has separate input and output positions (the `transaction-graph` design, Step
-  arena): its input position is the step position of the step's first live CHUNK row, whose
-  envelope is well formed, and its output position is the scratch row at index `P_max`, so the
-  scratch index is never a gather index. A planning-failed row's envelope is never a pad row's
-  input: a test puts a planning-failed row at step position 0, followed by live CHUNK rows whose
-  launch needs padding, and checks the live rows' outputs and the scratch row's bits. Every pad
-  row stores the rejected-row constants, so all stores to the scratch row write the same bits and need no ordering among themselves; nothing reads the
-  scratch row.
+- **Pad rows.** No current launch pads its CHUNK rows: the graphs-off transaction and the
+  transaction-graph cells each run exactly the step's `K` CHUNK rows, so nothing writes the
+  scratch row. Pad rows, their separate input and output positions and their scratch-row stores
+  belong to per-S cells, the `transaction-graph` design's Future roadmap item (REG-RING-005,
+  deferred).
 - **Forward return.** Core indexes the forward's return by token position (`logits_indices`)
   before the sampler runs, so the return is one fixed, dense buffer of shape
   `[max_num_batched_tokens, 1]`, one element per token position (768 bytes in `float32` at the

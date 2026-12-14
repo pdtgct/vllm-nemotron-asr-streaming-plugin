@@ -171,12 +171,17 @@ class NemotronStateLayer(MambaBase, nn.Module):
     def num_blocks(self) -> int:
         return int(self.pages.shape[0])
 
-    # @spec REG-STATE-003, REG-STATE-010
-    def initialize_pages(self, slots: Sequence[int]) -> None:
+    # @spec REG-STATE-003, REG-STATE-010, REG-STAGE-001, REG-STAGE-002
+    def initialize_pages(self, slots: Sequence[int], *, staging: Any = None) -> None:
         """Initialize the pages of ``slots`` on the current stream: zero every
         byte, then write each descriptor's non-zero initializer. Block 0 (the
         null page) and a slot outside the bound pages are refused before any
-        page is written."""
+        page is written.
+
+        The slot indices reach the device without a host wait: through
+        ``staging`` (``advance.HostStaging``, purpose ``fresh_slots``) when
+        given, else through a fresh pinned buffer and a non-blocking copy on
+        CUDA. Each initializer fills on the device."""
         if not slots:
             return
         views = self._current_views()
@@ -188,7 +193,14 @@ class NemotronStateLayer(MambaBase, nn.Module):
                 f"state slots {outside} are outside the bound pages 1 to "
                 f"{num_blocks - 1} (block 0 is the null page)"
             )
-        index = torch.tensor(list(slots), dtype=torch.int64, device=pages.device)
+        host = torch.tensor([int(slot) for slot in slots], dtype=torch.int64)
+        device = pages.device
+        if staging is not None:
+            index = staging.stage("fresh_slots", host, device)
+        elif device.type == "cuda":
+            index = host.pin_memory().to(device, non_blocking=True)
+        else:
+            index = host.to(device)
         pages.index_fill_(0, index, 0)
         for descriptor in self.layout.descriptors:
             if descriptor.zero_initialized:

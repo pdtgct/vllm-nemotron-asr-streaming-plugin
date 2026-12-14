@@ -204,6 +204,108 @@ def test_paced_streams_run_through_the_adapter(off_cpu):
     assert not ctx.blocks.held, "close() left live requests"
 
 
+# @spec TXG-QUAL-005, TXG-EQ-004, TXG-QUAL-002
+def test_injected_e_rows_make_split_steps_on_input_driven_streams(off_cpu):
+    """``Q``'s ``E`` rows on input-driven streams come from the test-only
+    planning-failure injection: under the preregistered rule each injection
+    step fails its last row at planning beside live CHUNK rows, so every such
+    step is a split step (``K`` and ``E`` both positive) and the split count
+    equals the injection count; the injected row's request fails alone, its
+    stream retires and a fresh stream takes its slot, and every step's
+    option-off transaction equals its reference on a detached copy."""
+    from support.planning_faults import PlanningFaultInjector
+
+    env = off_cpu(right_context=0, max_num_seqs=4)
+    ctx = context(env, check_off=True)
+    injector = PlanningFaultInjector(env.state).install()
+    try:
+        run = d.Workload(
+            ctx,
+            name="Q3",
+            n_streams=3,
+            steps=14,
+            seed=3,
+            injector=injector,
+            inject_period=2,
+        )
+        run.run()
+        run.close()
+        summary = run.summary()
+    finally:
+        injector.uninstall()
+        ctx.monitor.uninstall()
+    assert run.injected, "no step held two rows at an injection index"
+    assert [i % 2 for i, _ in run.injected] == [0] * len(run.injected)
+    assert summary["injected_rows"] == len(run.injected)
+    assert summary["counts"]["split"] == len(run.injected), summary["counts"]
+    assert summary["failed_rows"] == len(run.injected)
+    by_index = {r["i"]: r for r in run.records}
+    for index, req_id in run.injected:
+        record = by_index[index]
+        assert record["failed"] == [req_id], record
+        assert record["K"] == record["P"] - 1 >= 1, record
+    assert summary["mismatched_steps"] == 0, summary["problems"]
+    assert all(r.get("ref") for r in run.records)
+    assert not ctx.blocks.held, "close() left live requests"
+    # The rule alone: the last row of a step whose index is a multiple of the
+    # period and that holds at least two rows.
+    rows = [SimpleNamespace(req_id="a"), SimpleNamespace(req_id="b")]
+    assert d.injected_row(4, rows, 2) == "b"
+    assert d.injected_row(3, rows, 2) is None
+    assert d.injected_row(4, rows[:1], 2) is None
+    assert d.injected_row(4, rows, 0) is None
+
+
+# @spec TXG-QUAL-005
+def test_the_planning_fault_injection_is_unreachable_from_any_serving_path():
+    """The injection exists only under ``tests``: no module of the plugin
+    package imports or names it, a model state without an installed injector
+    screens with its class's method, and no serve option, environment
+    variable or ``extra_args`` field the plugin reads names an injection."""
+    import pathlib
+    import re
+
+    from support import planning_faults
+
+    import vllm_nemotron_asr_streaming as package
+    from vllm_nemotron_asr_streaming.nemotron_asr.model_state_v2 import (
+        NemotronASRModelState,
+    )
+
+    root = pathlib.Path(package.__file__).parent
+    # Every name the injection goes by: its module, class and methods, the
+    # workload's period and the frozen parameter.
+    pattern = re.compile(
+        r"planning_faults|PlanningFaultInjector|fail_next|inject_period"
+        r"|e_row_injection|injected_row",
+        re.IGNORECASE,
+    )
+    hits = [
+        f"{path.relative_to(root)}:{n}"
+        for path in sorted(root.rglob("*.py"))
+        for n, line in enumerate(path.read_text().splitlines(), 1)
+        if pattern.search(line)
+    ]
+    assert hits == [], hits
+    assert pathlib.Path(planning_faults.__file__).parent.name == "support"
+
+    # The wrapper is an instance attribute: the class's screening is the
+    # plugin's own, and uninstalling restores it.
+    class State:
+        def _screen_rows(self, batch, inputs):
+            return None
+
+    state = State()
+    injector = planning_faults.PlanningFaultInjector(state).install()
+    assert "_screen_rows" in vars(state)
+    assert "_screen_rows" in vars(NemotronASRModelState)
+    assert NemotronASRModelState._screen_rows.__module__ == (
+        "vllm_nemotron_asr_streaming.nemotron_asr.model_state_v2"
+    )
+    injector.uninstall()
+    assert "_screen_rows" not in vars(state)
+
+
 # @spec TXG-QUAL-011, TXG-QUAL-026
 def test_a_plan_restores_its_snapshot_on_every_step(off_cpu):
     """Every plan step after the first restores the snapshot in place, at

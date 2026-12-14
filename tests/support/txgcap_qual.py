@@ -273,6 +273,15 @@ def u_api_gain(brackets: Sequence[Bracket]) -> bool:
 
 #: TXG-QUAL-005 minimum case coverage.
 MIN_Q_SPLIT = 200
+#: TXG-QUAL-005: the period of ``Q``'s and ``M``'s injected ``E`` rows. On
+#: input-driven streams every plugin-packed row is a CHUNK row, so a split
+#: step (``K`` and ``E`` both positive) holds a row that the test-only
+#: injection (``support.planning_faults``) failed at planning: the last row
+#: of every step whose index is a multiple of the period and that holds at
+#: least two rows (``txg_qual_driver.injected_row``). At 2,000 steps the
+#: period gives up to 334 split steps at ``N``, above :data:`MIN_Q_SPLIT`
+#: when at least 60 % of the injection steps hold two rows.
+E_ROW_INJECTION_PERIOD = 6
 MIN_Q_FRESH_AMONG_CONTINUING = 50
 #: The cases of TXG-EQ-004, each of which a run of ``M`` must contain.
 EQ004_CASES = (
@@ -340,6 +349,7 @@ FROZEN_PARAMETERS = (
     "file_admission",
     "idle_clock_rule",
     "minimum_case_coverage",
+    "e_row_injection",
     "step_rule_prefix",
     "snapshot_rule",
     "plans",

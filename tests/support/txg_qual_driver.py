@@ -413,6 +413,17 @@ def step_cases(call: Any, requests: Requests) -> set[str]:
     return cases
 
 
+def injected_row(index: int, new: Sequence[Any], period: int) -> str | None:
+    """The request whose row step ``index`` fails at planning under the
+    preregistered injection rule (TXG-QUAL-005): the last row of a step
+    whose index is a multiple of ``period`` and that holds at least two rows,
+    so the step keeps a live CHUNK row; ``None`` for every other step or a
+    period below 1."""
+    if period < 1 or index % period or len(new) < 2:
+        return None
+    return str(new[-1].req_id)
+
+
 def special_clips(requests: Requests, corpus: Any) -> Iterator[tuple[str, np.ndarray]]:
     """``M``'s clips in order (TXG-QUAL-004), each served as a stream: leading
     and trailing silence, a whole number of chunks, zero samples, shorter than
@@ -440,7 +451,15 @@ class Workload:
     """``Q`` (``clips`` the run's permutation) or ``M`` (``special``: the
     streams' clips in :func:`special_clips` order). Every step delivers each
     arrived stream's next unit as one new request. ``durations`` replays a
-    recorded run's clock (the ``B_hook`` transcript run)."""
+    recorded run's clock (the ``B_hook`` transcript run).
+
+    ``injector`` (``support.planning_faults.PlanningFaultInjector``, off when
+    ``None``) gives the run its ``E`` rows: on every step whose index is a
+    multiple of ``inject_period`` and which holds at least two rows, the
+    step's last row fails at planning (:func:`injected_row`), so the step is
+    a split step (``K`` and ``E`` both positive) that a cell covers, never an
+    all-failed step. The rule depends only on the schedule, so a ``B_hook``
+    replay of the run's clock injects the same rows (TXG-QUAL-005)."""
 
     def __init__(
         self,
@@ -453,7 +472,15 @@ class Workload:
         special: Iterator[tuple[str, np.ndarray]] | None = None,
         durations: Sequence[float] | None = None,
         clips: Clips | None = None,
+        injector: Any = None,
+        inject_period: int = 0,
     ) -> None:
+        if injector is not None and inject_period < 1:
+            raise ValueError("an injecting workload needs a positive period")
+        self.injector = injector
+        self.inject_period = int(inject_period)
+        #: The step indices and request IDs of the injected ``E`` rows.
+        self.injected: list[tuple[int, str]] = []
         self.ctx = ctx
         self.name = name
         self.n_streams = n_streams
@@ -534,13 +561,21 @@ class Workload:
                 ctx.blocks.release(r)
             blocks = ctx.blocks.of([x.req_id for x in new])
             free = sorted({h for r in new for h in mm_hashes(r)})
+            chosen = injected_row(len(self.records), new, self.inject_period)
+            if self.injector is not None and chosen is not None:
+                self.injector.fail_next([chosen])
+                self.injected.append((len(self.records), chosen))
             ctx.monitor.begin_step()
-            result = ctx.adapter.step(
-                new=new,
-                finished=finished,
-                blocks=blocks,
-                free_mm_hashes=ctx.free_next,
-            )
+            try:
+                result = ctx.adapter.step(
+                    new=new,
+                    finished=finished,
+                    blocks=blocks,
+                    free_mm_hashes=ctx.free_next,
+                )
+            finally:
+                if self.injector is not None:
+                    self.injector.clear()
             ctx.free_next = free
             self.pending_finish = []
             self._account(result, scheduled)
@@ -646,6 +681,7 @@ class Workload:
             "mismatched_steps": len(self.problems),
             "problems": self.problems[:20],
             "counts": dict(self.counts),
+            "injected_rows": len(self.injected),
             "cases": dict(sorted(self.cases.items())),
             "histogram": {str(k): v for k, v in sorted(self.histogram.items())},
             "sim_seconds": round(self.clock, 3),
@@ -1941,6 +1977,7 @@ def qm_result(
 def run_mode(ctx: Any, spec: dict[str, Any]) -> dict[str, Any]:
     from support import txg_transaction as tx
     from support import txgcap_qual as q
+    from support.planning_faults import PlanningFaultInjector
 
     mode = spec["mode"]
     n = int(spec.get("n") or 0)
@@ -1952,6 +1989,10 @@ def run_mode(ctx: Any, spec: dict[str, Any]) -> dict[str, Any]:
         # The committed pages above the copy's extent, digested before the
         # first step (TXG-QUAL-003).
         ctx.monitor.watch_untouched(tx.Pools({"views": list(ctx.adapter.views)}))
+        # Q's and M's E rows on input-driven streams: test-only planning
+        # failures under the preregistered rule (TXG-QUAL-005, TXG-EQ-004).
+        injector = PlanningFaultInjector(ctx.adapter.state).install()
+        period = int(spec.get("inject_period", q.E_ROW_INJECTION_PERIOD))
         for index, c in enumerate(spec["concurrencies"]):
             name = f"Q{c}"
             durations = replay["runs"][index]["durations"] if replay else None
@@ -1964,6 +2005,8 @@ def run_mode(ctx: Any, spec: dict[str, Any]) -> dict[str, Any]:
                 # from the start, as the served Q run does at N.
                 seed=int(spec["seed"]),
                 durations=durations,
+                injector=injector,
+                inject_period=period,
             )
             w.run()
             w.close()
@@ -1980,10 +2023,13 @@ def run_mode(ctx: Any, spec: dict[str, Any]) -> dict[str, Any]:
             special=special_clips(ctx.requests, m_clips),
             durations=durations,
             clips=m_clips,
+            injector=injector,
+            inject_period=period,
         )
         m.run()
         m.close()
         runs.append(m.summary())
+        injector.uninstall()
         return qm_result(runs, n, ctx.monitor.untouched_problems())
     if mode == "fallback":
         return run_fallbacks(ctx, n)

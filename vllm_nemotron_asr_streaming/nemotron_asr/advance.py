@@ -1453,6 +1453,12 @@ class HostStaging:
         "endpoint_mode",
         "endpoint_threshold",
         "endpoint_residue",
+        # The model's forward stages these two, before the transaction, in a
+        # staging ring of its own (``NemotronASRModel._page_staging``): the
+        # fresh rows' slots for the fresh-page initialization (REG-STATE-010)
+        # and each row's last token position on a multi-token step.
+        "fresh_slots",
+        "row_ends",
     )
 
     _sets: list[_StagingBuffers] = field(init=False, repr=False)
@@ -2112,12 +2118,21 @@ def _validated_result(
 
 @dataclass(frozen=True)
 class ChunkBucketResult:
-    """Scratch transition outputs; counter status is merged after endpointing."""
+    """Scratch transition outputs; counter status is merged after endpointing.
+
+    ``over_bound_counts`` (``int32``, one per bucket row): the label count of
+    each over-bound row, a row whose decode reported more labels than the row
+    bound (REG-FAIL-005), and 0 for every other row. Validation zeroes such a
+    row's ``token_lengths`` like any failed row's; this field carries its
+    count past validation and endpointing to the output slot, unclamped, so
+    that core's runner classifies the row as ``row_bound_exceeded``.
+    ``None`` means no row is over the bound."""
 
     batch: ChunkBatch
     result: AdvanceResult
     counter_invariant_bad: torch.Tensor
     counter_delta_bad: torch.Tensor
+    over_bound_counts: torch.Tensor | None = None
 
 
 def advance_chunk_bucket(
@@ -2133,12 +2148,18 @@ def advance_chunk_bucket(
     encoder_transition: EncoderTransition | None = None,
     capture: bool = False,
     capture_geometry: Any | None = None,
+    row_bound: int | None = None,
 ) -> ChunkBucketResult:
     """Execute one already-gathered CHUNK bucket without resident writes.
 
     Endpointing stays with the outer transaction. The unconditional counter
     invariant and unmasked delta predicates are returned separately so the
     latter still use the clean-row mask AFTER endpoint status is composed.
+
+    ``row_bound`` (default ``queue_capacity``, which the transaction passes
+    as the row bound): a row that arrived clean and whose decode reports more
+    labels than this fails like any other invalid result, and its count is
+    returned in ``over_bound_counts`` (REG-FAIL-005).
     """
     from vllm_nemotron_asr_streaming.nemotron_asr.encoder_execution import (
         encoder_geometry_shape,
@@ -2173,7 +2194,14 @@ def advance_chunk_bucket(
     env_bad = torch.ones_like(version_col, dtype=torch.bool)
     for version in ACCEPTED_ENVELOPE_VERSIONS:
         env_bad &= version_col != version
-    env_bad |= (hdr != hdr.trunc()).any(dim=1)
+    # Every slot the model reads holds an integer; the reserved slot 5
+    # (``ENV_CHUNK_SEQUENCE``) is read nowhere, whatever it holds
+    # (REG-INPUT-008, REG-INPUT-009).
+    # Two slices, not an index list: no host-to-device copy, and capturable.
+    read = torch.cat(
+        (hdr[:, :ENV_CHUNK_SEQUENCE], hdr[:, ENV_CHUNK_SEQUENCE + 1 :]), dim=1
+    )
+    env_bad |= (read != read.trunc()).any(dim=1)
     env_bad |= (final_col != 0) & (final_col != 1)
     env_bad |= valid_col > s_g
     env_bad |= (final_col == 0) & (valid_col != s_g)
@@ -2209,6 +2237,16 @@ def advance_chunk_bucket(
         encoder_transition=encoder_transition,
         capture=capture_on,
         row_status=incoming,
+    )
+    # REG-FAIL-005: a clean row whose decode reports more labels than the row
+    # bound keeps its count, unclamped, for its output slot row; validation
+    # below fails the row and zeroes its length like any failed row's.
+    bound = int(queue_capacity if row_bound is None else row_bound)
+    raw_lengths = result.token_lengths
+    over_bound_counts = torch.where(
+        (incoming == 0) & (raw_lengths.long() > bound),
+        raw_lengths.to(torch.int32),
+        torch.zeros_like(raw_lengths, dtype=torch.int32),
     )
     next_counters = state.frontend_counters
     if capture_on:
@@ -2295,7 +2333,13 @@ def advance_chunk_bucket(
             != batch.final_tail.to(torch.int64)
         )
     )
-    return ChunkBucketResult(batch, result, counter_invariant_bad, counter_delta_bad)
+    return ChunkBucketResult(
+        batch,
+        result,
+        counter_invariant_bad,
+        counter_delta_bad,
+        over_bound_counts=over_bound_counts,
+    )
 
 
 @dataclass(frozen=True)
@@ -3066,6 +3110,8 @@ def model_rows_body(
         n_real, bound, len(TOKEN_VALUE_NAMES), dtype=torch.float32, device=device
     )
     out_counts = torch.zeros(n_real, dtype=torch.int32, device=device)
+    # Each over-bound row's count (REG-FAIL-005), 0 for every other row.
+    out_over = torch.zeros(n_real, dtype=torch.int32, device=device)
 
     # ---- deadline-ordered buckets → initial-state gather → transition ----
     executed: list[dict[str, Any]] = []
@@ -3185,17 +3231,18 @@ def model_rows_body(
         brows[:, QUEUE_LAST_LABEL] = state.last_label.to(brows.dtype)
         brows[:, QUEUE_PROMPT] = adm_prompt_b.to(brows.dtype)
         book.index_copy_(0, rows_dev, brows)
-        # Each row's labels and values at its step position (Output ring).
-        width = int(result.token_ids.shape[1])
-        if width > bound:
-            raise ValueError(
-                f"geometry {g}'s decode width {width} exceeds the row bound {bound}"
-            )
+        # Each row's labels and values at its step position (Output ring). A
+        # clean row's count is at most the row bound, so its labels lie in
+        # the first ``bound`` columns; a row with more is an over-bound row,
+        # which reports its count and no label (REG-FAIL-005).
+        width = min(int(result.token_ids.shape[1]), bound)
         rows_b = int(rows_dev.shape[0])
         labels_b = torch.zeros(rows_b, bound, dtype=torch.int64, device=device)
-        labels_b[:, :width] = result.token_ids.to(torch.int64)
+        labels_b[:, :width] = result.token_ids[:, :width].to(torch.int64)
         out_labels.index_copy_(0, rows_dev, labels_b)
         out_counts.index_copy_(0, rows_dev, result.token_lengths.to(torch.int32))
+        if bucket.over_bound_counts is not None:
+            out_over.index_copy_(0, rows_dev, bucket.over_bound_counts.to(torch.int32))
         if result.token_values is not None:
             values_b = torch.zeros(
                 rows_b,
@@ -3204,15 +3251,25 @@ def model_rows_body(
                 dtype=torch.float32,
                 device=device,
             )
-            values_b[:, :width] = result.token_values.to(torch.float32)
+            values_b[:, :width] = result.token_values[:, :width].to(torch.float32)
             out_values.index_copy_(0, rows_dev, values_b)
         executed.append(
             {"rows_dev": rows_dev, "blocks_dev": blocks_dev, "state": state}
         )
 
     # ---- the rows' outputs: a failed row reports no label ----
+    # An over-bound row fails (its status carries the burst overflow) and
+    # reports its count above the row bound, unclamped: core's runner derives
+    # the invalid-count flag from it, zeroes it and ends the stream with
+    # ``row_bound_exceeded`` (REG-FAIL-005). Every other failed row reports 0.
+    over_bound = out_over > bound
+    status |= over_bound.to(torch.int32) * ROW_STATUS_BURST_OVERFLOW
     failed = status != 0
-    out_counts = torch.where(failed, torch.zeros_like(out_counts), out_counts)
+    out_counts = torch.where(
+        over_bound,
+        out_over,
+        torch.where(failed, torch.zeros_like(out_counts), out_counts),
+    )
     out_labels.masked_fill_(failed.unsqueeze(1), 0)
     out_values.masked_fill_(failed.reshape(-1, 1, 1), 0.0)
     # The confidence column only for a row whose stream opted in.
@@ -3360,8 +3417,9 @@ def advance_model_rows(
 
     Suppression (PORT-STATE-008): any structural defect fails the whole call
     before a read; an expected per-row defect resolves to a device status bit
-    and a masked no-op that reports no label. A row whose decode width exceeds
-    ``row_bound`` is a structural defect.
+    and a masked no-op that reports no label. A row whose decode reports more
+    labels than ``row_bound`` fails and reports that count, unclamped, in its
+    output slot row (REG-FAIL-005).
 
     Returns the body's result (status, labels, values and counts at the rows'
     step positions), already written into ``output``.
@@ -3407,44 +3465,48 @@ def advance_model_rows(
             return staging.stage(slot_name, cpu_tensor, device)
         return _h2d(cpu_tensor, device)
 
-    endpoint_on = prepared.endpoint_enabled
-    vectors = RowVectors(
-        composed_indices=_stage("composed_indices", prepared.composed_indices),
-        is_chunk=_stage("is_chunk", prepared.is_chunk),
-        is_fresh=_stage("is_fresh", prepared.is_fresh),
-        planned_rejection=_stage("planned_rejection", prepared.planned_rejection),
-        label_confidence=_stage("label_confidence", prepared.label_confidence),
-        initial_book=_stage("fresh_init_book", prepared.initial_book),
-        geometry=_stage("geometry", prepared.geometry),
-        admitted_prompt=_stage("admitted_prompt", prepared.admitted_prompt),
-        prior_prompt=_stage("prior_prompt", prepared.prior_prompt),
-        cadence_frames=_stage("cadence_frames", prepared.cadence_frames),
-        # Routed through ``staging`` by geometry: each geometry resolves at
-        # most once per call, so its dedicated buffer's non-blocking copy is
-        # never overwritten by a later bucket in this call.
-        bucket_rows=tuple(
-            staging.stage_bucket(b.geometry, b.positions, device)
-            if staging is not None
-            else _h2d(b.positions, device)
-            for b in prepared.buckets
-        ),
-        chunk_all=_stage("chunk_all", prepared.chunk_all),
-        endpoint_mode=(
-            _stage("endpoint_mode", prepared.endpoint_mode) if endpoint_on else None
-        ),
-        endpoint_threshold=(
-            _stage("endpoint_threshold", prepared.endpoint_threshold)
-            if endpoint_on
-            else None
-        ),
-        endpoint_residue=(
-            _stage("endpoint_residue", prepared.endpoint_residue)
-            if endpoint_on
-            else None
-        ),
-    )
-    if staging is not None:
-        staging.end_step(device)
+    # The step's buffer set is fenced even when staging raises: end_step
+    # records the event behind whatever copies were issued (REG-STAGE-002).
+    try:
+        endpoint_on = prepared.endpoint_enabled
+        vectors = RowVectors(
+            composed_indices=_stage("composed_indices", prepared.composed_indices),
+            is_chunk=_stage("is_chunk", prepared.is_chunk),
+            is_fresh=_stage("is_fresh", prepared.is_fresh),
+            planned_rejection=_stage("planned_rejection", prepared.planned_rejection),
+            label_confidence=_stage("label_confidence", prepared.label_confidence),
+            initial_book=_stage("fresh_init_book", prepared.initial_book),
+            geometry=_stage("geometry", prepared.geometry),
+            admitted_prompt=_stage("admitted_prompt", prepared.admitted_prompt),
+            prior_prompt=_stage("prior_prompt", prepared.prior_prompt),
+            cadence_frames=_stage("cadence_frames", prepared.cadence_frames),
+            # Routed through ``staging`` by geometry: each geometry resolves at
+            # most once per call, so its dedicated buffer's non-blocking copy is
+            # never overwritten by a later bucket in this call.
+            bucket_rows=tuple(
+                staging.stage_bucket(b.geometry, b.positions, device)
+                if staging is not None
+                else _h2d(b.positions, device)
+                for b in prepared.buckets
+            ),
+            chunk_all=_stage("chunk_all", prepared.chunk_all),
+            endpoint_mode=(
+                _stage("endpoint_mode", prepared.endpoint_mode) if endpoint_on else None
+            ),
+            endpoint_threshold=(
+                _stage("endpoint_threshold", prepared.endpoint_threshold)
+                if endpoint_on
+                else None
+            ),
+            endpoint_residue=(
+                _stage("endpoint_residue", prepared.endpoint_residue)
+                if endpoint_on
+                else None
+            ),
+        )
+    finally:
+        if staging is not None:
+            staging.end_step(device)
     body = model_rows_body(
         core,
         input_ids,

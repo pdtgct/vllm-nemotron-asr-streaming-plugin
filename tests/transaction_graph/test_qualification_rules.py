@@ -200,6 +200,23 @@ def test_void_rule(overrides, void):
     assert q.run_void(counts(**overrides)) is void
 
 
+# @spec TXG-QUAL-005, TXG-QUAL-002
+def test_the_injection_rule_can_reach_the_split_minimum_in_a_q_run():
+    """``Q`` runs 2,000 steps at ``N`` (TXG-QUAL-002). Its split steps on
+    input-driven streams are its injection steps that hold two rows, so the
+    preregistered period leaves room above ``MIN_Q_SPLIT`` with a margin for
+    injection steps that hold one row; the period is a frozen parameter."""
+    from types import SimpleNamespace
+
+    from support import txg_qual_driver as d
+
+    rows = [SimpleNamespace(req_id="a"), SimpleNamespace(req_id="b")]
+    period = q.E_ROW_INJECTION_PERIOD
+    steps = [i for i in range(2000) if d.injected_row(i, rows, period)]
+    assert len(steps) >= q.MIN_Q_SPLIT / 0.6, len(steps)
+    assert "e_row_injection" in q.FROZEN_PARAMETERS
+
+
 # @spec TXG-QUAL-005
 def test_seed_list_outcomes():
     clean = {"mismatches": 0, "fallbacks": 0}

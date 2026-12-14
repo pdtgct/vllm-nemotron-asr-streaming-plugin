@@ -188,11 +188,14 @@ def batch(
     req_ids: tuple[str, ...],
     computed: tuple[int, ...],
     scheduled: tuple[int, ...] | None = None,
+    index: tuple[int, ...] | None = None,
 ) -> Any:
-    """The ``InputBatch`` fields the model state reads to plan a step."""
+    """The ``InputBatch`` fields the model state reads to plan a step;
+    ``idx_mapping_np`` is ``index``, default ``0..n-1``."""
     n = len(req_ids)
     return SimpleNamespace(
         req_ids=list(req_ids),
+        idx_mapping_np=np.array(index if index is not None else range(n), np.intp),
         num_scheduled_tokens=np.array(scheduled or (1,) * n, dtype=np.int32),
         num_computed_tokens_np=np.array(computed, dtype=np.int32),
     )
@@ -203,9 +206,10 @@ def inputs(
     req_ids: tuple[str, ...],
     computed: tuple[int, ...],
     scheduled: tuple[int, ...] | None = None,
+    index: tuple[int, ...] | None = None,
 ) -> Any:
     """``prepare_inputs``; returns the step's projection snapshot."""
-    projection = state.prepare_inputs(batch(req_ids, computed, scheduled), None)
+    projection = state.prepare_inputs(batch(req_ids, computed, scheduled, index), None)
     return projection["persistent_state_projection"]
 
 

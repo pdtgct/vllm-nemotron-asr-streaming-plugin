@@ -603,3 +603,395 @@ def test_a_planning_failure_ends_its_stream_once(async_env):
     for sampled, host in zip(env.runner.sampler_log[-2:], env.runner.failed_log[-2:]):
         deliver(sampled, host, ["bad", "good"])
     assert terminal == {"bad": 1, "good": 0}
+
+
+# ---------------------------------------------------------------------------
+# Gate fixes: row identity, row bound, reserved header slot, failure marks,
+# slot order and staging
+
+
+def _pools(env) -> dict[str, torch.Tensor]:
+    """Every component pool, cloned."""
+    return {
+        name: view.clone()
+        for name, view in env.model._persistent_state_layer.component_pools.items()
+    }
+
+
+def _page(env, block: int) -> dict[str, torch.Tensor]:
+    """Every component of page ``block``, cloned."""
+    return {name: view[block].clone() for name, view in _pools(env).items()}
+
+
+def _same_page(a: dict, b: dict, *, skip: tuple[str, ...] = ()) -> list[str]:
+    """The components of two pages that differ, bit for bit."""
+
+    def bits(t: torch.Tensor) -> torch.Tensor:
+        return t.view(torch.int32) if t.is_floating_point() else t
+
+    return [
+        name
+        for name in a
+        if name not in skip and not torch.equal(bits(a[name]), bits(b[name]))
+    ]
+
+
+def _book(env, block: int) -> torch.Tensor:
+    from vllm_nemotron_asr_streaming.nemotron_asr.state_profile import (
+        project_nemotron_state_pools,
+    )
+
+    pools = project_nemotron_state_pools(
+        env.model._persistent_state_layer.component_pools,
+        env.model._state_spec,
+        n_layers=int(env.config.n_layers),
+    )
+    return pools.replay_book[block].clone()
+
+
+#: The component pool of the book's failure mark, slot 5 (REG-FAIL-001).
+MARK_COMPONENT = "decode.layers.0.replay.book.pending_echo"
+
+
+def _envelope_unit(env, req_id: str, *, final=False, valid=None, reserved=None):
+    """A unit of ``req_id`` with a hand-set header: a final tail of ``valid``
+    samples, or ``reserved`` in the header's reserved slot 5."""
+    from vllm_nemotron_asr_streaming.nemotron_asr.advance import ENV_CHUNK_SEQUENCE
+
+    row = h.stream_envelope(
+        env.config, geometry=GEOMETRY, final=final, valid_samples=valid
+    )
+    if reserved is not None:
+        row[ENV_CHUNK_SEQUENCE] = reserved
+    return h.new_request(
+        req_id,
+        int(env.config.audio_chunk_token_id),
+        audio=row,
+        identifier=f"uuid-{req_id}-{float(row[0])}-{final}-{reserved}",
+    )
+
+
+class _Held:
+    """The scheduler's request: finished once it ended with an error."""
+
+    def __init__(self) -> None:
+        self.finished = False
+
+    def is_finished(self) -> bool:
+        return self.finished
+
+
+def _core_errors(sampled, host: set[str] | None, req_ids: list[str], bound: int):
+    """Core's classification of one step's sampler output: the runner derives
+    the invalid-count flag from ``num_sampled`` as core's ``sample_tokens``
+    does (``(num_sampled < 0) | (num_sampled > row_bound)``), ``AsyncOutput``
+    merges the copied failure and invalid-count flags with the host-reported
+    failures, and the scheduler records each request's error. Returns
+    ``{req_id: error code}``."""
+    import numpy as np
+    from vllm.v1.core.sched.scheduler import Scheduler
+    from vllm.v1.outputs import ModelRunnerOutput
+    from vllm.v1.worker.gpu.async_utils import AsyncOutput
+
+    num_sampled = sampled.num_sampled.clone()
+    exceeded = (num_sampled < 0) | (num_sampled > bound)
+    output = ModelRunnerOutput(req_ids=req_ids, failed_req_ids=host)
+    copied = object.__new__(AsyncOutput)
+    copied.model_runner_output = output
+    copied.failed_np = np.asarray(sampled.failed.tolist())
+    copied.row_bound_exceeded_np = np.asarray(exceeded.tolist())
+    copied._add_row_statuses()
+    scheduler = SimpleNamespace(requests={r: _Held() for r in req_ids}, row_bound=bound)
+    errors: dict = {}
+    if output.failed_req_ids:
+        Scheduler._add_failed_row_errors(scheduler, output.failed_req_ids, errors)
+    if output.row_bound_exceeded_req_ids:
+        Scheduler._add_row_bound_errors(
+            scheduler, output.row_bound_exceeded_req_ids, errors
+        )
+    return {r: e.code for r, e in errors.items()}
+
+
+@pytest.mark.engine
+def test_a_row_mapped_to_another_requests_index_is_refused_before_any_page(env):
+    """REG-STATE-002, REG-STATE-004: the model state keeps each request's
+    ``req_index`` and checks every scheduled row's ``idx_mapping_np`` against
+    it before the fresh-page initialization or the transaction; a permuted
+    mapping raises naming the row and both indices, and no page is written
+    and no ring slot taken."""
+    streams = {"a": 1, "b": 2}
+    real = env.runner._real_batch
+
+    def permuted(output, computed):
+        batch = real(output, computed)
+        index = batch.idx_mapping_np[::-1].copy()
+        return dataclasses.replace(
+            batch, idx_mapping_np=index, idx_mapping=torch.from_numpy(index)
+        )
+
+    env.runner._real_batch = permuted
+    before = _pools(env)
+    taken = env.state._ring.steps_taken
+    with pytest.raises(RuntimeError, match=r"row 0 .*idx_mapping_np 1.*req_index 0"):
+        env.runner.real_step(
+            h.scheduler_output(
+                new=tuple(unit(env, r, 0) for r in streams), handles=dict(streams)
+            )
+        )
+    assert env.state._requests["a"].req_index == 0
+    assert env.state._requests["b"].req_index == 1
+    after = _pools(env)
+    assert [n for n in before if not torch.equal(before[n], after[n])] == []
+    assert env.state._ring.steps_taken == taken
+
+
+@pytest.mark.engine
+@pytest.mark.parametrize("reserved", [0.5, float("nan"), 1.0e9], ids=str)
+def test_the_reserved_header_slot_is_read_nowhere(env, reserved):
+    """REG-INPUT-008, REG-INPUT-009: a version 3 unit whose reserved slot 5
+    holds a fraction, NaN or a large value gives the same labels, values,
+    statuses and pages as the same unit with 0 there."""
+    streams = {"zero": 1, "odd": 2}
+    pages = []
+    for _ in range(2):
+        env.runner.real_step(
+            h.scheduler_output(
+                new=(
+                    _envelope_unit(env, "zero", reserved=0.0),
+                    _envelope_unit(env, "odd", reserved=reserved),
+                ),
+                handles=dict(streams),
+            )
+        )
+        statuses, failed = env.runner.commit_log[-1]
+        assert statuses == {"zero": 0, "odd": 0} and not failed
+        assert env.runner.failed_log[-1] is None
+        labels, values = env.runner.label_log[-1], env.runner.value_log[-1]
+        assert labels["zero"] == labels["odd"]
+        assert values.get("zero") == values.get("odd")
+        pages.append(_same_page(_page(env, 1), _page(env, 2)))
+    assert pages == [[], []], pages
+
+
+@pytest.mark.engine
+def test_an_over_bound_row_reports_its_count_and_core_ends_it_as_row_bound_exceeded(
+    env, monkeypatch
+):
+    """REG-FAIL-005, TXG-FI-010, REG-MS-005: a row whose decode reports 142
+    labels at the row bound 141 (forced through a test-only override of the
+    decode's result; no valid input produces it) reports 142 in
+    ``num_sampled``, unclamped, with its failure flag and failure mark set; it
+    emits and commits nothing. Core's runner derives the invalid-count flag
+    from the count, and the stream ends with ``row_bound_exceeded``, not
+    ``model_failure``; the neighbour commits its labels."""
+    from vllm_nemotron_asr_streaming.nemotron_asr import advance
+
+    bound = int(env.model.persistent_state_max_row_output_tokens)
+    assert bound == 141
+    reference, _ = run_units(env, {"ref": 3}, 3)
+    streams = {"p": 1, "q": 2}
+    env.runner.real_step(
+        h.scheduler_output(
+            new=tuple(unit(env, r, 0) for r in streams), handles=dict(streams)
+        )
+    )
+    q_before = _page(env, 2)
+    real = advance.advance_session
+
+    def forced(*args, **kwargs):
+        result = real(*args, **kwargs)
+        lengths = result.token_lengths.clone()
+        if lengths.shape[0] > 1:
+            lengths[1] = bound + 1
+        return dataclasses.replace(result, token_lengths=lengths)
+
+    monkeypatch.setattr(advance, "advance_session", forced)
+    env.runner.real_step(
+        h.scheduler_output(
+            new=tuple(unit(env, r, 1) for r in streams), handles=dict(streams)
+        )
+    )
+    sampled = env.runner.sampler_log[-1]
+    assert sampled.num_sampled.tolist() == [len(reference["ref"][1]), bound + 1]
+    assert sampled.failed.tolist() == [False, True]
+    statuses, failed = env.runner.commit_log[-1]
+    assert failed == {"q"} and statuses["p"] == 0
+    assert statuses["q"] & advance.ROW_STATUS_BURST_OVERFLOW
+    assert env.runner.label_log[-1] == {"p": reference["ref"][1], "q": []}
+    assert env.runner.failed_log[-1] is None
+    # The failure mark is set; every other component of the page is as it
+    # was before the step.
+    assert int(_book(env, 2)[advance.BOOK_FAILURE_MARK]) == statuses["q"]
+    assert _same_page(q_before, _page(env, 2), skip=(MARK_COMPONENT,)) == []
+    errors = _core_errors(sampled, env.runner.failed_log[-1], ["p", "q"], bound)
+    assert errors == {"q": "row_bound_exceeded"}
+
+
+@pytest.mark.engine
+def test_a_fresh_rows_device_failure_fails_the_already_delivered_next_row(async_env):
+    """REG-FAIL-002 (second clause), REG-FAIL-001: a stream's first row fails
+    on the device (an oversized final tail) while its second input is already
+    delivered, as asynchronous scheduling issues it before the failure
+    reaches the host. The second row reads the failure mark, fails on the
+    device and commits nothing; the neighbour commits both units."""
+    from vllm_nemotron_asr_streaming.nemotron_asr import advance
+    from vllm_nemotron_asr_streaming.nemotron_asr.frontend import (
+        ROW_STATUS_FINAL_OVERSIZE,
+    )
+    from vllm_nemotron_asr_streaming.nemotron_asr.manifests import (
+        CADENCES,
+        RAW_SAMPLES_PER_CHUNK,
+    )
+
+    env = async_env
+    width = RAW_SAMPLES_PER_CHUNK[tuple(CADENCES)[GEOMETRY]]
+    streams = {"bad": 1, "good": 2}
+    env.runner.real_step(
+        h.scheduler_output(
+            new=(
+                _envelope_unit(env, "bad", final=True, valid=width),
+                unit(env, "good", 0),
+            ),
+            handles=dict(streams),
+        )
+    )
+    statuses, failed = env.runner.commit_log[-1]
+    assert failed == {"bad"} and statuses["good"] == 0
+    assert statuses["bad"] & ROW_STATUS_FINAL_OVERSIZE
+    assert env.runner.failed_log[-1] is None, "the row failed on the device"
+    bad_after_first = _page(env, 1)
+    assert int(_book(env, 1)[advance.BOOK_FAILURE_MARK]) != 0
+    env.runner.real_step(
+        h.scheduler_output(
+            new=(unit(env, "bad", 1), unit(env, "good", 1)), handles=dict(streams)
+        )
+    )
+    statuses, failed = env.runner.commit_log[-1]
+    assert failed == {"bad"} and statuses["good"] == 0
+    assert statuses["bad"] & advance.ROW_STATUS_STREAM_FAILED
+    assert env.runner.label_log[-1]["bad"] == []
+    assert env.runner.label_log[-1]["good"]
+    # Nothing committed: the page is as the first row left it, the mark
+    # rewritten with the second row's status.
+    after = _page(env, 1)
+    assert _same_page(bad_after_first, after, skip=(MARK_COMPONENT,)) == []
+    assert int(_book(env, 1)[advance.BOOK_FAILURE_MARK]) == statuses["bad"]
+    errors = _core_errors(
+        env.runner.sampler_log[-1], None, ["bad", "good"], env.model.row_bound
+    )
+    assert errors == {"bad": "model_failure"}
+
+
+@pytest.mark.engine
+def test_a_row_after_the_committed_final_tail_fails_on_the_device(env):
+    """REG-FAIL-004: a stream whose final tail committed sends one more
+    row; the row gets a nonzero status, sets its failure flag and commits
+    nothing, and core ends the stream with ``model_failure``; the
+    neighbour commits."""
+    from vllm_nemotron_asr_streaming.nemotron_asr.frontend import CTR_FINALIZED
+
+    streams = {"done": 1, "good": 2}
+    for sequence, final in ((0, False), (1, True)):
+        env.runner.real_step(
+            h.scheduler_output(
+                new=(
+                    unit(env, "done", sequence, final=final),
+                    unit(env, "good", sequence),
+                ),
+                handles=dict(streams),
+            )
+        )
+        assert env.runner.commit_log[-1] == ({"done": 0, "good": 0}, set())
+    from vllm_nemotron_asr_streaming.nemotron_asr.state_profile import (
+        project_nemotron_state_pools,
+    )
+
+    counters = project_nemotron_state_pools(
+        env.model._persistent_state_layer.component_pools,
+        env.model._state_spec,
+        n_layers=int(env.config.n_layers),
+    ).frontend_counters
+    assert int(counters[1, CTR_FINALIZED]) == 1
+    finished = _page(env, 1)
+    env.runner.real_step(
+        h.scheduler_output(
+            new=(unit(env, "done", 2), unit(env, "good", 2)), handles=dict(streams)
+        )
+    )
+    statuses, failed = env.runner.commit_log[-1]
+    assert failed == {"done"} and statuses["done"] != 0
+    assert statuses["good"] == 0 and env.runner.label_log[-1]["good"]
+    assert env.runner.label_log[-1]["done"] == []
+    assert _same_page(finished, _page(env, 1), skip=(MARK_COMPONENT,)) == []
+    errors = _core_errors(
+        env.runner.sampler_log[-1],
+        env.runner.failed_log[-1],
+        ["done", "good"],
+        env.model.row_bound,
+    )
+    assert errors == {"done": "model_failure"}
+
+
+@pytest.mark.engine
+def test_a_dummy_step_and_sampler_warm_up_between_real_steps_take_no_slot(
+    async_env,
+):
+    """REG-RING-003: through ``NemotronASRModelState.prepare_inputs``, real
+    steps take slots 0, 1, 0 of the two-slot ring; a dummy step and core's
+    sampler warm-up (``dummy_sampler_run``) between them take none and leave
+    the counter where it was."""
+    env = async_env
+    ring = env.state._ring
+    assert ring.num_slots == 2
+    streams = {"a": 1}
+    taken = []
+    for sequence in range(3):
+        before = ring.steps_taken
+        env.runner.real_step(
+            h.scheduler_output(new=(unit(env, "a", sequence),), handles=streams)
+        )
+        assert ring.steps_taken == before + 1
+        taken.append(ring.current.index)
+        _, hidden, _ = env.runner.dummy_step(is_profile=False)
+        assert ring.current is None
+        env.runner.dummy_sampler_run(env.runner.sampler, hidden)
+        assert ring.steps_taken == before + 1
+    assert taken == [0, 1, 0]
+
+
+@pytest.mark.engine
+def test_fresh_slots_and_row_ends_reach_the_device_through_the_staging_ring(
+    env, monkeypatch
+):
+    """REG-STAGE-001, REG-STAGE-002: the forward stages a step's fresh-row
+    slots (``fresh_slots``) and a multi-token step's row ends (``row_ends``)
+    through its own staging ring of ``B + 1`` buffer sets, each step between
+    ``begin_step`` and ``end_step``, rather than building a device tensor
+    from a host list."""
+    from support import txg_steps as steps
+
+    staging = env.model._page_staging
+    assert staging is not None, "prepare_execution_memory allocates it"
+    assert staging.depth == int(env.state.vllm_config.max_concurrent_batches) + 1
+    log = []
+    stage, begin, end = staging.stage, staging.begin_step, staging.end_step
+    monkeypatch.setattr(
+        staging, "stage", lambda name, t, d: (log.append(name), stage(name, t, d))[1]
+    )
+    monkeypatch.setattr(
+        staging, "begin_step", lambda: (log.append("begin"), begin())[1]
+    )
+    monkeypatch.setattr(staging, "end_step", lambda d: (log.append("end"), end(d))[1])
+    env.runner.real_step(h.scheduler_output(new=(unit(env, "a", 0),), handles={"a": 1}))
+    assert log == ["begin", "fresh_slots", "end"], log
+    log.clear()
+    wide = steps.with_tokens(unit(env, "wide", 0), int(env.config.audio_chunk_token_id))
+    steps.token_step(
+        env.runner,
+        unit(env, "b", 0),
+        wide,
+        counts={"wide": 2},
+        handles={"b": 2, "wide": 3},
+    )
+    assert log == ["begin", "fresh_slots", "row_ends", "end"], log
+    assert env.runner.failed_log[-1] == {"wide"}
