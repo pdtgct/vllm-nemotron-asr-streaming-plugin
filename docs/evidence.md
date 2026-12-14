@@ -1090,7 +1090,7 @@ suite.
 ## cuDNN FP32 precision and repeatability on an A40
 
 Recorded 2026-12-14. One A40 (Secure Cloud) ran a pre-release plugin build (`5b582ed`, which set
-cuDNN FP32 precision from a configuration value that v0.2.0rc2 removes) on core
+cuDNN FP32 precision from a configuration value that v0.2.0rc2 does not ship) on core
 `fab1cba8362a36f888c1fccd2c4e9f6c5b881782`, float32, under the README serve command with
 `--max-num-seqs 64`, without `VLLM_BATCH_INVARIANT`. Each server played the 200-utterance
 LibriSpeech test-clean set twice through 31 paced lanes, so the two passes ran the same inputs in
@@ -1101,10 +1101,10 @@ different batch compositions.
   160 ms, 198 at 320 ms and 200 at 560 and 1120 ms (compiled encoder; 199 at 160 ms with
   `eager-graphed`). Every transcript text was equal in every server.
 - **With cuDNN convolutions and RNNs in IEEE FP32.** All 200 were equal at every chunk size, and
-  GPU time per step was 4 to 9 % higher at 160 to 1120 ms.
-- **Not covered.** One server per configuration and chunk size, two passes each. Bitwise batch
-  invariance is checked only under `VLLM_BATCH_INVARIANT=1`
-  ([Runner-mode matrix on the target core](#runner-mode-matrix-on-the-target-core)).
+  median GPU time per step was about 4 to 9 % higher at 160 to 1120 ms.
+- **Not covered.** One server per configuration and chunk size, two passes each. Batch invariance
+  is checked only under `VLLM_BATCH_INVARIANT=1`, by final transcripts at 32, 8 and 1 sessions
+  (REG-ENG-015; [Runner-mode matrix on the target core](#runner-mode-matrix-on-the-target-core)).
 
 Evidence: `pdtgct/nemotron-omni-port` branch `lab/plugin-d4-a40-20261213` at `9e14833` (driver
 `d4_driver.py`); the round's packet and analysis are not yet published.

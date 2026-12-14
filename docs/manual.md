@@ -1094,12 +1094,16 @@ which only a client that bypasses the plugin's packer and processor can send.
 
 - FP32 cuDNN convolutions and RNNs follow PyTorch's default precision, which is TF32 on Ampere and
   newer GPUs; the plugin does not set it. Outside batch-invariant mode, the input in which a label
-  is reported can then depend on which other streams share a step: on one A40, two passes over the
-  same 200 utterances in one server reported every label in the same input for 196 to 199 of 200
-  utterances at 80, 160 and 320 ms, and for all 200 at 560 and 1120 ms, with every transcript text
-  equal ([evidence](evidence.md#cudnn-fp32-precision-and-repeatability-on-an-a40)). For bitwise
-  batch invariance, serve with `VLLM_BATCH_INVARIANT=1`; its segment graphs retain 436 to 534 MiB
-  more at 80 and 320 ms, and its latency cost is not yet recorded.
+  is reported can then depend on which other streams share a step: on one A40, with the compiled
+  `dense-graphed` encoder, two passes over the same 200 utterances in one server reported every
+  label in the same input for 196 to 199 of 200 utterances at 80, 160 and 320 ms, and for all 200
+  at 560 and 1120 ms (with `eager-graphed`, 199 at 160 ms; other chunk sizes not measured), with
+  every transcript text equal
+  ([evidence](evidence.md#cudnn-fp32-precision-and-repeatability-on-an-a40)). For bitwise batch
+  invariance, serve with `VLLM_BATCH_INVARIANT=1`. In an earlier measurement its segment graphs
+  retained 436 to 534 MiB more at 80 and 320 ms
+  ([evidence](evidence.md#encoder-capture-sizes-on-the-target-core)); its latency cost is not yet
+  recorded.
 - A server serves one lookahead. Clients cannot select one; serve each lookahead from its own
   server.
 - The server runs on one device. Every parallel size must be 1.
