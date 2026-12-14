@@ -7,11 +7,13 @@ audio API. It is a living record. Each row carries one status:
 | Status | Meaning |
 | --- | --- |
 | Measured | An [evidence](evidence.md) record shows it; the row links that record |
-| In the port | Designed and implemented on the input-driven port (`feat/input-driven-port-20261212` and its branches); not released and not yet measured end to end |
-| Supported | Served by the released plugin or by core, and covered by the [manual](manual.md) |
-| Target | The intended behaviour, taken from public NVIDIA documentation; a black-box NIM run must confirm it before the plugin claims parity |
+| Released | Served by v0.2.0rc2 and specified by the [manual](manual.md), the [session design](intent/session/session-design.md) or the frontend's documentation; the comparison with the reference system is not recorded beyond what the row states |
+| Supported | Served by the plugin or by core and covered by the [manual](manual.md); the row compares no reference behaviour |
+| Differs | Measured to differ from the reference; the row states how |
+| Known gap | Measured; the plugin makes no guarantee there, and the row states what was measured |
 | Refused | The plugin or core rejects the request by name |
 | Not supported | Not served; no refusal is promised |
+| Not measured | This plugin records no comparison |
 
 The offline plugin, [`Sohaib-Ahmed21/vllm-nemotron-asr-plugin`](https://github.com/Sohaib-Ahmed21/vllm-nemotron-asr-plugin),
 serves the same card for complete files. This document is organized so that its sections can merge
@@ -33,66 +35,75 @@ with that plugin's compatibility notes ([Merging with the offline plugin's notes
 | [NeMo Speech](https://github.com/NVIDIA-NeMo/Speech) | Model output: labels, cache-aware streaming, end-of-utterance rule, confidence | The model inside the plugin |
 | NVIDIA NIM ASR and the [Riva API](https://github.com/nvidia-riva/common) | Served behaviour around the model: utterance finals, word times, word confidence, interim results | The plugin's session factory, served by [`vllm-riva-frontend`](https://github.com/pdtgct/vllm-riva-frontend) |
 | Hugging Face Transformers | The card's complete-file model class, `Nemotron3_5AsrForRNNT` | Indirectly, through the offline plugin ([below](#model-output-nemo-speech-and-hugging-face-transformers)) |
-| OpenAI audio API | `POST /v1/audio/transcriptions` request and response shape | vLLM core's routes, which this plugin serves without a frontend |
+| OpenAI audio API | `POST /v1/audio/transcriptions` request and response shape | vLLM core's routes, which this plugin serves without a frontend: `/v1/realtime` on every core, files only on cores before input-driven streams |
 
 ## Model output: NeMo Speech and Hugging Face Transformers
 
 | Behaviour | Status | Detail |
 | --- | --- | --- |
-| Whole-file and streamed transcripts are equal | Measured | At 80, 160, 320, 560 and 1120 ms, on eight public AMI clips (20.16 to 427.84 s), each file's transcript equals the final transcript of a `/v1/realtime` session streaming the same audio ([evidence](evidence.md#tier-3-with-the-offline-plugin-on-plugin-964867d)) |
-| Transcripts equal the offline plugin's | Measured | At lookahead 3 (320 ms), all seven clips within the offline plugin's 399.93 s limit are equal; at lookahead 6 and 13 likewise. At lookahead 0 (80 ms), five of seven are equal ([evidence](evidence.md#tier-3-with-the-offline-plugin-on-plugin-964867d)) |
-| Transcripts equal Transformers | Not measured by this plugin | The offline plugin's test suite includes a Transformers parity test ([its README, Tests](https://github.com/Sohaib-Ahmed21/vllm-nemotron-asr-plugin#tests)). This plugin has no direct comparison with Transformers |
+| Whole-file and streamed transcripts are equal | Measured | On plugin `964867d` (historical, before input-driven cores): at 80, 160, 320, 560 and 1120 ms, on eight public AMI clips (20.16 to 427.84 s), each file's transcript equals the final transcript of a `/v1/realtime` session streaming the same audio ([evidence](evidence.md#tier-3-with-the-offline-plugin-on-plugin-964867d)) |
+| Transcripts equal the offline plugin's | Measured | On plugin `964867d` (historical, before input-driven cores): at lookahead 3 (320 ms), all seven clips within the offline plugin's 399.93 s limit are equal; at lookahead 6 and 13 likewise. At lookahead 0 (80 ms), five of seven are equal ([evidence](evidence.md#tier-3-with-the-offline-plugin-on-plugin-964867d)) |
+| Transcripts equal Transformers | Not measured | The offline plugin's test suite includes a Transformers parity test ([its README, Tests](https://github.com/Sohaib-Ahmed21/vllm-nemotron-asr-plugin#tests)). This plugin has no direct comparison with Transformers |
+| Labels equal NeMo's streaming inference | Measured | 200 LibriSpeech test-clean utterances, each streamed alone on one A40, compared with NeMo's cache-aware streaming inference pipeline at 80, 160, 320, 560 and 1120 ms. With cuDNN in IEEE FP32 (plugin `83a24c9`, `eager-graphed` encoder), label ids, end-of-utterance labels and frames were equal on 200 of 200 at every chunk size. Under PyTorch's default cuDNN TF32, which v0.2.0rc2 serves (`dense-graphed` encoder), label ids were equal on 199 of 200 at 80 ms and 200 of 200 at the other chunk sizes; ids and frames were equal on 196, 198, 197, 199 and 197, and every other frame was within one frame ([evidence](evidence.md#labels-against-nemos-cache-aware-inference-pipeline)) |
+| Word error rate compared with NeMo's pipeline | Differs | On those 200 utterances streamed alone, plugin WER against the LibriSpeech references was 3.06, 2.74, 2.76, 2.59 and 2.57 % at 80 to 1120 ms, and the NeMo pipeline's was 3.52, 3.39, 3.45, 3.26 and 2.96 %. With cuDNN in IEEE FP32 the label ids are equal, so the difference comes from how each side builds text from labels; under TF32 the plugin's WER was the same. The WER in [Default encoder arm on an A40](evidence.md#default-encoder-arm-on-an-a40) (3.24 to 2.57 %) comes from a different build serving 31 paced lanes ([evidence](evidence.md#labels-against-nemos-cache-aware-inference-pipeline)) |
+| Front end (log-mel features) | Measured | The plugin computes features as NeMo's streaming inference pipeline does; on CPU under PyTorch 2.14 and 2.15 its features equal that pipeline's bit for bit at all five chunk sizes ([evidence](evidence.md#labels-against-nemos-cache-aware-inference-pipeline)) |
+| Batch composition | Known gap | cuDNN convolutions and RNNs run in TF32, PyTorch's default. On one A40, two passes over the same 200 utterances in one server reported every label in the same input for 196 to 199 of 200 at 80, 160 and 320 ms and 200 of 200 at 560 and 1120 ms, with every transcript text equal. In a separate 320 ms round (8 utterances and files up to 60 s, at concurrency 63 and alone), labels were equal on 75 of 80 rows and the same label's confidence differed by up to 4.5e-3; with `VLLM_BATCH_INVARIANT=1` those 80 rows were bitwise equal ([evidence](evidence.md#cudnn-fp32-precision-and-repeatability-on-an-a40), [manual](manual.md#limits-and-the-support-boundary)) |
 | Both plugins installed together | Supported | This plugin registers `Nemotron3_5AsrStreamingForRNNT` and never writes the card's `Nemotron3_5AsrForRNNT` key ([manual](manual.md#what-the-plugin-is)) |
-| Lookahead | Supported, server-wide | A server serves one lookahead; clients cannot select one ([manual](manual.md#limits-and-the-support-boundary)) |
-| Per-label confidence | In the port | NeMo's entropy confidence: Tsallis entropy, alpha 0.5, exponential normalization, computed in fp32 over the whole output distribution including blank. These are the settings of NeMo's cache-aware streaming inference configuration ([`cache_aware_rnnt.yaml`](https://github.com/NVIDIA-NeMo/Speech/blob/34ab25ab6b8f204c93ca89a0517b5c14d40a6a42/examples/asr/conf/asr_streaming_inference/cache_aware_rnnt.yaml#L106-L113)). NeMo's library defaults differ (alpha 0.33, word aggregation by minimum); the plugin follows the streaming configuration |
-| Word confidence | In the port | The mean of the word's label confidences, the streaming configuration's `aggregation: mean` |
-| Word times | In the port | Each label carries the encoder frame that emitted it. A word's start and end are its first and last label's frame times 80 ms, the encoder frame duration. Times are never shifted or clipped after the model step |
-| End of utterance | In the port | The window rule of the Riva API's `EndpointingConfig`: an utterance ends when the trailing `stop_history` window holds at least 98% blank frames and a label arrived since the last end. The window resets at each end. It matched the NIM's utterance boundaries in 42 of the 63 test streams where candidate rules disagree, in the NIM 1.5.1 black-box run (2026-12-13) |
-| Encoder and decoder state at an utterance boundary | In the port | Kept, as in NeMo's streaming pipeline; an utterance boundary resets neither |
+| Lookahead | Supported | Server-wide: a server serves one lookahead, and clients cannot select one ([manual](manual.md#limits-and-the-support-boundary)) |
+| Per-label confidence | Measured | Against NeMo's pipeline on the 200 utterances above, streamed alone with cuDNN in IEEE FP32 (plugin `83a24c9`), the largest difference on an equal label was 5.04e-5 to 5.92e-4 across chunk sizes; under the TF32 default, which v0.2.0rc2 serves, no bound holds, and the largest difference measured against the pipeline was 0.37 to 0.60 ([evidence](evidence.md#labels-against-nemos-cache-aware-inference-pipeline)). The measure is NeMo's entropy confidence: Tsallis entropy, alpha 0.5, exponential normalization, computed in fp32 over the whole output distribution including blank. These are the settings of NeMo's cache-aware streaming inference configuration ([`cache_aware_rnnt.yaml`](https://github.com/NVIDIA-NeMo/Speech/blob/34ab25ab6b8f204c93ca89a0517b5c14d40a6a42/examples/asr/conf/asr_streaming_inference/cache_aware_rnnt.yaml#L106-L113)). NeMo's library defaults differ (alpha 0.33, word aggregation by minimum); the plugin follows the streaming configuration |
+| Word confidence | Released | The mean of the word's label confidences, the streaming configuration's `aggregation: mean` |
+| Word times | Released | Each label carries the encoder frame that emitted it. A word's start and end are its first and last label's frame times 80 ms, the encoder frame duration. Before grouping words, the session moves the frames of punctuation and special-token labels as NeMo's word timestamps do; times are never clipped |
+| End of utterance | Measured | The plugin's reading of the Riva API's `EndpointingConfig` window: `stop_history` is converted to `T` encoder frames of 80 ms. At the end of each regular unit, an utterance ends when at least 98 % of the last `T` frames emitted no counted label, at least `T` frames passed since the last end the model emitted (or the stream's start), and a counted label arrived since then; the final-tail unit never ends one. Punctuation labels other than opening marks are not counted. The Riva API's proto comment states the condition as a fraction of non-blank output and gives no value; the blank-fraction reading and 0.98 come from the NIM 1.5.1 black-box run (2026-12-13). Only an end the model emits resets the window. At lookahead 1 (160 ms), on 63 runs whose finals separate windowing and transcript policies, the server's finals split as the NIM's did on 43 ([evidence](evidence.md#v020rc2-on-an-a40), [manual](manual.md#limits-and-the-support-boundary)) |
+| Encoder and decoder state at an utterance boundary | Released | Kept, as in NeMo's streaming pipeline; an utterance boundary resets neither |
 
 ## NIM ASR and the Riva API
 
 `vllm-riva-frontend` serves the Riva API in the same process as vLLM core and calls this plugin's
-session factory for streams. Rows marked In the port follow the NIM 1.5.1 black-box run (2026-12-13) of
+session factory for streams. Rows compare with the NIM 1.5.1 black-box run (2026-12-13) of
 `nvcr.io/nim/nvidia/nemotron-asr-streaming:1.5.1` (INT8, lookahead 1) unless the row says
-otherwise. Rows marked Target await a later run.
+otherwise.
 
 | Feature | Status | Detail |
 | --- | --- | --- |
-| gRPC `Recognize` | Measured | Transcripts equal core's whole-file route at matched `en-US` settings on eight AMI clips ([evidence](evidence.md#tier-1-and-the-stage-2-recognize-round-on-plugin-5f1ca15)) |
+| gRPC `Recognize` | Measured | On plugin `5f1ca15` (historical, before input-driven cores), transcripts equal core's whole-file route at matched `en-US` settings on eight AMI clips ([evidence](evidence.md#tier-1-and-the-stage-2-recognize-round-on-plugin-5f1ca15)) |
 | gRPC `StreamingRecognize`, final transcript | Measured | Same record; eight paced sessions |
-| `Recognize` with endpointing | Differs | On input-driven cores the frontend serves `Recognize` through the streaming path and refuses any non-zero `endpointing_config` field. The 2026-12-13 NIM run did not send `Recognize` with endpointing, so the NIM's behaviour there is unmeasured |
-| Interim cadence | In the port | One interim per 160 ms unit once an utterance has text, changed or not, as the NIM sends |
-| Leading space on later finals | In the port | Finals after a stream's first begin with a space, so finals concatenate into the stream transcript, as the NIM sends. A per-stream session option, `leading_space`, default on |
-| Session factory conformance | Measured | Frontend seam conformance suite `v0.4.0b4`, 76 passed ([evidence](evidence.md#tier-1-and-the-stage-2-recognize-round-on-plugin-5f1ca15)) |
+| `Recognize` with endpointing | Refused | The frontend refuses any non-zero `endpointing_config` field. The 2026-12-13 NIM run did not send `Recognize` with endpointing, so the NIM's behaviour there is unmeasured |
+| Interim cadence | Released | One interim per unit (160 ms at lookahead 1) once an utterance has text, changed or not, as the NIM sends |
+| Leading space on later finals | Released | Finals after a stream's first begin with a space, except before a Han, Hiragana or Katakana first word, so finals concatenate into the stream transcript, as the NIM sends. A per-stream session option, `leading_space`, default on |
+| Session factory conformance | Measured | Seam conformance suite of frontend `v0.5.0rc1`: 94 passed on plugin `v0.2.0rc1`, none skipped or failed; not rerun for v0.2.0rc2 ([evidence](evidence.md#tier-1-on-plugin-v020rc1-with-frontend-v050rc1)) |
 | Locale | Supported | `en-US` and the card's other locales select rows of the card's locale table; the locale changes transcripts |
-| Utterance finals (`is_final` per utterance) | In the port | Model-derived (see End of utterance above) or forced by the client. A forced end pads the remaining audio to a full unit and keeps only labels emitted before the end of the real audio. An empty forced utterance sends no final. Every stream ends with one terminal final, empty when no text remains, as the NIM does. Finals are never revised |
-| Word time offsets (`WordInfo.start_time`, `end_time`) | In the port | From label frames (see Word times above). The words, joined, equal the transcript with whitespace removed. 98% of word starts and 99% of ends fall within one frame of the NIM's. After a forced end the NIM's times run one frame (80 ms) later; the plugin keeps real-audio time |
-| Word confidence (`WordInfo.confidence`) | In the port | Sent on finals only, when the client requests word time offsets |
-| Alternative-level `confidence` | In the port | 1.0 on a non-empty final and on interim results, 0.0 on an empty final, as the NIM sends |
-| Word data on interim results | In the port | None, as the NIM sends |
-| `stability` on interim results | In the port | Unset (0.0 on the wire), as the NIM sends |
-| Punctuation cleanup | In the port | The frontend turns it on. It removes leading punctuation and collapses a run of punctuation labels, including a run separated by a space, within one utterance. With `enable_automatic_punctuation` false (the proto default), marks are removed and text is lowercased, as the NIM does |
-| Whitespace before a punctuation mark | Target | Transcript text keeps the tokenizer's spacing; words drop the space. The 2026-12-13 run emitted no such pattern |
-| Endpointing parameters | In the port | `stop_history` is rounded to the nearest 80 ms frame, halves up; from 5160 ms (more than 64 frames) it is refused. A negative or fractional value is refused. `stop_threshold`, `start_history`, `start_threshold`, `stop_history_eou` and `stop_threshold_eou` are accepted and ignored, as the NIM does |
-| Riva Realtime WebSocket (`/plugins/riva/v1/realtime?intent=transcription`) | Not measured | Follows the NIM Realtime reference only. No stage 2 record exists ([manual](manual.md#limits-and-the-support-boundary)) |
-| Realtime `commit` | In the port | The NIM transcribes only after the first `input_audio_buffer.commit`; the frontend holds audio until then (30 s bound). Per-utterance `completed` events, then one cumulative `completed` with `is_last_result` |
+| Utterance finals (`is_final` per utterance) | Released | Model-derived (see End of utterance above) or forced by the client. A forced end pads the remaining audio to a full unit and keeps only labels emitted before the end of the real audio. An empty forced utterance sends no final. Every stream ends with one terminal final, empty when no text remains, as the NIM does. Finals are never revised |
+| Word time offsets (`WordInfo.start_time`, `end_time`) | Released | From label frames (see Word times above). The words, joined, equal the transcript with whitespace removed. After a forced end the NIM's times run one frame (80 ms) later; the plugin keeps real-audio time |
+| Word confidence (`WordInfo.confidence`) | Released | Sent on finals only, when the client requests word time offsets |
+| Alternative-level `confidence` | Released | 1.0 on a non-empty final and on interim results, 0.0 on an empty final, as the NIM sends |
+| Word data on interim results | Released | None, as the NIM sends |
+| `stability` on interim results | Released | Unset (0.0 on the wire), as the NIM sends |
+| Punctuation cleanup | Released | On `StreamingRecognize` and the Realtime WebSocket, the frontend turns it on. It removes leading punctuation and collapses a run of punctuation labels, including a run separated by a space, within one utterance. With `enable_automatic_punctuation` false (the proto default), marks are removed and text is lowercased, as the NIM does |
+| Text rules on finals and interims | Measured | No report begins with punctuation; a run of marks separated only by spaces keeps one; no text holds two consecutive spaces; no final ends with a space; no leading space precedes a Han, Hiragana or Katakana first word. Against NIM 1.5.1 recordings at lookahead 1: fed the NeMo reference's labels, the session produced the NIM's finals on 102 of 102 gated runs, after substituting words where NeMo and the NIM transcribe differently (30 runs byte-equal without substitution); on all 128 served runs whose labels equal the NeMo reference's, the server's finals equalled the session's raw (unsubstituted) finals byte for byte ([evidence](evidence.md#v020rc2-on-an-a40), [manual](manual.md#transcript-differences-from-the-speech-nim)) |
+| Sentence marks | Differs | The NIM ends a final that closes 8 or more frames after its last word with a mark (129 of 133 such finals). The model emits a sentence's closing mark with the next word or at the end of the audio, so a plugin final often lacks the closing mark the NIM's has. The plugin writes no mark that no label carries ([manual](manual.md#transcript-differences-from-the-speech-nim)) |
+| Letter case | Differs | The NIM capitalises some words that the model does not, such as the word after a forced end of utterance ([manual](manual.md#transcript-differences-from-the-speech-nim)) |
+| Forced end inside a word | Differs | The NIM drops the content up to the next word boundary; the plugin keeps every label before the forced boundary ([manual](manual.md#transcript-differences-from-the-speech-nim)) |
+| Inverse text normalisation (`verbatim_transcripts=false`) | Differs | The NIM normalises (for example `$20`); the frontend accepts the field and the transcript does not change ([manual](manual.md#transcript-differences-from-the-speech-nim)) |
+| Endpointing parameters | Released | `stop_history` is rounded to the nearest 80 ms frame, halves up; from 5160 ms (more than 64 frames) it is refused. A negative or fractional value is refused. `stop_threshold`, `start_history`, `start_threshold`, `stop_history_eou` and `stop_threshold_eou` are accepted and ignored, as the NIM does |
+| Riva Realtime WebSocket (`/plugins/riva/v1/realtime?intent=transcription`) | Measured | At lookahead 1, 155 probes recorded from the NIM 1.5.1 replayed through the frontend all ended OK with the expected response structure, and the WebSocket and gRPC routes gave equal results on 140 of 140 runs ([evidence](evidence.md#v020rc2-on-an-a40)). The tier rounds do not cover this route |
+| Realtime `commit` | Released | The NIM transcribes only after the first `input_audio_buffer.commit`; the frontend holds audio until then, up to a configurable bound. Per-utterance `completed` events, then one cumulative `completed` with `is_last_result` |
 
 ## OpenAI audio API
 
 The plugin serves vLLM core's OpenAI-compatible routes directly, with no frontend
-([manual, Clients](manual.md#clients)).
+([manual, Clients](manual.md#clients)). The `POST /v1/audio/transcriptions` rows apply to cores before input-driven
+streams; on an input-driven core, which v0.2.0rc2 targets, that route refuses this model (last rows).
 
 | Feature | Status | Detail |
 | --- | --- | --- |
 | `POST /v1/audio/transcriptions`, `json` response | Supported | `model`, `file` and optional `language`, which maps to a locale of the card's table. `vllm_xargs={"locale": "en-GB"}` names an exact locale |
 | `language` with several locales, such as `zh` | Refused | Unless `language_locales` in `--hf-overrides` names its locale |
-| `response_format=verbose_json`, `timestamp_granularities` | Refused by core | No segment or word timestamps on this route |
+| `response_format=verbose_json`, `timestamp_granularities` | Refused | By core: no segment or word timestamps on this route |
 | Translation, `prompt`, hotwords, target language | Refused | HTTP 400 |
-| `use_beam_search`, `max_completion_tokens` | Refused on a core with vllm#67151 | Without it, the guards are inactive ([manual, Limits](manual.md#limits-and-the-support-boundary)) |
-| `logprobs`, `avg_logprob` | Not a confidence | A logprob is the log probability of the emitted token. The plugin never sends its entropy confidence in a logprob field |
+| `use_beam_search`, `max_completion_tokens` | Refused | On a core with vllm#67151; without it, the guards are inactive ([manual, Limits](manual.md#limits-and-the-support-boundary)) |
+| Confidence in `logprobs` or `avg_logprob` | Not supported | A logprob is the log probability of the emitted token. The plugin never sends its entropy confidence in a logprob field |
 | `/v1/realtime` (vLLM's realtime protocol) | Supported | Client-delimited input: `input_audio_buffer.commit` starts the stream and `commit` with `"final": true` ends it. The server sends `transcription.delta` and one `transcription.done` ([manual](manual.md#core-v1realtime)) |
-| File transcription on input-driven cores | Refused on core's route; served by the frontend | On a core with input-driven streams, core's `POST /v1/audio/transcriptions` refuses this model until core can split a file at exact sample boundaries. `vllm-riva-frontend` serves `Recognize` and `POST /plugins/riva/v1/audio/transcriptions` by streaming the whole file through the session factory. A file decodes one unit per engine step, so its latency grows with its length, and it adds steps that can raise the final latency of concurrent streams; numbers are pending. On that path `verbose_json` reports `avg_logprob` 0.0, `temperature` 0.0, empty `tokens` and null `no_speech_prob`, and `seek` is the segment start in whole seconds, as core sends |
+| File transcription on core's route, input-driven cores | Refused | The frontend serves files instead. On a core with input-driven streams, core's `POST /v1/audio/transcriptions` refuses this model until core can split a file at exact sample boundaries. `vllm-riva-frontend` serves `Recognize` and `POST /plugins/riva/v1/audio/transcriptions` by streaming the whole file through the session factory. A file decodes one unit per engine step, so its latency grows with its length, and it adds steps that can raise the final latency of concurrent streams; numbers are pending. On that path `verbose_json` reports `avg_logprob` 0.0, `temperature` 0.0, empty `tokens` and null `no_speech_prob`, and `seek` is the segment start in whole seconds, as core sends |
 | Per-utterance finals, word times and confidence on `/v1/realtime` | Not supported | Core's route carries none of these fields; the Riva API above carries them |
 
 ## Merging with the offline plugin's notes
@@ -114,8 +125,10 @@ A merged document keeps one table per reference system and adds a column for eac
 
 | Deferred item | Trigger | Shape |
 | --- | --- | --- |
-| Black-box NIM run | The NIM image is served on a GPU next to this plugin | Replace each Target row with Measured or a change of behaviour, citing the run's record in [evidence](evidence.md) |
-| Measured rows for the port | The input-driven port is released and its A40 round passes | Move In the port rows to Measured with their evidence links |
+| Later NIM release | NVIDIA publishes a NIM after 1.5.1 for this model | Rerun the black-box comparison and update the Measured and Differs rows |
+| Measured rows for released behaviour | An A40 round measures a Released row against the NIM | Move the row to Measured or Differs with its evidence link |
 | Direct Transformers comparison | A Transformers release serves this card's streaming model, or a complete-file comparison is wanted for this plugin | One fp32 run on the public AMI clips, recorded in [evidence](evidence.md) |
 | Merge with the offline plugin's notes | Both maintainers agree on a home for the document | One table per reference system, one column per plugin |
-| Riva Realtime WebSocket | A stage 2 round covers the route | A Measured row with its record |
+| Inverse text normalisation | Inverse text normalisation is put in scope after v0.2.0rc2 | The stack applies NeMo text processing when `verbatim_transcripts` is false; the row moves to Measured |
+| Bitwise batch invariance by default | A served-latency measurement of `VLLM_BATCH_INVARIANT=1` | Record its cost and decide whether to recommend it |
+| CPU serving with the compiled encoder | CPU becomes a supported target. Today, on CPU the default `dense-graphed` encoder fails at warm-up once a batch reaches PyTorch's NNPACK batch threshold, which the plugin's CPU tests avoid (`_no_nnpack` in `tests/registration/test_execution_memory.py`); GPUs do not use NNPACK | A supported encoder arm or batch cap on CPU, with a CPU warm-up test |
