@@ -160,8 +160,7 @@ _STFT_FREQ_BINS = 512 // 2 + 1
 _WIN_LENGTH = 400
 
 
-# @spec REG-LA-009, SESS-GEOM-001
-# @spec PORT-SEG-002
+# @spec PORT-SEG-002, REG-STATE-025
 def read_label_vocabulary(
     model_config: Any, blank: int
 ) -> tuple[list[str], frozenset[int]]:
@@ -169,8 +168,8 @@ def read_label_vocabulary(
     the IDs among them of its special tokens, read once from its
     ``tokenizer.json`` (the tokenizer path and revision of ``model_config``,
     a local directory or a Hub repository), for the endpoint detector's
-    punctuation table (PORT-SEG-002). A tokenizer without that file, or with
-    fewer than ``blank`` pieces, is refused."""
+    punctuation table (PORT-SEG-002, REG-STATE-025). A tokenizer without
+    that file, or with fewer than ``blank`` pieces, is refused."""
     from tokenizers import Tokenizer
     from transformers.utils import cached_file
 
@@ -216,6 +215,7 @@ def read_label_vocabulary(
     return [str(piece) for piece in pieces], special
 
 
+# @spec REG-LA-009, SESS-GEOM-001
 def _server_geometry(hf_config: Any) -> int:
     """The server's one geometry index: ``geometry_index`` of
     ``served_lookahead``, the one definition the factory, the realtime hook,
@@ -250,7 +250,7 @@ class NemotronASRCore(nn.Module):
         filterbank: torch.Tensor,
         window: torch.Tensor,
         policy: PrecisionPolicy = FP32_BRINGUP,
-        punctuation_ids: tuple[int, ...] = (),
+        punctuation_ids: tuple[int, ...],
     ) -> None:
         super().__init__()
         # @spec PORT-PREC-018, PORT-PREC-028: resolve before building components.
@@ -283,12 +283,12 @@ class NemotronASRCore(nn.Module):
         # (PORT-SEG-002). Not a checkpoint tensor.
         self.register_buffer("endpoint_policy_table", policy_table(), persistent=False)
         # The endpoint detector's per-ID table of the punctuation labels
-        # without an opening mark, which it does not count (PORT-SEG-002),
+        # without an opening mark, which it does not count (REG-STATE-025),
         # over every ID the decode emits, the blank included. Built on the
         # host once per vocabulary and read on the device at a fixed address
         # by a gather inside the captured cell. Not a checkpoint tensor.
-        # ``punctuation_ids`` empty (a core built without the served
-        # tokenizer, as the dump loader's) counts every label.
+        # Every caller names ``punctuation_ids``; empty (the dump loader,
+        # which has no tokenizer) counts every label.
         self.register_buffer(
             "endpoint_punctuation_table",
             punctuation_table(punctuation_ids, vocab_size + 1),
@@ -401,6 +401,9 @@ def load_core_from_dump(
         filterbank=converted["featurizer.fb"][0],
         window=converted["featurizer.window"],
         policy=policy,
+        # A dump has no tokenizer, so no punctuation table: every label
+        # counts toward the endpoint detector (REG-STATE-025).
+        punctuation_ids=(),
     )
     # fb/window enter via the constructor (checkpoint-buffer rule);
     # exclude them here — NeMo's fb carries a leading batch dim.
@@ -559,7 +562,7 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
         # physical capacity or mutate ``num_gpu_blocks_override``.
         self.config = hf_config
         self.num_logits = int(hf_config.vocab_size)
-        # PORT-SEG-002: the detector's punctuation table, from the served
+        # REG-STATE-025: the detector's punctuation table, from the served
         # tokenizer's pieces, once per vocabulary.
         label_pieces, special_ids = read_label_vocabulary(
             vllm_config.model_config, int(hf_config.num_asr_labels)

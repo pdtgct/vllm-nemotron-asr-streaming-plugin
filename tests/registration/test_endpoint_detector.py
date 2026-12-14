@@ -973,9 +973,12 @@ def test_t1_goldens_replay_equal_through_the_detector_and_an_independent_replay(
 # @spec PORT-SEG-002
 def test_t1_goldens_a14_closes_earlier_and_never_later():
     """On the golden lookahead-1 labels, A14 changes the detector's
-    decisions (the comparison above is not vacuous), and it never delays a
-    close: each fixture's first EOU comes no later than with every label
-    counted, since a mark only turns a frame blank."""
+    decisions (the comparison above is not vacuous), and on these goldens it
+    never delays a close: each fixture's first EOU comes no later than with
+    every label counted. That is an observation on these labels, not a
+    property of A14: A14 also stops a mark from setting ``has_label``, so in
+    general a stream that opens with marks alone could reach its first EOU
+    later than with every label counted."""
     unit_frames, units = _golden_units()
     served = punctuation_table(SERVED_PUNCTUATION, EOU + 1)
     changed = 0

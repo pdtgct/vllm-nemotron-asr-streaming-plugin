@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Punctuation labels and the window detector (PORT-SEG-002; utterance finals
-design A14, 4.1 and the label classes of 4.3).
+"""Punctuation labels and the window detector (PORT-SEG-002, REG-STATE-025;
+utterance finals design A14, 4.1 and the label classes of 4.3).
 
 For the detector a frame is blank when every label it emitted is a
 punctuation label without an opening mark, and such a label sets no
@@ -75,7 +75,7 @@ needs_served = pytest.mark.skipif(
 # The table, by the class rule of 4.3
 
 
-# @spec PORT-SEG-002
+# @spec PORT-SEG-002, REG-STATE-025
 def test_the_synthetic_vocabulary_table():
     """On the session tests' synthetic vocabulary: the marks without and with
     a leading ``▁``, the multi-mark piece, the quote and the hyphen are in
@@ -87,7 +87,7 @@ def test_the_synthetic_vocabulary_table():
         assert PIECES.index(piece) not in ids, piece
 
 
-# @spec PORT-SEG-002
+# @spec PORT-SEG-002, REG-STATE-025
 def test_the_class_rule_on_edge_pieces():
     """Opening marks are ``¿``, ``¡`` and Unicode Ps and Pi; closing marks
     (Pe, Pf) and other marks are blank. A piece is punctuation only when,
@@ -121,7 +121,7 @@ def test_the_class_rule_on_edge_pieces():
     assert not any(is_opening_mark(c) for c in ".,)»]}\"'-")
 
 
-# @spec PORT-SEG-002
+# @spec PORT-SEG-002, REG-STATE-025
 @needs_served
 def test_the_served_vocabulary_table():
     """On the served vocabulary the table holds 21 IDs, among them ``.``,
@@ -151,7 +151,7 @@ def _session_blank_ids(pieces, special) -> tuple[int, ...]:
     )
 
 
-# @spec PORT-SEG-002
+# @spec PORT-SEG-002, REG-STATE-025
 def test_the_table_agrees_with_the_session_label_classes():
     """The model's table is the session's punctuation labels (3.3, 4.3)
     without those holding an opening mark, on the synthetic vocabulary."""
@@ -166,6 +166,7 @@ def test_the_served_table_agrees_with_the_session_label_classes():
     assert punctuation_blank_ids(pieces, special) == _session_blank_ids(pieces, special)
 
 
+# @spec REG-STATE-025
 def test_the_table_tensor_and_its_digest():
     table = punctuation_table((3, 8), 10)
     assert table.dtype == torch.bool and tuple(table.shape) == (10,)
@@ -422,7 +423,7 @@ def _punctuation_card(tmp_path: Path) -> Path:
     return card
 
 
-# @spec PORT-SEG-002
+# @spec PORT-SEG-002, REG-STATE-025
 def test_the_model_builds_the_table_from_the_served_tokenizer(tmp_path, caplog):
     """The model reads the served tokenizer once when it is constructed and
     keeps the table as a non-persistent bool buffer over every decode ID, the
@@ -455,6 +456,7 @@ def test_the_model_builds_the_table_from_the_served_tokenizer(tmp_path, caplog):
     )
 
 
+# @spec REG-STATE-025
 def test_a_tokenizer_without_tokenizer_json_is_refused(tmp_path):
     from support import model_harness as h
 
@@ -467,6 +469,42 @@ def test_a_tokenizer_without_tokenizer_json_is_refused(tmp_path):
     (card / "tokenizer.json").unlink()
     with pytest.raises(ValueError, match="tokenizer.json"):
         read_label_vocabulary(vllm_config.model_config, 40)
+
+
+# @spec REG-STATE-025
+def test_the_model_refuses_a_tokenizer_without_tokenizer_json(tmp_path):
+    """Model construction reads the served tokenizer, so a card without
+    ``tokenizer.json`` fails when the model is built, not at the first
+    step."""
+    from support import model_harness as h
+
+    card = h.write_runnable_card(tmp_path / "card")
+    vllm_config = h.build_vllm_config(card, max_num_seqs=1)
+    (card / "tokenizer.json").unlink()
+    with pytest.raises(ValueError, match="tokenizer.json"):
+        h.build_model(vllm_config)
+
+
+# @spec REG-STATE-025
+def test_a_tokenizer_with_fewer_pieces_than_blank_is_refused(tmp_path):
+    """A ``tokenizer.json`` whose pieces end before ``blank`` leaves label
+    IDs without a piece, so the table cannot classify them."""
+    from support import card as card_module
+    from support import model_harness as h
+    from tokenizers import Tokenizer, models
+
+    from vllm_nemotron_asr_streaming.nemotron_asr.nemotron_asr import (
+        read_label_vocabulary,
+    )
+
+    card = h.write_runnable_card(tmp_path / "card")
+    vllm_config = h.build_vllm_config(card, max_num_seqs=1)
+    short = Tokenizer(
+        models.BPE(vocab={"<unk>": 0, "▁": 1, ".": 2}, merges=[], unk_token="<unk>")
+    )
+    short.save(str(card / "tokenizer.json"))
+    with pytest.raises(ValueError, match="fewer than"):
+        read_label_vocabulary(vllm_config.model_config, card_module.BLANK)
 
 
 def test_the_geometry_manifest_names_the_counted_labels():
