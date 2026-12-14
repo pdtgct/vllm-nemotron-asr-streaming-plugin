@@ -38,10 +38,12 @@ mode below do not exist and core rejects `--config-format nemotron_asr_streaming
    `take_failed_requests`; `MambaManager.layer_config` accepts `recomputable`, the parameter
    through which a state layer declares a KV-cache group that its tokens cannot rebuild;
    `MambaAttentionBackendEnum` has the member `PERSISTENT_STATE`;
-   `vllm.model_executor.models.interfaces` defines `SupportsPersistentState` with the setting
-   `persistent_state_stream_mode`; and `SpeechToTextConfig` has the field `stream_chunk_samples`,
-   which the class's forbidden extra fields would otherwise refuse when the model builds it (the
-   `transcription` design, Core's route contract). None of these checks
+   and `vllm.model_executor.models.interfaces` defines `SupportsPersistentState` with the setting
+   `persistent_state_stream_mode`. v0.2.0rc2 checks every item but the last; the check of
+   `persistent_state_stream_mode`, which would refuse stage 1 and stage 2 cores by name, waits for
+   the next plugin release (README, Future roadmap). The core-route design (the `transcription`
+   design) would add `SpeechToTextConfig`'s field `stream_chunk_samples`, which the release core
+   lacks. None of these checks
    imports a model class module. A missing item raises, naming each and stating that the plugin
    needs a vLLM build with RFC 1's state layer, its input-driven stream mode and vllm#67583's
    model-state hooks. The whole

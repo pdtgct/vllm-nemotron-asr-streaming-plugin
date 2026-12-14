@@ -196,7 +196,7 @@ contract these specs restate.
 
 ## Endpointing
 
-- [x] **SESS-EP-001**: Neither `buffer_realtime_audio` nor the file prompt shall set an endpoint policy on the requests they create, so core `/v1/realtime` and core's transcription route run with the model's endpointing disabled.
+- [x] **SESS-EP-001**: Neither `buffer_realtime_audio` nor the file prompt shall set an endpoint policy on the requests they create, so core `/v1/realtime` runs with the model's endpointing disabled, as core's transcription route would in the proposed core-route design.
 - [ ] **SESS-EP-002**: The session shall bind an endpoint policy on its stream (SESS-ENG-013) at the stream's `stop_history` or, when it sets none or 0, the server default (800 ms unless the served configuration's `endpoint_stop_history_ms` sets another value below 5160 ms, or `"disabled"`), close a segment at each EOU token (SESS-SEG-005), and return segment reports to the frontend.
 - [ ] **SESS-EP-003**: When a fed piece carries a forced EOU, the session shall close the current segment after the completion reports of every unit that piece completed, padding the remainder to one ordinary unit (SESS-SEG-007); the forced EOU shall add no token or header field and shall reset no model state.
 - [ ] **SESS-EP-004**: A positive `endpointing.stop_history_ms` shall set the window `T = max(1, floor((stop_history_ms + d / 2) / d))`, the nearest whole frame with halves rounded up; `None` or 0 means the default. A negative, non-finite or non-numeric value shall be refused with `field="stop_history"`, `code="invalid_config_field"`, and a value that gives `T > 64` (from 5160 ms at `d` = 80 ms) with `code="unsupported_capability"` (SESS-OPEN-009).

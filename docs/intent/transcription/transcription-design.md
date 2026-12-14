@@ -5,6 +5,13 @@ prefix: FILE
 
 # Transcription
 
+Release scope: this design describes the core-route path, which is not active in v0.2.0rc1 or
+v0.2.0rc2. In those releases the model refuses core's `POST /v1/audio/transcriptions` on every
+core (`get_generation_prompt` raises `FILE_TRANSCRIPTION_UNSUPPORTED` for every request), and
+`vllm-riva-frontend` serves files, `Recognize` included, through the session factory's
+`transcribe_file`. Lifting the refusal needs core's exact-sample split and a plugin release that
+uses it.
+
 ## Context and Design Philosophy
 
 Core vLLM serves complete-file transcription (`POST /v1/audio/transcriptions`, and the frontend's
@@ -40,8 +47,9 @@ The model class declares `SupportsTranscription` with:
   a warning (`vllm/model_executor/models/interfaces.py:1516-1528`) and the model refuses it
   (Language). The checkpoint's other languages (for example Norwegian Bokmål `nb`, Zulu `zu`, and
   the three-letter `nah`) are reachable only by exact locale with no `language`;
-- `get_speech_to_text_config(model_config, task_type)`: `sample_rate = 16000` and
-  `stream_chunk_samples = 1280 × (r + 1)`, where `r` is the server's lookahead from
+- `get_speech_to_text_config(model_config, task_type)`: in the core-route design, `sample_rate =
+  16000` and `stream_chunk_samples = 1280 × (r + 1)` (v0.2.0rc2 returns no `stream_chunk_samples`,
+  which the release core's `SpeechToTextConfig` lacks), where `r` is the server's lookahead from
   `served_lookahead` (Chunk prompts), and it sets `max_audio_clip_s = None` and
   `min_energy_split_window_size = None` explicitly, because core's defaults are 30 s and 1,600
   (`vllm/config/speech_to_text.py:70`, `:81`) and the route refuses `stream_chunk_samples` while
@@ -94,9 +102,10 @@ forwarded field or the iterator close: its route renders every chunk prompt befo
 (`serving.py:414-434`), splits only by `max_audio_clip_s` at low-energy points
 (`serving.py:304-321`), and `build_stt_params` passes no `max_completion_tokens`
 (`transcription/protocol.py:195-212`), and neither `_with_credits`
-(`vllm/v1/engine/async_llm.py:115-127`) nor the input task's `finally` closes the iterator it reads. The plugin requires a core with the route change: its
-engine probe checks that `SpeechToTextConfig` has `stream_chunk_samples`, which the class's
-forbidden extra fields would otherwise refuse.
+(`vllm/v1/engine/async_llm.py:115-127`) nor the input task's `finally` closes the iterator it reads. In the core-route design, the plugin
+requires a core with the route change: its engine probe would check that `SpeechToTextConfig` has
+`stream_chunk_samples`, which the class's forbidden extra fields would otherwise refuse. The
+release core lacks that field, and no release implements the check.
 
 ## Chunk prompts
 

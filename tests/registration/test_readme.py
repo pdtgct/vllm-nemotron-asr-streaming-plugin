@@ -61,6 +61,45 @@ def stale_realtime(text: str) -> list[str]:
     ]
 
 
+#: Claims the v0.2.0rc2 facts contradict, rejected anywhere in a document:
+#: name -> (pattern a sentence matches, pattern that clears it).
+STALE_CLAIMS: dict[str, tuple[str, str | None]] = {
+    # The rc2 round recorded the Realtime WebSocket.
+    "realtime without a record": (
+        r"Riva Realtime WebSocket[^.;]*\b(have|has) no stage 2 record",
+        r"has one from",
+    ),
+    # The historical stage 2 round is not the only GPU round: the v0.2.0rc2
+    # round ran on the release core.
+    "only round historical": (
+        r"\bonly\b[^.;]*\b(A40|GPU|stage 2)\b[^.;]*\brounds?\b[^.;]*historical"
+        r"|historical[^.;]*\bonly\b[^.;]*\b(A40|GPU|stage 2)\b[^.;]*\brounds?\b",
+        r"v0\.2\.0rc2|release core",
+    ),
+    # The release core refuses chunked prefill for this model.
+    "chunked prefill on by default": (r"chunked prefill is on by default", None),
+    # No acceptance tier ran for the current pair.
+    "qualified for the current pair": (r"qualified for the current pair", None),
+    # The model refuses core's file route on every core.
+    "max-model-len holds a file": (r"holds a 600 s file", None),
+    "stage 1 serves the release": (r"\bstage 1 serves the model\b", None),
+}
+
+
+def stale_claims(text: str) -> list[str]:
+    """Every sentence of ``text`` that makes a claim of ``STALE_CLAIMS``,
+    labelled with the claim's name."""
+    found = []
+    for p in passages(text):
+        for s in re.split(r"(?<=[.;])\s+", p):
+            for name, (pattern, clear) in STALE_CLAIMS.items():
+                if re.search(pattern, s, re.I) and not (
+                    clear and re.search(clear, s, re.I)
+                ):
+                    found.append(f"{name}: {s}")
+    return found
+
+
 def qualification(text: str, *needles: str) -> list[str]:
     """Passages that state the factory is qualified (the whole word,
     never "unqualified") and carry every needle."""
@@ -82,7 +121,7 @@ def section(text: str, title: str) -> str:
 def test_readme_defines_stage_1(readme):
     """Stage 1 is ``pdtgct/vllm`` at ``9503e3b878`` alone: RFC 1's state
     layer with vllm#67583's model-state hooks and the state-group layout
-    accessor."""
+    accessor, without input-driven streams."""
     assert find(
         readme,
         "stage 1",
@@ -92,17 +131,27 @@ def test_readme_defines_stage_1(readme):
         "state layer",
         "67583",
         "ModelState.state_group_layouts",
+        "without input-driven streams",
     ), (
         "no passage defines stage 1 as pdtgct/vllm at 9503e3b878 alone, with "
-        "RFC 1's state layer, vllm#67583's hooks and the state-group layout accessor"
+        "RFC 1's state layer, vllm#67583's hooks and the state-group layout "
+        "accessor, without input-driven streams"
     )
 
 
-# @spec REG-DOC-001, REG-DOC-003
-def test_readme_says_stage_1_carries_neither_stt_fix_so_the_limits_apply(readme):
-    assert find(readme, "neither", "67144", "67151", "limits"), (
-        "no passage states that stage 1 carries neither vllm#67144 nor #67151 and "
-        "that the limits of a core without them therefore apply"
+# @spec REG-DOC-001
+def test_readme_says_v020rc2_is_not_supported_on_stage_1_or_stage_2(readme):
+    assert find(
+        readme,
+        "not supported on stage 1 or stage 2",
+        "register()",
+        "does not refuse them by name",
+    ), (
+        "no passage states that v0.2.0rc2 is not supported on stage 1 or stage 2 "
+        "and that register() does not refuse them by name"
+    )
+    assert not find(readme, "stage 1 serves the model"), (
+        "a passage presents stage 1 as a build that serves this release"
     )
 
 
@@ -665,17 +714,26 @@ def test_manual_says_how_num_lookahead_tokens_selects_another_geometry(manual):
 
 
 # @spec REG-ENG-010
-def test_manual_says_how_max_model_len_scales_with_the_lookahead(manual):
-    found = find_re(
-        manual, r"--max-model-len", _number(77000), _number(82513), _number(78773)
+def test_manual_says_max_model_len_does_not_bound_a_stream(manual):
+    """On the release core ``--max-model-len`` bounds no stream's length,
+    a file streamed through ``transcribe_file`` included; the 600 s sizing
+    of core's file route is historical."""
+    assert find_re(
+        manual,
+        r"release core",
+        r"`--max-model-len` does not bound",
+        r"transcribe_file",
+        r"\b143\b",
+    ), (
+        "no passage states that on the release core --max-model-len bounds no "
+        "stream or transcribe_file file, with the plugin's floor of 143"
     )
-    assert found, (
-        "no passage states the 600 s bounds: 77,000 for lookahead 3, 6 and 13; "
-        "82,513 at 0 and 78,773 at 1"
+    assert find_re(
+        manual, r"sized `--max-model-len`", r"core's transcription route", r"historical"
+    ), "the 600 s sizing of core's file route is not marked historical"
+    assert not find_re(manual, r"holds a 600 s file"), (
+        "a passage says --max-model-len holds a 600 s file"
     )
-    passage = found[0]
-    assert re.search(r"\b3\b", passage) and re.search(r"\b6\b", passage)
-    assert re.search(r"\b13\b", passage), passage
 
 
 # @spec REG-ENG-010
@@ -921,10 +979,17 @@ def budget_claims(text: str) -> list[str]:
 
 
 # @spec REG-DOC-007
-def test_manual_says_chunked_prefill_is_on_by_default(manual):
-    assert find_re(serving(manual), ON_BY_DEFAULT), (
+def test_manual_says_chunked_prefill_is_off_and_refused(manual):
+    """On the release core chunked prefill is off for this model and core
+    refuses ``--enable-chunked-prefill`` with its own message."""
+    assert find_re(
+        serving(manual),
+        r"chunked prefill is off for this model",
+        r"refuses\s+(an explicit\s+)?`--enable-chunked-prefill`",
+        r"enable_chunked_prefill is not supported for this model",
+    ), (
         "the Serving configurations section does not say that chunked prefill "
-        "is on by default"
+        "is off for this model and that core refuses --enable-chunked-prefill"
     )
 
 
@@ -1158,3 +1223,42 @@ _BUDGET_CLAIM_WORDING = {
 # @spec REG-DOC-008
 def test_budget_claim_wording(text):
     assert (not budget_claims(text)) is _BUDGET_CLAIM_WORDING[text]
+
+
+# --------------------------------------------------------------------------
+# Stale v0.2.0rc2 claims, rejected document-wide
+# --------------------------------------------------------------------------
+
+STALE_DOCUMENTS = (
+    "README.md",
+    "docs/quickstart.md",
+    "docs/manual.md",
+    "docs/evidence.md",
+    "docs/compatibility.md",
+)
+
+
+# @spec REG-DOC-001, REG-DOC-007
+@pytest.mark.parametrize("name", STALE_DOCUMENTS)
+def test_no_document_makes_a_stale_release_claim(repo_root, name):
+    found = stale_claims((repo_root / name).read_text())
+    assert not found, f"{name} makes claims v0.2.0rc2 contradicts:\n" + "\n".join(found)
+
+
+#: One sentence per claim family, appended outside the canonical paragraphs.
+STALE_MUTATIONS = {
+    "realtime without a record": "The Riva Realtime WebSocket has no stage 2 record.",
+    "only round historical": "The only A40 stage 2 round is historical.",
+    "chunked prefill on by default": "Chunked prefill is on by default for this model.",
+    "qualified for the current pair": "The factory is qualified for the current pair.",
+    "max-model-len holds a file": "`--max-model-len 77000` holds a 600 s file.",
+    "stage 1 serves the release": "Stage 1 serves the model alone.",
+}
+
+
+@pytest.mark.parametrize("name", STALE_DOCUMENTS)
+@pytest.mark.parametrize("claim", sorted(STALE_MUTATIONS))
+def test_stale_claim_check_rejects_an_appended_sentence(repo_root, name, claim):
+    text = (repo_root / name).read_text() + "\n" + STALE_MUTATIONS[claim] + "\n"
+    found = stale_claims(text)
+    assert any(f.startswith(f"{claim}: ") for f in found), (claim, found)

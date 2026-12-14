@@ -15,12 +15,15 @@ Earlier pre-release plugin builds also ran on it: `5b582ed` for the default enco
 IEEE FP32 label and confidence comparison
 ([evidence](evidence.md#labels-against-nemos-cache-aware-inference-pipeline)).
 
-On the target core, tier 2 (the installed-engine cycle) is met at all five chunk sizes for
+No acceptance tier has run on the release core. The tier records below are historical: they ran on
+the target core, stage 1 (`9503e3b878`), which v0.2.0rc2 does not support, with earlier plugin
+revisions. There, tier 2 (the installed-engine cycle) was met at all five chunk sizes for
 `--enforce-eager` and the hook configuration, both with `--no-async-scheduling` and chunked prefill
-off ([evidence](evidence.md#tier-2-on-the-target-core)). Tier 2's serving checks pass at all five
-chunk sizes for the serve command (no runner flag, asynchronous scheduling, chunked prefill on) at
-`--max-num-seqs 64` with the `eager-graphed` encoder, the default before v0.2.0rc2
-([evidence](evidence.md#second-round-split-limit-and-plain-default)). Tier 2 is also met for batch invariance (`VLLM_BATCH_INVARIANT=1`, `--async-scheduling`, no
+off ([evidence](evidence.md#tier-2-on-the-target-core)). Tier 2's serving checks passed at all five
+chunk sizes for the serve command (no runner flag, asynchronous scheduling, chunked prefill on,
+which the release core refuses) at `--max-num-seqs 64` with the `eager-graphed` encoder, the
+default before v0.2.0rc2 ([evidence](evidence.md#second-round-split-limit-and-plain-default)).
+Tier 2 was also met for batch invariance (`VLLM_BATCH_INVARIANT=1`, `--async-scheduling`, no
 runner flag). The hook configuration, no
 runner flag and asynchronous scheduling with or without `--enforce-eager` gave served transcripts
 equal to `--enforce-eager --no-async-scheduling` at every chunk size, and under batch invariance a
@@ -32,7 +35,7 @@ rerun. The previous release, `v0.1.0b2`, ran
 on the earlier state-pool build (`hook-build-20261114b`), where it partly met tier 2 (the installed-engine
 cycle) at 320 ms in the hook configuration and did not meet tier 5 (transaction graphs), on one
 NVIDIA A40 at FP32. Those runs are a historical record for this plugin until they are repeated on
-the target core. The [evidence document](evidence.md) defines the tiers and lists the revisions of
+the release core. The [evidence document](evidence.md) defines the tiers and lists the revisions of
 each run. A command in this manual has been run as written only if the evidence document records
 it.
 
@@ -122,9 +125,9 @@ the page while a stream waits for its next input, admits a stream when `AsyncLLM
 it, and folds each later input into the same request. vllm#67583's hooks let core capture the
 model's own graphs. The accessor gives transaction graphs the state pages' addresses.
 
-Stage 1 carries neither vllm#67144 nor #67151, so core's transcription route has the limits of a
-core without them ([Limits](#limits-and-the-support-boundary)). It changes no compiled code, so it
-installs over vLLM's precompiled wheel of its upstream base. Stage 2 installs over the same wheel
+Stage 1 carries neither vllm#67144 nor #67151. The model refuses core's transcription route on
+every core, so their limits do not apply to this release
+([Limits](#limits-and-the-support-boundary)). Stage 1 changes no compiled code, so it installs over vLLM's precompiled wheel of its upstream base. Stage 2 installs over the same wheel
 (`842f74fa8d`, `cu132`) and carries neither vllm#67144 nor #67151. The frontend's streaming routes
 use the session factory. Tier 1 (CPU) qualified it for v0.2.0rc1 with v0.5.0rc1 and is not rerun
 for v0.2.0rc2; one A40 round ran v0.2.0rc2's code with v0.5.0rc1; the A40 stage 2 round of
@@ -153,13 +156,15 @@ qualification record is a tier 1 run against v0.4.0b4 and an A40 stage 2 round, 
 2026-12-08, for plugin `5f1ca15`
 ([evidence](evidence.md#tier-1-and-the-stage-2-recognize-round-on-plugin-5f1ca15);
 [session design, Compatibility with frontends](intent/session/session-design.md#compatibility-with-frontends)).
-gRPC `StreamingRecognize` uses the factory; gRPC `Recognize` runs through the frontend's file path
-to core's transcription service. The historical round exercised gRPC `Recognize` and
-`StreamingRecognize` only. The v0.2.0rc2 round on an A40 also replayed the Speech NIM 1.5.1
-probes over the Riva Realtime WebSocket at 160 ms: 155 runs, every one ending OK, response
-structure passing on each, and the Realtime and gRPC routes agreeing on 140 of 140
-([evidence](evidence.md#v020rc2-on-an-a40)). The frontend's file route, mixed concurrent traffic
-and shutdown with open streams have no stage 2 record.
+gRPC `StreamingRecognize` uses the factory. In the historical round, gRPC `Recognize` ran through
+the frontend's file path to core's transcription service; it now runs through the session
+factory's `transcribe_file` ([Limits](#limits-and-the-support-boundary)). The historical round
+exercised gRPC `Recognize` and `StreamingRecognize` only. The v0.2.0rc2 round on an A40 replayed
+the Speech NIM 1.5.1 probes over gRPC `StreamingRecognize` (143 runs) and the Riva Realtime
+WebSocket (155 runs) at 160 ms, every run ending OK, response structure passing on each, and the
+two routes agreeing on 140 of 140 ([evidence](evidence.md#v020rc2-on-an-a40)). gRPC `Recognize`
+through `transcribe_file`, the frontend's file route, mixed concurrent traffic and shutdown with
+open streams have no stage 2 record.
 
 The factory's `open` takes a locale only. The plugin and the frontend are released and qualified
 as a pair, because their protocol has no version negotiation
@@ -176,8 +181,7 @@ plugin.
 | --- | --- |
 | A released vLLM, the state-pool build (`hook-build-20261114b`), or another build without RFC 1's state layer or vllm#67583's hooks | `register()` raises `RuntimeError`: `vllm-nemotron-asr-streaming requires a vLLM build with RFC 1's state layer and vllm#67583's model-state hooks; this build lacks ...`, naming each missing item |
 | A state-layer build without the state-group layout accessor | the model serves; transaction graphs are refused, naming `ModelState.state_group_layouts` |
-| Stage 1 (no #67144 or #67151) | the server starts, but core's transcription route returns partial text with HTTP 200 for some incomplete files, and the request guards are inactive ([Limits](#limits-and-the-support-boundary)) |
-| Stage 1 with the frontend | the frontend needs RFC 2, which stage 1 does not carry |
+| Stage 1 (`9503e3b878`) or stage 2 (`bd06e77e05`) | not supported by v0.2.0rc2: neither carries input-driven streams. `register()` does not refuse these cores by name, so a failure there need not name the missing mode ([Future roadmap](#future-roadmap)). Earlier plugin revisions served them |
 
 ## Installation
 
@@ -231,10 +235,14 @@ vllm serve nvidia/nemotron-3.5-asr-streaming-0.6b \
     --max-model-len 77000
 ```
 
-The command sets no runner flag and no scheduling flag. Tier 2's serving checks pass for it on one
-A40 at FP32 at every chunk size at `--max-num-seqs 64`, with chunked prefill on: every final
-transcript of 200 utterances equals that of the `--enforce-eager --no-async-scheduling` server of the
-same chunk size ([evidence](evidence.md#second-round-split-limit-and-plain-default)). The earlier tier 2
+The command sets no runner flag and no scheduling flag. No acceptance tier has run for it on the
+release core, where chunked prefill is off and the encoder is the compiled `dense-graphed`; the
+v0.2.0rc2 round ran its engine arguments at 160 ms
+([evidence](evidence.md#v020rc2-on-an-a40)). On the target core (stage 1, `9503e3b878`, historical),
+tier 2's serving checks passed for it on one A40 at FP32 at every chunk size at
+`--max-num-seqs 64`, with chunked prefill on and the `eager-graphed` encoder: every final
+transcript of 200 utterances equaled that of the `--enforce-eager --no-async-scheduling` server of
+the same chunk size ([evidence](evidence.md#second-round-split-limit-and-plain-default)). The earlier tier 2
 record for `--enforce-eager` and the hook configuration was measured with chunked prefill off,
 before the plugin declared chunked-prefill support
 ([evidence](evidence.md#tier-2-on-the-target-core)). At 320 ms on one A40, chunked prefill on and
@@ -242,7 +250,8 @@ off, with `--enforce-eager --no-async-scheduling` added to the command, gave the
 finish reasons for 200 streams and for a 304.5 s and a 589.6 s file
 ([evidence](evidence.md#chunked-prefill-on-and-off-on-the-target-core)); see
 [Chunked prefill and the token budget](#chunked-prefill-and-the-token-budget). No latency tier is met
-for this command, and its latency is unmeasured against a tier.
+for this command. The v0.2.0rc2 round measured its paced latency at 160 ms outside any tier
+([evidence](evidence.md#v020rc2-on-an-a40)).
 
 `--config-format nemotron_asr_streaming` and `--tokenizer-mode nemotron_asr_streaming` are required.
 They select the plugin's translation of the Hub card and its tokenizer mode. Core resolves no
@@ -253,11 +262,11 @@ harmless.
 
 The plugin accepts asynchronous scheduling, with transaction graphs on or off: core's
 per-request barrier for state models advances each stream one step at a time, and the worker
-collects each step's commit status before it prepares the next step. On the target core,
-asynchronous scheduling with no runner flag or with `--enforce-eager` gave served transcripts equal
-to `--enforce-eager --no-async-scheduling` at every chunk size
+collects each step's commit status before it prepares the next step. On the target core
+(historical), asynchronous scheduling with no runner flag or with `--enforce-eager` gave served
+transcripts equal to `--enforce-eager --no-async-scheduling` at every chunk size
 ([evidence](evidence.md#runner-mode-matrix-on-the-target-core)). The serve command leaves the option
-unset, which means asynchronous scheduling on the target core; no latency tier has been met with
+unset, which means asynchronous scheduling on the release core, as the v0.2.0rc2 round ran it; no latency tier has been met with
 asynchronous scheduling. Add `--no-async-scheduling` to run synchronously, as the reference
 configuration does. With transaction graphs on, asynchronous scheduling gave served transcripts
 equal to the same server's with them off at 80 and 160 ms
@@ -275,7 +284,7 @@ that:
 | Graph memory charged by | core's graph-memory estimate | the profiled budget |
 | Transaction graphs | accepted (opt-in) | refused |
 | Eager arms | refused (no graph to capture) | accepted |
-| Measured | on the target core, with the `eager-graphed` encoder (the default before v0.2.0rc2), tier 2 met at every chunk size with `--max-num-seqs 64`, and transcripts equal `--enforce-eager`'s | on the target core, tier 2 met at every chunk size with `--max-num-seqs 64` |
+| Measured | historical, on the target core, with the `eager-graphed` encoder (the default before v0.2.0rc2): tier 2 met at every chunk size with `--max-num-seqs 64`, and transcripts equal `--enforce-eager`'s; on the release core, the v0.2.0rc2 round at 160 ms, outside any tier | historical, on the target core: tier 2 met at every chunk size with `--max-num-seqs 64` |
 
 The hook configuration requires at least one graph that the hook captures: a graphed encoder
 (`eager-graphed` or the compiled `dense-graphed`), the `dense-graphed` decoder or transaction
@@ -283,7 +292,7 @@ graphs. The default segment arms include two of
 these. Startup refuses a command that gives neither configuration, and the message names each unmet
 condition and its remedy ([Troubleshooting](#troubleshooting)).
 
-The serve command above runs the hook configuration: on the target core an unset runner flag
+The serve command above runs the hook configuration: on the release core an unset runner flag
 resolves to `cudagraph_mode` NONE for this model, with the same segment-graph entries as
 `-cc.cudagraph_mode none -cc.mode none` (REG-ENG-012), with transaction graphs on or off. To run
 the reference configuration, add `--enforce-eager` (with `--no-async-scheduling`
@@ -315,15 +324,29 @@ server's lookahead.
   `num_lookahead_tokens`.
 
 A larger lookahead gives the encoder more right context per chunk, so two lookaheads can give
-different transcripts for the same audio. On the target core, tier 2 is met at all five lookaheads
-([evidence](evidence.md#tier-2-on-the-target-core)); the earlier state-pool measurement covered only 320 ms.
+different transcripts for the same audio. On the target core (historical), tier 2 was met at all
+five lookaheads ([evidence](evidence.md#tier-2-on-the-target-core)); the earlier state-pool
+measurement covered only 320 ms. On the release core, the v0.2.0rc2 round ran 160 ms only.
 
 ### Sizing `--max-model-len`
 
-The model sets no limit on a file's length. Each engine step advances a file by one chunk and emits
-at most `Q` tokens. Core stops a request when it reaches `--max-model-len` tokens. Size
-`--max-model-len` for the longest file you serve at the server's lookahead `r`. Typical output is
-far smaller than this bound.
+On the release core, `--max-model-len` does not bound the length of a stream, and a file that a
+frontend streams through `transcribe_file` is a stream. The model declares
+`persistent_state_reads_positions = False`, so core checks each input against
+`--max-model-len` as one frontier token, the input's token and one sampled token, whatever the
+stream's length (`vllm/v1/core/sched/input_driven.py`, `_input_end`, at `fab1cba836`). The plugin
+refuses a `--max-model-len` below 143, the context that holds one stream unit
+([Serving streams only](#serving-streams-only)). With chunked prefill off, core raises the token
+budget to at least `--max-model-len`, and sizes its per-token buffers from that budget
+([Chunked prefill and the token budget](#chunked-prefill-and-the-token-budget)), so a
+`--max-model-len` above 143 costs memory on the release core and serves no longer audio. The
+README's serve command keeps `--max-model-len 77000`; the v0.2.0rc2 round's servers ran at
+77,000 and 78,773 ([evidence](evidence.md#v020rc2-on-an-a40)). A serve command at 143 is not yet
+measured on the release core.
+
+The derivation below sized `--max-model-len` for files on core's transcription route, under plugin
+releases before v0.2.0rc1 on cores before input-driven streams, where core stopped a request when it
+reached `--max-model-len` tokens. It is historical:
 
 - a file of `N` samples at 16 kHz emits at most `1 + (floor(N / s) + 1) × Q + 1` tokens, with
   `s = 1280 × (r + 1)` samples per chunk and `Q = 10 × (r + 1) + 1`;
@@ -332,16 +355,6 @@ far smaller than this bound.
   | Lookahead | 0 | 1 | 3 | 6 | 13 |
   | --- | --- | --- | --- | --- | --- |
   | Tokens for 600 s | 82,513 | 78,773 | 76,918 | 76,114 | 75,578 |
-
-`--max-model-len 77000` therefore holds a 600 s file at lookahead 3, 6 and 13. An override to 0
-needs at least 82,513, and an override to 1 at least 78,773. Streams need only 143 tokens, and a
-`--max-model-len` below 143 is refused. If you raise `VLLM_MAX_AUDIO_DECODE_DURATION_S`, raise
-`--max-model-len` with it. Each token costs no KV memory and about 4 bytes of token history per slot
-(`max_num_seqs × max_model_len` tokens in all).
-
-With chunked prefill on, the default for this model, `--max-model-len` bounds a request's length
-and leaves the token budget to core
-([Chunked prefill and the token budget](#chunked-prefill-and-the-token-budget)).
 
 #### Serving streams only
 
@@ -368,10 +381,18 @@ vllm serve nvidia/nemotron-3.5-asr-streaming-0.6b \
 
 ### Chunked prefill and the token budget
 
-Chunked prefill is on by default for this model. The model declares
-`persistent_state_chunked_prefill`: every input it accepts holds one token to prefill, so an
-input has one split into prefill chunks, the unsplit input, and the model fails a request that
-holds more than one token to prefill. With chunked prefill on, an unset `--max-num-batched-tokens` keeps the budget
+Chunked prefill is off for this model on the release core, and core refuses
+`--enable-chunked-prefill` with its own message. The model does not declare
+`persistent_state_chunked_prefill`, so core reports chunked prefill unsupported for it, leaves it
+off by default and refuses an explicit `--enable-chunked-prefill` for this model with
+"enable_chunked_prefill is not supported for this model". With chunked prefill off, core raises an unset `--max-num-batched-tokens` to at least
+`--max-model-len`: the README's serve command, at `--max-model-len 77000`, runs with a
+77,000-token budget, and core sizes its per-token buffers from it (below). This budget and its
+memory cost are not yet re-measured on the release core.
+
+The rest of this section was measured on core `9503e3b878` with earlier plugin revisions
+(`4dbbc2c` and its successors before the input-driven port), which declared
+`persistent_state_chunked_prefill` and so ran with chunked prefill on by default. There, an unset `--max-num-batched-tokens` keeps the budget
 core's `EngineArgs` resolves for the entry point, device and performance mode, capped at
 `max_num_seqs × max_model_len`, instead of rising to `--max-model-len`
 (`vllm/engine/arg_utils.py:3178-3251` at `9503e3b878`). For `vllm serve` on an A40 that budget is
@@ -406,7 +427,7 @@ difference is core's `inputs_embeds` buffer, which takes 5.14 GiB at 77,000 toke
 prefill off and 0.14 GiB at 2048 tokens with chunked prefill on: core sizes it as the token budget
 times the model's hidden size, and this model's hidden size is the carrier width 17,927 (a 7-value
 header plus the 17,920 samples of the largest chunk, 1120 ms), whatever chunk size the server runs.
-With chunked prefill on, the default, the buffer follows the 2048-token budget, not
+With chunked prefill on, as those revisions ran, the buffer followed the 2048-token budget, not
 `--max-model-len`.
 
 At 320 ms on one A40 at FP32, core `9503e3b878` and plugin `4dbbc2c` running the serve command with
@@ -613,7 +634,7 @@ rows, so the equality holds with either `encoder_capture_sizes` value.
 
 The option is opt-in and has met no tier. Release `v0.1.0b2` did not meet tier 5, the
 transaction-graph acceptance tier, on the state-pool build: the step rule and `U_api` failed at
-80 ms and at 160 ms. Full tier 5 qualification remains outstanding on the target core; there, 32 served sessions with the
+80 ms and at 160 ms. Full tier 5 qualification remains outstanding; on the target core (historical), 32 served sessions with the
 option on gave transcripts equal to the option off at 80 and at 160 ms
 ([evidence](evidence.md#runner-mode-matrix-on-the-target-core)). The
 [evidence document](evidence.md#transaction-graphs-tier-5) gives the measured figures and what
@@ -636,8 +657,9 @@ vllm serve nvidia/nemotron-3.5-asr-streaming-0.6b \
 The command runs the hook configuration (no `--enforce-eager`) at 160 ms (lookahead 1), with the
 card's segment arms, the compiled `dense-graphed` encoder and the `dense-graphed` decoder, at the
 default encoder capture sizes ([Encoder capture sizes](#encoder-capture-sizes)) and native burst
-off. `--max-model-len 78773` holds a 600 s file at 160 ms. For 80 ms, set `num_lookahead_tokens`
-to 0 and `--max-model-len` to at least 82,513, and add `"encoder_execution_arm": "eager-graphed"`
+off. `--max-model-len 78773` sized a 600 s file at 160 ms under the historical file route; on the
+release core it does not bound a file's length ([Sizing `--max-model-len`](#sizing---max-model-len)).
+For 80 ms, set `num_lookahead_tokens` to 0, and add `"encoder_execution_arm": "eager-graphed"`
 to `--hf-overrides`: that is the arm measured with transaction graphs at 80 ms, and the
 `dense-graphed` encoder with transaction graphs is not yet measured there.
 
@@ -765,7 +787,7 @@ each capture took about 70 to 74 s. If startup exceeds `VLLM_ENGINE_READY_TIMEOU
   `VLLM_ALLOW_INSECURE_SERIALIZATION=1` in the engine's environment to send a function.
 - `--enforce-eager` with `transaction_graph_populations` is refused, because core runs no capture
   hook under `--enforce-eager`.
-- Native burst is refused on the target core, with or without transaction graphs.
+- Native burst is refused on the state layer, with or without transaction graphs.
 - Segment arms other than a graphed encoder (`dense-graphed` or `eager-graphed`) and the
   `dense-graphed` decoder are refused. The compiled `dense-graphed` encoder with transaction graphs
   is measured at 160 ms only; at 80 ms the measured arm is `eager-graphed`.
@@ -785,15 +807,15 @@ ffmpeg -i input.mp3 -ar 16000 -ac 1 -c:a pcm_s16le sample.wav
 ```
 
 Clients name the model as the server serves it: `nvidia/nemotron-3.5-asr-streaming-0.6b`, or the
-first name given to `--served-model-name`. The client examples below have not been run against the
-target core.
+first name given to `--served-model-name`. The client examples below have not been run as written
+against the release core; the v0.2.0rc2 round drove `/v1/realtime` with the harness's own client.
 
 ### Core `/v1/realtime`
 
 Core's realtime WebSocket is at `ws://<host>:8000/v1/realtime`. vLLM's example
 client
-[`openai_realtime_client.py`](https://github.com/vllm-project/vllm/blob/main/examples/speech_to_text/realtime/openai_realtime_client.py)
-uses this event sequence:
+[`openai_realtime_client.py`](https://github.com/pdtgct/vllm/blob/fab1cba8362a36f888c1fccd2c4e9f6c5b881782/examples/speech_to_text/realtime/openai_realtime_client.py),
+at the release core's commit, uses this event sequence:
 
 1. The server sends `session.created`.
 2. The client sends `session.update` with `"model"` set to the served model name.
@@ -823,11 +845,14 @@ matters in three ways:
   stopped by `length`, `error` or `abort` is also reported done.
 
 You can run vLLM's example against the server directly. It imports from `vllm`, so run it in the
-vLLM environment:
+vLLM environment, from the directory that holds the `vllm` checkout of the installation step:
 
 ```bash
-python openai_realtime_client.py --model nvidia/nemotron-3.5-asr-streaming-0.6b --audio_path sample.wav
+python vllm/examples/speech_to_text/realtime/openai_realtime_client.py --model nvidia/nemotron-3.5-asr-streaming-0.6b --audio_path sample.wav
 ```
+
+The example reads the file through vLLM's `load_audio`, which needs the packages of vLLM's `audio`
+extra, such as `soundfile` or `av` (FFmpeg). Without them, use the client below.
 
 The following client is adapted from that example. It reads the WAV file with the standard library
 and sends audio at real-time pace, as a live source does:
@@ -886,9 +911,10 @@ Install its one dependency with `pip install websockets`.
 
 ### Core `/v1/audio/transcriptions`
 
-Core's file route is `POST /v1/audio/transcriptions`. On the release core it refuses every file for
-this model ([Limits](#limits-and-the-support-boundary)); send files to a frontend's file routes
-instead. The examples below apply to a core whose route serves the model. With `curl`:
+Core's file route is `POST /v1/audio/transcriptions`. The model refuses it on every core
+([Limits](#limits-and-the-support-boundary)); send files to a frontend's file routes instead. The
+examples below are for plugin releases before v0.2.0rc1, whose model served this route on cores
+before input-driven streams. With `curl`:
 
 ```bash
 curl -s localhost:8000/v1/audio/transcriptions \
@@ -922,11 +948,11 @@ A language whose locales use several rows of the table, such as `zh`, is refused
 `{"language_locales": {"zh": "zh-CN"}}`. Startup logs a WARNING for each such language. A request
 may also name an exact locale in `vllm_xargs` as `{"locale": "en-GB"}`.
 
-The file runs at the server's lookahead. The model refuses with HTTP 400 a task other than
-transcription, a text prompt, hotwords, a target language and an unmappable language. It refuses
-beam search (`use_beam_search`) and any client completion limit (`max_completion_tokens`) only on a
-core that carries vllm#67151, which the target core does not
-([Limits](#limits-and-the-support-boundary)). Core refuses `verbose_json` and timestamps for this
+Under those releases, the file ran at the server's lookahead. The model refused with HTTP 400 a
+task other than transcription, a text prompt, hotwords, a target language and an unmappable
+language. It refused beam search (`use_beam_search`) and any client completion limit
+(`max_completion_tokens`) only on a core that carried vllm#67151
+([Limits](#limits-and-the-support-boundary)). Core refused `verbose_json` and timestamps for this
 model.
 
 ### Stage 2: the frontend's routes
@@ -947,7 +973,7 @@ frontend's runtime distribution at the commit of release `v0.5.0rc1` (`6cd0a5c`)
 pip install "git+https://github.com/pdtgct/vllm-riva-frontend.git@6cd0a5c9e22971b560363959ed207922e72bcd7b"
 ```
 
-The following command uses the serving configuration of the A40 stage 2 round of 2026-12-08, run on the earlier stage 2 build with frontend `v0.4.0b4`, the plain
+The following command is historical: it uses the serving configuration of the A40 stage 2 round of 2026-12-08, run on the earlier stage 2 build with frontend `v0.4.0b4`, the plain
 serve command at 320 ms plus the frontend's settings, with default provenance metadata
 (`deployment_image` and `pin` at their defaults):
 
@@ -969,12 +995,16 @@ harness commit that holds its exact command. The command sets neither `--enforce
 `--no-async-scheduling`. The frontend's deployment guide at v0.4.0b4, the version the round used, shows
 `--enforce-eager --no-async-scheduling --no-enable-prefix-caching`; those flags are not this
 plugin's serve command, and the frontend repository owns that guide. The guide describes the
-frontend's routes, its drain on shutdown and its security settings.
+frontend's routes, its drain on shutdown and its security settings. The v0.2.0rc2 round ran the
+frontend on the release core with frontend v0.5.0rc1 at 160 ms (`num_lookahead_tokens` 1 in
+`--hf-overrides`); its record names the harness commit that holds that command
+([evidence](evidence.md#v020rc2-on-an-a40)).
 
-This round establishes equivalence at matched `en-US` settings. Core's route with `language=en` and
-`vllm_xargs={"locale": "en-US"}` is the baseline for `Recognize`, which sends the locale `en-US`.
-The `en-US` and no-language whole-file transcripts matched on 1 of 8 clips; the no-language file
-route uses the default locale.
+The 2026-12-08 round established equivalence at matched `en-US` settings. Core's route with
+`language=en` and `vllm_xargs={"locale": "en-US"}` was the baseline for `Recognize`, which sent the
+locale `en-US` and then ran through core's transcription service. The `en-US` and no-language
+whole-file transcripts matched on 1 of 8 clips; the no-language file route used the default
+locale.
 
 #### Transcript differences from the Speech NIM
 
@@ -1026,7 +1056,7 @@ configuration decides where the plugin's lines go.
 | WARNING | `Serving lookahead <r> (<ms>), a geometry the checkpoint does not declare` | lookahead 1 on the published card |
 | INFO | `Multimodal processor cache off for Nemotron3_5AsrStreamingForRNNT (mm_processor_cache_gb 0[; replaced <size>]): ...` | every accepted configuration; `; replaced <size>` appears when the size was not 0 |
 | WARNING | `Nemotron segment graphs were not charged to the budget` | the hook configuration with the extensible KV cache off and either a fixed budget or core's estimate disabled; under the extensible KV cache an INFO line reports the same figures as measured, because core sizes the KV cache from the memory left after the capture |
-| WARNING | `Complete-file requests for language <code> cannot be mapped to a prompt row` | each language that needs a `language_locales` entry |
+| WARNING | `Complete-file requests for language <code> cannot be mapped to a prompt row` | each language that needs a `language_locales` entry; the message names core's file route, which refuses every file in this release |
 | INFO | `Nemotron transaction graphs (...): the <capture> capture captured <n> cells ...` | each transaction-graph capture, with the call and transaction totals, the transient peak and the capture time |
 | INFO | `Nemotron transaction graphs (...): post-warmup verification passed for <n> cells ...` | after warmup, with transaction graphs on |
 
@@ -1042,7 +1072,7 @@ plugin logs one INFO line with replays, covered steps and fallbacks by reason.
 | `curl -sf localhost:8000/health` | HTTP 200 |
 | `curl -s localhost:8000/v1/models` | lists the served model |
 
-The target core has no `/ready` route; RFC 2 adds it. `/health` stays unauthenticated under
+The release core carries RFC 2, which adds a `/ready` route; the target core has none. `/health` stays unauthenticated under
 `--api-key`, so use it for a liveness probe that cannot send a token.
 
 Startup takes about 3 minutes at `--max-num-seqs 64` with the default compiled encoder (under a minute with `eager-graphed`), because the encoder compiles, core profiles memory and the model captures its graphs.
@@ -1081,7 +1111,7 @@ failed start names every problem. The message begins with one of these prefixes:
 
 | Message fragment | Meaning | Remedy |
 | --- | --- | --- |
-| `requires a vLLM build with RFC 1's state layer and vllm#67583's model-state hooks; this build lacks ...` (raised by `register()`) | the installed vLLM is not the target core: a released vLLM, the state-pool build, or another build without the state layer | install the build of [Builds and compatibility](#builds-and-compatibility) |
+| `requires a vLLM build with RFC 1's state layer and vllm#67583's model-state hooks; this build lacks ...` (raised by `register()`) | the installed vLLM is not the release core: a released vLLM, the state-pool build, or another build without the state layer | install the build of [Builds and compatibility](#builds-and-compatibility) |
 | `the installed vLLM lacks adapter dependencies of vllm-nemotron-asr-streaming: ...` | a vLLM interface the model adapter imports is missing | the same |
 | `the installed vLLM's ModelState lacks the model-state hooks ...; the plugin requires vllm#67583's model-state hooks` | a build without #67583 | the same |
 | `enforce_eager is off, so the hook configuration is required; unmet: ...` | no `--enforce-eager`, and the hook configuration is incomplete; the message lists each unmet condition | add `--enforce-eager`, or the missing `-cc.cudagraph_mode none` / `-cc.mode none` |
@@ -1108,7 +1138,7 @@ failed start names every problem. The message begins with one of these prefixes:
 | `transaction_graph_populations is refused at the server's lookahead <r>` | transaction graphs need lookahead 0 or 1 | set `num_lookahead_tokens` 0 or 1, or remove the key |
 | `dense-graphed encoder warm-up compiled frames ... expected ...` | `torch.compile` disabled (`TORCHDYNAMO_DISABLE` or `TORCH_COMPILE_DISABLE`) with the default compiled encoder | enable `torch.compile`, or set `encoder_execution_arm` `eager-graphed` in `--hf-overrides` |
 | `transaction_graph_populations needs a graphed encoder and the dense-graphed decoder` | an eager or `compiled-static` encoder, or a decoder other than `dense-graphed`, with transaction graphs | remove the arm override |
-| `transaction_graph_populations cannot be combined with experimental_native_burst` | both are set | remove `experimental_native_burst`, which the target core refuses in any case |
+| `transaction_graph_populations cannot be combined with experimental_native_burst` | both are set | remove `experimental_native_burst`, which the state layer refuses in any case |
 | `transaction_graph_populations ... is refused: ...` | a malformed population list (not an int, duplicate, out of range) | correct the list |
 
 With transaction graphs on, these conditions are also refused. Each refusal names
@@ -1116,7 +1146,7 @@ With transaction graphs on, these conditions are also refused. Each refusal name
 
 | Condition | Meaning | Remedy |
 | --- | --- | --- |
-| state layer | the core's `ModelState` lacks the state-group layout accessor `state_group_layouts` | remove `transaction_graph_populations`, or install the target core |
+| state layer | the core's `ModelState` lacks the state-group layout accessor `state_group_layouts` | remove `transaction_graph_populations`, or install the release core |
 | block count | `--num-gpu-blocks-override` minus 1 is below core's admission limit or a population; core would refuse it only after both captures | `--num-gpu-blocks-override` of at least the admission limit plus one, or a lower admission limit with the largest population at most it |
 | admission limit | a population above core's admission limit (`--max-num-active-seqs`, or `--max-num-seqs` when it is unset) | a largest population of at most the limit, or a larger `--max-num-active-seqs` (at most `--max-num-seqs`) or none |
 
@@ -1166,17 +1196,19 @@ which only a client that bypasses the plugin's packer and processor can send.
 - The historical stage 2 round of the session factory (plugin `5f1ca15`, v0.4.0b4) ran at 320 ms with the plain serve command, and its
   qualification states no stage 2 latency figure. The round exercised gRPC `Recognize` and
   `StreamingRecognize` only. The Riva Realtime WebSocket has a stage 2 record from the v0.2.0rc2
-  round at 160 ms (155 runs ending OK; [evidence](evidence.md#v020rc2-on-an-a40)). The frontend's
-  file route, mixed concurrent traffic and shutdown with open streams have no stage 2 record.
+  round at 160 ms (155 runs ending OK; [evidence](evidence.md#v020rc2-on-an-a40)). gRPC
+  `Recognize` through `transcribe_file`, the frontend's file route, mixed concurrent traffic and
+  shutdown with open streams have no stage 2 record.
 - A direct engine client's prompt or streaming input of more than one token fails its request;
   every unit the plugin packs is one token.
-- Core's `/v1/audio/transcriptions` refuses file transcription on D4 cores. The model serves a
-  stream as an input-driven stream of one unit per input, and core's transcription route cannot
-  split a file into units at exact sample positions or mark its final tail. The route answers
-  every file request with the error "file transcription is not supported for this model on this
-  vLLM build: it requires the transcription route's exact-sample split", and a direct engine
-  client's file request fails with `model_failure`. The items below describe core's route on a
-  build that serves it.
+- Core's `/v1/audio/transcriptions` refuses file transcription for this model on every core. The
+  model serves a stream as an input-driven stream of one unit per input, and core's transcription
+  route cannot split a file into units at exact sample positions or mark its final tail, so the
+  model's `get_generation_prompt` refuses every file request. The route answers each with the
+  error "file transcription is not supported for this model on this vLLM build: it requires the
+  transcription route's exact-sample split", and a direct engine client's file request fails with
+  `model_failure`. Lifting the refusal needs core's exact-sample split and a plugin release that
+  uses it ([Future roadmap](#future-roadmap)).
 - The frontend serves complete files through the stream-packed path instead: its Riva `Recognize` and
   `POST /plugins/riva/v1/audio/transcriptions` routes call the session factory's
   `transcribe_file`, which sends the decoded file, unpaced, as one input-driven stream of the
@@ -1186,26 +1218,28 @@ which only a client that bypasses the plugin's packer and processor can send.
   guaranteed.
 - A file decodes one unit per engine step, about `duration / chunk` steps (some 540 steps for
   300 s of audio at 560 ms), so its latency grows with its length. Its steps share the engine with
-  realtime streams and can raise their final latency. Measured on A40: a file alone runs at RTFx
-  TBD; beside 31 live streams, at RTFx TBD, and the live streams' final latency moves from
-  p50 TBD / p95 TBD to p50 TBD / p95 TBD.
-- Core's `/v1/audio/transcriptions` serves files directly, with no frontend:
+  realtime streams and can raise their final latency. Not yet measured: a file's RTFx alone and
+  beside live streams, and the live streams' final latency beside it.
+- Under plugin releases before v0.2.0rc1, on cores before input-driven streams, core's
+  `/v1/audio/transcriptions` served files directly, with no frontend. These items describe that
+  historical route:
   - Requests queued in core hold their decoded audio in the API server with no bound.
     `--max-num-seqs` bounds only the files actively scheduled. If clients are not trusted, put a cap
     in front of the server.
-  - The model refuses `use_beam_search` and `max_completion_tokens` as options that do not apply to
-    audio transcription. It reads them from the `SpeechToTextParams` fields that vllm#67151 adds.
+  - The model refused `use_beam_search` and `max_completion_tokens` as options that do not apply to
+    audio transcription. It read them from the `SpeechToTextParams` fields that vllm#67151 adds.
   - On a core without vllm#67151, the request guards are inactive. A client's
     `max_completion_tokens` ends the file early with `length`, and beam search can issue up to
     `n × max_model_len` engine requests per upload (one per beam per pass). Do not expose the route
     to untrusted clients on such a core.
   - On a core without vllm#67144, a file ending in `error` or `abort` returns partial text with
     HTTP 200. On a core without vllm#67151, so does a file ending in a server-caused `length`.
-  - The target core and the stage 2 build carry neither vllm#67144 nor vllm#67151, so every
-    limit in the three items above applies to it.
-- Whole-file requests slow concurrent streams on the same server. On the target core at 320 ms,
-  with chunked prefill off, one 304.5 s file in flight changed the p95 final latency of 32 paced
-  streams by a factor of 1.02 to 1.11 per block, and tier 4 (mixed load) is not met
+  - The target core and the stage 2 build carried neither vllm#67144 nor vllm#67151, so every
+    limit in the three items above applied to them.
+- Whole-file requests slowed concurrent streams on the same server on the historical core route.
+  On the target core at 320 ms, with chunked prefill off, one 304.5 s file in flight changed the
+  p95 final latency of 32 paced streams by a factor of 1.02 to 1.11 per block, and tier 4 (mixed
+  load) was not met
   ([evidence](evidence.md#tier-4-at-320-ms-on-the-target-core)). On an earlier build, with one
   293 s file in flight, the p95 final latency of eight concurrent streams rose from 0.55 s to
   3.64 s ([evidence, historical entries](evidence.md#historical-entries)). Until tier 4 is met,
@@ -1251,9 +1285,8 @@ which only a client that bypasses the plugin's packer and processor can send.
     session pads to complete a forced segment is an ordinary unit whose frames enter the window. A
     final-tail unit never fires. The model decides once per unit, so a pause that ends inside a unit
     is missed.
-- Native burst (`experimental_native_burst`) is refused on the target core.
-- The plugin was measured only on one NVIDIA A40 at FP32 with CUDA, on the earlier state-pool
-  build. On a device without static graphs, the graphed arms run eagerly and log one INFO line.
+- Native burst (`experimental_native_burst`) is refused on the state layer.
+- The plugin was measured only on one NVIDIA A40 at FP32 with CUDA. On a device without static graphs, the graphed arms run eagerly and log one INFO line.
 
 ## Testing the plugin
 
@@ -1264,8 +1297,8 @@ installed from the pinned commit.
 ## Evidence
 
 The [evidence document](evidence.md) lists every acceptance claim with its tier, build and
-revisions, and the measured figures. It marks earlier results historical. It also records the runs on the
-target core, `pdtgct/vllm` `9503e3b878`. The raw evidence for release `v0.1.0b2` on the state-pool build is in
+revisions, and the measured figures. It marks earlier results historical. It records the runs on the
+release core, `fab1cba836`, and the earlier runs on the target core, `pdtgct/vllm` `9503e3b878`. The raw evidence for release `v0.1.0b2` on the state-pool build is in
 `pdtgct/nemotron-omni-port`:
 
 - `experiments/2026-11-15-plugin-tier2-hook-build/`: tier 2;
@@ -1282,18 +1315,23 @@ Each item names a limit this manual states, the trigger that lifts it and what c
 
 - **A latency tier for the serve command.** The serve command leaves scheduling at core's default,
   asynchronous, and no latency tier is met with it. Trigger: a served latency run with repeats on
-  the target core (`registration`, REG-ENG-007, REG-ENG-014). Change: Serving configurations cites
+  the release core (`registration`, REG-ENG-007, REG-ENG-014). Change: Serving configurations cites
   that record.
-- **Frontend streaming at tier 4.** Tier 4 on stage 2 is deferred. Trigger: D4 (input-driven
-  streams) lands. Change: Limits cites a tier 4 record on a stage 2 commit.
+- **Frontend streaming at tier 4.** D4 (input-driven streams) has landed in the release core, and
+  tier 4 (mixed load) awaits measurement there. Trigger: a tier 4 round on the release core.
+  Change: Limits cites that record.
+- **`register()` refuses stage 1 and stage 2 by name.** Stage 1 and stage 2 carry no
+  input-driven streams, and `register()` does not refuse them by name. Trigger: the next plugin
+  release. Change: Mismatched vLLM builds names the refusal; `engine_flags.CORE_CHECK_DEPENDENCIES`
+  gains a check of `persistent_state_stream_mode`, with a test.
 - **Frontend client examples.** Clients gives no example for the frontend's routes. Trigger: a run
   of the stage 2 client examples. Change: Clients gains an example for each route that run covers.
-- **Stage 2 routes without a record.** The frontend's file route, mixed concurrent traffic and
-  shutdown with open streams have no stage 2 record (the Riva Realtime WebSocket has one from the
+- **Stage 2 routes without a record.** gRPC `Recognize` through `transcribe_file`, the frontend's
+  file route, mixed concurrent traffic and shutdown with open streams have no stage 2 record (the Riva Realtime WebSocket has one from the
   v0.2.0rc2 round). Trigger: a stage
   2 round that covers them. Change: Limits drops the statement and cites the round.
-- **File transcription on core's route.** Core's route refuses files, and the frontend serves
-  them through the session's streaming path. Trigger: core route change for exact-sample split
+- **File transcription on core's route.** The model refuses core's route on every core, and the
+  frontend serves files through the session's streaming path. Trigger: core route change for exact-sample split
   (the transcription route splits a file into units at exact sample positions and sends them,
   with a final tail, as one input-driven stream). Change: Limits and the support boundary drops
   the refusal and the interim file path; the model stops refusing core's route, and the frontend
@@ -1306,6 +1344,3 @@ Each item names a limit this manual states, the trigger that lifts it and what c
   transaction graphs is measured at 160 ms only. Trigger: an A40 run at 80 ms (lookahead 0) with
   the card's arms, transcripts against the same server without transaction graphs and a latency
   check. Change: Transaction graphs drops the `eager-graphed` override for 80 ms and cites that run.
-- **The transcription route's guards and terminal forms.** Trigger: a build the plugin targets
-  carries vllm#67144 and vllm#67151. Change: Limits and the support boundary drops the
-  partial-text and inactive-guard limits for that build.

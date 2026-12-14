@@ -1,5 +1,34 @@
 # High-Level Design: Nemotron 3.5 ASR streaming plugin for vLLM
 
+## Release status: v0.2.0rc2
+
+This document is the target design. Release v0.2.0rc2 differs from it as follows; where a section
+below states otherwise in the present tense, this list describes the release.
+
+- **Build.** The release runs on the release core, `pdtgct/vllm` `fab1cba836`: RFC 1's state layer
+  with input-driven streams, #67583's model-state hooks, the state-group layout accessor,
+  `token_values` (vllm#74077) and RFC 2. It lacks core's speech-to-text route change for
+  exact-sample chunks. In this document *the target core* names the design's build, which carries
+  that route change; the README, quick start and manual use *the target core* for stage 1,
+  `9503e3b878`, and *the release core* for `fab1cba836`. v0.2.0rc2 is not supported on stage 1 or
+  stage 2, and `register()` does not refuse them by name (Future roadmap).
+- **Files.** The model refuses core's `POST /v1/audio/transcriptions` on every core:
+  `get_generation_prompt` raises `FILE_TRANSCRIPTION_UNSUPPORTED` for every request. Files reach the
+  model only through a frontend, whose `Recognize` and file route call the session factory's
+  `transcribe_file`. Every statement below about files on core's route (Approach, section 3, entry
+  2; the Constraints on admission, completeness and file limits; the tier legs on core's route)
+  describes the proposed core-route design, not the release.
+- **Engine settings.** Chunked prefill is off, and core refuses `--enable-chunked-prefill` for this
+  model. `--max-model-len` bounds no stream's length on the release core; the plugin refuses a value
+  below 143, the context of one stream unit, while core's own floor for an input-driven stream is
+  3 (Constraints). The README's serve command runs at `--max-model-len 77000`, not 3.
+- **`register()`.** It checks the state layer and #67583's hooks. It checks neither
+  `persistent_state_stream_mode` nor `SpeechToTextConfig.stream_chunk_samples`.
+- **Acceptance.** No acceptance tier has run on the release core. Tier 1 qualified the session
+  factory for v0.2.0rc1 with frontend v0.5.0rc1 and is not rerun for v0.2.0rc2. One A40 round ran
+  v0.2.0rc2's code on the release core at 160 ms (`docs/evidence.md`, "v0.2.0rc2 on an A40"); the
+  tier records on stage 1 and stage 2 are historical.
+
 ## Problem
 
 [`nvidia/nemotron-3.5-asr-streaming-0.6b`](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b)
@@ -88,11 +117,15 @@ segment audio differently. The final tail is its own unit and its own input. The
 each stream's applied inputs on the device, so no producer stamps a sequence, and each unit
 carries a unique multimodal identifier.
 
-Three entries reach the plugin, two of them HTTP file routes (Pete, 2026-12-12):
+Three entries reach the plugin, two of them HTTP file routes (Pete, 2026-12-12). In v0.2.0rc1
+and v0.2.0rc2, entries 1 and 3 serve files, and entry 2 is the proposed core-route design: the
+model refuses core's route on every core (`get_generation_prompt` raises
+`FILE_TRANSCRIPTION_UNSUPPORTED` for every request) until core splits a file at exact sample
+positions and a plugin release uses that split:
 1. **The stream path.** A client, or a frontend, sends a file's PCM in pieces over `/v1/realtime`
    or a session lease. Length is unbounded. Core's credits bound the prepared inputs not yet
    applied, and the producer's piece size bounds the units one `feed` queues beyond them.
-2. **Core's `/v1/audio/transcriptions`.** Core's route reads and decodes the whole upload, splits
+2. **Core's `/v1/audio/transcriptions` (proposed; refused in this release).** Core's route reads and decodes the whole upload, splits
    the decoded samples into chunks of exactly the server's unit size (`stream_chunk_samples`),
    marks only the last chunk `is_final`, possibly empty, and sends the chunks in order as one
    admitted stream, rendering each chunk's prompt on demand. The model's `get_generation_prompt`
@@ -102,9 +135,10 @@ Three entries reach the plugin, two of them HTTP file routes (Pete, 2026-12-12):
    `max_completion_tokens` and the deterministic close of each streaming input iterator) is core's, owned by RFC 1's persistent-state design; the plugin relies
    on it as the `transcription` design states.
 3. **The Riva frontend's `/plugins/riva/v1/audio/transcriptions` and `Recognize`.** The frontend
-   is a separate endpoint plugin. Today these call core's transcription service and inherit its
-   limits; moving them to a decode followed by a session lease is frontend work in the frontend's
-   repository (Future roadmap).
+   is a separate endpoint plugin. Since v0.5.0rc1 these decode the file and stream it through the
+   session factory's `transcribe_file`: one input-driven stream of the model's units, unpaced, and
+   a final tail, with the stream's finals joined into one transcript. Earlier frontend releases
+   called core's transcription service and inherited its limits.
 
 The plugin adds no HTTP endpoint and no file-specific handling: no per-route file cap, no
 whole-file read and no file row kind. A file holds one active slot from admission to close, like a
@@ -305,7 +339,7 @@ Components, each a leaf design under `docs/intent/`:
 | --- | --- |
 | `registration` | the `vllm.general_plugins` entry point, the architecture key, the config parser (`--config-format nemotron_asr_streaming`) and post-override validation, engine-flag refusals, the model's `SupportsPersistentState` declaration (input-driven mode, row bound) and state layer, the sequence rule, the output ring and failure channels, the model state's request bookkeeping, the enumerated model-adapter dependencies |
 | `session` | the session factory and lease over core's input-driven stream, ordered read-ahead within a feed, the packer and its use by `buffer_realtime_audio` and the chunk prompts, transcript projection, the error contract |
-| `transcription` | `SupportsTranscription`: the speech-to-text configuration (`stream_chunk_samples`), the request guards and locale rules in `get_generation_prompt`, one packer unit per chunk prompt, and the contract it relies on from core's route |
+| `transcription` | `SupportsTranscription` and the refusal of core's file route in this release; for the proposed core-route design, the speech-to-text configuration (`stream_chunk_samples`), the request guards and locale rules (`build_file_prompt`), one packer unit per chunk prompt, and the contract it relies on from core's route |
 | `transaction-graph` | the opt-in `transaction_graph_populations` option and its configuration checks, its cells at the server's geometry and the step chain they replay, capture and release through #67583's model-state capture hook, counted option-off fallback, post-warmup verification, failure containment, graph-memory guards, and its counters and capture record |
 
 `transaction-graph` uses the other components. None of them depends on it, except that
@@ -323,25 +357,25 @@ docstrings; the leaf designs cite them where they depend on them.
 
 ### Constraints
 
-- **Engine.** The plugin requires the model API of the target core: RFC 1's state layer with
-  input-driven streams (`013bfd77ce`), #67583's model-state hooks, the state-group layout accessor,
-  and core's speech-to-text route change for exact-sample chunks (Approach, section 3), rebased
-  as one branch. `013bfd77ce` alone lacks the route change, so the plugin does not start on it;
-  the harness PIN names the rebased commit each round qualified. It supports no other RFC 1 head: neither
+- **Engine.** The plugin requires the model API of the release core (`fab1cba836`): RFC 1's
+  state layer with input-driven streams (`013bfd77ce`), #67583's model-state hooks, the
+  state-group layout accessor, `token_values` (vllm#74077) and RFC 2, rebased as one branch. The
+  release core does not carry core's speech-to-text route change for exact-sample chunks
+  (Approach, section 3), so the model refuses core's file route on it. The harness PIN names the
+  commit each round ran. It supports no other RFC 1 head: neither
   the state pool and stream admission of #67374 and #67375 nor the earlier single draft #65544.
   The model declares `SupportsPersistentState` with `persistent_state_stream_mode =
   "input_driven"` and one state group of `mamba_type` `PERSISTENT_STATE`, and reports failed rows
   through its sampler's failure flags and the model state's `take_failed_requests` (the
-  `registration` design). Two builds are targets:
-  - **Stage 1, the model alone** on core's `/v1/realtime` and `/v1/audio/transcriptions`: the
-    target core alone.
-  - **Stage 2, with a frontend:** stage 1 plus RFC 2 (#65546 and #67294) and a frontend
-    endpoint plugin such as `vllm-riva-frontend`. A frontend's routes run on it through the
-    session factory (Approach, section 2).
+  `registration` design). The release core serves the model alone on core's `/v1/realtime`, and
+  serves a frontend endpoint plugin such as `vllm-riva-frontend`, whose routes run through the
+  session factory (Approach, section 2). The earlier build targets, stage 1 (the target core,
+  `9503e3b878`) and stage 2 (stage 1 plus RFC 2, `bd06e77e05`), carry no input-driven streams,
+  and v0.2.0rc2 does not support them.
 
-  The plugin refuses to start on a core without #67583's model-state hooks, the state layer, its
-  input-driven mode or the route's `stream_chunk_samples` field, naming what is missing, and
-  refuses transaction graphs on a core whose `ModelState` lacks the state-group layout accessor.
+  The plugin refuses to start on a core without #67583's model-state hooks or the state layer,
+  naming what is missing. It does not yet refuse a core without the input-driven mode by name
+  (Future roadmap). It refuses transaction graphs on a core whose `ModelState` lacks the state-group layout accessor.
   `docs/evidence.md` records the commits each acceptance tier was actually met on, and claims only
   the tiers met; a tier met on another core or in the turn mode is a historical record until it is
   met again on the target core. Python `>=3.11,<3.15`.
@@ -606,8 +640,9 @@ endpoint) need stage 2.
    served comparison at 80 and 160 ms, with their other clauses at their own qualification; and
    transcript checks with graphs on at 560 and 1120 ms.
 
-The port of this design onto input-driven streams claims 32 and 64 sessions on the A40;
-qualification at 512 streams remains outstanding.
+The port of this design onto input-driven streams has no tier record. The v0.2.0rc2 round served
+31 paced sessions on one A40 at 160 ms outside any tier; qualification at 32, 64 and 512 streams
+remains outstanding.
 
 Falsification signals: any whole-file transcript that differs from streaming under matched
 conditions; any session factory session or core transcription request reported complete without
@@ -672,9 +707,13 @@ memory than that profiling capture.
   into separate streams, one lease each; today it refuses non-mono audio.
 - **Read-ahead across feeds.** Trigger: A40 time to first transcript when a session falls behind.
   Shape: a frontend release of the session protocol (the `session` design, Future roadmap).
-- **Riva file route over session leases.** Trigger: this design's release. Shape: a frontend
-  release in which `/plugins/riva/v1/audio/transcriptions` and `Recognize` decode PCM and feed a
-  session lease instead of calling core's transcription service.
+- **`register()` refuses cores without input-driven streams by name.** Trigger: the next plugin
+  release. Shape: a check of `persistent_state_stream_mode` in
+  `engine_flags.CORE_CHECK_DEPENDENCIES`, with a test, so stage 1 and stage 2 cores fail at
+  `register()` with a message naming the missing mode.
+- **Core's file route for this model.** Trigger: core splits a file at exact sample positions
+  (the `transcription` design). Shape: a plugin release whose `get_generation_prompt` builds
+  chunk prompts instead of refusing, with `register()` checking `stream_chunk_samples`.
 - **Other codecs and full Riva file support.** Trigger: a user need beyond PCM. Shape: an opt-in
   layer, such as the frontend plugin, that maps encodings to core's decoder; the main plugin does
   not depend on it.

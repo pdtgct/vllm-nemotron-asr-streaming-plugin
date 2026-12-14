@@ -909,7 +909,7 @@ judged on net effect, with no fixed ceiling (Pete, 2026-12-12).
 The HLD's tier 5 (Success Metrics) owns the acceptance contract (Pete, 2026-12-12); this section
 gives the procedures that implement it. Tier 5 is met per geometry and per numerical mode (FP32
 with batch-invariant mode off, and FP32 with it on; the HLD names both), on an A40, on the
-stage 1 build, under the README's plain serve command at that geometry (asynchronous scheduling, no
+build the release supports (the release core for v0.2.0rc2; tier 5 has not run there), under the README's plain serve command at that geometry (asynchronous scheduling, no
 runner flag, core's default KV-cache sizing), with every comparison against `B_hook`. Geometries
 qualify one at a time, in the order 320 ms (the README default), then 160 and 80 ms, then 560 and
 1120 ms. A claim names the geometry, the numerical mode and the clauses it met.
@@ -935,8 +935,8 @@ same-configuration runs. Ready time, graph memory and KV blocks are reported for
   option-on duration and, when no stream holds an input, jumps to the next arrival. Each step holds
   every stream with a held input, one row per stream (PSTATE-INPUT-007).
 - **Mixed workload `M`.** `N` streams in flight at the transaction level: `max(1, ⌊N/4⌋)` file
-  slots and the rest `Q`'s streams. A file slot drives a file as core's transcription route
-  delivers it: its decoded samples split into exact chunks of the geometry's chunk samples, all
+  slots and the rest `Q`'s streams. A file slot drives a file as the session factory's
+  `transcribe_file` feeds it: its decoded samples split into exact chunks of the geometry's chunk samples, all
   available at once, with a last chunk shorter than a chunk and possibly empty, read ahead within
   `max_pending_stream_inputs`. Each file slot takes the next file when its file ends, until every
   file has completed and at least 2,000 steps have run. The files are, in order: one with leading

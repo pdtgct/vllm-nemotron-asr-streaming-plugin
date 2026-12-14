@@ -35,7 +35,7 @@ with that plugin's compatibility notes ([Merging with the offline plugin's notes
 | [NeMo Speech](https://github.com/NVIDIA-NeMo/Speech) | Model output: labels, cache-aware streaming, end-of-utterance rule, confidence | The model inside the plugin |
 | NVIDIA NIM ASR and the [Riva API](https://github.com/nvidia-riva/common) | Served behaviour around the model: utterance finals, word times, word confidence, interim results | The plugin's session factory, served by [`vllm-riva-frontend`](https://github.com/pdtgct/vllm-riva-frontend) |
 | Hugging Face Transformers | The card's complete-file model class, `Nemotron3_5AsrForRNNT` | Indirectly, through the offline plugin ([below](#model-output-nemo-speech-and-hugging-face-transformers)) |
-| OpenAI audio API | `POST /v1/audio/transcriptions` request and response shape | vLLM core's routes, which this plugin serves without a frontend: `/v1/realtime` on every core, files only on cores before input-driven streams |
+| OpenAI audio API | `POST /v1/audio/transcriptions` request and response shape | vLLM core's `/v1/realtime`, which this plugin serves without a frontend. No core route serves files for v0.2.0rc2: the model refuses core's `POST /v1/audio/transcriptions` on every core, and files go through a frontend ([below](#openai-audio-api)) |
 
 ## Model output: NeMo Speech and Hugging Face Transformers
 
@@ -65,8 +65,8 @@ otherwise.
 
 | Feature | Status | Detail |
 | --- | --- | --- |
-| gRPC `Recognize` | Measured | On plugin `5f1ca15` (historical, before input-driven cores), transcripts equal core's whole-file route at matched `en-US` settings on eight AMI clips ([evidence](evidence.md#tier-1-and-the-stage-2-recognize-round-on-plugin-5f1ca15)) |
-| gRPC `StreamingRecognize`, final transcript | Measured | Same record; eight paced sessions |
+| gRPC `Recognize` | Measured (historical path) | On plugin `5f1ca15` (historical, before input-driven cores), when `Recognize` ran through core's transcription service, transcripts equal core's whole-file route at matched `en-US` settings on eight AMI clips ([evidence](evidence.md#tier-1-and-the-stage-2-recognize-round-on-plugin-5f1ca15)). `Recognize` now runs through the session factory's `transcribe_file`, which no GPU round has measured |
+| gRPC `StreamingRecognize`, final transcript | Measured | On the release core, the v0.2.0rc2 round replayed the Speech NIM 1.5.1 probes over gRPC `StreamingRecognize` at 160 ms, 143 runs ending OK ([evidence](evidence.md#v020rc2-on-an-a40)); historically, the `5f1ca15` record above, eight paced sessions |
 | `Recognize` with endpointing | Refused | The frontend refuses any non-zero `endpointing_config` field. The 2026-12-13 NIM run did not send `Recognize` with endpointing, so the NIM's behaviour there is unmeasured |
 | Interim cadence | Released | One interim per unit (160 ms at lookahead 1) once an utterance has text, changed or not, as the NIM sends |
 | Leading space on later finals | Released | Finals after a stream's first begin with a space, except before a Han, Hiragana or Katakana first word, so finals concatenate into the stream transcript, as the NIM sends. A per-stream session option, `leading_space`, default on |
@@ -90,20 +90,21 @@ otherwise.
 
 ## OpenAI audio API
 
-The plugin serves vLLM core's OpenAI-compatible routes directly, with no frontend
-([manual, Clients](manual.md#clients)). The `POST /v1/audio/transcriptions` rows apply to cores before input-driven
-streams; on an input-driven core, which v0.2.0rc2 targets, that route refuses this model (last rows).
+The plugin serves vLLM core's `/v1/realtime` directly, with no frontend
+([manual, Clients](manual.md#clients)). The model refuses core's `POST /v1/audio/transcriptions`
+on every core in v0.2.0rc2 and v0.2.0rc1. The rows marked historical describe that route under plugin
+releases before v0.2.0rc1, on cores before input-driven streams.
 
 | Feature | Status | Detail |
 | --- | --- | --- |
-| `POST /v1/audio/transcriptions`, `json` response | Supported | `model`, `file` and optional `language`, which maps to a locale of the card's table. `vllm_xargs={"locale": "en-GB"}` names an exact locale |
-| `language` with several locales, such as `zh` | Refused | Unless `language_locales` in `--hf-overrides` names its locale |
-| `response_format=verbose_json`, `timestamp_granularities` | Refused | By core: no segment or word timestamps on this route |
-| Translation, `prompt`, hotwords, target language | Refused | HTTP 400 |
-| `use_beam_search`, `max_completion_tokens` | Refused | On a core with vllm#67151; without it, the guards are inactive ([manual, Limits](manual.md#limits-and-the-support-boundary)) |
+| `POST /v1/audio/transcriptions`, `json` response | Historical (before v0.2.0rc1) | `model`, `file` and optional `language`, which maps to a locale of the card's table. `vllm_xargs={"locale": "en-GB"}` names an exact locale |
+| `language` with several locales, such as `zh` | Historical (before v0.2.0rc1): refused | Unless `language_locales` in `--hf-overrides` names its locale |
+| `response_format=verbose_json`, `timestamp_granularities` | Historical (before v0.2.0rc1): refused | By core: no segment or word timestamps on this route |
+| Translation, `prompt`, hotwords, target language | Historical (before v0.2.0rc1): refused | HTTP 400 |
+| `use_beam_search`, `max_completion_tokens` | Historical (before v0.2.0rc1): refused | On a core with vllm#67151; without it, the guards are inactive ([manual, Limits](manual.md#limits-and-the-support-boundary)) |
 | Confidence in `logprobs` or `avg_logprob` | Not supported | A logprob is the log probability of the emitted token. The plugin never sends its entropy confidence in a logprob field |
 | `/v1/realtime` (vLLM's realtime protocol) | Supported | Client-delimited input: `input_audio_buffer.commit` starts the stream and `commit` with `"final": true` ends it. The server sends `transcription.delta` and one `transcription.done` ([manual](manual.md#core-v1realtime)) |
-| File transcription on core's route, input-driven cores | Refused | The frontend serves files instead. On a core with input-driven streams, core's `POST /v1/audio/transcriptions` refuses this model until core can split a file at exact sample boundaries. `vllm-riva-frontend` serves `Recognize` and `POST /plugins/riva/v1/audio/transcriptions` by streaming the whole file through the session factory. A file decodes one unit per engine step, so its latency grows with its length, and it adds steps that can raise the final latency of concurrent streams; numbers are pending. On that path `verbose_json` reports `avg_logprob` 0.0, `temperature` 0.0, empty `tokens` and null `no_speech_prob`, and `seek` is the segment start in whole seconds, as core sends |
+| File transcription on core's route | Refused | The model refuses core's `POST /v1/audio/transcriptions` on every core: its `get_generation_prompt` raises for every file request. Lifting the refusal needs core's exact-sample split and a plugin release that uses it. The frontend serves files instead. `vllm-riva-frontend` serves `Recognize` and `POST /plugins/riva/v1/audio/transcriptions` by streaming the whole file through the session factory. A file decodes one unit per engine step, so its latency grows with its length, and it adds steps that can raise the final latency of concurrent streams; numbers are pending. On that path `verbose_json` reports `avg_logprob` 0.0, `temperature` 0.0, empty `tokens` and null `no_speech_prob`, and `seek` is the segment start in whole seconds, as core sends |
 | Per-utterance finals, word times and confidence on `/v1/realtime` | Not supported | Core's route carries none of these fields; the Riva API above carries them |
 
 ## Merging with the offline plugin's notes

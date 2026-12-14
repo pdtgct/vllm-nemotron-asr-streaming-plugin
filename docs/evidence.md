@@ -14,7 +14,8 @@ The [high-level design](high-level-design.md) (Success Metrics) defines the five
    transcript.
 4. Mixed load: the latency goal holds in unprofiled serving measurements.
 5. Transaction graphs: the opt-in option meets its exactness, speed and memory criteria, separately
-   at 80 ms and at 160 ms, on the A40 at FP32, on stage 1.
+   at 80 ms and at 160 ms, on the A40 at FP32, on the build the release supports (the release core
+   for v0.2.0rc2; the records below that ran on stage 1 are historical).
 
 The raw evidence is in the public harness repository `pdtgct/nemotron-omni-port`, under the
 experiment directories named below. The [README](../README.md#expected-performance) summarizes the
@@ -57,14 +58,21 @@ the record states; the README's current serve command sets neither flag.
 
 ## Builds
 
-- Stage 2: `pdtgct/vllm` `stage2-build-20261208` @ `bd06e77e058fc7baf019087e119d9a5b37551423`
+- Release core (v0.2.0rc2): `pdtgct/vllm` `stage2-d4-token-values-20261214` @
+  `fab1cba8362a36f888c1fccd2c4e9f6c5b881782` (`fab1cba836`): RFC 1 persistent state with
+  input-driven streams (D4), `token_values` (vllm#74077) and RFC 2, over the precompiled wheel of
+  upstream `842f74fa8d` (cu132). Chunked prefill is off for this model and core refuses
+  `--enable-chunked-prefill`. Its only GPU record is
+  [v0.2.0rc2 on an A40](#v020rc2-on-an-a40); no acceptance tier has run on it.
+- Stage 2 (historical): `pdtgct/vllm` `stage2-build-20261208` @ `bd06e77e058fc7baf019087e119d9a5b37551423`
   (`bd06e77e05`), stage 1 (`9503e3b878`) plus RFC 2 applied without moving the upstream base:
   vllm#65546 as merged upstream (`33d6db79bc`) and vllm#67294's own changes (its head `59a263c92b`
   against its main parent). It leaves out #67294's `/health_generate` changes, which need upstream
   code newer than the base. It installs over the same precompiled wheel as stage 1 (`842f74fa8d`,
-  cu132) and carries neither vllm#67144 nor #67151. The session factory is qualified on it
-  ([Tier 1 and the stage 2 `Recognize` round](#tier-1-and-the-stage-2-recognize-round-on-plugin-5f1ca15)).
-- Stage 1 (target core): `pdtgct/vllm` `pstate-impl-20261122` @ `9503e3b878`, the persistent-state
+  cu132) and carries neither vllm#67144 nor #67151. The session factory was qualified on it for
+  plugin `5f1ca15` (historical;
+  [Tier 1 and the stage 2 `Recognize` round](#tier-1-and-the-stage-2-recognize-round-on-plugin-5f1ca15)).
+- Stage 1 (target core, historical): `pdtgct/vllm` `pstate-impl-20261122` @ `9503e3b878`, the persistent-state
   layer with the #67583 model-state hooks. Tier 2 is met on it with chunked prefill off
   ([Tier 2 on the target core](#tier-2-on-the-target-core)); with chunked prefill on, the README
   command's default now, tier 2 is met at 320 ms for `--enforce-eager --no-async-scheduling` and
@@ -239,8 +247,8 @@ server of this round ran on `9503e3b878` with chunked prefill off (Builds).
   encoder cache and graph memory. Initialization times differ. With chunked prefill off, at
   `--max-model-len 77000` core raises the token budget to the context length, which takes about
   14 GiB of available KV cache memory on the A40 (`experiments/2026-11-26-plugin-budget-9503e3b878/`).
-  With chunked prefill on, the default now that the plugin declares it, the budget does not follow
-  `--max-model-len`
+  With chunked prefill on, the default on that core for the plugin revisions that declared it, the
+  budget did not follow `--max-model-len`; the release core refuses chunked prefill for this model
   ([Chunked prefill on and off on the target core](#chunked-prefill-on-and-off-on-the-target-core)).
 - One unprofiled run per setting with no repeats: no latency claim rests on this round.
 
@@ -292,7 +300,8 @@ README's configuration (`--enforce-eager --no-async-scheduling`) and in the hook
 chunked prefill off: plugin `f64c83a` did not declare `persistent_state_chunked_prefill`, so core
 kept chunked prefill off and raised the token budget to the manual's `--max-model-len` (Builds).
 The README's serve command, then `--enforce-eager --no-async-scheduling` (the command until
-2026-11-29), is unchanged since, but core now resolves chunked prefill on for it; at 320 ms
+2026-11-29), was unchanged after it, but core on `9503e3b878` then resolved chunked prefill on for
+the plugin revisions that declared it; at 320 ms
 that configuration gave the same transcripts as chunked prefill off
 ([Chunked prefill on and off on the target core](#chunked-prefill-on-and-off-on-the-target-core)),
 and tier 2 was not rerun with it.
@@ -405,8 +414,9 @@ result is inconclusive; the hook configuration exceeded the bound in one block.
 
 ## Segment-graph memory and `--max-num-seqs` on the target core
 
-The second round's tier 2 serving checks pass for the plain default serve command at every chunk
-size; this section claims no other tier. The first round measures how the segment graphs' retained memory grows with
+The second round's tier 2 serving checks passed for the plain default serve command at every
+chunk size, on the target core with the `eager-graphed` encoder and chunked prefill on (historical);
+this section claims no other tier. The first round measures how the segment graphs' retained memory grows with
 `--max-num-seqs` under `--enforce-eager`. The second round changed the cause of that growth alone,
 which confirms it, and it measured the plain default (no runner flag, `--async-scheduling`) at
 64 to 512 rows.
@@ -780,7 +790,7 @@ The tier 5 run used one NVIDIA A40 at FP32, the state-pool build `hook-build-202
 (`pdtgct/vllm` @ `9c40a6ffd66ce4019ebcc6a0efac126bdbb4f6ee`), card revision `ea30d66d`, `N = 63`
 and `--max-num-seqs 64`, at 80 ms and at 160 ms. Three plugin revisions ran its parts:
 
-- `adfb24b`, whose production code equals this release's: the transaction-level checks, the capture
+- `adfb24b`, whose production code equals release `v0.1.0b2`'s: the transaction-level checks, the capture
   figures, the body check and the revised served comparison of TXG-QUAL-008.
 - `8166d85`: the first served runs, the inventory and `U_api`. This revision predates the change in
   `adfb24b` to how fresh rows take their zero initial state.
@@ -1077,12 +1087,14 @@ suite.
   run of the same round that compared different locales is not valid.
 - With the tier 1 run, this round completes the session factory's qualification as the plugin's
   docs define it: a tier 1 run against the frontend release after `v0.4.0b3` and an A40 stage 2
-  round. gRPC `StreamingRecognize` uses the factory; gRPC `Recognize` runs through the frontend's
-  file path to core's transcription service. This round exercised gRPC `Recognize` and `StreamingRecognize` only; it recorded nothing for
+  round. gRPC `StreamingRecognize` used the factory; gRPC `Recognize` then ran, on that build,
+  through the frontend's file path to core's transcription service (it now runs through the
+  session factory's `transcribe_file`). This round exercised gRPC `Recognize` and `StreamingRecognize` only; it recorded nothing for
   the Riva Realtime WebSocket, the frontend's file route, mixed concurrent traffic or shutdown with
   open streams. The Realtime WebSocket's stage 2 record is
   [v0.2.0rc2 on an A40](#v020rc2-on-an-a40).
-- Not met by this record: tier 4 on stage 2 (`bd06e77e05`), which stays deferred until input-driven streams land.
+- Not met by this record: tier 4 on stage 2 (`bd06e77e05`). Tier 4 was deferred until input-driven
+  streams landed; they have, in the release core, where tier 4 awaits measurement.
   The record claims no stage 2 latency figure.
 - Build: `pdtgct/vllm` `stage2-build-20261208` @ `bd06e77e05`, precompiled wheel `842f74fa8d`
   (cu132); plugin `feat/core-graphs-20261123` @ `5f1ca15`; frontend `v0.4.0b4` (runtime
@@ -1180,7 +1192,8 @@ graphs and asynchronous scheduling, no `--enforce-eager`.
 
 - **Against the Speech NIM 1.5.1 through the frontend at 160 ms (lookahead 1).** One `vllm serve`
   with the plugin and the frontend replayed the probes recorded from the Speech NIM 1.5.1 over
-  gRPC (143 runs) and the Riva Realtime WebSocket (155), every run ending OK.
+  gRPC `StreamingRecognize` (143 runs) and the Riva Realtime WebSocket (155), every run ending
+  OK.
   - *Session leg (on the Mac, CPU):* the plugin's session, fed the NeMo reference's labels for each
     probe, produced finals equal to the NIM's recorded finals on 102 of 102 gated runs. The gate
     substitutes the words where the NeMo reference and the NIM transcribe differently; 30 runs were
@@ -1212,7 +1225,8 @@ graphs and asynchronous scheduling, no `--enforce-eager`.
   sessions, two passes, transaction graphs off: TTFS p99 1,692.0 ms and final latency p50 / p95 /
   p99 86.9 / 114.0 / 128.0 ms at 160 ms; 1,800.4 ms and 100.5 / 130.7 / 139.2 ms at 560 ms. The driver recorded no generation-2 garbage collection.
 - **Not covered.** One server per configuration. Transaction graphs with the `dense-graphed`
-  encoder at 80 ms. Tiers 1 to 5 were not rerun.
+  encoder at 80 ms. gRPC `Recognize` through `transcribe_file`, the frontend's file route, mixed
+  concurrent traffic and shutdown with open streams. Tiers 1 to 5 were not rerun.
 
 Evidence: `pdtgct/nemotron-omni-port` branch `lab/plugin-rc2-final-20261214` at `d650e65`
 (`experiments/2026-12-14-plugin-rc2-r2/final/`); the round's packet is not yet published.
@@ -1260,6 +1274,10 @@ references) and branch `lab/plugin-rc2-final-20261214` at `d650e65`
 
 ## Owed
 
+No acceptance tier has run on the release core. The tier results below ran on the target core
+(stage 1, `9503e3b878`), which v0.2.0rc2 does not support, with earlier plugin revisions; they are
+historical, and each is owed again on the release core.
+
 - The compiled `dense-graphed` encoder became the default in v0.2.0rc2. Every tier result above,
   met or not, was measured with the `eager-graphed` encoder; none is yet rerun with the compiled
   default
@@ -1271,7 +1289,7 @@ references) and branch `lab/plugin-rc2-final-20261214` at `d650e65`
   Tier 2 is met for `--enforce-eager --no-async-scheduling` and the hook configuration with chunked
   prefill off ([Tier 2 on the target core](#tier-2-on-the-target-core)). For the README's serve
   command since 2026-11-29 (no runner flag, asynchronous scheduling, chunked prefill on, outside the
-  batch-invariant configuration), tier 2's serving checks pass at every chunk size
+  batch-invariant configuration), tier 2's serving checks passed at every chunk size
   ([Second round: split limit and plain default](#second-round-split-limit-and-plain-default)).
   `--enforce-eager --no-async-scheduling` with chunked prefill on meets tier 2 at 320 ms only; the
   other chunk sizes are not rerun
@@ -1282,16 +1300,18 @@ references) and branch `lab/plugin-rc2-final-20261214` at `d650e65`
   `Recognize` leg on stage 2 at 320 ms. Tier 4 at 320 ms with chunked prefill on stayed
   inconclusive with five blocks: per-block p95 of 200 sessions varies more between repeats than
   the rule's 10 % bound, so a claim needs a rule with lower variance, fixed before the round.
-  Tier 4 is deferred, as of 2026-12-06, until input-driven streams land (Future roadmap).
+  Tier 4 was deferred on 2026-12-06 until input-driven streams landed; they have, and tier 4
+  awaits measurement on the release core (Future roadmap).
   The same comparison (chunked prefill unset against `--no-enable-chunked-prefill`, streams and two
   files) for the plain command as written passed on 2026-11-30
   ([Encoder capture sizes on the target core](#encoder-capture-sizes-on-the-target-core)). Served transcript
   equality across runner modes, scheduling and batch invariance is measured
   ([Runner-mode matrix on the target core](#runner-mode-matrix-on-the-target-core)).
-- Served latency on the target core, with repeats, at chunk sizes other than 320 ms (Served
+- Served latency on the release core, with repeats, at chunk sizes other than 320 ms (Served
   accuracy on the target core gives one unprofiled run per chunk size; 320 ms has five repeats on
   one server in [Tiers 1 to 4 on plugin `61ffe98`](#tiers-1-to-4-on-plugin-61ffe98)).
-- Tier 5 for transaction graphs at 80 and 160 ms on the target core, under the plain serve
+- Tier 5 for transaction graphs at 80 and 160 ms on the release core (the v0.2.0rc2 round compared
+  them at 160 ms outside any tier, [v0.2.0rc2 on an A40](#v020rc2-on-an-a40)), under the plain serve
   command's scheduling and runner settings, which the plugin accepts with transaction graphs on
   since 2026-12-01 (TXG-CFG-018, REG-MS-007). Under the plain command, the round of 2026-12-01
   ([The transaction-graph option under the plain serve command](#the-transaction-graph-option-under-the-plain-serve-command))
@@ -1352,29 +1372,30 @@ about the current plugin on the target core or on stage 2.
 
 ## Future roadmap
 
-Owed lists the records due on the target core now. These records wait on a trigger:
+Owed lists the records due on the release core now. These records wait on a trigger:
 
-- **Tier 4 (mixed load).** Deferred on 2026-12-06. Input-driven streams, a planned mode of
-  core's persistent state layer, change how each step is scheduled, so a tier 4 result now would
-  describe scheduling that the mode replaces and would be rerun. Besides a tier 4 claim itself,
-  only latency parity with NVIDIA's NIM below waits on tier 4. Trigger: input-driven streams
-  land in the plugin. Shape: one tier 4 round at 320 ms under a lower-variance rule fixed before
+- **Tier 4 (mixed load).** Deferred on 2026-12-06 until input-driven streams landed, because
+  they change how each step is scheduled. They have landed: the release core carries them and
+  v0.2.0rc2 runs on them, and tier 4 awaits measurement there. Besides a tier 4 claim itself,
+  only latency parity with NVIDIA's NIM below waits on tier 4. Trigger: a tier 4 round on the
+  release core. Shape: one tier 4 round at 320 ms under a lower-variance rule fixed before
   the round, for example the upper bound of a block-bootstrap interval for the pooled p95 ratio
   at most 1.10, with more blocks than the five of
   [Tiers 1 to 4 on plugin `61ffe98`](#tiers-1-to-4-on-plugin-61ffe98).
-- **Stage 2 routes without a record.** The frontend's file route, mixed concurrent traffic and
-  shutdown with open streams have no stage 2 record (the Riva Realtime WebSocket has one from
+- **Stage 2 routes without a record.** gRPC `Recognize` through `transcribe_file`, the frontend's
+  file route, mixed concurrent traffic and shutdown with open streams have no stage 2 record (the Riva Realtime WebSocket has one from
   [v0.2.0rc2 on an A40](#v020rc2-on-an-a40)). Trigger: a stage
   2 round that covers them. Shape: an entry for that round on a recorded stage 2 commit.
-- **Stage 2 records beyond 320 ms.** The stage 2 round ran at 320 ms. Trigger: a deployment serves
+- **Stage 2 records beyond 320 ms.** The historical stage 2 qualification round ran at 320 ms; the
+  v0.2.0rc2 round ran probes at 160 ms only. Trigger: a deployment serves
   a frontend at another chunk size, or tier 4 runs on stage 2. Shape: tier 2 and tier 3 entries for
   the frontend's routes at that chunk size, and a tier 4 entry, on a recorded stage 2 commit.
-- **Latency parity with NVIDIA's NIM.** Trigger: tier 4 met on stage 1 with transaction graphs off
+- **Latency parity with NVIDIA's NIM.** Trigger: tier 4 met on the release core with transaction graphs off
   and on, and a NIM that serves this checkpoint available. Shape: an entry comparing final latency
   and time to the first transcript on one GPU, naming both builds.
 - **Transaction graphs at 320, 560 and 1120 ms.** Trigger: their cells are specified (the
   `transaction-graph` design, Deferred 5). Shape: a tier 5 entry per geometry.
-- **The state-pool comparison.** Trigger: tier 2 and tier 5 met on the target core. Shape: an
+- **The state-pool comparison.** Trigger: tier 2 and tier 5 met on the release core. Shape: an
   entry that compares them with the state-pool build's records above, by which RFC 1 retires the
   state pool.
 - **Segment-graph memory under batch invariance.** At 80 and 320 ms with chunked prefill on, since
