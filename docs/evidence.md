@@ -1185,8 +1185,10 @@ graphs and asynchronous scheduling, no `--enforce-eager`.
   - *Model leg:* on 128 of 128 runs whose served labels equal the NeMo reference's, the server's
     finals equalled the session leg's raw (unsubstituted) finals byte for byte.
   - *Partition:* on 63 runs whose finals separate windowing and transcript policies, the server's
-    finals split as the NIM's did on 43 (the NeMo reference replayed through the same session
-    scores 42).
+    finals split as the NIM's did on 43. The harness's replay of the detector with every label
+    counted (`replay/rev12_replay.py` of `experiments/2026-12-13-t6-nim-blackbox`), run over the
+    NeMo reference's labels at lookahead 1, matches 42, the figure the manual's window rule
+    gives.
   - Response structure passed on every gRPC and Realtime run, the two routes agreed on 140 of 140,
     and word lists passed on every run checked (12 Realtime runs excluded).
 - **Transaction graphs with the `dense-graphed` encoder at 160 ms.** The D4 driver on `AsyncLLM`

@@ -140,7 +140,12 @@ round, both of 2026-12-08, for plugin `5f1ca15`
 ([evidence](evidence.md#tier-1-and-the-stage-2-recognize-round-on-plugin-5f1ca15);
 [session design, Compatibility with frontends](intent/session/session-design.md#compatibility-with-frontends)).
 gRPC `StreamingRecognize` uses the factory; gRPC `Recognize` runs through the frontend's file path
-to core's transcription service. The historical round exercised gRPC `Recognize` and `StreamingRecognize` only; the Riva Realtime WebSocket, the frontend's file route, mixed concurrent traffic and shutdown with open streams have no stage 2 record.
+to core's transcription service. The historical round exercised gRPC `Recognize` and
+`StreamingRecognize` only. The v0.2.0rc2 round on an A40 also replayed the Speech NIM 1.5.1
+probes over the Riva Realtime WebSocket at 160 ms: 155 runs, every one ending OK, response
+structure passing on each, and the Realtime and gRPC routes agreeing on 140 of 140
+([evidence](evidence.md#v020rc2-on-an-a40)). The frontend's file route, mixed concurrent traffic
+and shutdown with open streams have no stage 2 record.
 
 The factory's `open` takes a locale only. The plugin and the frontend are released and qualified
 as a pair, because their protocol has no version negotiation
@@ -1125,7 +1130,10 @@ which only a client that bypasses the plugin's packer and processor can send.
   have no bound across batch compositions in this mode: in one measurement (8 utterances and files
   up to 60 s served together at concurrency 63 and alone, 320 ms, `eager-graphed` encoder), the
   same label in the same frame
-  differed by up to 4.5e-3. For bitwise batch
+  differed by up to 4.5e-3. Against NeMo's cache-aware inference pipeline, one stream at a time
+  with the `dense-graphed` encoder, the largest confidence difference was 0.37 to 0.60 across the
+  five chunk sizes
+  ([evidence](evidence.md#labels-against-nemos-cache-aware-inference-pipeline)). For bitwise batch
   invariance, serve with `VLLM_BATCH_INVARIANT=1`. In an earlier measurement its segment graphs
   retained 436 to 534 MiB more at 80 and 320 ms
   ([evidence](evidence.md#encoder-capture-sizes-on-the-target-core)); its latency cost is not yet
@@ -1139,7 +1147,10 @@ which only a client that bypasses the plugin's packer and processor can send.
   `error` event with code `processing_error` whose message names the reason. An input that core
   refuses ends the stream, and core reports a stream done whatever its finish reason.
 - The historical stage 2 round of the session factory (plugin `5f1ca15`, v0.4.0b4) ran at 320 ms with the plain serve command, and its
-  qualification states no stage 2 latency figure. The round exercised gRPC `Recognize` and `StreamingRecognize` only; the Riva Realtime WebSocket, the frontend's file route, mixed concurrent traffic and shutdown with open streams have no stage 2 record.
+  qualification states no stage 2 latency figure. The round exercised gRPC `Recognize` and
+  `StreamingRecognize` only. The Riva Realtime WebSocket has a stage 2 record from the v0.2.0rc2
+  round at 160 ms (155 runs ending OK; [evidence](evidence.md#v020rc2-on-an-a40)). The frontend's
+  file route, mixed concurrent traffic and shutdown with open streams have no stage 2 record.
 - A direct engine client's prompt or streaming input of more than one token fails its request;
   every unit the plugin packs is one token.
 - Core's `/v1/audio/transcriptions` refuses file transcription on D4 cores. The model serves a
@@ -1260,8 +1271,9 @@ Each item names a limit this manual states, the trigger that lifts it and what c
   streams) lands. Change: Limits cites a tier 4 record on a stage 2 commit.
 - **Frontend client examples.** Clients gives no example for the frontend's routes. Trigger: a run
   of the stage 2 client examples. Change: Clients gains an example for each route that run covers.
-- **Stage 2 routes without a record.** The Riva Realtime WebSocket, the frontend's file route,
-  mixed concurrent traffic and shutdown with open streams have no stage 2 record. Trigger: a stage
+- **Stage 2 routes without a record.** The frontend's file route, mixed concurrent traffic and
+  shutdown with open streams have no stage 2 record (the Riva Realtime WebSocket has one from the
+  v0.2.0rc2 round). Trigger: a stage
   2 round that covers them. Change: Limits drops the statement and cites the round.
 - **File transcription on core's route.** Core's route refuses files, and the frontend serves
   them through the session's streaming path. Trigger: core route change for exact-sample split
