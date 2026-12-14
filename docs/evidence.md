@@ -45,6 +45,7 @@ the record states; the README's current serve command sets neither flag.
 - [Tiers 1 to 4 on plugin `61ffe98`](#tiers-1-to-4-on-plugin-61ffe98)
 - [Tier 3 at 160, 560 and 1120 ms on plugin `7f77fab`](#tier-3-at-160-560-and-1120-ms-on-plugin-7f77fab)
 - [Tier 3 with the offline plugin on plugin `964867d`](#tier-3-with-the-offline-plugin-on-plugin-964867d)
+- [Tier 1 on plugin `v0.2.0rc1` with frontend `v0.5.0rc1`](#tier-1-on-plugin-v020rc1-with-frontend-v050rc1)
 - [Tier 1 and the stage 2 `Recognize` round on plugin `5f1ca15`](#tier-1-and-the-stage-2-recognize-round-on-plugin-5f1ca15)
 - [Owed](#owed)
 - [Historical entries](#historical-entries)
@@ -1013,9 +1014,32 @@ transaction graphs off.
   engine configuration line shows chunked prefill on and `enforce_eager=False`. The offline server
   runs eager at FP32 with `--max-num-seqs 4`; its wall times carry no latency claim.
 
+## Tier 1 on plugin `v0.2.0rc1` with frontend `v0.5.0rc1`
+
+Recorded 2026-12-14, before the `v0.2.0rc1` tag. The test dependency group pins
+`vllm-riva-frontend` and `vllm-riva-frontend-dev` at `6cd0a5c9e22971b560363959ed207922e72bcd7b`, the
+commit of frontend release tag `v0.5.0rc1`, whose seam conformance suite states the utterance finals
+protocol.
+
+- **Achieved, tier 1 (CPU conformance, SESS-FAC-007), on plugin `v0.2.0rc1`** (tree `3bd2372` plus
+  the documentation and test fixes of the release review that followed it, which change no plugin
+  code), with the release core (stage 2 plus D4 and `token_values`), `pdtgct/vllm`
+  `19abffca4fda2491040886167d8d3e03f100d191`, from its source tree on `PYTHONPATH`, on macOS arm64
+  with Python 3.12.10, against non-editable VCS installs of both frontend distributions at the pinned
+  commit (`uv pip install --no-deps --target`, from the GitHub URLs of the pin; both report version
+  `0.5.0rc1`). The acceptance command (`NEMOTRON_CONFORMANCE_ACCEPTANCE=1`,
+  `NEMOTRON_SEAM_SUITE_SRC` at the installed distributions,
+  `tests/session/test_frontend_conformance.py` and `tests/session/test_conformance_pin.py`) reported
+  94 passed (86 in `test_frontend_conformance.py`, 8 in `test_conformance_pin.py`), with none skipped,
+  failed or expected to fail. `tests/session` alone reported 1,866 passed, 32 skipped under the same
+  environment. The full suite was not rerun for this record. The GPU rounds of the earlier sections
+  stay historical for this release.
+- This record covers no GPU round (tier 2 to tier 5) of `v0.2.0rc1` on the release core. No
+  stage 2 round of the pair `v0.2.0rc1` with `v0.5.0rc1` is recorded.
+
 ## Tier 1 and the stage 2 `Recognize` round on plugin `5f1ca15`
 
-Recorded 2026-12-08, historical for v0.2.0rc1: it ran plugin `5f1ca15` with frontend `v0.4.0b4` on the
+Recorded 2026-12-08, historical for v0.2.0rc1 (the pair qualified here is plugin `5f1ca15` with `v0.4.0b4`): it ran plugin `5f1ca15` with frontend `v0.4.0b4` on the
 stage 2 build `bd06e77e05`, and this document records no tier 1 or stage 2 run of v0.2.0rc1 with
 frontend `v0.5.0rc1` on the release core (`19abffca4fda2491040886167d8d3e03f100d191`). The test
 dependency group then pinned `vllm-riva-frontend` and

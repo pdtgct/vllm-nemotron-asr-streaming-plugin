@@ -72,9 +72,11 @@ vllm#67144 nor #67151.
 
 The session factory, through which a frontend serves streams, runs each session as one
 `AsyncLLM.generate` task with an input generator on the target core's persistent-state stream. It
-is paired with `vllm-riva-frontend` v0.5.0rc1, whose seam conformance suite tier 1 runs. The
-factory's qualification on record is the earlier one, by tier 1 against v0.4.0b4 and by an A40 stage 2
-round, both of 2026-12-08, for plugin `5f1ca15` on the stage 2 build; it is historical for v0.2.0rc1
+is paired with `vllm-riva-frontend` v0.5.0rc1 (`6cd0a5c`), the current compatibility pin. The
+factory is qualified for that pair by tier 1, the CPU run of the frontend's seam conformance suite
+([evidence](docs/evidence.md#tier-1-on-plugin-v020rc1-with-frontend-v050rc1)); no GPU round has run the pair. The qualification before it, a tier 1 run against v0.4.0b4 and an
+A40 stage 2 round, both of 2026-12-08, for plugin `5f1ca15` on the stage 2 build, is historical, as are the
+GPU rounds
 ([evidence](docs/evidence.md#tier-1-and-the-stage-2-recognize-round-on-plugin-5f1ca15)).
 
 Through the frontend, the round exercised gRPC `StreamingRecognize`, which uses the factory, and

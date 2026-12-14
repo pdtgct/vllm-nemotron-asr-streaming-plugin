@@ -53,8 +53,8 @@ same model serves:
 - live streams, on core's `/v1/realtime`;
 - complete files, on core's `POST /v1/audio/transcriptions`.
 
-A frontend's streaming routes use the session factory (Riva gRPC `StreamingRecognize` uses it), which is qualified by tier 1 on the target core (CPU) and by an A40 round on stage 2,
-whose coverage [The session factory](#the-session-factory) states.
+A frontend's streaming routes use the session factory (Riva gRPC `StreamingRecognize` uses it), which is qualified for the current pair by tier 1 (CPU); the only A40 stage 2 round is historical.
+[The session factory](#the-session-factory) states the coverage.
 
 The distribution `vllm-nemotron-asr-streaming` (import package `vllm_nemotron_asr_streaming`) has
 two entry points:
@@ -112,8 +112,8 @@ Stage 1 carries neither vllm#67144 nor #67151, so core's transcription route has
 core without them ([Limits](#limits-and-the-support-boundary)). It changes no compiled code, so it
 installs over vLLM's precompiled wheel of its upstream base. Stage 2 installs over the same wheel
 (`842f74fa8d`, `cu132`) and carries neither vllm#67144 nor #67151. The frontend's streaming routes
-use the session factory, whose qualification on record is the earlier tier 1 run on the target core (CPU) and
-the A40 round on stage 2 ([The session factory](#the-session-factory)).
+use the session factory, which is qualified for the current pair by tier 1 (CPU); the A40 round on stage 2 is historical
+([The session factory](#the-session-factory)).
 
 ### The session factory
 
@@ -129,12 +129,15 @@ end it records a cleanup fault, which the next `drain` returns, and refuses ever
 The factory is paired with `vllm-riva-frontend` v0.5.0rc1, whose seam conformance suite follows
 the session design (the factory determines retirement from how the generation task ends; an end that
 does not establish retirement records a cleanup fault and closes admission) and states the utterance
-finals protocol. The qualification on record is the earlier one, by tier 1 against v0.4.0b4 and by
-an A40 stage 2 round, both of 2026-12-08, for plugin `5f1ca15`
+finals protocol. It is the current compatibility pin (`6cd0a5c`). The factory is qualified for the
+pair `v0.2.0rc1` with `v0.5.0rc1` by tier 1 on CPU, with nothing skipped
+([evidence](evidence.md#tier-1-on-plugin-v020rc1-with-frontend-v050rc1)); no GPU round has run the
+pair. The historical qualification record is a tier 1 run against v0.4.0b4 and an A40 stage 2
+round, both of 2026-12-08, for plugin `5f1ca15`
 ([evidence](evidence.md#tier-1-and-the-stage-2-recognize-round-on-plugin-5f1ca15);
 [session design, Compatibility with frontends](intent/session/session-design.md#compatibility-with-frontends)).
 gRPC `StreamingRecognize` uses the factory; gRPC `Recognize` runs through the frontend's file path
-to core's transcription service. The round exercised gRPC `Recognize` and `StreamingRecognize` only; the Riva Realtime WebSocket, the frontend's file route, mixed concurrent traffic and shutdown with open streams have no stage 2 record.
+to core's transcription service. The historical round exercised gRPC `Recognize` and `StreamingRecognize` only; the Riva Realtime WebSocket, the frontend's file route, mixed concurrent traffic and shutdown with open streams have no stage 2 record.
 
 The factory's `open` takes a locale only. The plugin and the frontend are released and qualified
 as a pair, because their protocol has no version negotiation
@@ -159,8 +162,7 @@ plugin.
 Use a fresh virtual environment, with Python 3.11 or 3.12. The plugin declares Python
 `>=3.11,<3.15`.
 
-1. Install the release core (or, to reproduce the recorded measurements, the stage 1 core of the
-   table above, whose branch and commit replace the two in the clone commands). `setup.py` reads `VLLM_PRECOMPILED_WHEEL_COMMIT` and
+1. Install the release core. `setup.py` reads `VLLM_PRECOMPILED_WHEEL_COMMIT` and
    `VLLM_PRECOMPILED_WHEEL_VARIANT`. The commit must be the full 40-character hash of the upstream
    base in the table above. The A40 rounds ran the variant `cu132` with this commit. No record executes
    these installation commands verbatim.
@@ -1072,7 +1074,7 @@ which only a client that bypasses the plugin's packer and processor can send.
   admission limit, or `engine_paused`) refuses a stream only after the client's first commit, as an
   `error` event with code `processing_error` whose message names the reason. An input that core
   refuses ends the stream, and core reports a stream done whatever its finish reason.
-- The session factory is qualified on stage 2 at 320 ms with the plain serve command, and its
+- The historical stage 2 round of the session factory (plugin `5f1ca15`, v0.4.0b4) ran at 320 ms with the plain serve command, and its
   qualification states no stage 2 latency figure. The round exercised gRPC `Recognize` and `StreamingRecognize` only; the Riva Realtime WebSocket, the frontend's file route, mixed concurrent traffic and shutdown with open streams have no stage 2 record.
 - A direct engine client's prompt or streaming input of more than one token fails its request;
   every unit the plugin packs is one token.

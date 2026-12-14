@@ -108,25 +108,25 @@ def test_readme_defines_stage_2_with_its_commit(readme):
 
 
 # @spec REG-DOC-001
-def test_readme_says_the_session_factory_is_qualified_by_tier_1_and_stage_2(readme):
-    """The README pairs the factory with v0.5.0rc1 and states that the
-    qualification on record is the earlier one, against v0.4.0b4."""
+def test_readme_separates_pin_historical_record_and_current_qualification(readme):
+    """Three things, kept apart: the current pin (v0.5.0rc1 at 6cd0a5c), the
+    historical record (5f1ca15 with v0.4.0b4, 2026-12-08) and the current
+    pair's tier 1 qualification; the GPU rounds are historical."""
     assert find(
         readme,
         "factory",
-        "tier 1",
+        "v0.5.0rc1",
+        "6cd0a5c",
+        "current compatibility pin",
+        "qualified for that pair by tier 1",
+        "no GPU round",
         "v0.4.0b4",
-        "A40",
-        "stage 2",
+        "5f1ca15",
         "2026-12-08",
         "historical",
     ), (
-        "no passage states that the session factory's qualification on record is "
-        "the tier 1 run against v0.4.0b4 and the A40 stage 2 round of 2026-12-08, "
-        "historical for the current release"
-    )
-    assert find(readme, "factory", "paired", "v0.5.0rc1"), (
-        "no passage pairs the session factory with v0.5.0rc1"
+        "no passage separates the current pin, the current pair's tier 1 "
+        "qualification and the historical 2026-12-08 record"
     )
 
 
@@ -365,25 +365,42 @@ def test_manual_builds_section_gives_each_build_with_its_commit(manual):
 
 
 # @spec REG-DOC-006
-def test_manual_builds_section_says_the_session_factory_is_qualified(manual):
+def test_manual_builds_section_separates_pin_historical_record_and_qualification(
+    manual,
+):
     builds = section(manual, "Builds and compatibility")
     assert find(
         builds,
         "factory",
-        "qualification on record",
-        "tier 1",
+        "v0.5.0rc1",
+        "6cd0a5c",
+        "current compatibility pin",
+        "qualified for the pair",
+        "tier 1 on CPU",
+        "no GPU round",
+        "historical qualification record",
         "v0.4.0b4",
-        "A40",
-        "stage 2",
+        "5f1ca15",
         "2026-12-08",
     ), (
-        "the builds section does not state that the session factory's "
-        "qualification on record is the tier 1 run against v0.4.0b4 and the A40 "
-        "stage 2 round of 2026-12-08"
+        "the builds section does not separate the current pin, the current "
+        "pair's tier 1 qualification and the historical 2026-12-08 record"
     )
-    assert find(builds, "factory", "paired", "v0.5.0rc1"), (
-        "the builds section does not pair the session factory with v0.5.0rc1"
-    )
+
+
+# @spec REG-DOC-006
+def test_manual_install_offers_no_historical_core_with_the_release_plugin(manual):
+    install = section(manual, "Installation")
+    assert "to reproduce the recorded measurements" not in install
+    assert install.count("git checkout ") == 1, "one core checkout only"
+
+
+# @spec SESS-FAC-008
+def test_evidence_records_tier_1_for_the_current_pair(evidence):
+    record = section(evidence, "Tier 1 on plugin `v0.2.0rc1` with frontend `v0.5.0rc1`")
+    assert "6cd0a5c9e22971b560363959ed207922e72bcd7b" in record
+    assert find(record, "Achieved", "tier 1", "SESS-FAC-007", "none skipped")
+    assert find(record, "GPU rounds", "historical")
 
 
 # @spec REG-DOC-006

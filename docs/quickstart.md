@@ -6,8 +6,9 @@ from one `vllm serve` process, and checks that the server answers. Without a fro
 runs alone: core's `/v1/realtime` and `POST /v1/audio/transcriptions` serve requests directly.
 
 The release pairs with the Riva frontend v0.5.0rc1, whose streaming routes use this plugin's
-session factory. The qualification on record is the earlier one, by tier 1 and by an A40 round on stage 2 build `bd06e77e05` through gRPC
-`StreamingRecognize`. The round also exercised gRPC `Recognize`, which uses the frontend's file
+session factory. The factory is qualified for that pair by tier 1 (CPU)
+([evidence](evidence.md#tier-1-on-plugin-v020rc1-with-frontend-v050rc1)). The only GPU round on record is the earlier, historical one, of plugin `5f1ca15` with v0.4.0b4 on stage 2 build `bd06e77e05` through gRPC
+`StreamingRecognize`. That round also exercised gRPC `Recognize`, which uses the frontend's file
 path to core's transcription service
 ([manual, Builds and compatibility](manual.md#builds-and-compatibility)). This page does not
 install the frontend.
@@ -20,7 +21,8 @@ On the target core, tier 2's serving checks pass for this page's serve command a
 with `--max-num-seqs 64` on one A40 at FP32
 ([evidence](evidence.md#second-round-split-limit-and-plain-default)). Those runs, and every record in the evidence
 document that names the target core, were measured on the earlier stage 1 build `9503e3b878` with
-plugin `5f1ca15`, not on the release build; the evidence document records no measurement of v0.2.0rc1.
+earlier development revisions of the plugin (the split-limit round, for example, ran `4dbbc2c`), not on the release build; each record in the
+[evidence document](evidence.md) names its own plugin revision, and none is a measurement of v0.2.0rc1.
 The previous release, `v0.1.0b2`, ran on the
 earlier state-pool build, where it partly met tier 2, the installed-engine acceptance tier, on one
 NVIDIA A40 at FP32 at 320 ms in the hook configuration
