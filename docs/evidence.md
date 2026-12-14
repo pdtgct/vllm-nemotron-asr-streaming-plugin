@@ -49,6 +49,8 @@ the record states; the README's current serve command sets neither flag.
 - [Tier 1 and the stage 2 `Recognize` round on plugin `5f1ca15`](#tier-1-and-the-stage-2-recognize-round-on-plugin-5f1ca15)
 - [cuDNN FP32 precision and repeatability on an A40](#cudnn-fp32-precision-and-repeatability-on-an-a40)
 - [Default encoder arm on an A40](#default-encoder-arm-on-an-a40)
+- [v0.2.0rc2 on an A40](#v020rc2-on-an-a40)
+- [Labels against NeMo's cache-aware inference pipeline](#labels-against-nemos-cache-aware-inference-pipeline)
 - [Owed](#owed)
 - [Historical entries](#historical-entries)
 - [Future roadmap](#future-roadmap)
@@ -1165,15 +1167,100 @@ arrival, endpointing off), measured in the driver on `AsyncLLM`, without a profi
 Evidence: `pdtgct/nemotron-omni-port` branch `lab/plugin-d4-a40-20261213` at `9e14833` (driver
 `d4_driver.py`); the round's packet and analysis are not yet published.
 
+## v0.2.0rc2 on an A40
+
+Recorded 2026-12-14. One A40 (Secure Cloud) ran plugin `5daf67cc2b584b33f00cd596142ebc96b5a60b5f`
+(the v0.2.0rc2 candidate's code), core `fab1cba8362a36f888c1fccd2c4e9f6c5b881782` and frontend
+`v0.5.0rc1` (`6cd0a5c9e22971b560363959ed207922e72bcd7b`), float32, with the card's segment arms
+(the `dense-graphed` encoder and decoder), cuDNN FP32 at PyTorch's default (TF32), compiled with
+graphs and asynchronous scheduling, no `--enforce-eager`.
+
+- **Against the Speech NIM 1.5.1 through the frontend at 160 ms (lookahead 1).** One `vllm serve`
+  with the plugin and the frontend replayed the probes recorded from the Speech NIM 1.5.1 over
+  gRPC (143 runs) and the Riva Realtime WebSocket (155), every run ending OK.
+  - *Session leg (on the Mac, CPU):* the plugin's session, fed the NeMo reference's labels for each
+    probe, produced finals equal to the NIM's recorded finals on 102 of 102 gated runs. The gate
+    substitutes the words where the NeMo reference and the NIM transcribe differently; 30 runs were
+    byte-equal without substitution.
+  - *Model leg:* on 128 of 128 runs whose served labels equal the NeMo reference's, the server's
+    finals equalled the session leg's raw (unsubstituted) finals byte for byte.
+  - *Partition:* on 63 runs whose finals separate windowing and transcript policies, the server's
+    finals split as the NIM's did on 43 (the NeMo reference replayed through the same session
+    scores 42).
+  - Response structure passed on every gRPC and Realtime run, the two routes agreed on 140 of 140,
+    and word lists passed on every run checked (12 Realtime runs excluded).
+- **Transaction graphs with the `dense-graphed` encoder at 160 ms.** The D4 driver on `AsyncLLM`
+  (startup heap frozen) ran the manual's command's engine arguments with `--max-model-len 77000`
+  in place of 78,773 (`--max-num-seqs 64`, `--num-gpu-blocks-override 65`, populations `[63]`;
+  the test set's utterances are far shorter than either bound). The engine captured 63 cells
+  (profiling capture 3,180 MiB in all with a transient peak of 2,616 MiB, 31.3 s; serving
+  capture 1,414 MiB in all, 434 MiB of it the transaction graphs, 29.1 s), and
+  3,813 steps replayed with no fallback over one pass of 31 paced sessions on the 200-utterance
+  LibriSpeech test-clean set. Transcripts and end-of-utterance positions equalled the same server
+  without transaction graphs on 200 of 200 (on one stream two labels came one input later). TTFS
+  p50 / p95 / p99 1,012.4 / 1,338.0 / 1,657.1 ms against 1,029.7 / 1,365.5 / 1,672.9 ms; final
+  latency 57.0 / 75.4 / 81.3 ms against 79.4 / 108.0 / 124.0 ms; startup 279 s against 214 s. At
+  560 ms the server refuses transaction graphs (lookahead 0 and 1 only); 80 ms was not run.
+- **Labels against NeMo's inference pipeline.** See
+  [Labels against NeMo's cache-aware inference pipeline](#labels-against-nemos-cache-aware-inference-pipeline).
+- **Paced latency.** Measured in the D4 driver on `AsyncLLM` (startup heap frozen), 31 paced
+  sessions, two passes, transaction graphs off: TTFS p99 1,692.0 ms and final latency p50 / p95 /
+  p99 86.9 / 114.0 / 128.0 ms at 160 ms; 1,800.4 ms and 100.5 / 130.7 / 139.2 ms at 560 ms. The driver recorded no generation-2 garbage collection.
+- **Not covered.** One server per configuration. Transaction graphs with the `dense-graphed`
+  encoder at 80 ms. Tiers 1 to 5 were not rerun.
+
+Evidence: `pdtgct/nemotron-omni-port` branch `lab/plugin-rc2-final-20261214` at `d650e65`
+(`experiments/2026-12-14-plugin-rc2-r2/final/`); the round's packet is not yet published.
+
+## Labels against NeMo's cache-aware inference pipeline
+
+Recorded 2026-12-14. The reference is public NeMo at commit
+`981fd4e0d2cb2eeff6106baaa9c6918a013e9f7b`, its cache-aware RNN-T inference pipeline
+(`nemo.collections.asr.inference` with `examples/asr/conf/asr_streaming_inference/cache_aware_rnnt.yaml`),
+with the harness's prompt patch (`nemo_reference.install_prompt_fix`) for the reference runs, on CPU at fp32 with the en-US prompt,
+one stream at a time, at the lookahead of each chunk size.
+
+- **Front end, bitwise.** The plugin's features and encoder input (the feature buffer, its valid
+  length, the pre-encode drop and the encoder's output length per step) equal the pipeline's bit
+  for bit at all five chunk sizes on CPU under torch 2.14.0 and 2.15.0 (arm64), for streams that
+  mix first, continuing and final rows in one batch
+  (`tests/registration/test_frontend_inference_pipeline.py`, goldens captured from the unmodified
+  pipeline).
+- **Labels, IEEE FP32.** One A40 ran a pre-release build with cuDNN in IEEE FP32 (plugin
+  `83a24c9`, core `fab1cba8362a36f888c1fccd2c4e9f6c5b881782`, `eager-graphed` encoder), each of the
+  200 LibriSpeech test-clean utterances streamed alone. Label ids, end-of-utterance labels and
+  frames equalled the pipeline's on 200 of 200 at 80, 160, 320, 560 and 1120 ms. The largest
+  confidence difference was 5.04e-5, 1.40e-4, 3.05e-4, 8.71e-5 and 5.92e-4. The plugin's WER was
+  3.06, 2.74, 2.76, 2.59 and 2.57 %; the pipeline's own text scored 3.52, 3.39, 3.45, 3.26 and
+  2.96 % from the same labels, so the difference comes from how each assembles text from labels.
+  These WERs come from a different configuration from those in
+  [Default encoder arm on an A40](#default-encoder-arm-on-an-a40), where each utterance ran among
+  31 paced sessions on an earlier build (`5b582ed`); the effect of each difference is not
+  isolated.
+- **Labels, v0.2.0rc2 as served (TF32).** One A40 ran plugin
+  `5daf67cc2b584b33f00cd596142ebc96b5a60b5f` on the same core with the card's arms (`dense-graphed`
+  encoder), each utterance streamed alone. Label ids equalled the pipeline's on 199 of 200 at 80 ms and 200 of 200 at 160, 320, 560 and
+  1120 ms; ids and frames together on 196, 198, 197, 199 and 197 (each frame difference one
+  frame). The one differing label sequence, at 80 ms (`121-123859-0001`), holds 128 labels
+  against the pipeline's 122, among them punctuation and capitalisation the pipeline does not
+  emit. WER equalled the IEEE run's at every chunk size.
+- **Not covered.** CUDA bitwise equality of the front end; a bound on confidences under TF32
+  (the largest difference measured against the pipeline was 0.37 to 0.60 across the five chunk
+  sizes; Limits and the support boundary in the manual).
+
+Evidence: `pdtgct/nemotron-omni-port` branch `lab/plugin-rc2-r1-pod1-20261214` at `771e8ff`
+(`experiments/2026-12-14-plugin-rc2-r2/`, the reference recorder `r1_reference.py` and its
+references) and branch `lab/plugin-rc2-final-20261214` at `d650e65`
+(`experiments/2026-12-14-plugin-rc2-r2/final/`); the rounds' packets are not yet published.
+
 ## Owed
 
 - The compiled `dense-graphed` encoder became the default in v0.2.0rc2. Every tier result above,
   met or not, was measured with the `eager-graphed` encoder; none is yet rerun with the compiled
   default
   ([Default encoder arm on an A40](#default-encoder-arm-on-an-a40)). Transaction graphs with the
-  compiled encoder are accepted but not yet measured on a GPU; an A40 check (transcripts equal to
-  the server without transaction graphs, and a latency check at one or two chunk sizes) is owed
-  before the v0.2.0rc2 tag.
+  compiled encoder are measured at 160 ms only ([v0.2.0rc2 on an A40](#v020rc2-on-an-a40)); an
+  80 ms run is owed (manual Future roadmap).
 - Tier 4 at 320 ms is not met with
   chunked prefill off ([Tier 4 at 320 ms on the target core](#tier-4-at-320-ms-on-the-target-core)).
   Tier 2 is met for `--enforce-eager --no-async-scheduling` and the hook configuration with chunked

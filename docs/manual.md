@@ -522,8 +522,8 @@ memory at 80 to 560 ms and 130 MiB less at 1120 ms (chunked prefill on), which a
 leave room for. Its transcripts equal `eager-graphed`'s at every chunk
 size from 80 to 1120 ms, and its p95 and p99 latencies are no higher beyond run-to-run variation
 ([evidence](evidence.md#default-encoder-arm-on-an-a40)). The difference, about 190 s of startup
-against about 20 s, is the expected compile time. Transaction graphs accept it; that pairing is not yet measured
-on a GPU.
+against about 20 s, is the expected compile time. Transaction graphs accept it; that pairing is
+measured at 160 ms ([evidence](evidence.md#v020rc2-on-an-a40)) and not yet at 80 ms.
 
 `chunk_bucket_graph_populations` is retired: a non-empty value is refused, naming transaction
 graphs ([Transaction graphs (opt-in)](#transaction-graphs-opt-in)) as the replacement.
@@ -609,25 +609,31 @@ vllm serve nvidia/nemotron-3.5-asr-streaming-0.6b \
     --tokenizer-mode nemotron_asr_streaming \
     --max-num-seqs 64 \
     --num-gpu-blocks-override 65 \
-    --max-model-len 82513 \
-    --hf-overrides '{"num_lookahead_tokens": 0, "transaction_graph_populations": [63], "encoder_execution_arm": "eager-graphed"}'
+    --max-model-len 78773 \
+    --hf-overrides '{"num_lookahead_tokens": 1, "transaction_graph_populations": [63]}'
 ```
 
-The command runs the hook configuration (no `--enforce-eager`) at 80 ms (lookahead 0), with the
-`eager-graphed` encoder and the `dense-graphed` decoder at the default encoder capture sizes
-([Encoder capture sizes](#encoder-capture-sizes)) and native burst off. `--max-model-len 82513`
-holds a 600 s file at 80 ms. For 160 ms, set `num_lookahead_tokens` to 1 and `--max-model-len` to
-at least 78,773.
+The command runs the hook configuration (no `--enforce-eager`) at 160 ms (lookahead 1), with the
+card's segment arms, the compiled `dense-graphed` encoder and the `dense-graphed` decoder, at the
+default encoder capture sizes ([Encoder capture sizes](#encoder-capture-sizes)) and native burst
+off. `--max-model-len 78773` holds a 600 s file at 160 ms. For 80 ms, set `num_lookahead_tokens`
+to 0 and `--max-model-len` to at least 82,513, and add `"encoder_execution_arm": "eager-graphed"`
+to `--hf-overrides`: that is the arm measured with transaction graphs at 80 ms, and the
+`dense-graphed` encoder with transaction graphs is not yet measured there.
 
 The command sets no runner flag and no scheduling flag, as the README's serve command does: core
 resolves asynchronous scheduling and reduces its default runner mode to NONE for this model.
-Transaction graphs need a graphed encoder (the card's default `dense-graphed` or `eager-graphed`)
-and the `dense-graphed` decoder. The command selects the `eager-graphed` encoder, the arm the
-measurements in this section ran with. Transaction graphs with the compiled `dense-graphed`
-encoder are accepted but not yet measured on a GPU. The option accepts every scheduling setting and every runner mode the hook
+Transaction graphs accept either graphed encoder, the card's default `dense-graphed` or
+`eager-graphed`, with the `dense-graphed` decoder. With the `dense-graphed` encoder at 160 ms, on
+one A40 at `--max-num-seqs 64` with 31 paced sessions, transcripts equalled those of the same
+server without transaction graphs on 200 of 200 utterances, no step fell back, and final latency
+p50 / p95 / p99 was 57.0 / 75.4 / 81.3 ms against 79.4 / 108.0 / 124.0 ms
+([evidence](evidence.md#v020rc2-on-an-a40)). The other measurements in this section ran with the
+`eager-graphed` encoder. The option accepts every scheduling setting and every runner mode the hook
 configuration accepts, so `--no-async-scheduling` and `-cc.cudagraph_mode none -cc.mode none` are
 optional. Earlier releases required those flags with transaction graphs on. On the stage 1 build
-(core `9503e3b878`, plugin `695a7ce`), one A40 ran this command without
+(core `9503e3b878`, plugin `695a7ce`), one A40 ran this command's flags with the `eager-graphed`
+encoder, without
 `--num-gpu-blocks-override`, so under core's default KV-cache sizing, at 80 and 160 ms: the served
 transcripts at 32 and 64 sessions equalled those of the same command without the option, no step
 fell back, and core resolved asynchronous scheduling. Under a profiled budget at 80 ms the
@@ -742,7 +748,7 @@ each capture took about 70 to 74 s. If startup exceeds `VLLM_ENGINE_READY_TIMEOU
 - Native burst is refused on the target core, with or without transaction graphs.
 - Segment arms other than a graphed encoder (`dense-graphed` or `eager-graphed`) and the
   `dense-graphed` decoder are refused. The compiled `dense-graphed` encoder with transaction graphs
-  is accepted but not yet measured on a GPU.
+  is measured at 160 ms only; at 80 ms the measured arm is `eager-graphed`.
 - On a core whose `ModelState` lacks the state-group layout accessor `state_group_layouts`, the
   option is refused.
 - No frontend serving with the option is qualified: the stage 2 round ran with the option off.
@@ -1267,6 +1273,10 @@ Each item names a limit this manual states, the trigger that lifts it and what c
   inverse text normalisation is put in scope after v0.2.0rc2. Change: the stack applies NeMo text
   processing to each final's text when the field asks for it, with a rule that maps word strings
   and times to the normalised text, and Transcript differences from the Speech NIM drops the item.
+- **Transaction graphs with the compiled encoder at 80 ms.** The `dense-graphed` encoder with
+  transaction graphs is measured at 160 ms only. Trigger: an A40 run at 80 ms (lookahead 0) with
+  the card's arms, transcripts against the same server without transaction graphs and a latency
+  check. Change: Transaction graphs drops the `eager-graphed` override for 80 ms and cites that run.
 - **The transcription route's guards and terminal forms.** Trigger: a build the plugin targets
   carries vllm#67144 and vllm#67151. Change: Limits and the support boundary drops the
   partial-text and inactive-guard limits for that build.

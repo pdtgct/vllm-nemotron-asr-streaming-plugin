@@ -158,14 +158,13 @@ def test_serve_command_runs_the_hook_configuration(section):
     argv = the_command(section)
     assert "--enforce-eager" not in argv
     overrides = json.loads(flag(argv, "--hf-overrides"))
-    assert overrides.get("num_lookahead_tokens") in (0, 1)
     populations = overrides[KEY]
     assert isinstance(populations, list) and populations
-    # The eager-graphed encoder, which the transaction-graph rounds ran
-    # with, named explicitly because the card's default encoder is
-    # dense-graphed.
-    assert overrides.get("encoder_execution_arm") == "eager-graphed"
-    assert overrides.get("decode_dispatch_arm", "dense-graphed") == "dense-graphed"
+    # The card's segment arms: no arm key. Transaction graphs with the
+    # card's dense-graphed encoder are measured at 160 ms (lookahead 1).
+    assert "encoder_execution_arm" not in overrides, overrides
+    assert "decode_dispatch_arm" not in overrides, overrides
+    assert overrides.get("num_lookahead_tokens") == 1
     assert not overrides.get("chunk_bucket_graph_populations")
     # The default encoder capture sizes: no encoder_capture_sizes key.
     assert "encoder_capture_sizes" not in overrides, overrides

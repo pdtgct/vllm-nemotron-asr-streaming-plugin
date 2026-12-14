@@ -175,8 +175,8 @@ vllm serve nvidia/nemotron-3.5-asr-streaming-0.6b \
   80 or 160 ms. Under these settings on one A40, their served transcripts equalled those of the same
   server without them at 32 and 64 sessions, with no fallback
   ([evidence](docs/evidence.md#the-transaction-graph-option-under-the-plain-serve-command)). Those
-  runs used the `eager-graphed` encoder; transaction graphs with the default compiled encoder are
-  accepted but not yet measured on a GPU. The
+  runs used the `eager-graphed` encoder. With the default compiled encoder, transaction graphs are
+  measured at 160 ms ([evidence](docs/evidence.md#v020rc2-on-an-a40)) and not yet at 80 ms. The
   [manual's Transaction graphs section](docs/manual.md#transaction-graphs-opt-in) gives their serve
   command and limits.
 

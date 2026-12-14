@@ -1338,7 +1338,8 @@ judged by net effect.
 - **M4: RNN-T greedy decode as one kernel.** Trigger: the decoder's share of device time after M3.
   Shape: a fused decode kernel; it changes numerics and needs a precision review.
 - **M5: the compiled encoder by default.** Done in v0.2.0rc2 for the segment arms; transaction
-  graphs accept it, and their measurement with it is owed before the release tag.
+  graphs accept it, measured with it at 160 ms in v0.2.0rc2 (evidence: v0.2.0rc2 on an A40); 80 ms
+  is owed.
 - **M6: a persistent decoder kernel, then a step megakernel.** Trigger: launch gaps dominate after
   M5. Shape: one persistent kernel per step, measured on the A40 and on Hopper-class devices.
 - **Default-on per geometry.** Trigger: that geometry meets tier 5 in full and tier 4 with the
