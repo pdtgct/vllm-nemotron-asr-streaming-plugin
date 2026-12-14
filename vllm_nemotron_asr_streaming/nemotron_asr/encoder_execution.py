@@ -315,7 +315,8 @@ def encoder_geometry_shape(
         int(right_context) + 1
     )
     # The P-frame pre-encode prefix of this geometry, then one chunk.
-    mel_width = int(FRONTEND_CONSTANTS["pre_encode_cache_frames"][label]) + cadence_frames
+    prefix_frames = int(FRONTEND_CONSTANTS["pre_encode_cache_frames"][label])
+    mel_width = prefix_frames + cadence_frames
     length = torch.tensor(
         [mel_width],
         dtype=torch.int64,

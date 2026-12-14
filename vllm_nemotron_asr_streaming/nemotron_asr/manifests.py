@@ -151,7 +151,10 @@ PRE_ENCODE_PREFIX_FRAMES: dict[str, int] = {
 #: ``[160kC − 160, 160(k + 1)C)`` with pre-emphasis restarted at the window
 #: start. ``final_tail_rule``: the final chunk is zero-padded to one chunk,
 #: commits ``floor(v / 160)`` frames for ``v`` valid samples, and keeps every
-#: encoder output. The raw tail holds the one hop of samples before the next
+#: encoder output. ``final_tail_min_new_mel_frames``: a final tail commits
+#: mel frames only from one whole hop of valid samples; it bounds the mel
+#: frames committed, not the frames decoded (a one-frame final tail decodes
+#: none at 80 ms). The raw tail holds the one hop of samples before the next
 #: chunk.
 FRONTEND_CONSTANTS: dict[str, Any] = {
     "sample_rate": 16_000,

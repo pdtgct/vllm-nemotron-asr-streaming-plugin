@@ -288,9 +288,9 @@ def advance_frontend(
         # total_before + C·hop), zero before the stream and at or past the
         # row's valid limit (the final chunk's zero padding).
         start = total_before - hop
-        idx = start.unsqueeze(1) + torch.arange(window_samples, device=device).unsqueeze(
-            0
-        )
+        idx = start.unsqueeze(1) + torch.arange(
+            window_samples, device=device
+        ).unsqueeze(0)
         x = _gather_rows(
             idx,
             raw_tail=raw_tail,

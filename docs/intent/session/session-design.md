@@ -736,8 +736,8 @@ state.
 - Envelope and geometries: `nemotron_asr/advance.py`, `nemotron_asr/manifests.py`; unit timestamps:
   `nemotron_asr/advance.py` (`admission_ms_mod` in the envelope header), `nemotron_asr/plan.py`;
   endpointing:
-  `nemotron_asr/endpointing.py`; front-end constants: `nemotron_asr/frontend.py`
-  (`MEL_TAIL_FRAMES`), `nemotron_asr/advance.py` (`PRE_ENCODE_DROP`).
+  `nemotron_asr/endpointing.py`; front-end constants: `nemotron_asr/manifests.py`
+  (`pre_encode_prefix_frames`), `nemotron_asr/advance.py` (`PRE_ENCODE_DROP`).
 - NeMo (public, `NVIDIA-NeMo/Speech`): the frame move
   (`pipeline_utils.update_punctuation_and_language_tokens_timestamps`), word grouping
   (`timestamp_utils`), and the punctuation set (`tokenizer_utils`).
