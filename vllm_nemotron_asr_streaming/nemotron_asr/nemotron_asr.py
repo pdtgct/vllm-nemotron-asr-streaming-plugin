@@ -90,12 +90,8 @@ from vllm_nemotron_asr_streaming.nemotron_asr.plan import (
     prepare_plan_context,
 )
 from vllm_nemotron_asr_streaming.nemotron_asr.precision import (
-    CUDNN_FP32_PRECISION_KEY,
     FP32_BRINGUP,
     PrecisionPolicy,
-    apply_cudnn_fp32_precision,
-    cudnn_fp32_flags,
-    reduced_precision_state,
     resolve_precision_policy,
 )
 from vllm_nemotron_asr_streaming.nemotron_asr.processor import (
@@ -476,8 +472,7 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
     num_logits: int
 
     def __init__(self, *, vllm_config: Any = None, prefix: str = "") -> None:
-        """@spec PORT-PREC-009, PORT-PREC-010, PORT-PREC-013, PORT-PREC-034:
-        bind startup policy."""
+        """@spec PORT-PREC-009, PORT-PREC-010, PORT-PREC-013: bind startup policy."""
         super().__init__()
         if vllm_config is None:
             raise ValueError("NemotronASRForRNNT requires vllm_config")
@@ -507,12 +502,6 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
         # Resolve the effective (stage-overridden) selector once, before any
         # state reservation, execution construction or checkpoint loading.
         policy = resolve_precision_policy(hf_config)
-        # @spec PORT-PREC-034: set cuDNN's FP32 precision before any arm is
-        # built, weights load, compile, warm-up or capture. A "tf32" value is
-        # refused under batch-invariant mode before either setting changes.
-        apply_cudnn_fp32_precision(
-            policy, batch_invariant=installed_batch_invariant_mode().enabled
-        )
         from vllm_nemotron_asr_streaming.nemotron_asr.configuration_nemotron_asr import (
             ensure_prompt_dictionary,
             validate_prompt_dictionary,
@@ -591,15 +580,6 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
             len(punctuation_ids),
             self.core.endpoint_punctuation_digest,
         )
-        # The core's construction bound batch-invariant mode; the settings
-        # the model runs under are final from here.
-        logger.info(
-            "Nemotron precision policy %s (%s=%s): %s",
-            policy.identifier,
-            CUDNN_FP32_PRECISION_KEY,
-            policy.cudnn_fp32_precision,
-            reduced_precision_state(),
-        )
         if policy is not FP32_BRINGUP:
             apply_policy_dtypes(self.core)
         self._state_spec = build_nemotron_state_layout(hf_config)
@@ -668,9 +648,6 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
         #: The capture that created the live segment graphs: ``None``,
         #: ``PROFILING_STEP``, ``PROFILING_CAPTURE`` or ``SERVING_CAPTURE``.
         self._segment_graphs: str | None = None
-        #: The cuDNN FP32 precision settings the live segment graphs were
-        #: captured under (REG-MEM-025); ``None`` while none are live.
-        self._segment_capture_precision: tuple[tuple[str, str], ...] | None = None
         self._serving_capture_attempted = False
         #: Whether the eager stand-in line (REG-MEM-028) was logged.
         self._graph_stand_in_logged = False
@@ -1498,7 +1475,6 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
         if binding is not None:
             binding.discard()
         self._segment_graphs = None
-        self._segment_capture_precision = None
 
     # @spec REG-MEM-015, REG-MEM-017
     def _capture_segment_graphs(
@@ -1529,8 +1505,6 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
         execution.capture_in_progress = None
         if decoder is not None:
             decoder.capture_in_progress = None
-        # REG-MEM-025: post_warmup compares these with their values then.
-        self._segment_capture_precision = cudnn_fp32_flags()
         free_before = graph_memory.free_memory(device, stream)
         started = time.perf_counter()
         try:
@@ -1744,29 +1718,9 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
                 "are not captured"
             )
         self._require_execution_ready()
-        self._check_capture_precision()
         binding = self._transaction_graph_binding
         if binding is not None:
             binding.verify_post_warmup()
-
-    # @spec REG-MEM-025, PORT-PREC-034
-    def _check_capture_precision(self) -> None:
-        """The cuDNN FP32 precision settings still hold their values at the
-        segment-graph capture; reads host state only."""
-        captured = getattr(self, "_segment_capture_precision", None)
-        if captured is None:
-            return
-        for (setting, at_capture), (_, now) in zip(
-            captured, cudnn_fp32_flags(), strict=True
-        ):
-            if now != at_capture:
-                raise RuntimeError(
-                    f"{setting} is {now!r}, but the segment graphs were "
-                    f"captured under {at_capture!r}: a process setting changed "
-                    "after capture, so the graphs would not compute what the "
-                    "model's precision policy declares; restart the engine "
-                    "without changing it"
-                )
 
     def shutdown_graphs_hook(self) -> None:
         """Core's ``shutdown``: release every graph and binding-owned buffer,

@@ -146,7 +146,6 @@ class Nemotron3_5AsrStreamingConfig(VerifyAndUpdateConfig):
     # @spec REG-VAL-006, REG-VAL-007, REG-VAL-009, REG-ENG-037, REG-ENG-038
     def verify_and_update_model_config(model_config: Any) -> None:
         from .nemotron_asr.manifests import REALTIME_MAX_TOKENS
-        from .nemotron_asr.precision import cudnn_fp32_precision_errors
 
         hf_config = model_config.hf_config
         view = {name: getattr(hf_config, name, None) for name in SCHEMA_FIELDS}
@@ -164,8 +163,6 @@ class Nemotron3_5AsrStreamingConfig(VerifyAndUpdateConfig):
                 f"input token and {REALTIME_MAX_TOKENS} emitted tokens)"
             )
         errors += _locale_errors(hf_config)
-        # PORT-PREC-034: a pure check; the model's constructor sets the value.
-        errors += cudnn_fp32_precision_errors(hf_config)
         # Encoder capture sizes and the retired bucketing key; validation
         # reads the value and never writes it (REG-VAL-007).
         errors += capture_size_errors(hf_config)

@@ -100,25 +100,6 @@ def pytest_collection_modifyitems(
             item.add_marker(pytest.mark.skip(reason="NEMOTRON_CARD_DIR not set"))
 
 
-@pytest.fixture(autouse=True)
-def _restore_cudnn_fp32_precision():
-    """Restore torch's process-wide cuDNN FP32 precision settings after each
-    test. Building the model sets them (``cudnn_fp32_precision``), and a test
-    may set them to provoke a refusal. Read and written through the
-    per-operation settings only."""
-    try:
-        import torch
-    except Exception:
-        yield
-        return
-    cudnn = torch.backends.cudnn
-    saved = (cudnn.conv.fp32_precision, cudnn.rnn.fp32_precision)
-    try:
-        yield
-    finally:
-        cudnn.conv.fp32_precision, cudnn.rnn.fp32_precision = saved
-
-
 @pytest.fixture
 def card_dir(tmp_path: Path) -> Path:
     """A synthetic Hub card directory (see ``support.card``)."""
