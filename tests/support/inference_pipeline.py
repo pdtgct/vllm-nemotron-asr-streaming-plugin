@@ -679,8 +679,9 @@ def compare_tensors(
 ) -> tuple[list[str], float]:
     """Every step's encoder input elementwise against the reference tensors:
     valid columns within ``atol``, columns the reference fills with
-    ``log(2**-24)`` exactly, columns past the valid length exactly 0. Returns
-    the problems and the largest difference seen."""
+    ``log(2**-24)`` exactly, columns past the valid length exactly 0, and no
+    non-finite value anywhere (a NaN would otherwise compare as within
+    ``atol``). Returns the problems and the largest difference seen."""
     problems: list[str] = []
     worst = 0.0
     by_case: dict[str, int] = {}
@@ -699,6 +700,9 @@ def compare_tensors(
             n = ref.shape[1]
             if mel.shape[0] != ref.shape[0] or p["mel_len"] != n:
                 problems.append(f"{where}: shape {mel.shape} vs valid {ref.shape}")
+                continue
+            if not np.isfinite(mel).all():
+                problems.append(f"{where}: a non-finite value")
                 continue
             if (mel[:, n:] != 0).any():
                 problems.append(f"{where}: nonzero column past the valid length")
@@ -776,6 +780,17 @@ def main(argv: list[str]) -> int:
             steps = sum(len(v) for v in captured[la].values())
             print(f"la{la}: {len(captured[la])} cases, {steps} pipeline steps")
         print(f"capture {release_key()}, NeMo {prov['nemo_commit']}")
+        if TENSORS.exists() and GOLDENS.exists():
+            # The goldens' measured_cross_release_max is this figure, taken
+            # under the release the fixture was not captured under.
+            fixture = load_tensors()
+            atol = float(json.loads(GOLDENS.read_text())["tensors"]["atol"])
+            worst = 0.0
+            for la in lookaheads:
+                found, diff = compare_tensors(la, _plugin(la), fixture, atol=atol)
+                failures += found
+                worst = max(worst, diff)
+            print(f"worst difference from the committed tensors: {worst!r}")
         print("\n".join(failures) or "plugin equals the pipeline bitwise")
         return 1 if failures else 0
     if lookaheads != GEOMETRIES:

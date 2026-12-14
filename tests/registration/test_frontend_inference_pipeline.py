@@ -111,6 +111,15 @@ def test_the_goldens_name_the_reference_and_cover_every_case():
             n = len(ip.cases(la)[name])
             assert len(steps) == ip.pipeline_step_count(n, la), (la, name)
             assert all(s["drop"] == ip.DROP for s in steps)
+    # The tensor fixture holds every golden step, so a truncated fixture
+    # cannot quietly check fewer steps.
+    expected = {
+        f"{la}/{name}/{k}"
+        for la in ip.GEOMETRIES
+        for name, steps in goldens["geometries"][str(la)]["cases"].items()
+        for k in range(len(steps))
+    }
+    assert set(ip.load_tensors()) == expected
 
 
 def test_the_prefix_widths_reproduce_the_pipelines_buffer_arithmetic():
@@ -188,6 +197,28 @@ def test_the_encoder_input_is_within_the_cross_release_tolerance(lookahead):
     assert not problems, "\n".join(problems)
 
 
+def test_the_tolerance_comparison_rejects_corrupted_encoder_input():
+    """The elementwise oracle is the only encoder-input check on a release
+    the goldens hold no capture for, so it must fail a NaN and a difference
+    above its tolerance, not only pass the real output."""
+    import copy
+
+    if not _TENSORS:
+        _TENSORS.update(ip.load_tensors())
+    atol = float(_goldens()["tensors"]["atol"])
+    records, _ = _plugin(1)
+    assert ip.compare_tensors(1, records, _TENSORS, atol=atol)[0] == []
+    for value in (float("nan"), float("inf")):
+        bad = copy.deepcopy(records)
+        bad["open_loud"][0]["mel"][0, 9] = value
+        problems, _ = ip.compare_tensors(1, bad, _TENSORS, atol=atol)
+        assert any("non-finite" in p for p in problems), value
+    bad = copy.deepcopy(records)
+    bad["open_loud"][0]["mel"][0, 9] += 3 * atol
+    problems, _ = ip.compare_tensors(1, bad, _TENSORS, atol=atol)
+    assert any("max difference" in p for p in problems)
+
+
 # @spec PORT-FEAT-004
 @pytest.mark.parametrize("lookahead", ip.GEOMETRIES)
 def test_the_encoder_input_equals_the_pipeline_bitwise(lookahead):
@@ -258,7 +289,10 @@ def test_the_encoder_input_equals_a_live_pipeline_run(lookahead):
     root = os.environ.get("NEMO_SPEECH_DIR")
     if not model or not root:
         pytest.skip("NEMOTRON_NEMO_FILE and NEMO_SPEECH_DIR name the reference")
-    ip.provenance(Path(root), model)
+    prov = ip.provenance(Path(root), model)
+    goldens = _goldens()
+    assert prov["config_sha256"] == goldens["config_sha256"]
+    assert prov["checkpoint"]["sha256"] == goldens["checkpoint"]["sha256"]
     captured, _ = ip.capture(Path(root), model, (lookahead,))
     records, _ = _plugin(lookahead)
     problems = ip.compare_live(lookahead, records, captured[lookahead])
