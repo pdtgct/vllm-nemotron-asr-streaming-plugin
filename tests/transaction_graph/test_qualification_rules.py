@@ -121,7 +121,7 @@ def test_u_api_runs_five_brackets_each_leg_after_a_washout_of_its_arm():
 
 
 def u_leg(arm, *, tokens=3, parks=1, errors=0, deltas=None, repeats=4):
-    on = {"chunk1": 1, "echo1": tokens - 1, "other_replays": 0, "fallbacks": 0}
+    on = {"chunk1": 1, "other_replays": 0, "fallbacks": 0}
     repeat = {
         "ms": 30.0,
         "parks": parks,
@@ -142,11 +142,10 @@ def test_each_u_api_repeat_parks_once_and_an_on_leg_replays_the_cells_at_one():
     assert q.u_api_leg_problems(u_leg("off", errors=1)), "an error output passed"
     for name, value in (
         ("chunk1", 2),
-        ("echo1", 1),
         ("other_replays", 1),
         ("fallbacks", 1),
     ):
-        deltas = {"chunk1": 1, "echo1": 2, "other_replays": 0, "fallbacks": 0}
+        deltas = {"chunk1": 1, "other_replays": 0, "fallbacks": 0}
         deltas[name] = value
         assert q.u_api_leg_problems(u_leg("on", deltas=deltas)), name
 
@@ -182,7 +181,6 @@ def counts(**overrides):
     base = {
         "q_split_at_n": 200,
         "q_fresh_among_continuing_at_n": 50,
-        "m_split_with_file": 100,
         "m_cases": list(q.EQ004_CASES),
     }
     return base | overrides
@@ -194,7 +192,6 @@ def counts(**overrides):
         ({}, False),
         ({"q_split_at_n": 199}, True),
         ({"q_fresh_among_continuing_at_n": 49}, True),
-        ({"m_split_with_file": 99}, True),
         ({"m_cases": list(q.EQ004_CASES[:-1])}, True),
     ],
 )
@@ -273,8 +270,8 @@ def test_a_run_counts_only_against_a_matching_record_frozen_before_it():
 
 
 def histogram(at_63=990, above=10):
-    """Served ``(K, E)`` steps: most within 63, a tail above."""
-    return {(40, 23): at_63, (70, 1): above}
+    """Served steps by ``K``: most within 63, a tail above."""
+    return {40: at_63, 70: above}
 
 
 # @spec TXG-QUAL-025
@@ -864,7 +861,7 @@ def test_the_capture_figures_check_accepts_a_capture_that_did_not_run():
     figures = {
         "call_total": 1,
         "transaction_total": 1,
-        "kind_totals": {"chunk": 1, "echo": 1},
+        "kind_totals": {"chunk": 1},
         "cells": [{"growth": 1}],
         "transient_peak": 1,
     }
@@ -880,18 +877,14 @@ def test_tier5_inventory_is_the_smallest_fitting_n_at_least_63_with_99_percent()
     assert q.tier5_inventory(histogram(980, 20), fits) == 96
     assert q.tier5_inventory(histogram(980, 20), {63: True, 64: True}) is None
     assert q.tier5_inventory(histogram(), {63: False, 64: True}) == 64
-    assert q.tier5_inventory({(10, 5): 100}, {32: True}) is None, (
-        "N below 63 was chosen"
-    )
+    assert q.tier5_inventory({10: 100}, {32: True}) is None, "N below 63 was chosen"
 
 
 # @spec TXG-QUAL-027
 def test_a_deployment_n_below_63_carries_no_tier5_claim():
-    choice = q.deployment_choice(
-        {(10, 5): 995, (40, 30): 5}, {16: True, 32: True, 64: True}
-    )
-    assert choice == {"n": 16, "histogram": {(10, 5): 995, (40, 30): 5}, "tier5": False}
-    assert q.deployment_choice({(40, 30): 100}, {16: True, 32: True}) is None
+    choice = q.deployment_choice({10: 995, 40: 5}, {16: True, 32: True, 64: True})
+    assert choice == {"n": 16, "histogram": {10: 995, 40: 5}, "tier5": False}
+    assert q.deployment_choice({40: 100}, {16: True, 32: True}) is None
 
 
 # ---------------------------------------------------------------------------
@@ -901,11 +894,11 @@ def test_a_deployment_n_below_63_carries_no_tier5_claim():
 def _alone(option: bool, **changes):
     """An ``alone`` result of three items; ``changes`` maps ``"<item>.<key>"``
     to a value (``...`` deletes the key)."""
-    names = ["alone-stream", "alone-file0", "alone-file1"]
+    names = ["alone-stream", "alone-clip0", "alone-clip1"]
     items = [
         {
             "name": name,
-            "kind": "stream" if i == 0 else "file",
+            "kind": "stream",
             "finish_reason": "stop",
             "token_ids": [i + 1, i + 2, 7],
             "failed_rows": 0,
@@ -934,9 +927,9 @@ def _alone(option: bool, **changes):
         ({"0.failed_rows": ...}, {}, "failed rows"),
         ({"2.replays": 0}, {}, "replayed no cell"),
         ({"1.fallbacks": {"signature": 1}}, {}, "'signature'"),
-        ({}, {"1.replays": 2}, "B_hook alone-file0 replayed"),
+        ({}, {"1.replays": 2}, "B_hook alone-clip0 replayed"),
         ({"2.token_ids": [3, 4, 8]}, {}, "differ from B_hook"),
-        ({"2.name": "alone-file9"}, {}, "different items"),
+        ({"2.name": "alone-clip9"}, {}, "different items"),
     ],
 )
 # @spec TXG-QUAL-028
@@ -962,7 +955,7 @@ def test_replays_of_other_items_do_not_cover_an_item_that_replayed_none():
         **{"0.replays": 40, "1.replays": 0, "2.fallbacks": {"chunk-uncovered": 1}},
     )
     problems = q.alone_problems(on, _alone(False))
-    assert problems == ["option-on alone-file0 replayed no cell (0)"], problems
+    assert problems == ["option-on alone-clip0 replayed no cell (0)"], problems
     assert q.alone_problems({"items": []}, {"items": []}) == [
         "the option-on run served no item"
     ]

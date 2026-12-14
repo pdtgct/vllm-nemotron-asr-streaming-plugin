@@ -552,10 +552,11 @@ each refused setting. The refused settings are:
 
 Transaction graphs replay a streaming step's device body and its scatters from CUDA graphs. The
 option is `transaction_graph_populations`, off by default. Core captures the graphs, called cells,
-through #67583's capture hook into its own graph pool. A step's CHUNK rows replay a chunk cell
-captured at exactly their count `K`. Its other rows (REPLAY, park echo, FLUSH) replay an echo cell
-captured at exactly their count `E`. A step that no cell covers runs wholly without transaction
-graphs, as the option-off transaction, and is counted. Every covered step's outputs and resident
+through #67583's capture hook into its own graph pool. A step's live CHUNK rows replay the cell
+captured at exactly their count `K`, which writes the step's output ring slot; the step's rows that
+failed at planning take the rejected-row output inside the same cell. A step whose rows all failed
+at planning runs no cell. A step that no cell covers runs wholly without transaction graphs, as the
+option-off transaction, and is counted. Every covered step's outputs and resident
 state must equal the option-off transaction's bit for bit. A chunk cell runs the encoder at the
 capture size, and the decoder at the tier, that the option-off transaction uses for `K` CHUNK
 rows, so the equality holds with either `encoder_capture_sizes` value.
@@ -637,19 +638,21 @@ the KV cache after the captures, from the memory they leave
 `min(max_num_seqs, max_num_batched_tokens)` and at most core's admission limit
 (`--max-num-active-seqs`, or `--max-num-seqs` when it is unset): core never runs a step with more
 rows than that limit, so a larger entry would capture cells that never replay, and startup
-refuses it. The largest entry, `N`, fixes the cell inventory: a chunk cell and
-an echo cell at every count from 1 to `N`, `2N` cells in all. The other entries change no capture,
+refuses it. The largest entry, `N`, fixes the cell inventory: one cell at every count from 1 to
+`N`, `N` cells in all. The other entries change no capture,
 so `[63]` and `[1, 31, 63]` capture the same cells. An absent key or an empty list turns the option
 off. Any other malformed value is refused.
 
-On the state-pool build, the tier 5 run on one A40 verified that `N` = 63 and `--max-num-seqs 64`
-fit at 80 ms and at 160 ms: the `N = 63` engines captured 126 cells per capture and served the
+On the state-pool build, before input-driven streams, the tier 5 run on one A40 verified that
+`N` = 63 and `--max-num-seqs 64` fit at 80 ms and at 160 ms: the `N = 63` engines captured 126
+cells per capture (a chunk and an echo cell per count) and served the
 tier 5 `Q` and `M` workloads with no fallback. No block count or `N` has been verified on the target
 core.
 
 Tier 5 chooses `N` as the smallest count of at least 63 that fits and for which steps with `K ≤ N`
-and `E ≤ N` make up at least 99 % of served steps. On the state-pool build at `N` = 63, they made
-up 100 % at 80 ms and 99.84 % at 160 ms. The
+make up at least 99 % of served steps. On the state-pool build at `N` = 63, steps with `K ≤ N` and
+`E ≤ N` made up 100 % at 80 ms and 99.84 % at 160 ms. Input-driven streams have not been
+qualified at tier 5. The
 [evidence document](evidence.md#the-k-e-histogram-and-the-choice-of-n) gives the `(K, E)`
 histogram.
 
@@ -675,7 +678,7 @@ capture.
 
 Each capture logs one INFO line with the cells, `N`, the call and transaction totals, the transient
 peak and the capture time. Post-warmup verification logs one INFO line when it passes. Shutdown
-logs one INFO line with replays, split steps and fallbacks by reason. Startup captures the `2N`
+logs one INFO line with replays, covered steps and fallbacks by reason. Startup captures the `N`
 cells twice when core's graph-memory estimate runs, in addition to the segment graphs' two
 captures, and once otherwise. On the A40 with the state-pool build,
 each capture took about 70 to 74 s. If startup exceeds `VLLM_ENGINE_READY_TIMEOUT_S` (default
@@ -692,8 +695,8 @@ each capture took about 70 to 74 s. If startup exceeds `VLLM_ENGINE_READY_TIMEOU
 - Startup with a refused setting is refused, naming each unmet condition and its remedy
   ([Troubleshooting](#troubleshooting)). Scheduling and the runner mode are not conditions of the
   option.
-- Steps with more than `N` CHUNK rows (`chunk-uncovered`) or more than `N` other rows
-  (`echo-uncovered`) run without transaction graphs and are counted.
+- Steps with more than `N` CHUNK rows (`chunk-uncovered`) run without transaction graphs and are
+  counted.
 - A step whose structural inputs differ from its cells' (`signature`) also runs without transaction
   graphs and is counted. On plugin-packed input, a nonzero `signature` count is a defect. A step
   whose rows carry an endpoint policy, which only a direct engine stream client sets, replays its
@@ -945,7 +948,7 @@ configuration decides where the plugin's lines go.
 In the hook configuration with core's graph-memory estimate running, each segment-graph capture
 runs twice: a profiling capture, which the estimate charges, and a serving capture. Under core's
 default KV-cache sizing and under a fixed budget it runs once, as the serving capture. At shutdown with transaction graphs on, the
-plugin logs one INFO line with replays, split steps and fallbacks by reason.
+plugin logs one INFO line with replays, covered steps and fallbacks by reason.
 
 ### Readiness checks
 
@@ -976,7 +979,7 @@ file limits against these at startup; its deployment guide states the rules.
 ### Engine ready timeout
 
 `VLLM_ENGINE_READY_TIMEOUT_S` (default 600 s) bounds how long the API server waits for the engine to
-become ready. Graph capture counts against it. With transaction graphs on, startup captures `2N`
+become ready. Graph capture counts against it. With transaction graphs on, startup captures `N`
 cells twice when core's graph-memory estimate runs, in addition to the segment graphs' two
 captures, and once otherwise; on the state-pool build the tier 5
 servers were ready 179 to 221 s after launch. If startup exceeds the timeout, raise it.

@@ -37,7 +37,7 @@ def capture_line_needles(name, cells):
 
 
 # @spec TXG-OBS-001, TXG-OBS-002
-def test_counters_count_cells_replays_shapes_fallbacks_and_the_histogram(
+def test_counters_count_cells_replays_fallbacks_and_the_histogram(
     on_cuda,
 ):
     env = on_cuda(startup=True, lookahead=0, n=2, max_num_seqs=4)
@@ -46,32 +46,38 @@ def test_counters_count_cells_replays_shapes_fallbacks_and_the_histogram(
     assert set(reading) >= {"counters", "capture_record"}
     counters = reading["counters"]
     assert set(api.COUNTER_KEYS) <= set(counters)
-    assert counters["captured_cells"] == 4
+    assert counters["captured_cells"] == 2
     d = g.Driver(env)
     for r in ("a", "b", "c"):
-        d.add_stream(r, [{}, {}])
-    d.step(only=["a"])  # one kind, K = 1
-    d.step(only=["b", "c"])
+        d.add_stream(r, [{} for _ in range(6)])
+    d.step(only=["a"])  # K = 1
+    d.step(only=["b", "c"])  # K = 2
+    d.step()  # K = 3 > N: a fallback
+    # K = 2 beside a row that failed at planning (P = 3).
+    d.step(only=["a", "b"], extra_new=[g.foreign_unit(env, "x1")])
+    # An all-failed step is a bypass: no execute call, one histogram entry at 0.
+    d.step(only=[], extra_new=[g.foreign_unit(env, "x2")])
+    bypasses = 1
     d.run(30)
     counters = api.counters(env.model)["counters"]
-    expected_hist: dict = {}
+    # The histogram counts every step that reached ``execute`` by its number
+    # of live CHUNK rows ``K``, plus one entry at 0 per all-failed step.
+    expected_hist: dict = {0: bypasses}
     for record in records:
         k = int(record.plan.is_chunk.sum())
-        key = (k, len(record.plan.request_ids) - k)
-        expected_hist[key] = expected_hist.get(key, 0) + 1
-    assert dict(counters["histogram"]) == expected_hist
+        expected_hist[k] = expected_hist.get(k, 0) + 1
+    assert {k: v for k, v in counters["histogram"].items() if v} == expected_hist
     covered = [r for r in records if r.covered]
-    split = [
-        r for r in covered if 0 < int(r.plan.is_chunk.sum()) < len(r.plan.request_ids)
-    ]
-    shapes = counters["covered_steps"]
-    assert sum(shapes.values()) == len(covered)
-    assert any(v == len(split) for v in shapes.values())
-    assert sum(counters["replays"].values()) == sum(
-        (int(r.plan.is_chunk.sum()) > 0) + (int((~r.plan.is_chunk).sum()) > 0)
-        for r in covered
-    )
+    assert counters["covered_steps"] == len(covered)
+    # One cell replays per covered step; each count has its own cell.
+    assert sum(counters["replays"].values()) == len(covered)
+    by_count: dict = {}
+    for record in covered:
+        key = (env.geometry, api.CHUNK, int(record.plan.is_chunk.sum()))
+        by_count[key] = by_count.get(key, 0) + 1
+    assert {k: v for k, v in counters["replays"].items() if v} == by_count
     assert sum(counters["fallbacks"].values()) == len(records) - len(covered)
+    assert counters["fallbacks"].get(("chunk-uncovered", api.CHUNK, 3), 0) >= 1
     assert counters["prologue_host_seconds"] > 0
 
 
@@ -177,7 +183,7 @@ def test_capture_and_verification_log_one_info_line_each(
     ran = ("serving",) if sizing == Sizing.EXTENSIBLE else ("profiling", "serving")
     try:
         for name in ("profiling", "serving"):
-            lines = info_lines(caplog, *capture_line_needles(name, 2 * N))
+            lines = info_lines(caplog, *capture_line_needles(name, N))
             expected = 1 if name in ran else 0
             assert len(lines) == expected, (
                 name,
@@ -202,7 +208,7 @@ def test_shutdown_logs_the_counter_summary(
     d.step()
     caplog.set_level(logging.INFO)
     env.state.shutdown()
-    lines = info_lines(caplog, "replay", "split", "fallback")
+    lines = info_lines(caplog, "replay", "covered", "fallback")
     assert len(lines) == 1, [r.getMessage() for r in caplog.records]
     assert "chunk-uncovered" in lines[0]
 
@@ -276,4 +282,4 @@ def test_reader_runs_on_the_worker_under_a_multiprocess_engine(tmp_path):
     assert result["ok"], (result.get("error") or {}).get("traceback", result)
     readings = result["reads"]["counters"]
     assert len(readings) == 1
-    assert readings[0]["counters"]["captured_cells"] == 2 * N
+    assert readings[0]["counters"]["captured_cells"] == N

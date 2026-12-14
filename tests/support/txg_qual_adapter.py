@@ -11,17 +11,19 @@ that core bound and captured over. Per step, as core's
 
 1. calls ``remove_request`` for each request that finished, in ascending
    request-ID order;
-2. for each request the step delivers as ``NewRequestData`` in
-   ``scheduled_new_reqs`` (a new request, or a stream's next turn with its
-   compacted prompt, one frontier token followed by the turn's input, and
-   ``num_computed_tokens`` 1, as core's scheduler compacts a state session),
-   in that list's order, calls ``remove_request`` for that request and then,
-   before any other lifecycle call, its ``add_request``, so removal and
-   addition interleave per request; a cached request (a file's later step, a
-   label drain within a stream's turn) gets neither call;
+2. for each request the step delivers as a new request in
+   ``scheduled_new_reqs``, in that list's order, calls ``remove_request``
+   for that request and then, before any other lifecycle call, its
+   ``add_request``, so removal and addition interleave per request. A
+   stream's later input is the same request ID delivered again: as core's
+   input-driven streams deliver it, core keeps the request's row and
+   delivers the input to it as a cached request with the compacted layout
+   (the frontier token, then the input's tokens), ``num_computed_tokens`` 1
+   and the input's features moved past the frontier; that request gets
+   neither lifecycle call;
 3. calls ``prepare_inputs``, runs the forward on the runner stream (the
-   current stream), and calls ``postprocess_state``, which waits for the
-   step's commit event, then ``take_failed_requests``.
+   current stream), reads the step's output ring slot, calls
+   ``postprocess_state`` and then ``take_failed_requests``.
 
 Each request holds one block below the final committed block count
 (:attr:`QualAdapter.final_committed_blocks`), the lowest free block above
@@ -41,8 +43,8 @@ restore or store runs outside a step the adapter runs.
 ``advance.advance_model_rows`` (both looked up at call time by the model's
 forward). It times each transaction call from the call to
 ``torch.cuda.synchronize()`` after it, after a synchronization that drains
-earlier work (the clock of TXG-QUAL-013), captures each call's staged status,
-progress and remaining queue counts through a proxy commit sink, and, with
+earlier work (the clock of TXG-QUAL-013), captures the rows of the step's
+output ring slot after each call, and, with
 ``compare``, runs the option-off transaction of every covered or declined
 step on a detached copy of the pools taken before the call: new storage with
 the same resident layout, test-only storage outside REG-STATE-003 and
@@ -59,8 +61,9 @@ digested in place before the run's first step (:meth:`watch_untouched`) and
 after its last (:meth:`untouched_problems`), in bounded chunks and with no
 copy of them; a changed digest is a problem of the run. The reference
 receives no view of the serving pools, so it can neither read nor write
-them; the monitor checks that, and compares rows, status, progress, queue
-counts and every copied page bit for bit (TXG-QUAL-003). With ``memory``,
+them; the monitor checks that, and compares the output ring rows (labels,
+values, label counts, failure flags and statuses; the reference writes a
+private slot) and every copied page bit for bit (TXG-QUAL-003). With ``memory``,
 it records ``torch.cuda.memory_reserved`` and ``max_memory_reserved``
 before and after each copy, the bytes the copy copies (``copy_bytes``) and
 its allocation, alignment slack included (``copy_allocation_bytes``;
@@ -111,9 +114,10 @@ def runner_of(obj: Any) -> Any:
 @dataclasses.dataclass
 class StepResult:
     req_ids: tuple[str, ...]
-    #: The token each scheduled request emitted (the argmax of the model's
-    #: forced logits, which the sampler draws).
-    sampled: dict[str, int]
+    #: The labels each scheduled request's row reported (the first
+    #: ``num_sampled`` labels of its output ring row, after core's row-bound
+    #: mask).
+    labels: dict[str, list[int]]
     #: Requests the step failed (``take_failed_requests``).
     failed: frozenset[str]
     hidden: torch.Tensor | None
@@ -144,14 +148,14 @@ class QualAdapter:
 
         self._h = h
         self.req_states = h.StepRequestStates()
-        #: Each live request's recorded prompt, the position of its current
-        #: turn's input in it, and the last token fed (the frontier of its
-        #: next turn).
+        #: Each live request's current layout, and the last token fed (the
+        #: frontier of its next input when it reported no label).
         self._prompts: dict[str, list[int]] = {}
-        self._base: dict[str, int] = {}
         self._fed: dict[str, int] = {}
         #: Each live request's block (``block_ids``).
         self.blocks: dict[str, int] = {}
+        #: Each live request's last reported label: the frontier core keeps
+        #: for the request's next input.
         self.sampled: dict[str, int] = {}
 
     @classmethod
@@ -197,23 +201,20 @@ class QualAdapter:
     def page_bytes(self) -> int:
         return int(self.layer.layout.page_size_bytes)
 
-    def last_fed(self, req_id: str) -> int:
-        """The last token ``req_id`` fed: the frontier token of its next
-        turn (core keeps the last computed token and drops the final sampled
-        one)."""
-        return self._fed[req_id]
+    def frontier(self, req_id: str) -> int:
+        """The token ``req_id``'s next input follows: its last reported
+        label, else the last token it fed (core keeps the last computed
+        token and drops a final sampled one)."""
+        return int(self.sampled.get(req_id, self._fed[req_id]))
 
-    # -- scheduler output -------------------------------------------------------
-
-    def next_turn(self, request: Any) -> Any:
-        """``request`` (a turn's input as a fresh ``NewRequestData``) as core
-        delivers a live stream's next turn: the compacted prompt, one
-        frontier token (the last token the request fed) followed by the
-        input, ``num_computed_tokens`` 1, and the input's features moved
-        past the frontier token."""
+    def _delivered(self, request: Any) -> tuple[list[int], list[Any]]:
+        """``request`` (an input as a fresh ``NewRequestData``) as core
+        delivers a live stream's later input: the compacted layout, one
+        frontier token followed by the input's tokens, and the input's
+        features moved past the frontier token."""
         from vllm.multimodal.inputs import PlaceholderRange
 
-        prompt = [self.last_fed(request.req_id), *request.prompt_token_ids]
+        layout = [self.frontier(request.req_id), *request.prompt_token_ids]
         features = [
             dataclasses.replace(
                 f,
@@ -224,58 +225,59 @@ class QualAdapter:
             )
             for f in request.mm_features or ()
         ]
-        return dataclasses.replace(
-            request,
-            prompt_token_ids=prompt,
-            prefill_token_ids=prompt,
-            mm_features=features,
-            num_computed_tokens=1,
-        )
+        return layout, features
 
     def scheduler_output(
         self,
         *,
         new: Sequence[Any],
-        cached: Sequence[str],
         finished: Sequence[str],
         blocks: dict[str, int],
-        computed: dict[str, int],
         tokens: dict[str, int] | None = None,
         free_mm_hashes: Sequence[str] = (),
     ) -> Any:
-        """The step's ``SchedulerOutput``. A new request of a live stream
-        becomes its next turn (:meth:`next_turn`); every new request carries
-        its block. ``computed`` gives each cached request's position within
-        its turn; ``tokens`` a row's scheduled token count (default 1)."""
+        """The step's ``SchedulerOutput``. A new request whose ID is a live
+        stream's is that stream's later input (:meth:`_delivered`), delivered
+        as a cached request; every other new request carries its block.
+        ``tokens`` gives a row's scheduled token count (default 1)."""
         from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
 
         tokens = dict(tokens or {})
         finished = set(finished)
-        delivered = []
+        delivered, later = [], {}
         for request in new:
             if request.req_id in self._prompts and request.req_id not in finished:
-                request = self.next_turn(request)
+                later[request.req_id] = request
+                continue
             delivered.append(
                 dataclasses.replace(request, block_ids=([int(blocks[request.req_id])],))
             )
+        layouts, features = {}, {}
+        for req_id, request in later.items():
+            layouts[req_id], features[req_id] = self._delivered(request)
         scheduled = {r.req_id: tokens.get(r.req_id, 1) for r in delivered}
-        scheduled |= {r: tokens.get(r, 1) for r in cached}
+        scheduled |= {r: tokens.get(r, 1) for r in later}
         return SchedulerOutput(
             scheduled_new_reqs=delivered,
             scheduled_cached_reqs=CachedRequestData(
-                req_ids=list(cached),
+                req_ids=list(later),
                 new_token_ids=[],
-                new_block_ids=[None for _ in cached],
-                num_computed_tokens=[
-                    self._base.get(r, 0) + int(computed[r]) for r in cached
-                ],
-                num_output_tokens=[1 for _ in cached],
+                new_block_ids=[None for _ in later],
+                num_computed_tokens=[1 for _ in later],
+                num_output_tokens=[0 for _ in later],
+                new_mm_features=features,
+                new_prompt_token_ids=layouts,
             ),
             num_scheduled_tokens=scheduled,
             total_num_scheduled_tokens=sum(scheduled.values()),
             scheduled_spec_decode_tokens={},
             scheduled_encoder_inputs={
-                r.req_id: [len(r.mm_features) - 1] for r in delivered if r.mm_features
+                **{
+                    r.req_id: [len(r.mm_features) - 1]
+                    for r in delivered
+                    if r.mm_features
+                },
+                **{r: [0] for r, f in features.items() if f},
             },
             finished_req_ids=finished,
             free_encoder_mm_hashes=list(free_mm_hashes),
@@ -284,7 +286,7 @@ class QualAdapter:
     # -- one step ----------------------------------------------------------------
 
     def _forget(self, req_id: str) -> None:
-        for table in (self._prompts, self._base, self._fed, self.blocks):
+        for table in (self._prompts, self._fed, self.blocks):
             table.pop(req_id, None)
         self.sampled.pop(req_id, None)
 
@@ -303,28 +305,24 @@ class QualAdapter:
         self,
         *,
         new: Sequence[Any] = (),
-        cached: Sequence[str] = (),
         finished: Sequence[str] = (),
         blocks: dict[str, int],
-        computed: dict[str, int] | None = None,
         tokens: dict[str, int] | None = None,
         order: Sequence[str] | None = None,
         free_mm_hashes: Sequence[str] = (),
         before_forward: Callable[[tuple[int, ...], tuple[torch.Tensor, ...]], None]
         | None = None,
     ) -> StepResult:
-        """One real step. ``order`` is the row order (default: new requests,
-        then cached ones); ``computed`` gives each cached request's position
-        within its current turn; ``tokens`` each row's scheduled token count
-        (default 1; core's dummy batch layout puts a row's extra tokens on
-        the last rows, so a multi-token row goes last)."""
-        computed = dict(computed or {})
+        """One real step: every request in ``new`` is one unit, a new request
+        or a live stream's later input. ``order`` is the row order (default:
+        the new requests, then the later inputs); ``tokens`` each row's
+        scheduled token count (default 1; core's dummy batch layout puts a
+        row's extra tokens on the last rows, so a multi-token row goes
+        last)."""
         output = self.scheduler_output(
             new=new,
-            cached=cached,
             finished=finished,
             blocks=blocks,
-            computed=computed,
             tokens=tokens,
             free_mm_hashes=free_mm_hashes,
         )
@@ -340,18 +338,26 @@ class QualAdapter:
             state.encoder_cache.add_request(request.req_id, request.mm_features)
             state.add_request(index, request)
             self._prompts[request.req_id] = list(request.prefill_token_ids)
-            self._base[request.req_id] = int(request.num_computed_tokens)
             self.blocks[request.req_id] = int(request.block_ids[0][0])
             self.sampled.pop(request.req_id, None)
         if output.scheduled_new_reqs:
             state.apply_staged_writes()
-        req_ids = [r.req_id for r in output.scheduled_new_reqs] + list(cached)
+        # Core's update_requests: a delivered input replaces the row's
+        # tokens with the compacted layout and its features with the input's,
+        # with no model-state call.
+        later = output.scheduled_cached_reqs
+        for req_id, layout in later.new_prompt_token_ids.items():
+            self._prompts[req_id] = list(layout)
+            state.encoder_cache.mm_features[req_id].clear()
+        for req_id, features in later.new_mm_features.items():
+            state.encoder_cache.mm_features[req_id].extend(features)
+        req_ids = [r.req_id for r in output.scheduled_new_reqs] + list(later.req_ids)
         if order is not None:
             if sorted(order) != sorted(req_ids):
                 raise ValueError("the row order must name every scheduled request")
             req_ids = list(order)
         hidden = None
-        failed: frozenset[str] = frozenset()
+        labels: dict[str, list[int]] = {}
         if req_ids:
             batch, fed = self._batch(output, req_ids)
             state.preprocess_state(batch, (), None, None)
@@ -363,24 +369,35 @@ class QualAdapter:
             if before_forward is not None:
                 before_forward(tuple(self.blocks[r] for r in req_ids), self.views)
             hidden = self._forward(batch, embeds, kwargs, attn)
-            logits = state.compute_sample_logits(hidden[batch.logits_indices])
-            sampled = logits.argmax(dim=-1).tolist()
-            for req_id, token in zip(batch.req_ids, sampled, strict=True):
-                self.sampled[req_id] = int(token)
-            state.postprocess_state(
-                batch.idx_mapping,
-                torch.ones(batch.num_reqs, dtype=torch.int32, device=self.device),
-                None,
-            )
+            state.compute_sample_logits(hidden[batch.logits_indices])
+            counts = self._report(batch, labels)
+            state.postprocess_state(batch.idx_mapping, counts, None)
             self._fed.update(fed)
         taken = state.take_failed_requests()
         failed = frozenset(taken or ())
         return StepResult(
             req_ids=tuple(req_ids),
-            sampled={r: self.sampled[r] for r in req_ids},
+            labels={r: labels.get(r, []) for r in req_ids},
             failed=failed,
             hidden=hidden,
         )
+
+    def _report(self, batch: Any, labels: dict[str, list[int]]) -> torch.Tensor:
+        """The labels each row of the step's output ring slot reports, after
+        core's row-bound mask (a count outside ``[0, bound]`` reports
+        nothing); returns the masked counts, as core hands them to
+        ``postprocess_state``. A row's last label is the frontier of its next
+        input."""
+        slot = self.state._ring.sampled_slot()
+        rows = batch.num_reqs
+        bound = int(getattr(self.model, "row_bound", slot.labels.shape[1]))
+        counts = slot.num_sampled[:rows].clone()
+        counts.masked_fill_((counts < 0) | (counts > bound), 0)
+        for row, req_id in enumerate(batch.req_ids):
+            labels[req_id] = slot.labels[row, : int(counts[row])].tolist()
+            if labels[req_id]:
+                self.sampled[req_id] = int(labels[req_id][-1])
+        return counts
 
     def _batch(self, output: Any, req_ids: list[str]) -> tuple[Any, dict[str, int]]:
         """Core's input batch for the rows in ``req_ids`` order, each at its
@@ -393,22 +410,20 @@ class QualAdapter:
                 f"token counts {counts} do not match core's batch layout "
                 f"{list(batch.num_scheduled_tokens)}: put a multi-token row last"
             )
-        cached = output.scheduled_cached_reqs
+        later = output.scheduled_cached_reqs
         positions = {
             r.req_id: int(r.num_computed_tokens) for r in output.scheduled_new_reqs
         }
         positions |= {
             r: int(p)
-            for r, p in zip(cached.req_ids, cached.num_computed_tokens, strict=True)
+            for r, p in zip(later.req_ids, later.num_computed_tokens, strict=True)
         }
         tokens: list[int] = []
         fed: dict[str, int] = {}
         for req_id, count in zip(req_ids, counts, strict=True):
             prompt = self._prompts[req_id]
             for position in range(positions[req_id], positions[req_id] + count):
-                tokens.append(
-                    prompt[position] if position < len(prompt) else self.sampled[req_id]
-                )
+                tokens.append(prompt[position])
             fed[req_id] = tokens[-1]
         batch.input_ids[:total] = torch.tensor(tokens, device=batch.input_ids.device)
         index = np.array(
@@ -516,69 +531,34 @@ class Call:
     plan: Any = None
     input_ids: torch.Tensor | None = None
     inputs_embeds: torch.Tensor | None = None
-    rows: torch.Tensor | None = None
-    status: torch.Tensor | None = None
-    progress: torch.Tensor | None = None
-    queue_counts: torch.Tensor | None = None
-    #: The option-off reference's rows (``compare``).
-    reference_rows: torch.Tensor | None = None
+    #: The step's output ring rows ``0..P-1`` after the call
+    #: (``txg_transaction.OUTPUTS``), cloned.
+    outputs: dict[str, torch.Tensor] | None = None
+    #: The option-off reference's output rows (``compare``).
+    reference_outputs: dict[str, torch.Tensor] | None = None
     compared: bool = False
     problems: list[str] = dataclasses.field(default_factory=list)
 
-
-class _Reservation:
-    def __init__(self, real: Any, plan: Any) -> None:
-        self._real = real
-        self.plan = plan
-        self.staged = None
-        self.progress = None
-        self.queue_counts = None
-
-    def stage(self, row_status: torch.Tensor) -> None:
-        self._real.stage(row_status)
-        self.staged = row_status.detach().clone()
-        progress = getattr(self.plan, "progress", None)
-        counts = getattr(self.plan, "queue_counts", None)
-        self.progress = None if progress is None else progress.detach().clone()
-        self.queue_counts = None if counts is None else counts.detach().clone()
-
-    def cancel(self) -> None:
-        self._real.cancel()
+    @property
+    def status(self) -> torch.Tensor | None:
+        """The rows' statuses."""
+        return None if self.outputs is None else self.outputs["status"]
 
 
-class _Sink:
-    """Wraps the step's commit sink and keeps what each reservation staged."""
-
-    def __init__(self, real: Any) -> None:
-        self._real = real
-        self.reservations: list[_Reservation] = []
-
-    def reserve(self, plan: Any) -> _Reservation:
-        reservation = _Reservation(self._real.reserve(plan), plan)
-        self.reservations.append(reservation)
-        return reservation
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._real, name)
+def live_chunk_count(plan: Any) -> int:
+    """The step's live CHUNK rows: a CHUNK row that did not fail at
+    planning."""
+    live = plan.is_chunk.clone()
+    planned = getattr(plan, "planned_rejection", None)
+    if planned is not None and planned.numel():
+        live &= ~planned
+    return int(live.sum().item())
 
 
-class _ReferenceSink:
-    """The option-off reference's own sink: stages nothing anywhere."""
-
-    def __init__(self) -> None:
-        self.last: _Reservation | None = None
-
-    def reserve(self, plan: Any) -> _Reservation:
-        self.last = _Reservation(_NoTicket(), plan)
-        return self.last
-
-
-class _NoTicket:
-    def stage(self, row_status: torch.Tensor) -> None:
-        pass
-
-    def cancel(self) -> None:
-        pass
+def _slot_outputs(slot: Any, population: int) -> dict[str, torch.Tensor]:
+    return {
+        name: getattr(slot, name)[:population].detach().clone() for name in tx.OUTPUTS
+    }
 
 
 def _storage_span(t: torch.Tensor) -> tuple[torch.device, int, int]:
@@ -813,44 +793,40 @@ class TransactionMonitor:
 
     def _reference(self, core, input_ids, inputs_embeds, plan, pools, kwargs):
         """The option-off transaction on ``pools`` (a detached copy), outside
-        the timer; returns ``(rows, reservation, pools, problems)``, the
-        problems being every way the reference could reach the serving pools
-        (:func:`detached_problems`). The reference's row plan is the step's
-        with the copy's page count as its resident pool extent
-        (``num_pool_blocks``, the bound the transaction checks every pool and
-        block index against), so a row naming a block at or above the copy's
-        extent fails the reference."""
-        sink = _ReferenceSink()
+        the timer, writing a private output ring slot; returns ``(outputs,
+        pools, problems)``, the problems being every way the reference could
+        reach the serving pools (:func:`detached_problems`). The reference's
+        row plan is the step's with the copy's page count as its resident
+        pool extent (``num_pool_blocks``, the bound the transaction checks
+        every pool and block index against), so a row naming a block at or
+        above the copy's extent fails the reference."""
         own = {k: v for k, v in kwargs.items() if k not in tx.STEP_OWNED}
         problems = detached_problems(pools, tx.pools_of(kwargs), own)
         pages = pools.first_dimensions()
         if len(pages) == 1 and (extent := next(iter(pages))) != plan.num_pool_blocks:
             plan = dataclasses.replace(plan, num_pool_blocks=extent)
+        population = int(plan.num_decodes) + int(plan.num_prefills)
+        slot = tx.output_slot(population, int(kwargs["row_bound"]), input_ids.device)
         with torch.inference_mode():
-            rows = self._real_advance(
+            self._real_advance(
                 core,
                 input_ids.clone(),
                 inputs_embeds.clone(),
                 plan,
                 **pools.kwargs(),
                 **own,
-                commit_sink=sink,
+                output=slot,
                 staging=None,
             )
-        return rows, sink.last, pools, problems
+        return _slot_outputs(slot, population), pools, problems
 
     def _compare(self, call: Call, reference: Any, live: tx.Pools) -> None:
-        rows, reservation, pools, problems = reference
-        call.reference_rows = None if rows is None else rows.detach().clone()
+        outputs, pools, problems = reference
+        call.reference_outputs = outputs
         call.compared = True
         call.problems.extend(problems)
-        for name, mine, theirs in (
-            ("rows", call.rows, rows),
-            ("status", call.status, reservation.staged),
-            ("progress", call.progress, reservation.progress),
-            ("queue_counts", call.queue_counts, reservation.queue_counts),
-        ):
-            if not tx.same_bits(mine, theirs):
+        for name in tx.OUTPUTS:
+            if not tx.same_bits(call.outputs[name], outputs[name]):
                 call.problems.append(f"{name} differs from the option-off transaction")
         differing = live.differences(pools)
         if differing:
@@ -859,21 +835,14 @@ class TransactionMonitor:
     # -- the wrappers --------------------------------------------------------------
 
     def _timed(self, function, core, input_ids, inputs_embeds, plan, kwargs, call):
-        sink = _Sink(kwargs["commit_sink"])
         _sync(self.cuda)
         start = time.perf_counter()
-        out = function(
-            core, input_ids, inputs_embeds, plan, **{**kwargs, "commit_sink": sink}
-        )
+        out = function(core, input_ids, inputs_embeds, plan, **kwargs)
         _sync(self.cuda)
         call.seconds = time.perf_counter() - start
         call.population = int(input_ids.shape[0])
-        call.chunk_count = int(plan.is_chunk.sum().item())
-        if sink.reservations:
-            ticket = sink.reservations[-1]
-            call.status, call.progress = ticket.staged, ticket.progress
-            call.queue_counts = ticket.queue_counts
-        return out, sink
+        call.chunk_count = live_chunk_count(plan)
+        return out
 
     def _execute(self, core, input_ids, inputs_embeds, plan, **kwargs):
         if self.force_off:
@@ -885,19 +854,17 @@ class TransactionMonitor:
             call.plan = plan
             call.input_ids = input_ids.clone()
             call.inputs_embeds = inputs_embeds.clone()
-        out, sink = self._timed(
+        out = self._timed(
             self._real_execute, core, input_ids, inputs_embeds, plan, kwargs, call
         )
-        call.covered = out is not None
-        if out is None:
-            if sink.reservations:
-                call.problems.append("a declined step made a reservation")
+        call.covered = bool(out)
+        if not call.covered:
             if before is not None:
                 if before.differences(self._live(kwargs)):
                     call.problems.append("a declined step changed resident pages")
                 self._declined = (before, call)
             return None
-        call.rows = out.detach().clone()
+        call.outputs = _slot_outputs(kwargs["output"], call.population)
         if self.compare:
             reference = self._reference(
                 core, input_ids, inputs_embeds, plan, before, kwargs
@@ -916,11 +883,11 @@ class TransactionMonitor:
             call.plan = plan
             call.input_ids = input_ids.clone()
             call.inputs_embeds = inputs_embeds.clone()
-        out, _ = self._timed(
+        out = self._timed(
             self._real_advance, core, input_ids, inputs_embeds, plan, kwargs, call
         )
         call.covered = False
-        call.rows = None if out is None else out.detach().clone()
+        call.outputs = _slot_outputs(kwargs["output"], call.population)
         if declined is not None:
             # A fallback: its outputs must equal the option-off transaction
             # run on a copy of the pools taken before ``execute`` declined.

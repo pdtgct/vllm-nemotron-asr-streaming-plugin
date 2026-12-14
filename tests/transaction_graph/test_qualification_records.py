@@ -53,7 +53,7 @@ def test_the_record_checks_name_what_is_missing():
     figures = {
         "call_total": 1,
         "transaction_total": 1,
-        "kind_totals": {"chunk": 1, "echo": 1},
+        "kind_totals": {"chunk": 1},
         "cells": [{"growth": 1}],
         "transient_peak": 1,
         "capture_seconds": 1.0,
@@ -83,7 +83,7 @@ def test_the_first_a40_run_is_under_a_fixed_override_with_the_estimate():
     figures = {
         "call_total": 1,
         "transaction_total": 1,
-        "kind_totals": {"chunk": 1, "echo": 1},
+        "kind_totals": {"chunk": 1},
         "transient_peak": 1,
         "capture_seconds": 1.0,
     }

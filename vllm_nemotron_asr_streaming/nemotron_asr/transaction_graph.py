@@ -1,26 +1,33 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Transaction graphs: the streaming transaction's body and scatters replayed
-from CUDA graphs, split by row kind (transaction-graph design).
+from CUDA graphs (transaction-graph design).
 
 With ``transaction_graph_populations`` on (largest entry ``N``), the model
 holds one :class:`TransactionGraphBinding`. Through core's model-state capture
-hook it captures ``2N`` *cells*, each one ``torch.cuda.CUDAGraph`` of
-``advance.model_rows_body`` and its predicated scatters on a one-kind
-sub-plan: a ``chunk`` cell and an ``echo`` cell at every count from 1 to
-``N``. A scheduled step is classified from its CPU row plan by its CHUNK
-count ``K`` and its echo count ``E``; a covered step replays the chunk cell
-at ``K`` and the echo cell at ``E`` between one commit reservation and its
-one stage. Any other step is counted and runs wholly as the option-off
+hook it captures ``N`` *cells*, each one ``torch.cuda.CUDAGraph`` of
+``advance.model_rows_body`` and its predicated scatters over ``count`` CHUNK
+rows, at every count from 1 to ``N``. Every row of an input-driven step is a
+CHUNK row or a row that failed at planning. A scheduled step is classified
+from its CPU row plan by its CHUNK count ``K``; a covered step replays the
+cell at ``K``, which writes the step's output ring slot: the CHUNK rows'
+outputs at their step positions, and the rejected-row output at every
+planning-failed row's position through a fixed-shape select over the ``P_max``
+step positions. Any other step is counted and runs wholly as the option-off
 transaction (``advance.advance_model_rows``), which is the reference.
 
-Every cell reads and writes binding-owned buffers at fixed addresses: the
-step arena (the per-row ``int64`` and ``bool`` vectors of both kinds, one
-upload per step from one of two pinned host buffers), the step static inputs
-and the step outputs. The cells are captured into the graph pool and on the
-stream core passes; the binding owns no pool, no stream and no memory
-admission. Graph memory is measured through ``graph_memory``, the one
-implementation of that measurement.
+Every cell reads and writes buffers at fixed addresses: the binding's step
+arena (the CHUNK rows' per-row ``int64`` vectors, the slot index and the
+planned-rejection mask, one upload per step from one of ``B + 1`` pinned host
+buffers), the step static inputs and the output ring the model state
+allocated. The cells are captured into the graph pool and on the stream core
+passes; the binding owns no pool, no stream and no memory admission. Graph
+memory is measured through ``graph_memory``, the one implementation of that
+measurement.
+
+Stage 3 of the input-driven port keeps one count-exact cell per CHUNK count;
+the encoder-size-keyed chain of the transaction-graph design
+(``Pre(S)``/``E(S)``/``D(t(S))``/``Post(S)``) is its Stage 4.
 
 A failure from a step's first launch on latches the binding: the worker is
 not reused, and every later step that schedules a row raises.
@@ -60,18 +67,16 @@ from vllm_nemotron_asr_streaming.transaction_graph_config import (
 logger = logging.getLogger(__name__)
 
 CHUNK = "chunk"
-ECHO = "echo"
-KINDS = (CHUNK, ECHO)
+#: The one cell kind: every cell runs CHUNK rows.
+KINDS = (CHUNK,)
 
 #: Fallback reasons, in the order classification assigns them.
 REASONS = (
     "memory-profile",
-    "native-burst",
     "multi-token",
     "empty",
     "multi-geometry",
     "chunk-uncovered",
-    "echo-uncovered",
     "uncaptured",
     "signature",
 )
@@ -125,19 +130,19 @@ PROFILING_ONLY = (
     R_ABSORBED,
 )
 
-# The step arena (TXG-EXEC-005): ``int64``, one row per section. A section
-# holds, for ``N`` rows, one vector of ``N`` entries per scalar field, then
-# the rows' initial book rows as an ``(N, BOOK_SLOTS)`` row-major block, so
-# that a cell's view of each is contiguous. The last three scalar fields are
-# the endpoint mode, threshold and residue frames, which only the chunk
-# section's body reads (the policy-free endpoint bookkeeping); both sections
-# have one layout, and the echo section's three vectors are never read.
-F_BLOCK, F_POSITION, F_FRESH, F_FILE, F_REJECTED = range(5)
-F_GEOMETRY, F_ADMITTED, F_PRIOR, F_CADENCE = range(5, 9)
-F_ENDPOINT_MODE, F_ENDPOINT_THRESHOLD, F_ENDPOINT_RESIDUE = range(9, 12)
-SCALAR_FIELDS = 12
+# The step arena (TXG-EXEC-005): one flat ``int64`` vector. For ``N`` CHUNK
+# rows in ascending step position it holds one vector of ``N`` entries per
+# scalar field, then the rows' initial book rows as an ``(N, BOOK_SLOTS)``
+# row-major block, so that a cell's view of each is contiguous; then the
+# step's output-slot index (one entry) and the planned-rejection mask over the
+# ``P_max`` step positions. The endpoint mode, threshold and residue frames
+# and the label-confidence bit are per-row inputs (TXG-COV-012).
+F_BLOCK, F_POSITION, F_FRESH, F_GEOMETRY = range(4)
+F_ADMITTED, F_PRIOR, F_CADENCE = range(4, 7)
+F_ENDPOINT_MODE, F_ENDPOINT_THRESHOLD, F_ENDPOINT_RESIDUE = range(7, 10)
+F_LABEL_CONFIDENCE = 10
+SCALAR_FIELDS = 11
 BOOK_SLOTS = 7
-SECTION = {CHUNK: 0, ECHO: 1}
 
 #: The raw envelope carrier's dtype, which ``advance.prepare_model_rows``
 #: requires of ``inputs_embeds``.
@@ -161,30 +166,40 @@ CELL_PHASES = (PHASE_REFERENCE, PHASE_WARMUPS, PHASE_CAPTURE, PHASE_VALIDATION)
 
 # @spec TXG-CELL-001
 def cell_keys(n: int, geometry_index: int) -> list[tuple[int, str, int]]:
-    """The ``2N`` cell keys ``(geometry_index, kind, count)`` of the
-    inventory, in capture order: chunk cells from ``n`` down to 1, then echo
-    cells from ``n`` down to 1 (TXG-CAP-007)."""
-    return [
-        (int(geometry_index), kind, count)
-        for kind in KINDS
-        for count in range(int(n), 0, -1)
-    ]
+    """The ``N`` cell keys ``(geometry_index, CHUNK, count)`` of the
+    inventory, in capture order: from ``n`` down to 1 (TXG-CAP-007)."""
+    return [(int(geometry_index), CHUNK, count) for count in range(int(n), 0, -1)]
 
 
 @dataclasses.dataclass(frozen=True)
 class Classification:
-    """What a step needs: its population ``P``, CHUNK count ``K`` and echo
-    count ``E``, the keys of the cells it needs (the chunk cell first), and,
-    when it is not covered, the reason with the fallback counter's ``kind``
-    and ``count``."""
+    """What a step needs: its population ``P`` and CHUNK count ``K``, the key
+    of the cell it needs, and, when it is not covered, the reason with the
+    fallback counter's ``kind`` and ``count``. ``P - K`` rows failed at
+    planning and take the rejected-row select."""
 
     population: int
     chunk_count: int
-    echo_count: int
     cells: tuple[tuple[int, str, int], ...] = ()
     reason: str | None = None
     kind: str | None = None
     count: int | None = None
+
+    @property
+    def rejected_count(self) -> int:
+        return self.population - self.chunk_count
+
+
+def live_chunk_rows(plan: Any) -> torch.Tensor:
+    """The plan's CHUNK rows that did not fail at planning, as a CPU bool
+    mask: the rows a cell runs. Every other row of the step, a row bound
+    non-CHUNK or one that failed at planning whatever its binding, takes the
+    rejected-row select."""
+    live = plan.is_chunk.to(torch.bool)
+    planned = getattr(plan, "planned_rejection", None)
+    if planned is not None and planned.numel():
+        live = live & ~planned.to(torch.bool)
+    return live
 
 
 # @spec TXG-COV-001, TXG-COV-002, TXG-COV-004, TXG-COV-006, TXG-COV-007
@@ -196,75 +211,52 @@ def classify(
     geometry_index: int,
     has_graph: Callable[[tuple[int, str, int]], bool],
     memory_profile: bool = False,
-    native_burst: bool = False,
 ) -> Classification:
     """Classify a step from its CPU row plan alone.
 
-    A step with ``K`` CHUNK rows and ``E`` other rows (planning-failed rows
-    are bound non-CHUNK, so they count in ``E``) needs the chunk cell at
-    ``K`` when ``K > 0`` and the echo cell at ``E`` when ``E > 0``, each at
-    exactly its count. A step that holds a multi-token row
+    A step with ``K`` live CHUNK rows (``live_chunk_rows``: a row that failed
+    at planning does not count in ``K``) needs the cell at exactly ``K``; its
+    other rows take the cell's rejected-row select. A step with no CHUNK row is
+    ``empty`` (the forward bypasses a step whose rows all failed at planning
+    before it classifies). A step that holds a multi-token row
     (``plan.multi_token``) falls back by ``multi-token`` before any reason of
     its shape: only a one-token step is covered. It reads no device memory,
     changes nothing and never raises on a row plan; signatures are compared
     by ``execute``.
     """
     population = int(plan.num_decodes) + int(plan.num_prefills)
-    is_chunk = plan.is_chunk
+    is_chunk = live_chunk_rows(plan)
     chunk_count = int(is_chunk.sum())
-    echo_count = population - chunk_count
 
     def declined(
         reason: str, kind: str | None = None, count: int | None = None
     ) -> Classification:
-        return Classification(
-            population, chunk_count, echo_count, (), reason, kind, count
-        )
+        return Classification(population, chunk_count, (), reason, kind, count)
 
     if memory_profile:
         return declined("memory-profile")
-    if native_burst:
-        return declined("native-burst")
     if bool(getattr(plan, "multi_token", False)):
         return declined("multi-token")
-    if population < 1:
+    if population < 1 or chunk_count < 1:
         return declined("empty")
-    if chunk_count and bool(
-        (is_chunk & (plan.geometry_id != int(geometry_index))).any()
-    ):
-        # Defensive: the production planner binds a foreign-geometry row
-        # non-CHUNK. The declined step runs option-off at the server's
+    if bool((is_chunk & (plan.geometry_id != int(geometry_index))).any()):
+        # Defensive: the production planner fails a foreign-geometry row at
+        # planning. The declined step runs option-off at the server's
         # geometry, whose device geometry status rejects the row.
         return declined("multi-geometry")
     if chunk_count > n:
         return declined("chunk-uncovered", CHUNK, chunk_count)
-    if echo_count > n:
-        return declined("echo-uncovered", ECHO, echo_count)
-    needed: list[tuple[int, str, int]] = []
-    if chunk_count:
-        needed.append((int(geometry_index), CHUNK, chunk_count))
-    if echo_count:
-        needed.append((int(geometry_index), ECHO, echo_count))
-    for key in needed:
-        if not has_graph(key):
-            return declined("uncaptured", key[1], key[2])
-    return Classification(population, chunk_count, echo_count, tuple(needed))
-
-
-def _section_positions(plan: Any) -> tuple[torch.Tensor, torch.Tensor]:
-    is_chunk = plan.is_chunk
-    return (
-        is_chunk.nonzero(as_tuple=True)[0],
-        (~is_chunk).nonzero(as_tuple=True)[0],
-    )
+    key = (int(geometry_index), CHUNK, chunk_count)
+    if not has_graph(key):
+        return declined("uncaptured", CHUNK, chunk_count)
+    return Classification(population, chunk_count, (key,))
 
 
 # @spec TXG-EXEC-009
-def arena_rows(plan: Any) -> tuple[list[int], list[int]]:
-    """The step positions the arena's chunk section and echo section list,
-    each in ascending order: the CHUNK rows, then every other row."""
-    chunk, echo = _section_positions(plan)
-    return chunk.tolist(), echo.tolist()
+def arena_rows(plan: Any) -> list[int]:
+    """The step positions the arena's rows list, in ascending order: the
+    live CHUNK rows (``live_chunk_rows``)."""
+    return live_chunk_rows(plan).nonzero(as_tuple=True)[0].tolist()
 
 
 @dataclasses.dataclass
@@ -576,6 +568,12 @@ class TransactionGraphBinding:
         ]
         #: The largest step population.
         self.p_max = max(min(limits) if limits else self.n, self.n)
+        #: ``B``, the steps core keeps in flight; the arena's host ring holds
+        #: ``B + 1`` pinned buffers (TXG-EXEC-006).
+        self.in_flight = max(int(getattr(vllm_config, "max_concurrent_batches", 1)), 1)
+        #: The model state's output ring, which the capture hook passes; the
+        #: cells write its slots (REG-RING-008).
+        self._ring: Any = None
         self.hidden = int(config.hidden_size)
         self.cells: dict[tuple[int, str, int], Cell] = {}
         self.failed = False
@@ -612,17 +610,14 @@ class TransactionGraphBinding:
         #: The budget as configured when the model was built: a value core
         #: sets later comes from a persisted startup plan.
         self._constructed_budget = getattr(cache, "kv_cache_memory_bytes", None)
-        self._tokens = (
-            int(config.audio_chunk_token_id),
-            int(config.eos_token_id),
-            int(config.file_carrier_token_id),
-            int(config.continuation_token_id),
-        )
+        #: The control tokens a cell bakes in: the stream carrier.
+        self._tokens = (int(config.audio_chunk_token_id),)
         # Host-only counters (TXG-OBS-001).
         self._replays: dict[tuple[int, str, int], int] = {}
-        self._covered = {"one_kind": 0, "split": 0}
+        self._covered = 0
         self._fallbacks: dict[tuple[str, str | None, int | None], int] = {}
-        self._histogram: dict[tuple[int, int], int] = {}
+        #: Steps by CHUNK count ``K``; an all-failed step counts at 0.
+        self._histogram: dict[int, int] = {}
         self._prologue_seconds = 0.0
         self._warned: set[tuple[str, str]] = set()
         self._record: dict[str, Any] = {
@@ -724,10 +719,10 @@ class TransactionGraphBinding:
 
     # @spec TXG-COV-013
     def record_all_failed_step(self, population: int) -> None:
-        """An all-failed step: a bypass, not a fallback. One ``(0, P)`` entry
-        in the ``(K, E)`` histogram."""
-        key = (0, int(population))
-        self._histogram[key] = self._histogram.get(key, 0) + 1
+        """An all-failed step of ``population`` rows: a bypass, not a
+        fallback. One entry at ``K = 0`` in the histogram."""
+        del population
+        self._histogram[0] = self._histogram.get(0, 0) + 1
 
     # @spec TXG-OBS-001, TXG-OBS-003
     def counters(self) -> dict[str, Any]:
@@ -745,7 +740,7 @@ class TransactionGraphBinding:
                     1 for cell in self.cells.values() if cell.graph is not None
                 ),
                 "replays": dict(self._replays),
-                "covered_steps": dict(self._covered),
+                "covered_steps": self._covered,
                 "fallbacks": dict(self._fallbacks),
                 "histogram": dict(self._histogram),
                 "prologue_host_seconds": self._prologue_seconds,
@@ -760,8 +755,7 @@ class TransactionGraphBinding:
         return (
             f"Nemotron transaction graphs ({self._name()}) at shutdown: "
             f"{sum(self._replays.values())} cell replays; "
-            f"{self._covered['split']} split steps and "
-            f"{self._covered['one_kind']} one-kind steps covered; "
+            f"{self._covered} steps covered; "
             f"{sum(by_reason.values())} fallbacks by reason {by_reason}"
         )
 
@@ -887,15 +881,11 @@ class TransactionGraphBinding:
     def _release_buffers(self) -> None:
         self._arena: torch.Tensor | None = None
         self._hosts: list[torch.Tensor] = []
-        self._events: list[Any] = [None, None]
+        self._events: list[Any] = []
         self._pack: torch.Tensor | None = None
         self._positions: torch.Tensor | None = None
         self._ids_static: torch.Tensor | None = None
         self._embeds_static: torch.Tensor | None = None
-        self._rows_step: torch.Tensor | None = None
-        self._status_step: torch.Tensor | None = None
-        self._progress_step: torch.Tensor | None = None
-        self._remaining_step: torch.Tensor | None = None
         self._all_true: torch.Tensor | None = None
         self._all_false: torch.Tensor | None = None
         self._row_index: torch.Tensor | None = None
@@ -918,66 +908,84 @@ class TransactionGraphBinding:
             ("step arena", self._arena),
             ("ids_static", self._ids_static),
             ("embeds_static", self._embeds_static),
-            ("rows_step", self._rows_step),
-            ("status_step", self._status_step),
-            ("progress_step", self._progress_step),
-            ("remaining_step", self._remaining_step),
             ("chunk mask", self._all_true),
-            ("echo mask", self._all_false),
+            ("rejection mask", self._all_false),
             ("row index", self._row_index),
         ]
         return [(name, tensor) for name, tensor in named if tensor is not None]
 
-    # @spec TXG-EXEC-005, TXG-EXEC-007, TXG-EXEC-008
+    def _ring_buffers(self) -> list[tuple[str, torch.Tensor]]:
+        """The output ring's slot tensors the cells write (REG-RING-002)."""
+        ring = self._ring
+        if ring is None:
+            return []
+        return [
+            ("ring labels", ring.labels),
+            ("ring values", ring.values),
+            ("ring num_sampled", ring.num_sampled),
+            ("ring failed", ring.failed),
+            ("ring status", ring.status),
+        ]
+
+    @property
+    def _arena_width(self) -> int:
+        return (SCALAR_FIELDS + BOOK_SLOTS) * self.n + 1 + self.p_max
+
+    @property
+    def _slot_offset(self) -> int:
+        return (SCALAR_FIELDS + BOOK_SLOTS) * self.n
+
+    @property
+    def _rejection_offset(self) -> int:
+        return self._slot_offset + 1
+
+    # @spec TXG-EXEC-005, TXG-EXEC-006, TXG-EXEC-007, TXG-EXEC-008
     def _allocate_buffers(self, device: torch.device) -> None:
-        """The binding-owned buffers every cell reads or writes at fixed
-        addresses, outside the graph pool: the step arena and its two pinned
-        host buffers, the step static inputs and the step outputs."""
+        """The binding-owned buffers every cell reads at fixed addresses,
+        outside the graph pool: the step arena and its ring of ``B + 1``
+        pinned host buffers, and the step static inputs. The cells write the
+        model state's output ring, which the binding does not own."""
         n, p_max, hidden = self.n, self.p_max, self.hidden
         pin = torch.cuda.is_available()
-        width = (SCALAR_FIELDS + BOOK_SLOTS) * n
+        width = self._arena_width
         self._hosts = [
-            torch.zeros((2, width), dtype=torch.int64, pin_memory=pin) for _ in range(2)
+            torch.zeros(width, dtype=torch.int64, pin_memory=pin)
+            for _ in range(self.in_flight + 1)
         ]
-        self._events = [None, None]
+        self._events = [None] * len(self._hosts)
         self._pack = torch.zeros((SCALAR_FIELDS, p_max), dtype=torch.int64)
         self._positions = torch.arange(p_max, dtype=torch.int64)
-        self._arena = torch.zeros((2, width), dtype=torch.int64, device=device)
+        self._arena = torch.zeros(width, dtype=torch.int64, device=device)
         self._ids_static = torch.zeros(p_max, dtype=torch.int64, device=device)
         self._embeds_static = torch.zeros(
             (p_max, hidden), dtype=CARRIER_DTYPE, device=device
         )
-        self._rows_step = torch.zeros(
-            (p_max, hidden), dtype=CARRIER_DTYPE, device=device
-        )
-        self._status_step = torch.zeros(p_max, dtype=torch.int32, device=device)
-        self._progress_step = torch.zeros((p_max, 3), dtype=torch.int64, device=device)
-        self._remaining_step = torch.zeros(p_max, dtype=torch.int32, device=device)
         self._all_true = torch.ones(n, dtype=torch.bool, device=device)
         self._all_false = torch.zeros(n, dtype=torch.bool, device=device)
         self._row_index = torch.arange(n, dtype=torch.int64, device=device)
         self._buffer_layout = tuple(
-            (name, *_layout(tensor)) for name, tensor in self._owned_buffers()
+            (name, *_layout(tensor))
+            for name, tensor in (*self._owned_buffers(), *self._ring_buffers())
         )
 
     def _pack_arena(
         self,
         prepared: Any,
         chunk_positions: torch.Tensor,
-        echo_positions: torch.Tensor,
+        slot_index: int,
         host: torch.Tensor,
     ) -> None:
-        """Write both arena sections of a row plan into a pinned host
-        buffer: every per-row ``int64`` and ``bool`` vector the body reads,
-        each kind's rows in ascending step position."""
+        """Write the arena of a row plan into a pinned host buffer: every
+        per-row ``int64`` vector the body reads for the live CHUNK rows
+        ``chunk_positions``, in ascending step position, the output-slot
+        index and the rejection mask over the ``P_max`` step positions: set
+        at every other row of the step, each of which failed at planning."""
         assert self._pack is not None and self._positions is not None
         rows = int(prepared.rows)
         table = self._pack[:, :rows]
         table[F_BLOCK] = prepared.composed_indices
         table[F_POSITION] = self._positions[:rows]
         table[F_FRESH] = prepared.is_fresh
-        table[F_FILE] = prepared.is_file
-        table[F_REJECTED] = prepared.planned_rejection
         table[F_GEOMETRY] = prepared.geometry
         table[F_ADMITTED] = prepared.admitted_prompt
         table[F_PRIOR] = prepared.prior_prompt
@@ -985,38 +993,39 @@ class TransactionGraphBinding:
         table[F_ENDPOINT_MODE] = prepared.endpoint_mode
         table[F_ENDPOINT_THRESHOLD] = prepared.endpoint_threshold
         table[F_ENDPOINT_RESIDUE] = prepared.endpoint_residue
+        table[F_LABEL_CONFIDENCE] = prepared.label_confidence
         n, scalars = self.n, SCALAR_FIELDS * self.n
-        for section, positions in enumerate((chunk_positions, echo_positions)):
-            count = int(positions.numel())
-            if not count:
-                continue
-            row = host[section]
-            row[:scalars].view(SCALAR_FIELDS, n)[:, :count] = table.index_select(
-                1, positions
+        count = int(chunk_positions.numel())
+        if count:
+            host[:scalars].view(SCALAR_FIELDS, n)[:, :count] = table.index_select(
+                1, chunk_positions
             )
-            row[scalars:].view(n, BOOK_SLOTS)[:count] = (
-                prepared.initial_book.index_select(0, positions)
+            host[scalars : self._slot_offset].view(n, BOOK_SLOTS)[:count] = (
+                prepared.initial_book.index_select(0, chunk_positions)
             )
+        host[self._slot_offset] = int(slot_index)
+        rejection = host[self._rejection_offset :]
+        rejection.zero_()
+        rejection[:rows] = 1
+        if count:
+            rejection[chunk_positions] = 0
 
-    # @spec TXG-EXEC-006
+    # @spec TXG-EXEC-006, REG-STAGE-002
     def _upload_arena(
-        self,
-        prepared: Any,
-        chunk_positions: torch.Tensor,
-        echo_positions: torch.Tensor,
+        self, prepared: Any, chunk_positions: torch.Tensor, slot_index: int
     ) -> None:
-        """Pack both sections into one of the two pinned host buffers and
-        upload the whole arena with one host-to-device copy. A host buffer is
-        rewritten only after the event recorded after its previous upload has
-        completed."""
+        """Pack the arena into the next of the ``B + 1`` pinned host buffers
+        and upload it with one host-to-device copy. A host buffer is
+        rewritten only after the event recorded behind its previous upload
+        has completed; the host waits only when every buffer is pending."""
         assert self._arena is not None
-        index = self._step % 2
+        index = self._step % len(self._hosts)
         self._step += 1
         event = self._events[index]
-        if event is not None:
+        if event is not None and not event.query():
             event.synchronize()
         host = self._hosts[index]
-        self._pack_arena(prepared, chunk_positions, echo_positions, host)
+        self._pack_arena(prepared, chunk_positions, slot_index, host)
         self._arena.copy_(host, non_blocking=True)
         if event is None:
             event = torch.cuda.Event()
@@ -1025,51 +1034,58 @@ class TransactionGraphBinding:
 
     # -- the cell body --------------------------------------------------------
 
+    # @spec TXG-CELL-003, TXG-CHAIN-004
     def _run_cell(
         self,
-        kind: str,
         count: int,
         prepared: Any,
         pool_kwargs: Mapping[str, Any],
         encoder_transition: Any,
     ) -> None:
-        """One cell's work on the first ``count`` rows of its arena section:
-        gather the rows' inputs from the step static inputs, run the body
-        with the endpoint arguments (``endpoint_enabled`` true, as every
+        """One cell's work on the arena's first ``count`` rows, all CHUNK
+        rows: gather the rows' inputs from the step static inputs, run the
+        body with the endpoint arguments (``endpoint_enabled`` true, as every
         transaction of a real step runs), issue its prevalidated predicated
-        scatters and write the rows' outputs at their step positions. This is
+        scatters, write the rows' outputs into the output ring slot the arena
+        names at the rows' step positions, and write the rejected-row output
+        at every planning-failed row's step position by an elementwise select
+        on the arena's rejection mask over all ``P_max`` positions. This is
         what a cell captures, and what its eager reference and warm-ups
         run."""
         model = self._model
         config = model.config
+        ring = self._ring
         assert self._arena is not None and self._row_index is not None
-        n = self.n
-        section = self._arena[SECTION[kind]]
+        assert ring is not None, "the output ring did not reach the binding"
+        n, p_max = self.n, self.p_max
+        arena = self._arena
 
         def field(index: int) -> torch.Tensor:
-            return section[index * n : index * n + count]
+            return arena[index * n : index * n + count]
 
         positions = field(F_POSITION)
-        chunk = kind == CHUNK
         rows = self._row_index[:count]
+        book_start = SCALAR_FIELDS * n
         vectors = advance.RowVectors(
             composed_indices=field(F_BLOCK),
-            is_chunk=(self._all_true if chunk else self._all_false)[:count],
-            is_file=field(F_FILE) != 0,
+            is_chunk=self._all_true[:count],
             is_fresh=field(F_FRESH) != 0,
-            planned_rejection=field(F_REJECTED) != 0,
-            initial_book=section[SCALAR_FIELDS * n :].view(n, BOOK_SLOTS)[:count],
+            planned_rejection=self._all_false[:count],
+            label_confidence=field(F_LABEL_CONFIDENCE) != 0,
+            initial_book=arena[book_start : self._slot_offset].view(n, BOOK_SLOTS)[
+                :count
+            ],
             geometry=field(F_GEOMETRY),
             admitted_prompt=field(F_ADMITTED),
             prior_prompt=field(F_PRIOR),
             cadence_frames=field(F_CADENCE),
-            bucket_rows=(rows,) if chunk else (),
-            chunk_all=rows if chunk else self._row_index[:0],
-            # Only a CHUNK bucket reads the endpoint vectors.
-            endpoint_mode=field(F_ENDPOINT_MODE) if chunk else None,
-            endpoint_threshold=field(F_ENDPOINT_THRESHOLD) if chunk else None,
-            endpoint_residue=field(F_ENDPOINT_RESIDUE) if chunk else None,
+            bucket_rows=(rows,),
+            chunk_all=rows,
+            endpoint_mode=field(F_ENDPOINT_MODE),
+            endpoint_threshold=field(F_ENDPOINT_THRESHOLD),
+            endpoint_residue=field(F_ENDPOINT_RESIDUE),
         )
+        assert self._ids_static is not None and self._embeds_static is not None
         body = advance.model_rows_body(
             model.core,
             self._ids_static.index_select(0, positions),
@@ -1078,44 +1094,56 @@ class TransactionGraphBinding:
             vectors,
             **pool_kwargs,
             eou_token_id=int(config.eou_token_id),
-            adapter=model._emission_adapter,
             encoder_transition=encoder_transition,
             placeholder_id=int(config.audio_chunk_token_id),
-            park_id=int(config.eos_token_id),
-            capture=False,
-            native_burst_handoff=None,
-            file_carrier_id=int(config.file_carrier_token_id),
-            continuation_id=int(config.continuation_token_id),
         )
         for op in body.scatters:
             state_scatter.execute_masked_page_scatter_(
                 op.pool, op.scratch, op.blocks, op.row_status
             )
-        self._rows_step.index_copy_(0, positions, body.rows)
-        self._status_step.index_copy_(0, positions, body.status)
-        self._progress_step.index_copy_(0, positions, body.progress)
-        self._remaining_step.index_copy_(0, positions, body.queue_counts)
-
-    def _outputs(self, count: int) -> tuple[tuple[str, torch.Tensor], ...]:
-        return (
-            ("projection rows", self._rows_step[:count]),
-            ("row status", self._status_step[:count]),
-            ("progress", self._progress_step[:count]),
-            ("remaining queue counts", self._remaining_step[:count]),
+        slot = arena[self._slot_offset : self._slot_offset + 1]
+        rejected = arena[self._rejection_offset : self._rejection_offset + p_max] != 0
+        status_rejected = torch.full_like(
+            body.status[:1], advance.ROW_STATUS_PLANNED_REJECTION
         )
+        outputs = (
+            (ring.labels, body.labels, 0),
+            (ring.values, body.values, 0.0),
+            (ring.num_sampled, body.counts, 0),
+            (ring.failed, body.status != 0, True),
+            (ring.status, body.status, None),
+        )
+        for target, rows_out, rejected_value in outputs:
+            # The slot the arena names: read once, the CHUNK rows written at
+            # their positions, the rejected rows selected over P_max, written
+            # back once. Every other row keeps its bits.
+            current = target.index_select(0, slot)
+            current[0].index_copy_(0, positions, rows_out.to(target.dtype))
+            head = current[0, :p_max]
+            mask = rejected.view(p_max, *([1] * (head.dim() - 1)))
+            value = (
+                status_rejected.to(target.dtype)
+                if rejected_value is None
+                else torch.full_like(head[:1], rejected_value)
+            )
+            current[0, :p_max] = torch.where(mask, value, head)
+            target.index_copy_(0, slot, current)
+
+    def _outputs(self) -> tuple[tuple[str, torch.Tensor], ...]:
+        """The output ring's slot tensors, which a cell writes."""
+        return tuple(self._ring_buffers())
 
     # @spec TXG-CAP-005
-    def _capture_plan(self, kind: str, count: int, capacity: int) -> Any:
-        """The row plan of a cell's capture rows: every row on block 0 (the
-        null page) over an empty live set, the server's geometry,
-        alternating fresh and file bits (TXG-CAP-005). Only the structural
-        preflight's capture-only mode accepts it (TXG-CAP-017)."""
-        chunk = kind == CHUNK
+    def _capture_plan(self, count: int, capacity: int) -> Any:
+        """The row plan of a cell's capture rows: every row a CHUNK row on
+        block 0 (the null page) over an empty live set, the server's
+        geometry, alternating fresh bits (TXG-CAP-005). Each row is rejected
+        by its zero envelope header. Only the structural preflight's
+        capture-only mode accepts it (TXG-CAP-017)."""
         null_block = int(NULL_BLOCK_ID)
         fresh = [index % 2 == 0 for index in range(count)]
-        file = [index % 2 == 1 for index in range(count)]
         blocks = torch.full((count,), null_block, dtype=torch.int64)
-        deadlines = [index + 1 if chunk else 0 for index in range(count)]
+        deadlines = [index + 1 for index in range(count)]
         request_ids = tuple(f"txg-capture-{index}" for index in range(count))
         bindings = tuple(
             advance.PreparedRowBinding(
@@ -1126,12 +1154,12 @@ class TransactionGraphBinding:
                 prompt_index=0,
                 prior_prompt_index=0,
                 allow_prompt_transition=False,
-                is_chunk=chunk,
+                is_chunk=True,
                 ready_deadline_ns=deadlines[index],
             )
             for index in range(count)
         )
-        tier = self._model._decode_graph_binding.execution_tier(count) if chunk else 0
+        tier = self._model._decode_graph_binding.execution_tier(count)
         return advance.RowPlan(
             state_indices_d=torch.empty((0, 1), dtype=torch.int64),
             num_decodes=0,
@@ -1143,13 +1171,12 @@ class TransactionGraphBinding:
             live_block_ids=torch.zeros(0, dtype=torch.int64),
             geometry_id=torch.full((count,), self.geometry, dtype=torch.int64),
             prompt_index=torch.zeros(count, dtype=torch.int64),
-            is_chunk=torch.full((count,), chunk, dtype=torch.bool),
+            is_chunk=torch.ones(count, dtype=torch.bool),
             admission_generation=torch.ones(count, dtype=torch.int64),
             ready_deadline_ns=torch.tensor(deadlines, dtype=torch.int64),
             request_ids=request_ids,
             execution_tier=tier,
             bindings=bindings,
-            is_file=torch.tensor(file, dtype=torch.bool),
         )
 
     def _encoder_buffers(self) -> tuple[Any, ...]:
@@ -1171,50 +1198,44 @@ class TransactionGraphBinding:
     # @spec TXG-CELL-004
     def _signature(
         self,
-        kind: str,
         *,
         endpoint_enabled: bool,
-        capture: bool,
         tokens: tuple[Any, ...],
         carrier: tuple[Any, ...],
         pools: tuple[Any, ...],
         null_page: int,
-        adapter: Any,
+        row_bound: int,
         bucket: Any,
         encoder_transition: Any,
     ) -> tuple[tuple[str, Any], ...]:
         """Every structural input a cell's body bakes in, beyond its key
-        (geometry, kind, count). A row's endpoint policy and its
-        label-confidence opt-in are per-row device inputs, so a cell covers
-        every policy and opt-in it was not captured with. ``null_page`` is the row
-        plan's null block ID, the page a fresh row's zero-initial state is
-        gathered from (TXG-MASK-001)."""
-        fields: list[tuple[str, Any]] = [
+        (geometry, count). A row's endpoint policy and its label-confidence
+        opt-in are per-row device inputs, so a cell covers every policy and
+        opt-in it was not captured with. ``null_page`` is the row plan's null
+        block ID, the page a fresh row's zero-initial state is gathered from
+        (TXG-MASK-001). ``buffers`` holds the layouts of the step arena, the
+        step static inputs and the output ring, whose slot count is ``B``."""
+        return (
             ("endpoint_enabled", bool(endpoint_enabled)),
-            ("capture", bool(capture)),
             ("tokens", tokens),
             ("carrier", carrier),
             ("pools", pools),
             ("null_page", int(null_page)),
-            ("adapter", callable_identity(adapter)),
-        ]
-        if kind == CHUNK:
-            fields += [
-                (
-                    "decode",
-                    None
-                    if bucket is None
-                    else callable_identity(bucket.resolved.decode_fn),
-                ),
-                ("encoder_transition", callable_identity(encoder_transition)),
-                (
-                    "bucket_transition",
-                    None if bucket is None else callable_identity(bucket.transition),
-                ),
-                ("encoder_buffers", self._encoder_buffers()),
-            ]
-        fields.append(("buffers", self._buffer_layout))
-        return tuple(fields)
+            ("row_bound", int(row_bound)),
+            (
+                "decode",
+                None
+                if bucket is None
+                else callable_identity(bucket.resolved.decode_fn),
+            ),
+            ("encoder_transition", callable_identity(encoder_transition)),
+            (
+                "bucket_transition",
+                None if bucket is None else callable_identity(bucket.transition),
+            ),
+            ("encoder_buffers", self._encoder_buffers()),
+            ("buffers", self._buffer_layout),
+        )
 
     # -- capture --------------------------------------------------------------
 
@@ -1328,7 +1349,6 @@ class TransactionGraphBinding:
             "len_pools": list(roles.valid_length),
             "h_pool": roles.predictor_h,
             "c_pool": roles.predictor_c,
-            "queue_pool": roles.replay_queue,
             "book_pool": roles.replay_book,
             "frontend_raw_pool": roles.frontend_raw,
             "frontend_mel_pool": roles.frontend_mel,
@@ -1372,23 +1392,22 @@ class TransactionGraphBinding:
     # @spec TXG-CELL-007
     def _cell_program(
         self,
-        kind: str,
         count: int,
         *,
         capacity: int,
         resident: Any,
         pools: tuple[Any, ...],
     ) -> _CellProgram:
-        """What the cell at ``(kind, count)`` runs: the prepare phase's
-        output for its capture row plan over pools of ``capacity`` pages
-        (layout ``resident``, signature layouts ``pools``), with each nested
-        launch site bound to its dispatcher, and the cell's signature. Host
-        only: it reads no device memory and launches nothing."""
+        """What the cell at ``count`` runs: the prepare phase's output for its
+        capture row plan over pools of ``capacity`` pages (layout
+        ``resident``, signature layouts ``pools``), with each nested launch
+        site bound to its dispatcher, and the cell's signature. Host only: it
+        reads no device memory and launches nothing."""
         model = self._model
         config = model.config
-        chunk = kind == CHUNK
-        plan = self._capture_plan(kind, count, capacity)
+        plan = self._capture_plan(count, capacity)
         served_transition = model._encoder_execution.transition
+        assert self._ids_static is not None and self._embeds_static is not None
         prepared = advance.prepare_model_rows(
             model.core,
             self._ids_static[:count],
@@ -1399,86 +1418,77 @@ class TransactionGraphBinding:
             eou_token_id=int(config.eou_token_id),
             encoder_transition=served_transition,
             bucket_transition=None,
-            has_commit_sink=False,
-            capture=False,
+            row_bound=int(model.row_bound),
             graph_covers_decode=model._decode_graph_binding is not None,
             memory_profile=False,
-            file_carrier_id=int(config.file_carrier_token_id),
-            continuation_id=int(config.continuation_token_id),
             geometry_order=None,
             capture_only=True,
         )
-        bucket = prepared.buckets[0] if chunk else None
+        bucket = prepared.buckets[0]
         signature = self._signature(
-            kind,
             endpoint_enabled=prepared.endpoint_enabled,
-            capture=False,
             tokens=self._tokens,
             carrier=(self.hidden, CARRIER_DTYPE),
             pools=pools,
             null_page=plan.null_block_id,
-            adapter=model._emission_adapter,
+            row_bound=int(model.row_bound),
             bucket=bucket,
             encoder_transition=served_transition,
         )
-        tier = encoder_size = None
-        encoder_transition = served_transition
-        if bucket is not None:
-            tier = int(plan.execution_tier)
-            # Each nested launch site sees the eager mode through the flat
-            # capture's context variable and then runs over its binding's own
-            # storage and padding, so the cell records the nested kernels and
-            # no nested graph launch.
-            decode = _nested_launch(
-                bucket.resolved.decode_fn,
-                model._decode_graph_binding.uncaptured_decode_fn(
-                    geometry=self.geometry, tier=tier
+        tier = int(plan.execution_tier)
+        # Each nested launch site sees the eager mode through the flat
+        # capture's context variable and then runs over its binding's own
+        # storage and padding, so the cell records the nested kernels and
+        # no nested graph launch.
+        decode = _nested_launch(
+            bucket.resolved.decode_fn,
+            model._decode_graph_binding.uncaptured_decode_fn(
+                geometry=self.geometry, tier=tier
+            ),
+        )
+        # The encoder's nested transition runs the entry the option-off
+        # transaction replays for ``count`` CHUNK rows, at its capture size
+        # with the same masked rows (TXG-CAP-003).
+        uncaptured = model._encoder_execution.uncaptured_transition(
+            geometry=self.geometry, count=count
+        )
+        encoder_size = int(uncaptured.capture_size)
+        encoder_transition = _nested_launch(served_transition, uncaptured)
+        prepared = dataclasses.replace(
+            prepared,
+            buckets=(
+                dataclasses.replace(
+                    bucket,
+                    resolved=dataclasses.replace(bucket.resolved, decode_fn=decode),
                 ),
-            )
-            # The encoder's nested transition runs the entry the option-off
-            # transaction replays for ``count`` CHUNK rows, at its capture size
-            # with the same masked rows (TXG-CAP-003).
-            uncaptured = model._encoder_execution.uncaptured_transition(
-                geometry=self.geometry, count=count
-            )
-            encoder_size = int(uncaptured.capture_size)
-            encoder_transition = _nested_launch(served_transition, uncaptured)
-            prepared = dataclasses.replace(
-                prepared,
-                buckets=(
-                    dataclasses.replace(
-                        bucket,
-                        resolved=dataclasses.replace(bucket.resolved, decode_fn=decode),
-                    ),
-                ),
-            )
+            ),
+        )
         return _CellProgram(prepared, encoder_transition, signature, tier, encoder_size)
 
     # @spec TXG-CAP-001, TXG-CAP-004, TXG-CAP-005, TXG-CAP-009, TXG-CAP-018
     # @spec TXG-CELL-001
-    def _capture_cell(self, work: _CaptureWork, kind: str, count: int) -> None:
+    def _capture_cell(self, work: _CaptureWork, count: int) -> None:
         """Capture one cell: an eager reference of the body on its rejected
         capture rows (launching the nested segment graphs), three warm-ups
         and the capture with the nested bindings running eagerly, and one
-        validation replay. The replay's outputs must equal the reference's
-        bit for bit, and block 0 (the null page, the only page the capture
-        rows name) of every component pool must equal the snapshot taken
-        before the call. Only then is the cell published."""
+        validation replay. The capture rows write output ring slot 0, which
+        no step reads before it writes it. The replay's outputs must equal
+        the reference's bit for bit, and block 0 (the null page, the only
+        page the capture rows name) of every component pool must equal the
+        snapshot taken before the call. Only then is the cell published."""
         import vllm.compilation.cudagraph_pool as cudagraph_pool
 
         config = self._model.config
         call = work.call
-        key = (self.geometry, kind, count)
-        chunk = kind == CHUNK
+        key = (self.geometry, CHUNK, count)
         self._phase_cell = key
         self._phase = PHASE_REFERENCE
+        assert self._ids_static is not None and self._embeds_static is not None
         # The capture rows' inputs: the stream carrier token and a zero
-        # envelope header. A CHUNK row is rejected by its header and any
-        # other row by its token, whatever page it gathers.
+        # envelope header, which rejects every row whatever page it gathers.
         self._ids_static[:count].fill_(int(config.audio_chunk_token_id))
         self._embeds_static[:count].zero_()
         program = self._cell_program(
-            kind,
             count,
             capacity=work.capacity,
             resident=work.resident,
@@ -1488,29 +1498,27 @@ class TransactionGraphBinding:
             ),
         )
         prepared = program.prepared
-        positions = torch.arange(count, dtype=torch.int64)
-        empty = positions[:0]
-        self._upload_arena(
-            prepared, positions if chunk else empty, empty if chunk else positions
-        )
+        self._upload_arena(prepared, torch.arange(count, dtype=torch.int64), 0)
 
         def run() -> None:
             self._run_cell(
-                kind, count, prepared, work.pool_kwargs, program.encoder_transition
+                count, prepared, work.pool_kwargs, program.encoder_transition
             )
 
         run()
-        expected = [(name, value.clone()) for name, value in self._outputs(count)]
+        expected = [(name, value.clone()) for name, value in self._outputs()]
         self._phase = PHASE_WARMUPS
         with advance.flat_capture():
             for _ in range(3):
                 run()
-        # Until the validation replay writes them, the outputs hold no value
-        # an earlier run left.
-        self._rows_step[:count].fill_(float("nan"))
-        self._status_step[:count].fill_(-1)
-        self._progress_step[:count].fill_(-1)
-        self._remaining_step[:count].fill_(-1)
+        # Until the validation replay writes them, the capture rows of slot 0
+        # hold no value an earlier run left.
+        ring = self._ring
+        ring.labels[0, :count].fill_(-1)
+        ring.values[0, :count].fill_(float("nan"))
+        ring.num_sampled[0, :count].fill_(-1)
+        ring.failed[0, :count].fill_(False)
+        ring.status[0, :count].fill_(-1)
         self._phase = PHASE_CAPTURE
         self._graphs.append(torch.cuda.CUDAGraph())
         with (
@@ -1532,7 +1540,7 @@ class TransactionGraphBinding:
                     "the reference and the validation replay store no page"
                 )
         for (name, reference), (_name, actual) in zip(
-            expected, self._outputs(count), strict=True
+            expected, self._outputs(), strict=True
         ):
             if not _same_bits(reference, actual):
                 raise RuntimeError(
@@ -1554,9 +1562,10 @@ class TransactionGraphBinding:
         """The transaction-graph part of one ``capture_cudagraphs`` call,
         after its segment graphs: pool access through core's state-group
         layout (TXG-CAP-008), the binding-owned buffers, the scatter warm-up,
-        the ``2N`` cells largest first (chunk cells, then echo cells), then
-        the charged margin (profiling call) or the memory comparison (serving
-        call). ``call`` is ``graph_memory.CaptureCall``.
+        the ``N`` cells largest first, then the charged margin (profiling
+        call) or the memory comparison (serving call). ``call`` is
+        ``graph_memory.CaptureCall``, which carries the model state's output
+        ring the cells write (REG-RING-008).
 
         A failure here raises an error chained from the original that names
         the phase and the figures; the caller discards what the call created
@@ -1574,28 +1583,35 @@ class TransactionGraphBinding:
             with self._on_stream(call.stream):
                 self._pool_access(work)
                 self._phase = PHASE_BUFFERS
+                ring = getattr(call, "output_ring", None)
+                if ring is None:
+                    raise RuntimeError(
+                        "the capture call carries no output ring: the model "
+                        "state allocates it in prepare_execution_memory, before "
+                        "any capture (REG-RING-008)"
+                    )
+                self._ring = ring
                 self._allocate_buffers(call.device)
                 work.transaction_before = self._reading(work)
                 self._phase = PHASE_WARMUP
                 self._scatter_warmup(work)
                 kind_before = self._reading(work)
                 kind_totals: dict[str, int | None] = {}
-                for kind in KINDS:
-                    before = kind_before
-                    for count in range(self.n, 0, -1):
-                        self._capture_cell(work, kind, count)
-                        after = self._reading(work)
-                        work.cells.append(
-                            {
-                                "geometry": self.geometry,
-                                "kind": kind,
-                                "count": count,
-                                "growth": graph_memory.retained(before, after),
-                            }
-                        )
-                        before = after
-                    kind_totals[kind] = graph_memory.retained(kind_before, before)
-                    kind_before = before
+                before = kind_before
+                for count in range(self.n, 0, -1):
+                    self._capture_cell(work, count)
+                    after = self._reading(work)
+                    work.cells.append(
+                        {
+                            "geometry": self.geometry,
+                            "kind": CHUNK,
+                            "count": count,
+                            "growth": graph_memory.retained(before, after),
+                        }
+                    )
+                    before = after
+                kind_totals[CHUNK] = graph_memory.retained(kind_before, before)
+                kind_before = before
                 self._phase_cell = None
                 transaction_after = kind_before
                 buffers = self._encoder_buffers()
@@ -1715,15 +1731,14 @@ class TransactionGraphBinding:
                 "the device memory left after the captures, which includes the "
                 "transaction graphs and segment graphs (%s; %s). The serving "
                 "capture retains call total %s (segment graphs %s; transaction "
-                "graphs %s: chunk cells %s, echo cells %s).",
+                "graphs %s in %d cells).",
                 self._name(),
                 record[R_REASON],
                 record[R_SIZING],
                 graph_memory.format_bytes(serving_total),
                 graph_memory.format_bytes(call.segment_total),
-                graph_memory.format_bytes(figures[R_TXN_TOTAL]),
                 graph_memory.format_bytes(totals[CHUNK]),
-                graph_memory.format_bytes(totals[ECHO]),
+                len(self.cells),
             )
         else:
             totals = figures[R_KIND_TOTALS]
@@ -1732,16 +1747,15 @@ class TransactionGraphBinding:
                 "charged to the budget (%s): no profiling capture ran in this "
                 "worker, and none was required (%s; KV-cache sizing %s). The "
                 "serving capture retains call total %s (segment graphs %s; "
-                "transaction graphs %s: chunk cells %s, echo cells %s); the "
-                "budget must leave room for them.",
+                "transaction graphs %s in %d cells); the budget must leave room "
+                "for them.",
                 self._name(),
                 record[R_REASON],
                 record[R_SIZING],
                 graph_memory.format_bytes(serving_total),
                 graph_memory.format_bytes(call.segment_total),
-                graph_memory.format_bytes(figures[R_TXN_TOTAL]),
                 graph_memory.format_bytes(totals[CHUNK]),
-                graph_memory.format_bytes(totals[ECHO]),
+                len(self.cells),
             )
         self._constants = process_constants(self._model.core)
         self._verify = self._verification_values()
@@ -1900,6 +1914,7 @@ class TransactionGraphBinding:
                 logger.debug("a cell graph could not be reset", exc_info=True)
         del graphs
         self._release_buffers()
+        self._ring = None
         self._encoder_modules = None
         margin, self._margin = self._margin, None
         if margin is not None:
@@ -1962,7 +1977,6 @@ class TransactionGraphBinding:
     def _callable_identities(self) -> dict[str, Any]:
         model = self._model
         identities: dict[str, Any] = {
-            "adapter": callable_identity(model._emission_adapter),
             "encoder_transition": callable_identity(
                 model._encoder_execution.transition
             ),
@@ -1983,6 +1997,7 @@ class TransactionGraphBinding:
         named: list[tuple[str, torch.Tensor]] = [
             (f"binding {name}", tensor) for name, tensor in self._owned_buffers()
         ]
+        named += self._ring_buffers()
         named += [(f"parameter {name}", p) for name, p in model.named_parameters()]
         named += [(f"buffer {name}", b) for name, b in model.named_buffers()]
         decoder = model._decode_graph_binding
@@ -2091,7 +2106,7 @@ class TransactionGraphBinding:
                 "the projected resident layout of the transaction roles "
                 f"differs from the captured one (roles {roles[:4]})"
             )
-        # 3. all 2N cells hold their graphs, and the callable identities
+        # 3. all N cells hold their graphs, and the callable identities
         for key in cell_keys(self.n, self.geometry):
             cell = self.cells.get(key)
             if cell is None or cell.graph is None:
@@ -2144,34 +2159,33 @@ class TransactionGraphBinding:
 
     # @spec TXG-EXEC-001, TXG-EXEC-002, TXG-EXEC-003, TXG-EXEC-004, TXG-EXEC-010
     # @spec TXG-EXEC-013, TXG-EXEC-014, TXG-EXEC-015, TXG-TXN-009, TXG-COV-003
-    # @spec TXG-COV-005, TXG-COV-012, TXG-QC-002, TXG-FAIL-002, TXG-FAIL-003
-    # @spec TXG-LIFE-013, TXG-MEM-014, TXG-MEM-015
+    # @spec TXG-COV-005, TXG-COV-012, TXG-FAIL-002, TXG-FAIL-003
+    # @spec TXG-LIFE-013, TXG-MEM-014, TXG-MEM-015, REG-RING-004
     def execute(
         self,
         core: Any,
         input_ids: torch.Tensor,
         inputs_embeds: torch.Tensor,
         plan: Any,
+        *,
+        output: Any,
         **transaction: Any,
-    ) -> torch.Tensor | None:
-        """Run a scheduled step's transaction from the serving cells.
+    ) -> bool | None:
+        """Run a scheduled step's transaction from the serving cells, writing
+        the step's output ring slot ``output``.
 
-        Takes ``advance.advance_model_rows``'s arguments. Returns the escaped
-        row tensor of a covered step, or ``None`` after counting the step's
-        fallback, for the caller to run the option-off transaction.
+        Takes ``advance.advance_model_rows``'s arguments. Returns ``True``
+        for a covered step, or ``None`` after counting the step's fallback,
+        for the caller to run the option-off transaction.
 
         The order is fixed: the failed latch; verification; the process
         constants; classification; the prepare phase over the whole row plan;
-        each needed cell's signature and graph object; the arena upload and
-        the static-input copies; the escaped row tensor; the one commit
-        reservation; the chunk cell's launch, then the echo cell's; the
-        escaped-row copy, the commit stage and the counters. A failure before
-        the first launch propagates with every resident page unchanged and
-        the reservation cancelled, without latching, unless that cancel
-        itself raises, which latches. From the first launch on a failure
-        latches the binding and cancels the reservation, which a stage that
-        raised before publishing leaves cancellable. It issues every device
-        operation on the current stream and reads no memory statistic.
+        the needed cell's signature and graph object; the arena upload (with
+        the slot index) and the static-input copies; the cell's launch; the
+        counters. A failure before the launch propagates with every resident
+        page unchanged, without latching. From the launch on a failure
+        latches the binding. It issues every device operation on the current
+        stream and reads no memory statistic.
         """
         if self.failed:
             raise RuntimeError(LATCHED)
@@ -2193,15 +2207,23 @@ class TransactionGraphBinding:
             geometry_index=self.geometry,
             has_graph=self._has_graph,
             memory_profile=bool(transaction.get("memory_profile", False)),
-            native_burst=transaction.get("native_burst_handoff") is not None,
         )
-        shape = (step.chunk_count, step.echo_count)
-        self._histogram[shape] = self._histogram.get(shape, 0) + 1
+        self._histogram[step.chunk_count] = self._histogram.get(step.chunk_count, 0) + 1
         if step.reason is not None:
             self._count_fallback(step.reason, step.kind, step.count)
             self._prologue_seconds += time.perf_counter() - started
             return None
-        commit_sink = transaction.get("commit_sink")
+        ring = self._ring
+        if (
+            ring is None
+            or output is None
+            or not 0 <= int(output.index) < int(ring.num_slots)
+            or output.labels.data_ptr() != ring.labels[int(output.index)].data_ptr()
+        ):
+            raise ValueError(
+                f"{KEY}: a covered step's output is not a slot of the output "
+                "ring the cells were captured over"
+            )
         pool_kwargs = {
             name: transaction[name]
             for name in (
@@ -2210,7 +2232,6 @@ class TransactionGraphBinding:
                 "len_pools",
                 "h_pool",
                 "c_pool",
-                "queue_pool",
                 "book_pool",
                 "frontend_raw_pool",
                 "frontend_mel_pool",
@@ -2221,6 +2242,7 @@ class TransactionGraphBinding:
         # (TXG-COV-012); a caller that omits them gets a transaction with
         # ``endpoint_enabled`` false, which no cell's signature matches.
         pool_kwargs["endpoint_book_pool"] = transaction.get("endpoint_book_pool")
+        row_bound = int(transaction["row_bound"])
         prepared = advance.prepare_model_rows(
             core,
             input_ids,
@@ -2231,12 +2253,9 @@ class TransactionGraphBinding:
             eou_token_id=transaction.get("eou_token_id"),
             encoder_transition=transaction.get("encoder_transition"),
             bucket_transition=transaction.get("bucket_transition"),
-            has_commit_sink=commit_sink is not None,
-            capture=bool(transaction.get("capture", False)),
+            row_bound=row_bound,
             graph_covers_decode=bool(transaction.get("graph_covers_decode", False)),
             memory_profile=False,
-            file_carrier_id=transaction.get("file_carrier_id"),
-            continuation_id=transaction.get("continuation_id"),
             geometry_order=transaction.get("geometry_order"),
         )
         population = step.population
@@ -2245,128 +2264,64 @@ class TransactionGraphBinding:
                 f"a step of {population} rows exceeds the largest step "
                 f"population {self.p_max} the transaction graphs were built for"
             )
-        chunk_positions, echo_positions = _section_positions(plan)
-        # The signature of each needed cell, before any upload.
-        section_rows = {CHUNK: chunk_positions, ECHO: echo_positions}
-        tokens = (
-            transaction.get("placeholder_id"),
-            transaction.get("park_id"),
-            transaction.get("file_carrier_id"),
-            transaction.get("continuation_id"),
-        )
+        # The signature of the needed cell, before any upload.
         carrier = (int(inputs_embeds.shape[1]), inputs_embeds.dtype)
         pools = tuple(
             _layout(pool) for pool in advance.resident_pool_sequence(**pool_kwargs)
         )
         bucket = prepared.buckets[0] if len(prepared.buckets) == 1 else None
-        cells = [self.cells[key] for key in step.cells]
-        for cell in cells:
-            signature = self._signature(
-                cell.kind,
-                endpoint_enabled=prepared.endpoint_enabled,
-                capture=bool(transaction.get("capture", False)),
-                tokens=tokens,
-                carrier=carrier,
-                pools=pools,
-                null_page=plan.null_block_id,
-                adapter=transaction.get("adapter"),
-                bucket=bucket,
-                encoder_transition=transaction.get("encoder_transition"),
-            )
-            field = _first_difference(cell.signature, signature)
-            if field is not None:
-                self._count_fallback("signature", cell.kind, cell.count)
-                if (cell.kind, field) not in self._warned:
-                    self._warned.add((cell.kind, field))
-                    logger.warning(
-                        "Nemotron transaction graphs (%s): a step's structural "
-                        "input %r differs from the captured signature of the "
-                        "%s cells; such steps run as the option-off "
-                        "transaction and are counted as signature fallbacks",
-                        self._name(),
-                        field,
-                        cell.kind,
-                    )
-                self._prologue_seconds += time.perf_counter() - started
-                return None
-        # Each needed cell's graph object: lost after classification is
-        # worker-fatal.
-        for cell in cells:
-            if cell.graph is None:
-                self.failed = True
-                raise RuntimeError(
-                    f"{KEY}: the {cell.kind} cell at count {cell.count} lost "
-                    "its graph after the step was classified as covered. " + LATCHED
+        (cell,) = [self.cells[key] for key in step.cells]
+        signature = self._signature(
+            endpoint_enabled=prepared.endpoint_enabled,
+            tokens=(transaction.get("placeholder_id"),),
+            carrier=carrier,
+            pools=pools,
+            null_page=plan.null_block_id,
+            row_bound=row_bound,
+            bucket=bucket,
+            encoder_transition=transaction.get("encoder_transition"),
+        )
+        field = _first_difference(cell.signature, signature)
+        if field is not None:
+            self._count_fallback("signature", cell.kind, cell.count)
+            if (cell.kind, field) not in self._warned:
+                self._warned.add((cell.kind, field))
+                logger.warning(
+                    "Nemotron transaction graphs (%s): a step's structural "
+                    "input %r differs from the captured signature of the "
+                    "cells; such steps run as the option-off transaction and "
+                    "are counted as signature fallbacks",
+                    self._name(),
+                    field,
                 )
-        self._upload_arena(prepared, chunk_positions, echo_positions)
+            self._prologue_seconds += time.perf_counter() - started
+            return None
+        # The needed cell's graph object: lost after classification is
+        # worker-fatal.
+        if cell.graph is None:
+            self.failed = True
+            raise RuntimeError(
+                f"{KEY}: the cell at count {cell.count} lost its graph after "
+                "the step was classified as covered. " + LATCHED
+            )
+        chunk_positions = live_chunk_rows(plan).nonzero(as_tuple=True)[0]
+        self._upload_arena(prepared, chunk_positions, int(output.index))
+        assert self._ids_static is not None and self._embeds_static is not None
         self._ids_static[:population].copy_(input_ids)
         self._embeds_static[:population].copy_(inputs_embeds)
-        escaped = torch.empty(
-            (population, int(inputs_embeds.shape[1])),
-            dtype=inputs_embeds.dtype,
-            device=inputs_embeds.device,
-        )
-        cancel: Callable[[], None] | None = None
-        stage: Callable[[torch.Tensor], None] | None = None
-        if commit_sink is not None:
-            # One reservation covers all P rows, in row order; the sink's
-            # resident wrapper re-reads the rows' component pools first.
-            reservation = commit_sink.reserve(
-                advance.CommitPlan(
-                    bindings=plan.bindings,
-                    capture=None,
-                    records=(),
-                    progress=self._progress_step[:population],
-                    queue_counts=self._remaining_step[:population],
-                )
-            )
-            cancel = getattr(reservation, "cancel", None)
-            if not callable(cancel):
-                raise ValueError("commit sink returned a reservation without cancel()")
-            try:
-                stage = getattr(reservation, "stage", None)
-            except BaseException:
-                self._cancel_before_launch(cancel)
-                raise
-            if not callable(stage):
-                self._cancel_before_launch(cancel)
-                raise ValueError("commit sink returned a reservation without stage()")
         self._prologue_seconds += time.perf_counter() - started
         try:
-            for cell in cells:
-                cell.graph.replay()
-            escaped.copy_(self._rows_step[:population])
-            if stage is not None:
-                stage(self._status_step[:population])
-            # The counters, after the stage; a failure here latches like any
-            # other failure from the first launch on.
-            for cell in cells:
-                self._replays[cell.key] = self._replays.get(cell.key, 0) + 1
-            self._covered["split" if len(cells) == 2 else "one_kind"] += 1
+            cell.graph.replay()
+            # The counters, after the launch; a failure here latches like any
+            # other failure from the launch on.
+            self._replays[cell.key] = self._replays.get(cell.key, 0) + 1
+            self._covered += 1
         except BaseException:
-            # The first launch may already have scattered: no retry, no
-            # fallback of either kind, and this worker is not reused. A stage
-            # that raised before it published the reservation left it
-            # cancellable; after a successful stage the cancel is a no-op.
-            self.failed = True
-            if cancel is not None:
-                try:
-                    cancel()
-                except BaseException:  # noqa: BLE001 - the worker is not reused
-                    logger.debug("the reservation was not cancelled", exc_info=True)
-            raise
-        return escaped
-
-    def _cancel_before_launch(self, cancel: Callable[[], None]) -> None:
-        """Cancel the held reservation of a step that fails before its first
-        launch. No page was written, so the binding does not latch, unless
-        the cancel itself raises: the reservation is then unresolved, and the
-        binding latches and propagates that failure as worker-fatal."""
-        try:
-            cancel()
-        except BaseException:
+            # The launch may already have scattered: no retry, no fallback,
+            # and this worker is not reused.
             self.failed = True
             raise
+        return True
 
 
 def _nested_launch(captured: Any, uncaptured: Any) -> Any:
@@ -2435,7 +2390,6 @@ def transaction_graph_counters(worker_or_model: Any) -> dict[str, Any]:
 
 __all__ = [
     "CHUNK",
-    "ECHO",
     "Cell",
     "Classification",
     "TransactionGraphBinding",

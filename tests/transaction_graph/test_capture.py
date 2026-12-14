@@ -30,7 +30,6 @@ from support.txg_api import CAPTURE_ONLY_KEYWORD, Record, Sizing
 
 from vllm_nemotron_asr_streaming.nemotron_asr.advance import (
     ROW_STATUS_ENVELOPE,
-    ROW_STATUS_ROLE_MISMATCH,
 )
 
 pytestmark = pytest.mark.engine
@@ -51,6 +50,18 @@ def cell_windows(env, mark):
         elif name == "cuda.graph.capture_end":
             ends.append(i)
     return list(zip(begins, ends, strict=True))
+
+
+#: The row mask of the replay book's scatter: 1 skips a row that names the
+#: null page or failed at planning (every other scatter carries the row's
+#: status).
+BOOK_SKIP = 1
+
+
+def row_rejected(status: int) -> bool:
+    """A scatter's row mask for a capture row: the envelope bit of the zero
+    header (a status-carrying scatter) or the replay book's skip flag."""
+    return bool(status & ROW_STATUS_ENVELOPE) or status == BOOK_SKIP
 
 
 def pool_snapshot(bindings):
@@ -171,11 +182,6 @@ def test_chunk_cells_nest_the_encoder_at_its_capture_size(on_cpu, monkeypatch, v
             assert record["mode"] == spy.eager_mode, (count, record["mode"])
             assert (record["live"], record["size"]) == (count, size), record
             assert spy.masked_rows_hold_the_mask(record), (count, record["masked"])
-    assert all(
-        cell.encoder_size is None
-        for key, cell in binding.cells.items()
-        if key[1] == "echo"
-    )
 
 
 # @spec TXG-CELL-005, TXG-CAP-003
@@ -350,7 +356,7 @@ def test_each_cell_runs_reference_three_warm_ups_capture_and_one_validation_repl
     mark = len(env.events)
     run.core.serving_capture()
     windows = cell_windows(env, mark)
-    assert len(windows) == 2 * env.n
+    assert len(windows) == env.n
     for index, ((start, begin), (_, end)) in enumerate(
         zip(windows_before(env, mark, windows), windows, strict=True)
     ):
@@ -368,15 +374,15 @@ def test_each_cell_runs_reference_three_warm_ups_capture_and_one_validation_repl
             e for e in env.events[end:following] if e == ("cuda.graph.replay", graph)
         ]
         assert len(replays) == 1, f"cell {index}: {len(replays)} validation replays"
-    # chunk cells: the eager reference launches the nested segment graphs
-    for index, (start, begin) in enumerate(windows_before(env, mark, windows)[: env.n]):
+    # the eager reference launches the nested segment graphs
+    for index, (start, begin) in enumerate(windows_before(env, mark, windows)):
         assert any(e[0] == "replay" for e in env.events[start:begin]), (
             f"chunk cell {index}: no eager reference through the nested graphs"
         )
     assert published_early == [], "a cell was published before its validation replay"
     binding = txg_api.binding_of(env.model)
     published = [c.graph for c in binding.cells.values()]
-    assert len(published) == 2 * env.n
+    assert len(published) == env.n
     assert all(g is not None and g.captured for g in published), "a cell is unpublished"
 
 
@@ -398,6 +404,74 @@ def test_a_validation_replay_that_changes_block_zero_fails_the_capture(on_cpu):
     error = h.call_with(run.core.serving_capture)
     assert error is not None, "a mismatching validation replay published its cell"
     assert PAGE_MISMATCH.search(t.text(error)), t.text(error)
+    assert t.fake_graph_count(env) == 0
+
+
+# @spec TXG-CAP-004, TXG-CAP-008
+def test_a_validation_replay_that_changes_the_ring_slot_fails_the_capture(on_cpu):
+    """The validation replay's outputs, the rows of the output ring slot the
+    capture rows write, must equal the eager reference's bit for bit: a
+    replay that leaves another value in slot 0 fails the capture, and no
+    cell is published."""
+    run = on_cpu(n=2)
+    env = run.env
+    ready_to_capture(run)
+
+    def corrupt(graph):
+        env.state._ring.status[0, :1].fill_(0x55)
+
+    env.fake.on_replay = corrupt
+    error = h.call_with(run.core.serving_capture)
+    assert error is not None, "a mismatching validation replay published its cell"
+    assert "validation replay" in t.text(error), t.text(error)
+    assert t.fake_graph_count(env) == 0
+
+
+# @spec TXG-CAP-005, REG-RING-008
+def test_capture_rows_write_ring_slot_zero_and_no_other_slot(on_cpu):
+    """The capture rows are rejected by their zero envelope headers and write
+    slot 0 of the output ring the model state passes in the capture call: the
+    last cell (count 1) leaves its row failed, with no label, and the ring's
+    dummy slot stays untouched."""
+    from vllm_nemotron_asr_streaming.nemotron_asr.advance import ROW_STATUS_ENVELOPE
+
+    run = on_cpu(n=2)
+    env = run.env
+    ready_to_capture(run)
+    run.core.serving_capture()
+    ring = env.state._ring
+    assert int(ring.num_sampled[0, 0]) == 0
+    assert bool(ring.failed[0, 0])
+    assert int(ring.status[0, 0]) & ROW_STATUS_ENVELOPE
+    dummy = ring.num_slots
+    assert not ring.status[dummy].any() and not ring.failed[dummy].any()
+
+
+# @spec TXG-CAP-008, REG-RING-008
+def test_a_capture_call_without_the_output_ring_raises(on_cpu, monkeypatch):
+    """The cells write the model state's output ring, which the capture call
+    carries (``CaptureCall.output_ring``): the model state passes it, and a
+    call without it fails before any buffer or graph is created."""
+    import dataclasses
+
+    from support import txg_api
+
+    run = on_cpu(n=2)
+    env = run.env
+    ready_to_capture(run)
+    binding = txg_api.binding_of(env.model)
+    real = binding.capture
+    seen = []
+
+    def capture(call):
+        seen.append(call.output_ring)
+        return real(dataclasses.replace(call, output_ring=None))
+
+    monkeypatch.setattr(binding, "capture", capture)
+    error = h.call_with(run.core.serving_capture)
+    assert seen and seen[0] is env.state._ring, "the model state passed no ring"
+    assert error is not None, "a capture call without the output ring passed"
+    assert "output ring" in t.text(error), t.text(error)
     assert t.fake_graph_count(env) == 0
 
 
@@ -444,15 +518,14 @@ def test_the_call_compares_and_addresses_no_page_but_block_zero(on_cpu):
     env.fake.on_replay = change_another_page
     error = h.call_with(run.core.serving_capture)
     assert error is None, ("a change outside block 0 failed the capture", error)
-    assert t.fake_graph_count(env) == 2 * env.n
+    assert t.fake_graph_count(env) == env.n
 
 
 # @spec TXG-CAP-005
 def test_capture_rows_all_name_block_zero_and_are_all_rejected(on_cpu):
     """Every capture row of a cell at count ``k`` names block 0, the only
     page core guarantees backed at a capture, ``k`` times; every row is
-    rejected (a CHUNK row by its zero envelope header, an echo row by the
-    stream carrier token), so no page is stored."""
+    rejected by its zero envelope header, so no page is stored."""
     run = on_cpu(n=3, max_num_seqs=3)
     env = run.env
     ready_to_capture(run)
@@ -465,16 +538,18 @@ def test_capture_rows_all_name_block_zero_and_are_all_rejected(on_cpu):
     for (kind, count), (begin, end) in zip(order, windows, strict=True):
         scatters = [e[1] for e in env.events[begin:end] if e[0] == "scatter"]
         assert scatters, f"{kind} cell {count}: no predicated scatter captured"
-        expected = ROW_STATUS_ENVELOPE if kind == "chunk" else ROW_STATUS_ROLE_MISMATCH
         for call in scatters:
             assert call["rows"] == count, (kind, count, call)
             assert call["pages"] == [0] * count, (kind, count, call)
-            assert all(s & expected for s in call["status"]), (kind, count, call)
+            assert all(row_rejected(s) for s in call["status"]), (kind, count, call)
+        assert any(
+            all(s & ROW_STATUS_ENVELOPE for s in call["status"]) for call in scatters
+        ), f"{kind} cell {count}: no scatter carries the envelope rejection"
     assert_pools_equal(before, pool_snapshot(run.core.serving_bindings))
 
 
 # @spec TXG-CAP-005
-def test_capture_rows_alternate_their_fresh_and_file_bits(on_cpu, monkeypatch):
+def test_capture_rows_alternate_their_fresh_bits(on_cpu, monkeypatch):
     run = on_cpu(n=3, max_num_seqs=3)
     env = run.env
     ready_to_capture(run)
@@ -490,12 +565,11 @@ def test_capture_rows_alternate_their_fresh_and_file_bits(on_cpu, monkeypatch):
             e[1] for e in env.events[start:begin] if e[0] == "phase.prepare_model_rows"
         ]
         assert plans and plans[-1] is not None, f"{kind} {count}: no capture-row plan"
-        fresh, file = t.row_bits(plans[-1])
-        assert len(fresh) == len(file) == count, (kind, count, fresh, file)
-        for bits in (fresh, file):
-            assert all(a != b for a, b in zip(bits, bits[1:])), (kind, count, bits)
+        fresh = t.row_bits(plans[-1])
+        assert len(fresh) == count, (kind, count, fresh)
+        assert all(a != b for a, b in zip(fresh, fresh[1:])), (kind, count, fresh)
         if count >= 2:
-            assert set(fresh) == set(file) == {True, False}, (kind, count)
+            assert set(fresh) == {True, False}, (kind, count)
 
 
 def fill_block_zero(run, content):
@@ -546,14 +620,12 @@ def test_each_capture_row_keeps_its_rejection_whatever_block_zero_holds(
     """The rejection predicate does not read the page a capture row gathers:
     with block 0 holding bounded bookkeeping values, NaN or an infinity,
     every capture row of every cell keeps its rejection bit
-    (``ROW_STATUS_ENVELOPE`` for a CHUNK row, ``ROW_STATUS_ROLE_MISMATCH``
-    for an echo row) and no page changes. Chunk and echo cells are checked
-    independently: every cell is captured even when an earlier cell fails
-    to publish, and the rows of every cell, at both of the fresh and file
-    combinations the capture rows alternate (fresh stream, continuing
-    file), are inspected one by one. A cell may fail only at its validation
-    replay (a replay may find NaN outputs), so publication may fail; a
-    failure at any earlier phase of any cell fails the test."""
+    (``ROW_STATUS_ENVELOPE``) and no page changes. Every cell is captured
+    even when an earlier cell fails to publish, and the rows of every cell,
+    at both of the fresh bits the capture rows alternate, are inspected one
+    by one. A cell may fail only at its validation replay (a replay may find
+    NaN outputs), so publication may fail; a failure at any earlier phase of
+    any cell fails the test."""
     from support import txg_api
 
     graph = txg_api.graph_module()
@@ -566,14 +638,14 @@ def test_each_capture_row_keeps_its_rejection_whatever_block_zero_holds(
     real_capture_cell = binding_type._capture_cell
     attempted, unpublished = [], []
 
-    def capture_cell(self, work, kind, count):
-        attempted.append((kind, count))
+    def capture_cell(self, work, count):
+        attempted.append(("chunk", count))
         try:
-            real_capture_cell(self, work, kind, count)
+            real_capture_cell(self, work, count)
         except Exception as error:
             if self._phase != graph.PHASE_VALIDATION:
                 raise
-            unpublished.append((kind, count, repr(error)))
+            unpublished.append(("chunk", count, repr(error)))
 
     monkeypatch.setattr(binding_type, "_capture_cell", capture_cell)
     before = pool_snapshot(run.core.serving_bindings)
@@ -585,8 +657,8 @@ def test_each_capture_row_keeps_its_rejection_whatever_block_zero_holds(
     windows = cell_windows(env, mark)
     assert len(windows) == len(order), (content, len(windows), unpublished)
     spans = windows_before(env, mark, windows)
-    inspected: dict[str, set[tuple[bool, bool]]] = {"chunk": set(), "echo": set()}
-    cells: dict[str, list[int]] = {"chunk": [], "echo": []}
+    inspected: set[bool] = set()
+    cells: list[int] = []
     for (kind, count), (start, begin), (_, end) in zip(
         order, spans, windows, strict=True
     ):
@@ -594,26 +666,18 @@ def test_each_capture_row_keeps_its_rejection_whatever_block_zero_holds(
             e[1] for e in env.events[start:begin] if e[0] == "phase.prepare_model_rows"
         ]
         assert plans and plans[-1] is not None, f"{kind} {count}: no capture-row plan"
-        fresh, file = t.row_bits(plans[-1])
-        assert len(fresh) == len(file) == count, (content, kind, count, fresh, file)
+        fresh = t.row_bits(plans[-1])
+        assert len(fresh) == count, (content, kind, count, fresh)
         scatters = [e[1] for e in env.events[begin:end] if e[0] == "scatter"]
         assert scatters, f"{kind} cell {count}: no predicated scatter captured"
-        expected = ROW_STATUS_ENVELOPE if kind == "chunk" else ROW_STATUS_ROLE_MISMATCH
         for call in scatters:
             assert call["rows"] == count, (content, kind, count, call)
-            for row, (f, fl, status) in enumerate(
-                zip(fresh, file, call["status"], strict=True)
-            ):
-                assert status & expected, (content, kind, count, row, status)
-                inspected[kind].add((f, fl))
-        cells[kind].append(count)
-    for kind in ("chunk", "echo"):
-        assert cells[kind] == list(range(env.n, 0, -1)), (content, kind, cells)
-        assert inspected[kind] == {(True, False), (False, True)}, (
-            content,
-            kind,
-            inspected,
-        )
+            for row, (f, status) in enumerate(zip(fresh, call["status"], strict=True)):
+                assert row_rejected(status), (content, kind, count, row, status)
+                inspected.add(f)
+        cells.append(count)
+    assert cells == list(range(env.n, 0, -1)), (content, cells)
+    assert inspected == {True, False}, (content, inspected)
     assert_pools_equal(before, pool_snapshot(run.core.serving_bindings))
 
 
@@ -682,7 +746,7 @@ def test_scatter_warm_up_names_block_zero_of_each_pool_before_the_first_cell(on_
 
 
 # @spec TXG-CAP-007
-def test_cells_are_captured_largest_first_chunk_then_echo(on_cpu):
+def test_cells_are_captured_largest_first(on_cpu):
     """Both captures, under a fixed block count with core's estimate
     enabled."""
     run = on_cpu(n=3, max_num_seqs=3, sizing=Sizing.BLOCK_COUNT)
@@ -844,7 +908,7 @@ def test_the_block_count_check_uses_the_admission_limit(on_cpu, limit, passes):
     run.core.bind_serving()
     error = h.call_with(run.core.serving_capture)
     assert (error is None) is passes, (limit, error and t.text(error))
-    assert t.fake_graph_count(run.env) == (2 * run.env.n if passes else 0)
+    assert t.fake_graph_count(run.env) == (run.env.n if passes else 0)
 
 
 @pytest.mark.parametrize(
@@ -865,7 +929,7 @@ def test_the_profiling_capture_makes_no_page_count_check(on_cpu, startup, blocks
     core.bind_profiling()
     error = h.call_with(core.profiling_capture)
     assert error is None, t.text(error)
-    assert t.fake_graph_count(env) == 2 * env.n
+    assert t.fake_graph_count(env) == env.n
 
 
 # @spec TXG-CAP-009
@@ -928,12 +992,12 @@ def test_the_capture_stream_is_synchronized_before_the_call_ends(on_cpu, outcome
 
 @pytest.mark.parametrize("on", [False, True], ids=["off", "on"])
 # @spec TXG-CAP-011
-def test_a_capture_call_captures_no_cell_off_and_exactly_2n_on(on_cpu, on):
+def test_a_capture_call_captures_no_cell_off_and_exactly_n_on(on_cpu, on):
     run = on_cpu(
         n=3, max_num_seqs=3, populations=[1, 3] if on else [], sizing=Sizing.BLOCK_COUNT
     )
     env, core = run.env, run.core
-    expected = 2 * 3 if on else 0
+    expected = 3 if on else 0
     core.prepare()
     core.bind_profiling()
     core.profiling_capture()
@@ -969,39 +1033,34 @@ def fits(argument, launched):
 
 def run_fallback_classes_at_any_n(env, core, *, first_slot: int = 1) -> list[str]:
     """``t.run_fallback_classes`` at any ``N``, with ``max_num_seqs >= N + 1``
-    and ``N + 3`` slots from ``first_slot``: one covered step and one step of
-    every reachable fallback class (``chunk-uncovered`` and
-    ``echo-uncovered`` at ``N + 1`` rows); a step with an endpoint-policy row
-    and a step with a bare EOU row replay their cells. Fails unless the
-    counters show each class and nothing else."""
+    and ``N + 4`` slots from ``first_slot``: one covered step and one step of
+    the one reachable fallback class (``chunk-uncovered`` at ``N + 1`` rows);
+    a step with an endpoint-policy row replays its cell, and a step whose one
+    row fails at planning (a bare EOU row) takes the all-failed bypass. Fails
+    unless the counters show the class and nothing else."""
     from support import txg_api
 
     n = env.n
     slots: dict[str, int] = {}
 
-    def step(*rows, cached: tuple[str, ...] = ()) -> None:
+    def step(*rows) -> None:
         for row in rows:
             slots.setdefault(row.req_id, first_slot + len(slots))
-        ids = [r.req_id for r in rows] + list(cached)
-        core.step(*rows, cached=cached, handles={r: slots[r] for r in ids})
+        core.step(*rows, handles={r.req_id: slots[r.req_id] for r in rows})
 
     streams = tuple(f"cap13-k{i}" for i in range(n + 1))
     before = t.fallback_reasons(env)
     step(t.stream_unit(env, "cap13-covered"))
     assert t.fallback_reasons(env) == before, "the covered step fell back"
-    # K = N + 1, then the same requests with no new audio: E = N + 1.
+    # K = N + 1.
     step(*[t.stream_unit(env, r) for r in streams])
-    step(cached=streams)
     step(t.with_endpoint_policy(t.stream_unit(env, "cap13-policy")))
-    step(t.eou_request(env, streams[0]))
+    step(t.eou_request(env, "cap13-eou"))
     after = t.fallback_reasons(env)
     grown = {key for key, value in after.items() if value != before.get(key, 0)}
-    expected = {
-        ("chunk-uncovered", txg_api.CHUNK, n + 1),
-        ("echo-uncovered", txg_api.ECHO, n + 1),
-    }
+    expected = {("chunk-uncovered", txg_api.CHUNK, n + 1)}
     assert grown == expected, (grown, after)
-    return ["chunk-uncovered", "echo-uncovered"]
+    return ["chunk-uncovered"]
 
 
 def assert_scatter_arguments_were_launched_at_startup(
@@ -1027,13 +1086,13 @@ def assert_scatter_arguments_were_launched_at_startup(
     )
 
 
-@pytest.mark.parametrize("final", [None, 6], ids=["final-capacity", "final-6"])
+@pytest.mark.parametrize("final", [None, 7], ids=["final-capacity", "final-7"])
 # @spec TXG-CAP-013
 def test_the_masked_scatter_receives_only_arguments_launched_at_startup(
     on_cpu, monkeypatch, final
 ):
     """Under the extensible KV cache, after core's extension: to the whole
-    reservation (views equal to the captured ones), and to 6 of its 12
+    reservation (views equal to the captured ones), and to 7 of its 12
     pages, whose views of fewer pages over the same addresses fit the
     arguments the serving capture launched."""
     run = on_cpu(n=2, max_num_seqs=3, capacity=12)
@@ -1248,7 +1307,7 @@ def test_only_a_capture_calls_cell_programs_pass_the_capture_only_mode(
     # prepare_model_rows directly, each with it, one call per cell.
     assert not any(mode for through, mode in calls if through), calls
     direct = [mode for through, mode in calls if not through]
-    assert direct == [True] * (2 * env.n), calls
+    assert direct == [True] * (env.n), calls
     calls.clear()
     core.post_warmup()
     core.extend()
@@ -1319,7 +1378,7 @@ def test_a_capture_call_addresses_only_block_zero_of_the_state_pools(on_cpu):
     ready_to_capture(run)
     with t.BlockAccesses(h.core_bindings(run.core.serving_bindings).tensor) as rec:
         run.core.serving_capture()
-    assert t.fake_graph_count(run.env) == 2 * run.env.n
+    assert t.fake_graph_count(run.env) == run.env.n
     assert_only_block_zero(rec, "the serving capture")
 
 
@@ -1346,7 +1405,7 @@ def test_the_profiling_capture_addresses_only_block_zero_of_its_profiling_cache(
     assert h.core_bindings(bindings).capacity == blocks
     with t.BlockAccesses(h.core_bindings(storage).tensor) as rec:
         run.core.profiling_capture()
-    assert t.fake_graph_count(run.env) == 2 * run.env.n
+    assert t.fake_graph_count(run.env) == run.env.n
     assert_only_block_zero(rec, "the profiling capture")
 
 
@@ -1374,7 +1433,7 @@ def test_no_nested_graph_replay_inside_a_cell_capture_cuda(on_cuda, monkeypatch)
     assert not [e for e in log if e[1]], "a graph replayed while a cell was capturing"
     log.clear()
     env.core.step(t.stream_unit(env, "s1"))
-    assert len(log) == 1, f"a covered one-kind step launched {len(log)} graphs"
+    assert len(log) == 1, f"a covered step launched {len(log)} graphs"
 
 
 @pytest.mark.gpu
@@ -1434,7 +1493,7 @@ def test_corrupted_validation_replay_fails_and_publishes_nothing_cuda(
 
     if page == 1:
         assert error is None, t.text(error)
-        assert len(txg_api.binding_of(env.model).cells) == 2 * env.n
+        assert len(txg_api.binding_of(env.model).cells) == env.n
         return
     assert error is not None, "the mismatching validation replay was accepted"
     assert "validation replay" in t.text(error), t.text(error)
@@ -1492,7 +1551,7 @@ def test_cells_use_cores_stream_and_pool_cuda(on_cuda, monkeypatch):
 
     env.core.serving_capture()
     cells = [p for p in pools if p[0] == current_platform.get_global_graph_pool()]
-    assert len(cells) >= 2 * env.n, pools
+    assert len(cells) >= env.n, pools
     assert created == [], "the model created a stream"
 
 
@@ -1519,10 +1578,9 @@ def test_the_masked_scatter_receives_only_arguments_launched_at_startup_cuda(
     on_cuda, monkeypatch, n
 ):
     """The spy records host-side layouts only (no device read), so it runs
-    inside the real captures. The echo section of the step arena starts
-    ``152 * N`` bytes in, 16-byte aligned only for even ``N``, so the odd
-    ``N = 3`` also runs the captures and every fallback class with that
-    section misaligned."""
+    inside the real captures. The step arena's rejection mask starts after
+    its output slot index, 8 bytes past a 16-byte boundary at any ``N``;
+    ``N = 2`` and ``N = 3`` both run the captures and every fallback class."""
     env = on_cuda(n=n, max_num_seqs=n + 1, capacity=12)
     spy = t.ScatterSpy(env.events).install(monkeypatch)
     env.core.startup(extend=False)
@@ -1542,10 +1600,7 @@ def test_covered_steps_keep_passing_their_host_checks_after_startup_cuda(on_cuda
     env.core.startup()
     replays = 0
     for sequence in range(4):
-        env.core.step(
-            t.stream_unit(env, "s1", sequence=sequence),
-            handles={"s1": 1},
-        ) if sequence == 0 else env.core.step(cached=("s1",), handles={"s1": 1})
+        env.core.step(t.stream_unit(env, "s1", sequence=sequence), handles={"s1": 1})
         assert not any(t.counter(env, "fallbacks").values())
         replays_now = sum(t.counter(env, "replays").values())
         assert replays_now > replays, "a covered step did not replay"
@@ -1570,7 +1625,7 @@ def test_a_capture_call_addresses_only_block_zero_cuda(on_cuda):
         core.serving_capture()
     from support import txg_api
 
-    assert len(txg_api.binding_of(env.model).cells) == 2 * env.n
+    assert len(txg_api.binding_of(env.model).cells) == env.n
     assert_only_block_zero(rec, "the serving capture")
 
 

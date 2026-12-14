@@ -15,6 +15,7 @@ sampler returns views of that slot to core, so one row reports all of its
 unit's labels.
 """
 
+import dataclasses
 import json
 import time
 from collections.abc import Mapping
@@ -140,6 +141,7 @@ def _synchronize_quietly(device: torch.device | None, stream: Any) -> None:
         logger.exception(
             "synchronizing after a failed Nemotron preparation or capture failed"
         )
+
 
 #: The largest published chunk (1120 ms) emits 14 encoder frames — the
 #: replay queue page's per-chunk worst case.
@@ -948,7 +950,9 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
             return
         if capture_pending_ok and not binding.captured_keys:
             return
-        from vllm_nemotron_asr_streaming.nemotron_asr.decode_graph import execution_tiers
+        from vllm_nemotron_asr_streaming.nemotron_asr.decode_graph import (
+            execution_tiers,
+        )
 
         expected = {
             (geometry, tier)
@@ -1141,6 +1145,7 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
         self._graphs_by_core = bool(graphs_by_core)
         self._working_memory_prepared = True
         try:
+            self._ensure_host_staging()
             self._prepare_working_memory(device)
         except Exception as error:
             self._fail_preparation(device, error)
@@ -1156,6 +1161,7 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
         stream: Any,
         profile_only: bool,
         state_group_layouts: Any = None,
+        output_ring: Any = None,
     ) -> None:
         """Core's ``capture_cudagraphs``: capture the segment graphs for the
         server's geometry into ``graph_pool`` on ``stream``, then the
@@ -1163,7 +1169,9 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
         the charged margin, a serving call with the memory comparison.
         ``state_group_layouts`` reads the model state's
         ``state_group_layouts`` during the call: the transaction-graph part's
-        only way to the state pools (TXG-CAP-008).
+        only way to the state pools (TXG-CAP-008). ``output_ring`` is the
+        model state's output ring, which the transaction-graph cells write
+        (REG-RING-008).
 
         A refused call captures nothing. A failure after the entry checks
         discards everything the call created and synchronizes ``stream``
@@ -1234,13 +1242,12 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
                 requirement=requirement,
                 profiling_ran=self._profiling_figures is not None,
                 state_group_layouts=state_group_layouts,
+                output_ring=output_ring,
             )
             if binding is not None:
                 binding.capture(call)
                 if profile_only:
-                    self._profiling_figures = {
-                        "segment_total": call.segment_total
-                    }
+                    self._profiling_figures = {"segment_total": call.segment_total}
             elif profile_only:
                 self._end_profiling_call(call)
             else:
@@ -1425,7 +1432,9 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
                 so_far = None
             raise RuntimeError(
                 self._capture_failure_message(
-                    capture, graph=self._failing_segment_graph(), retained=so_far,
+                    capture,
+                    graph=self._failing_segment_graph(),
+                    retained=so_far,
                     seconds=seconds,
                 )
             ) from error
@@ -1525,7 +1534,7 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
         sizing = graph_memory.kv_cache_sizing(self._vllm_config)
         remedies = [
             "a smaller --max-num-seqs",
-            "--hf-overrides '{\"encoder_execution_arm\": \"eager\", "
+            '--hf-overrides \'{"encoder_execution_arm": "eager", '
             '"decode_dispatch_arm": "dense-eager", '
             '"transaction_graph_populations": []}\' together with --enforce-eager',
         ]
@@ -1650,9 +1659,17 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
         }
         return execution_mode(getattr(self, "core", None)).readiness_receipt(receipt)
 
+    # @spec REG-STAGE-002
     def _ensure_host_staging(self) -> HostStaging:
+        """The host staging ring: ``B + 1`` buffer sets of ``P_max`` rows for
+        ``B = max_concurrent_batches`` steps in flight, allocated in
+        ``prepare_execution_memory`` (here only when a caller runs the
+        forward without it)."""
         if self._host_staging is None:
-            self._host_staging = HostStaging(self._max_num_seqs)
+            in_flight = int(getattr(self._vllm_config, "max_concurrent_batches", 1))
+            self._host_staging = HostStaging(
+                self._max_num_seqs, depth=max(in_flight, 1) + 1
+            )
         return self._host_staging
 
     # @spec FILE-PROMPT-004
@@ -1760,11 +1777,15 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
             raise RuntimeError("Nemotron forward requires raw ids")
         if projection is None:
             raise ValueError("Nemotron forward requires an MRv2 state projection")
-        if self._transaction_graph_binding is not None:
-            raise RuntimeError(
-                "transaction graphs are not supported for this model on input-"
-                "driven streams yet (transaction graphs: Stage 3 of the D4 port)"
+        binding = self._transaction_graph_binding
+        if binding is not None and binding.failed:
+            # @spec TXG-FAIL-003, TXG-FAIL-010: a latched worker refuses every
+            # real step that schedules a row, before any other check.
+            from vllm_nemotron_asr_streaming.nemotron_asr.transaction_graph import (
+                LATCHED,
             )
+
+            raise RuntimeError(LATCHED)
         # @spec REG-MEM-011, REG-MEM-006: a real step runs only on a worker
         # whose preparation succeeded, and never captures while serving.
         if not self._execution_memory_prepared:
@@ -1795,12 +1816,15 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
         # current stream before the transaction reads it, whether or not the
         # row failed at planning, an all-failed step included.
         state_batch.initialize_fresh_pages()
-        row_ids, row_embeds = self._rows_by_position(
+        row_ids, row_embeds, multi_token = self._rows_by_position(
             input_ids, inputs_embeds, projection.input_batch
         )
         if planning_failed and len(planning_failed) == len(context.request_ids):
-            # @spec TXG-FAIL-009: no transaction runs; every row reports its
-            # failure flag.
+            # @spec TXG-FAIL-009, TXG-COV-013: no transaction runs; every row
+            # reports its failure flag. Where transaction graphs are on, the
+            # binding counts the step as a bypass, not a fallback.
+            if binding is not None:
+                binding.record_all_failed_step(len(context.request_ids))
             write_rejected_rows(slot, len(context.request_ids))
             return output
         pools = self._state_pools(projection)
@@ -1818,14 +1842,14 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
             num_pool_blocks=int(pools.replay_book.shape[0]),
             execution_tier=execution_tier,
         )
+        if multi_token:
+            # @spec TXG-COV-014: a step with a multi-token row; its rows were
+            # placed by their token positions above (TXG-TXN-010).
+            plan = dataclasses.replace(plan, multi_token=True)
         # @spec TXG-COV-012: every transaction of a real step receives the
         # endpoint arguments (the endpoint book pool and the EOU token), so it
         # runs with ``endpoint_enabled`` true.
-        advance_model_rows(
-            self.core,
-            row_ids,
-            row_embeds,
-            plan,
+        transaction: dict[str, Any] = dict(
             channel_pools=list(pools.channel),
             time_pools=list(pools.convolution),
             len_pools=list(pools.valid_length),
@@ -1842,9 +1866,24 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
             bucket_transition=None,
             placeholder_id=int(self.config.audio_chunk_token_id),
             row_bound=self.row_bound,
+            graph_covers_decode=graph_covers_decode,
+        )
+        # @spec TXG-COV-003, TXG-EXEC-012: a scheduled step replays its cell,
+        # which writes the step's output slot; a step ``execute`` declines
+        # (already counted) runs wholly as the option-off transaction below.
+        # ``execute`` is looked up on the binding at call time.
+        if binding is not None and binding.execute(
+            self.core, row_ids, row_embeds, plan, output=slot, **transaction
+        ):
+            return output
+        advance_model_rows(
+            self.core,
+            row_ids,
+            row_embeds,
+            plan,
             output=slot,
             staging=self._ensure_host_staging(),
-            graph_covers_decode=graph_covers_decode,
+            **transaction,
         )
         return output
 
@@ -1866,20 +1905,20 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
     @staticmethod
     def _rows_by_position(
         input_ids: torch.Tensor, inputs_embeds: torch.Tensor, input_batch: Any
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Each row's runner inputs at its last token position. In a
-        one-token step row ``i`` is position ``i`` and the runner's tensors
-        pass through; otherwise (a row that failed at planning for
-        scheduling several tokens) each row's ``input_ids`` and
-        ``inputs_embeds`` are gathered from ``query_start_loc[i + 1] - 1``.
-        A row's outputs go to its step position ``i`` in the output slot,
-        whatever its token count."""
+    ) -> tuple[torch.Tensor, torch.Tensor, bool]:
+        """Each row's runner inputs at its last token position, and whether a
+        row scheduled several tokens. In a one-token step row ``i`` is
+        position ``i`` and the runner's tensors pass through; otherwise (a row
+        that failed at planning for scheduling several tokens) each row's
+        ``input_ids`` and ``inputs_embeds`` are gathered from
+        ``query_start_loc[i + 1] - 1``. A row's outputs go to its step
+        position ``i`` in the output slot, whatever its token count."""
         counts = getattr(input_batch, "num_scheduled_tokens", None)
         if counts is None or all(int(c) == 1 for c in counts):
-            return input_ids.long(), inputs_embeds
+            return input_ids.long(), inputs_embeds, False
         ends = torch.as_tensor(counts, dtype=torch.int64).cumsum(0) - 1
         last = ends.to(inputs_embeds.device)
-        return input_ids.long()[last], inputs_embeds[last]
+        return input_ids.long()[last], inputs_embeds[last], True
 
     # @spec TXG-FAIL-008
     @staticmethod

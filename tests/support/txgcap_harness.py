@@ -103,10 +103,8 @@ def cell_order(env: Any, capture: str) -> list[tuple[str, int]]:
 
 
 def largest_first(n: int) -> list[tuple[str, int]]:
-    """TXG-CAP-007: chunk cells from ``N`` down to 1, then echo cells."""
-    return [("chunk", k) for k in range(n, 0, -1)] + [
-        ("echo", k) for k in range(n, 0, -1)
-    ]
+    """TXG-CAP-007: the cells from ``N`` down to 1."""
+    return [("chunk", k) for k in range(n, 0, -1)]
 
 
 # ---------------------------------------------------------------------------
@@ -188,7 +186,9 @@ def stream_unit(
     header = dict(zip(ENVELOPE_HEADER_FIELDS, (int(v) for v in row[:7]), strict=True))
     assert header["geometry_id"] == geometry, header
     assert header["final_tail"] == int(final), header
-    assert header["chunk_sequence"] == sequence, header
+    # The reserved slot: ``sequence`` seeds the samples only (Input-driven
+    # streams, Sequence rule).
+    assert header["chunk_sequence"] == 0, header
     assert header["valid_samples"] == valid_samples, header
     if final:
         assert valid_samples < width, "a valid final tail is shorter than a chunk"
@@ -256,11 +256,11 @@ def fallback_reasons(env: Any) -> dict[tuple[Any, ...], int]:
 def run_fallback_classes(env: Any, core: Any, *, first_slot: int = 1) -> list[str]:
     """After startup at ``N = 2`` and ``max_num_seqs >= 3``, run one covered
     step and one step of every reachable fallback class (TXG-CAP-013,
-    TXG-CAP-014): ``chunk-uncovered`` and ``echo-uncovered``. A step with an
-    endpoint-policy row and a step with a bare EOU row replay their cells
-    (TXG-COV-012). Every request takes a slot of its own, from
-    ``first_slot`` (five slots). Returns the classes run; fails unless the
-    counters show each one and nothing else."""
+    TXG-CAP-014): ``chunk-uncovered``. A step with an endpoint-policy row
+    replays its cell (TXG-COV-012), and a step whose one row fails at
+    planning (a bare EOU row) is a bypass (TXG-COV-013). Every request takes
+    a slot of its own, from ``first_slot`` (five slots). Returns the classes
+    run; fails unless the counters show each one and nothing else."""
     assert env.n == 2, "the scenario is written for N = 2"
     slots: dict[str, int] = {}
 
@@ -274,19 +274,15 @@ def run_fallback_classes(env: Any, core: Any, *, first_slot: int = 1) -> list[st
     before = fallback_reasons(env)
     step(stream_unit(env, "cap13-covered"))
     assert fallback_reasons(env) == before, "the covered step fell back"
-    # K = N + 1, then the same requests with no new audio: E = N + 1.
+    # K = N + 1.
     step(*[stream_unit(env, r) for r in streams])
-    step(cached=streams)
     step(with_endpoint_policy(stream_unit(env, "cap13-policy")))
-    step(eou_request(env, streams[0]))
+    step(eou_request(env, "cap13-eou"))
     after = fallback_reasons(env)
     grown = {key for key, value in after.items() if value != before.get(key, 0)}
-    expected = {
-        ("chunk-uncovered", txg_api.CHUNK, 3),
-        ("echo-uncovered", txg_api.ECHO, 3),
-    }
+    expected = {("chunk-uncovered", txg_api.CHUNK, 3)}
     assert grown == expected, (grown, after)
-    return ["chunk-uncovered", "echo-uncovered"]
+    return ["chunk-uncovered"]
 
 
 # ---------------------------------------------------------------------------
@@ -1244,33 +1240,6 @@ class ScatterSpy:
         return self
 
 
-class SinkSpy:
-    """Counts commit reservations, stages, cancellations and collections of
-    the model's ``BoundedCommitSink``."""
-
-    def __init__(self) -> None:
-        self.log: list[str] = []
-
-    def install(self, monkeypatch: Any) -> SinkSpy:
-        from vllm_nemotron_asr_streaming.nemotron_asr import commit_sink
-
-        spy = self
-        for cls, name in (
-            (commit_sink.BoundedCommitSink, "reserve"),
-            (commit_sink.BoundedCommitSink, "collect"),
-            (commit_sink.CommitTicket, "stage"),
-            (commit_sink.CommitTicket, "cancel"),
-        ):
-            original = getattr(cls, name)
-
-            def wrapper(self, *args, __original=original, __name=name, **kwargs):
-                spy.log.append(__name)
-                return __original(self, *args, **kwargs)
-
-            monkeypatch.setattr(cls, name, wrapper)
-        return self
-
-
 class FailSpy:
     """Records every request set the model state's ``take_failed_requests``
     returns (REG-MS-003, REG-MS-004, TXG-FAIL-008): core's runner calls it
@@ -1352,31 +1321,6 @@ def pool_at_step_start(env: Any) -> dict[str, torch.Tensor]:
     return taken
 
 
-def silence_collection(env: Any, req_ids: set[str]) -> None:
-    """Make the sink's collection report nothing for ``req_ids`` (no
-    status, no failure, no queue count) to the model state, so a test can
-    tell failure delivered from the planning-failed set from failure
-    delivered by collection (TXG-FAIL-008). Works on the ``CommitCollection``
-    the model returns (FILE-QC-005), through ``Runner.collect_hook``."""
-
-    def without(collection: Any) -> Any:
-        statuses, failed, counts = h.collection_parts(collection)
-        if not hasattr(collection, "queue_counts"):
-            raise AssertionError(
-                "collect_commit_status returned no CommitCollection (FILE-QC-005)"
-            )
-        return h.replace_collection(
-            collection,
-            statuses={k: v for k, v in statuses.items() if k not in req_ids},
-            failed=set(failed) - req_ids,
-            queue_counts=type(collection.queue_counts)(
-                c for c in counts if getattr(c, "request_id", None) not in req_ids
-            ),
-        )
-
-    env.runner.collect_hook = without
-
-
 def fake_graph_count(env: Any) -> int:
     gc.collect()
     return len(env.fake.live_graphs())
@@ -1401,7 +1345,6 @@ __all__ = [
     "MARGIN_BYTES",
     "OPTION",
     "FailSpy",
-    "SinkSpy",
     "build_off",
     "build_on_cpu",
     "profiling_block_count",
@@ -1439,7 +1382,7 @@ def spy_phases(monkeypatch: Any, env: Any, *names: str) -> None:
     """Log each call of the named phase functions of ``advance``
     (``support.txg_api.PHASES``) as ``("phase.<name>", plan)`` in
     ``env.events``; ``plan`` is the call's ``RowPlan`` argument (the
-    positional or keyword argument with an ``is_file`` attribute)."""
+    positional or keyword argument with an ``is_chunk`` attribute)."""
     from support import txg_api
 
     module = txg_api.advance_module()
@@ -1448,7 +1391,7 @@ def spy_phases(monkeypatch: Any, env: Any, *names: str) -> None:
 
         def spy(*args: Any, __original=original, __name=name, **kwargs: Any) -> Any:
             plan = next(
-                (a for a in (*args, *kwargs.values()) if hasattr(a, "is_file")), None
+                (a for a in (*args, *kwargs.values()) if hasattr(a, "is_chunk")), None
             )
             env.events.append((f"phase.{__name}", plan))
             return __original(*args, **kwargs)
@@ -1456,13 +1399,13 @@ def spy_phases(monkeypatch: Any, env: Any, *names: str) -> None:
         monkeypatch.setattr(module, name, spy)
 
 
-def row_bits(plan: Any) -> tuple[list[bool], list[bool]]:
-    """Per-row fresh and file bits of a position-indexed ``RowPlan``
-    (TXG-TXN-010): ``is_fresh`` and ``is_file``."""
+def row_bits(plan: Any) -> list[bool]:
+    """Per-row fresh bits of a position-indexed ``RowPlan`` (TXG-TXN-010):
+    ``is_fresh``."""
     fresh = getattr(plan, "is_fresh", None)
     if fresh is None:
         raise AssertionError("RowPlan has no per-row is_fresh vector (TXG-TXN-010)")
-    return [bool(v) for v in fresh.tolist()], [bool(v) for v in plan.is_file.tolist()]
+    return [bool(v) for v in fresh.tolist()]
 
 
 # ---------------------------------------------------------------------------

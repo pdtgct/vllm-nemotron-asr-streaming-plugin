@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Cells and classification on CPU (TXG-CELL-001, TXG-CELL-002, TXG-COV-001,
 TXG-COV-002, TXG-COV-004, TXG-COV-006 to TXG-COV-010, TXG-COV-013,
-TXG-COV-014).
+TXG-COV-014). K counts the live CHUNK rows; every other row of a step took the
+rejected-row path at planning and is selected by the cell.
 
 ``classify`` is called on CPU row plans (``plan_builder``) with a fake cell
 inventory (``cell_inventory``), as ``support.txg_api`` documents. Signature
@@ -23,7 +24,7 @@ import torch
 from support import txg_api as api
 from support.txg_fakes import Row, has_graph_of
 
-CHUNK, ECHO = api.CHUNK, api.ECHO
+CHUNK = api.CHUNK
 
 
 def classify(plan, cells, n, geometry=0, **kwargs):
@@ -33,6 +34,8 @@ def classify(plan, cells, n, geometry=0, **kwargs):
 
 
 def spec_of(k: int, e: int) -> str:
+    """``k`` CHUNK rows then ``e`` rows that take the rejected-row select
+    (bound non-CHUNK)."""
     return "c" * k + "o" * e
 
 
@@ -50,12 +53,11 @@ def interleaved(k: int, e: int, seed: int = 0) -> str:
 # @spec TXG-CELL-001
 @pytest.mark.parametrize("n", [1, 4, 63])
 @pytest.mark.parametrize("geometry", [0, 1])
-def test_inventory_is_one_chunk_and_one_echo_cell_per_count(n, geometry):
+def test_inventory_is_one_chunk_cell_per_count(n, geometry):
     keys = api.cell_keys(n, geometry)
-    assert len(keys) == 2 * n == len(set(keys))
-    assert set(keys) == {
-        (geometry, kind, count) for kind in (CHUNK, ECHO) for count in range(1, n + 1)
-    }
+    assert len(keys) == n == len(set(keys))
+    assert set(keys) == {(geometry, CHUNK, count) for count in range(1, n + 1)}
+    assert keys == [(geometry, CHUNK, count) for count in range(n, 0, -1)]
 
 
 # @spec TXG-CELL-001
@@ -68,24 +70,26 @@ def test_geometry_index_is_the_lookahead_at_80_and_160_ms():
 
 # @spec TXG-CELL-002
 @pytest.mark.parametrize(
-    "row, kind",
-    [
-        (Row("chunk"), CHUNK),
-        (Row("chunk", fresh=True), CHUNK),
-        (Row("chunk", file=True), CHUNK),
-        (Row("chunk", fresh=True, file=True), CHUNK),
-        (Row("other"), ECHO),
-        (Row("other", file=True), ECHO),
-        (Row("other", fresh=True), ECHO),
-    ],
+    "row",
+    [Row("chunk"), Row("chunk", fresh=True)],
 )
-def test_chunk_rows_need_the_chunk_cell_and_other_rows_the_echo_cell(
-    plan_builder, cell_inventory, row, kind
-):
+def test_chunk_rows_need_the_chunk_cell(plan_builder, cell_inventory, row):
     cells = cell_inventory(4)
     result = classify(plan_builder([row]), cells, 4)
     assert result.reason is None
-    assert tuple(result.cells) == ((0, kind, 1),)
+    assert tuple(result.cells) == ((0, CHUNK, 1),)
+
+
+# @spec TXG-CELL-002
+@pytest.mark.parametrize("spec", ["o", "x", "ox", "oox"])
+def test_a_step_without_a_live_chunk_row_is_empty(plan_builder, cell_inventory, spec):
+    """A row bound non-CHUNK, or one that failed at planning, is no CHUNK row:
+    it needs no cell and takes the cell's rejected-row select, so a step of
+    such rows alone has no cell to run."""
+    result = classify(plan_builder(spec), cell_inventory(4), 4)
+    assert result.reason == "empty"
+    assert result.chunk_count == 0 and not result.cells
+    assert result.rejected_count == result.population == len(spec)
 
 
 # ---------------------------------------------------------------------------
@@ -112,61 +116,58 @@ def test_classification_reads_the_cpu_plan_only(plan_builder, cell_inventory):
     with DeviceWatch():
         result = classify(plan, cell_inventory(4), 4)
     assert set(devices) <= {"cpu"}
-    assert (result.chunk_count, result.echo_count) == (3, 2)
-    for name in ("is_chunk", "geometry_id", "is_file", "has_initial_states_p"):
+    assert (result.population, result.chunk_count, result.rejected_count) == (5, 3, 2)
+    for name in ("is_chunk", "geometry_id", "has_initial_states_p"):
         assert torch.equal(getattr(plan, name), getattr(before, name))
 
 
 # @spec TXG-COV-002, TXG-COV-004
 @pytest.mark.parametrize("n", [1, 3, 4])
-def test_covered_exactly_when_each_present_kind_has_its_cell(
+def test_covered_exactly_when_the_chunk_cell_for_k_exists(
     plan_builder, cell_inventory, n
 ):
+    """K counts the live CHUNK rows only; the rows that take the rejected-row
+    select (``e`` of them) change neither K nor the needed cell."""
     cells = cell_inventory(n)
     for k, e in itertools.product(range(n + 3), repeat=2):
         if k + e == 0:
             continue
         result = classify(plan_builder(interleaved(k, e, k * 7 + e)), cells, n)
-        assert (result.population, result.chunk_count, result.echo_count) == (
+        assert (result.population, result.chunk_count, result.rejected_count) == (
             k + e,
             k,
             e,
         )
-        if k > n:
+        if k == 0:
+            assert result.reason == "empty", (k, e)
+        elif k > n:
             assert (result.reason, result.kind, result.count) == (
                 "chunk-uncovered",
                 CHUNK,
                 k,
             ), (k, e)
-        elif e > n:
-            assert (result.reason, result.kind, result.count) == (
-                "echo-uncovered",
-                ECHO,
-                e,
-            ), (k, e)
         else:
-            needed = [(0, CHUNK, k)] if k else []
-            needed += [(0, ECHO, e)] if e else []
             assert result.reason is None, (k, e, result.reason)
-            assert list(result.cells) == needed, (k, e)
+            assert list(result.cells) == [(0, CHUNK, k)], (k, e)
 
 
 # @spec TXG-COV-002
 def test_population_need_not_be_a_declared_entry(plan_builder, cell_inventory):
-    """A 33-row step split 30/3 is covered when N >= 30."""
+    """A 33-row step of 30 CHUNK rows and 3 rejected rows is covered by the
+    cell at 30 when N >= 30."""
     cells = cell_inventory(30)
     result = classify(plan_builder(spec_of(30, 3)), cells, 30)
     assert result.reason is None
-    assert list(result.cells) == [(0, CHUNK, 30), (0, ECHO, 3)]
+    assert list(result.cells) == [(0, CHUNK, 30)]
 
 
 # @spec TXG-COV-006
 def test_a_needed_cell_without_a_graph_is_uncaptured(plan_builder, cell_inventory):
-    cells = cell_inventory(4, missing=[(0, ECHO, 2)])
+    cells = cell_inventory(4, missing=[(0, CHUNK, 2)])
     result = classify(plan_builder("cocoo"), cells, 4)
+    assert (result.reason, result.kind, result.count) == ("uncaptured", CHUNK, 2)
+    result = classify(plan_builder("coo"), cells, 4)
     assert result.reason is None
-    result = classify(plan_builder("ccoo"), cells, 4)
-    assert (result.reason, result.kind, result.count) == ("uncaptured", ECHO, 2)
     cells = cell_inventory(4, missing=[(0, CHUNK, 3)])
     result = classify(plan_builder("ccco"), cells, 4)
     assert (result.reason, result.kind, result.count) == ("uncaptured", CHUNK, 3)
@@ -191,16 +192,9 @@ def test_a_step_without_rows_is_empty(plan_builder, cell_inventory):
 
 
 # @spec TXG-COV-007
-@pytest.mark.parametrize(
-    "mode, reason",
-    [
-        ({"memory_profile": True}, "memory-profile"),
-        ({"native_burst": True}, "native-burst"),
-    ],
-)
-def test_ineligible_modes_are_never_covered(plan_builder, cell_inventory, mode, reason):
-    result = classify(plan_builder("cco"), cell_inventory(4), 4, **mode)
-    assert result.reason == reason
+def test_the_memory_profile_is_never_covered(plan_builder, cell_inventory):
+    result = classify(plan_builder("cco"), cell_inventory(4), 4, memory_profile=True)
+    assert result.reason == "memory-profile"
     assert not result.cells
 
 
@@ -215,7 +209,8 @@ def test_n_is_the_smaller_of_p_max_and_the_admission_limit(
 ):
     """``N = min(P_max, admission limit)`` is the largest population the
     configuration checks accept (TXG-CFG-004, TXG-CFG-020), and at that ``N``
-    every one-token step of ``1 <= P <= N`` rows is covered."""
+    every one-token step of ``1 <= P <= N`` rows holding a CHUNK row is
+    covered."""
     from support.txg_fakes import admission_limit, engine_config, hf_config
 
     limits = dict(
@@ -228,7 +223,7 @@ def test_n_is_the_smaller_of_p_max_and_the_admission_limit(
     )
     cells = cell_inventory(n)
     for p in range(1, n + 1):
-        for k in range(p + 1):
+        for k in range(1, p + 1):
             result = classify(plan_builder(interleaved(k, p - k, p)), cells, n)
             assert result.reason is None, (p, k, result.reason)
 
@@ -240,7 +235,7 @@ def test_every_population_is_covered_at_n_equal_p_max(
 ):
     cells = cell_inventory(p_max)
     for p in range(1, p_max + 1):
-        for k in range(p + 1):
+        for k in range(1, p + 1):
             for seed in range(3):
                 result = classify(
                     plan_builder(interleaved(k, p - k, seed)), cells, p_max
@@ -250,38 +245,63 @@ def test_every_population_is_covered_at_n_equal_p_max(
 
 # @spec TXG-COV-009
 def test_rows_are_never_padded_into_a_larger_cell(plan_builder, cell_inventory):
-    cells = cell_inventory(6, missing=[(0, CHUNK, 3), (0, ECHO, 1)])
+    cells = cell_inventory(6, missing=[(0, CHUNK, 3), (0, CHUNK, 1)])
     result = classify(plan_builder("ccc"), cells, 6)
     assert (result.reason, result.kind, result.count) == ("uncaptured", CHUNK, 3)
-    result = classify(plan_builder("cco"), cells, 6)
-    assert (result.reason, result.kind, result.count) == ("uncaptured", ECHO, 1)
+    result = classify(plan_builder("cox"), cells, 6)
+    assert (result.reason, result.kind, result.count) == ("uncaptured", CHUNK, 1)
     result = classify(plan_builder("cc"), cells, 6)
     assert list(result.cells) == [(0, CHUNK, 2)]
 
 
 # @spec TXG-COV-010
-def test_planning_failed_rows_count_in_p_and_e_never_k(plan_builder, cell_inventory):
+def test_planning_failed_rows_count_in_p_never_k(plan_builder, cell_inventory):
     plan = plan_builder("cxcxo")
     assert plan.planned_rejection.tolist() == [False, True, False, True, False]
     assert plan.is_chunk.tolist() == [True, False, True, False, False]
     result = classify(plan, cell_inventory(4), 4)
-    assert (result.population, result.chunk_count, result.echo_count) == (5, 2, 3)
-    assert list(result.cells) == [(0, CHUNK, 2), (0, ECHO, 3)]
+    assert (result.population, result.chunk_count, result.rejected_count) == (5, 2, 3)
+    assert list(result.cells) == [(0, CHUNK, 2)]
+
+
+# @spec TXG-COV-010
+def test_a_failed_row_takes_the_select_even_when_bound_chunk(
+    plan_builder, cell_inventory
+):
+    """A row that failed at planning is not a live CHUNK row whatever its
+    binding says: K counts it out and ``arena_rows`` leaves it out."""
+    from support.txg_fakes import with_planned_rejection
+
+    plan = with_planned_rejection(plan_builder("ccc"), [False, True, False])
+    assert plan.is_chunk.tolist() == [True, True, True]
+    result = classify(plan, cell_inventory(4), 4)
+    assert (result.population, result.chunk_count, result.rejected_count) == (3, 2, 1)
+    assert list(result.cells) == [(0, CHUNK, 2)]
+    assert api.arena_rows(plan) == [0, 2]
 
 
 # @spec TXG-COV-010, TXG-COV-013
-def test_a_mixed_step_with_failed_rows_needs_the_echo_cell(
+def test_a_mixed_step_with_failed_rows_needs_the_cell_at_k(
     plan_builder, cell_inventory
 ):
-    """A step that holds planning-failed and other rows reaches classification
-    and counts its failed rows in E; the inventory stays 2N."""
+    """A step that holds planning-failed rows and live CHUNK rows reaches
+    classification and counts only the CHUNK rows in K; the inventory stays
+    N."""
     cells = cell_inventory(2)
     result = classify(plan_builder("cxx"), cells, 2)
     assert result.reason is None
-    assert list(result.cells) == [(0, CHUNK, 1), (0, ECHO, 2)]
+    assert list(result.cells) == [(0, CHUNK, 1)]
     result = classify(plan_builder("cxxo"), cells, 2)
-    assert (result.reason, result.kind, result.count) == ("echo-uncovered", ECHO, 3)
-    assert len(api.cell_keys(2, 0)) == 4
+    assert result.reason is None and result.rejected_count == 3
+    result = classify(plan_builder("xxo"), cells, 2)
+    assert result.reason == "empty"
+    assert len(api.cell_keys(2, 0)) == 2
+
+
+# @spec TXG-EXEC-009
+def test_the_arena_lists_the_live_chunk_rows_in_ascending_order(plan_builder):
+    assert api.arena_rows(plan_builder("cxcoc")) == [0, 2, 4]
+    assert api.arena_rows(plan_builder("xo")) == []
 
 
 # @spec TXG-COV-002, TXG-COV-006
@@ -391,7 +411,8 @@ def test_multi_token_takes_precedence_over_an_absent_cell(on_cpu, monkeypatch):
 # @spec TXG-COV-002, TXG-COV-008
 def test_a_one_token_step_within_n_is_covered(on_cpu):
     """The same rows, each scheduling one token, are covered: no fallback,
-    one launch per kind present."""
+    one launch of the chunk cell at K = 2, ``covered_steps`` one int and the
+    histogram entry at K."""
     from support import txg_steps as steps
     from support import txgcap_harness as t
 
@@ -406,6 +427,9 @@ def test_a_one_token_step_within_n_is_covered(on_cpu):
     assert _fallback_growth(before, dict(t.counter(env, "fallbacks"))) == {}
     assert env.fake.replay_count == replays + 1, "one chunk cell launch expected"
     assert hidden.shape[0] == 2
+    assert t.counter(env, "covered_steps") == 1
+    assert dict(t.counter(env, "histogram")) == {2: 1}
+    assert dict(t.counter(env, "replays")) == {(0, CHUNK, 2): 1}
 
 
 @pytest.mark.engine

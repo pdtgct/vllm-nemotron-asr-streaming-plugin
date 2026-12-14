@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Execution of covered steps on CUDA (TXG-EXEC-001 to TXG-EXEC-004,
+"""Execution of covered steps on CUDA (TXG-EXEC-001 to TXG-EXEC-003,
 TXG-EXEC-006, TXG-EXEC-007, TXG-EXEC-010, TXG-EXEC-012 to TXG-EXEC-015,
 TXG-TXN-001, TXG-TXN-002, TXG-TXN-009, TXG-QC-002, TXG-CELL-001).
 
-Spies observe the binding's ``execute`` (``GpuEnv.compare``), the commit sink
-(``ProxySink``), the cells' replays, the classification and the phase
-functions (``support.txg_api``), and ``torch.profiler`` counts the copies.
+Spies observe the binding's ``execute`` (``GpuEnv.compare``), the cells'
+replays, the classification and the phase functions (``support.txg_api``),
+and ``torch.profiler`` counts the copies. A covered step's cell writes the
+step's output ring slot, which ``GpuEnv.compare`` compares with the
+graphs-off transaction's.
 """
 
 from __future__ import annotations
@@ -21,20 +23,20 @@ N = 4
 KEY = api.KEY
 
 
-def two_kind_step(env, driver):
-    """Run steps until one covered split step ran; return its record."""
+def mixed_step(env, driver):
+    """Run steps until one covered step held a planning-failed row beside two
+    CHUNK rows; return its record."""
     d = driver
     d.add_stream("s1", [{}, {}, {}])
     d.add_stream("s2", [{}, {}, {}])
     d.step()
-    for _ in range(40):
-        d.until_parked(["s1"])
-        d.step(only=["s1", "s2"])
+    for i in range(40):
+        d.step(only=["s1", "s2"], extra_new=[g.foreign_unit(env, f"x{i}")])
         record = d.env.records[-1]
         k = int(record.plan.is_chunk.sum())
         if record.covered and 0 < k < len(record.plan.request_ids):
             return record
-    raise AssertionError("no covered split step ran")
+    raise AssertionError("no covered mixed step ran")
 
 
 def spy_classify(monkeypatch, events, after=None):
@@ -84,48 +86,28 @@ def test_the_serving_capture_holds_every_cell(on_cuda, lookahead):
     assert all(cell.graph is not None for cell in cells.values())
 
 
-# @spec TXG-EXEC-001, TXG-TXN-009, TXG-EXEC-004
+# @spec TXG-EXEC-001, TXG-TXN-009
 def test_execute_runs_its_steps_in_order(on_cuda, monkeypatch):
+    """A covered step classifies, runs the prepare phase over the whole row
+    plan, and then replays its one cell."""
     env = on_cuda(startup=True, lookahead=0, n=N)
     events = []
     env.compare(events=events)
     env.spy_replays(events)
     spy_classify(monkeypatch, events)
     spy_phase(monkeypatch, events, api.PHASES[0])
-    real_empty = torch.empty
-
-    def empty(*args, **kwargs):
-        events.append(("empty", args))
-        return real_empty(*args, **kwargs)
-
-    monkeypatch.setattr(torch, "empty", empty)
-    record = two_kind_step(env, g.Driver(env))
-    monkeypatch.setattr(torch, "empty", real_empty)
+    record = mixed_step(env, g.Driver(env))
     assert not record.problems, record.problems
-    population = len(record.plan.request_ids)
-    width = record.inputs_embeds.shape[1]
-    start = max(i for i, e in enumerate(events) if e[0] == "classify")
+    start = max(i for i, e in enumerate(events) if e[0] == "execute")
     tail = events[start:]
     kinds = [e[0] for e in tail]
-    first_replay = kinds.index("replay")
+    assert kinds.index("classify") < kinds.index(api.PHASES[0]) < kinds.index("replay")
     replays = [e[1] for e in tail if e[0] == "replay"]
-    assert [key[1] for key in replays] == [api.CHUNK, api.ECHO]
-    assert kinds.index(api.PHASES[0]) < kinds.index("reserve") < first_replay
-    escaped = [
-        i
-        for i, e in enumerate(tail)
-        if e[0] == "empty"
-        and tuple(e[1][0] if len(e[1]) == 1 else e[1]) == (population, width)
-    ]
-    assert escaped and escaped[0] < kinds.index("reserve"), (
-        "escaped rows not allocated first"
-    )
-    assert kinds.index("stage") > max(i for i, k in enumerate(kinds) if k == "replay")
-    assert kinds.count("reserve") == 1 and kinds.count("stage") == 1
+    assert [key[1] for key in replays] == [api.CHUNK]
 
 
 # @spec TXG-EXEC-002
-def test_a_declined_step_reserves_nothing_and_changes_no_page(on_cuda):
+def test_a_declined_step_changes_no_page_before_its_fallback(on_cuda):
     env = on_cuda(startup=True, lookahead=0, n=2, max_num_seqs=4)
     records = env.compare()
     d = g.Driver(env)
@@ -136,64 +118,71 @@ def test_a_declined_step_reserves_nothing_and_changes_no_page(on_cuda):
     assert declined, "the step was covered"
     for record in declined:
         assert not record.problems, record.problems
-        assert not record.sink.reservations
+        assert record.outcome is None
 
 
-@pytest.mark.parametrize("where", ["prepare", "reservation"])
+@pytest.mark.parametrize("where", ["prepare", "output"])
 # @spec TXG-EXEC-003
 def test_a_pre_launch_failure_propagates_without_latching(on_cuda, monkeypatch, where):
+    """A failure after classification and before the cell's launch (the
+    prepare phase raising, or an output that is no slot of the ring the cells
+    were captured over) propagates, launches no cell, changes no page and
+    does not latch the binding."""
     from support import model_harness as h
     from support import txgcap_harness as t
 
     env = on_cuda(startup=True, lookahead=0, n=N)
     events = []
     injected = RuntimeError(f"injected at {where}")
-
-    class FailingSink:
-        def __init__(self, real):
-            self.real = real
-
-        def reserve(self, plan):
-            raise injected
-
-    def mutate(kwargs, plan):
-        if where == "reservation":
-            kwargs["commit_sink"] = FailingSink(kwargs["commit_sink"])
-        return kwargs, plan
-
-    records = env.compare(mutate=mutate, events=events)
+    records = env.compare(events=events)
     env.spy_replays(events)
     d = g.Driver(env)
     d.add_stream("s1", [{}])
     if where == "prepare":
         spy_phase(monkeypatch, events, api.PHASES[0], fail=injected)
+        expected = "injected"
+    else:
+        spied = env.binding.execute
+
+        def private_slot(core, input_ids, inputs_embeds, plan, *, output, **kwargs):
+            slot = g.tx.output_slot(
+                len(plan.request_ids), kwargs["row_bound"], input_ids.device
+            )
+            return spied(core, input_ids, inputs_embeds, plan, output=slot, **kwargs)
+
+        env._patches.setattr(env.binding, "execute", private_slot)
+        expected = "not a slot of the output ring"
     # The pages as the step's transaction finds them: the fresh-page
     # initialization of the new request's slot (REG-STATE-010) precedes it.
     start = t.pool_at_step_start(env)
-    with pytest.raises(RuntimeError, match="injected"):
+    with pytest.raises(Exception, match=expected):
         d.step()
     assert torch.equal(start["pool"], h.pool_tensor(env.bindings)), "a page changed"
     assert env.binding.failed is False
     assert not [e for e in events if e[0] == "replay"]
-    record = records[-1]
-    assert all(t.cancelled for t in record.sink.reservations)
+    assert records and not records[-1].covered
 
 
-# @spec TXG-EXEC-004
-def test_escaped_rows_belong_to_the_caller_and_survive_later_steps(on_cuda):
+# @spec TXG-EXEC-004, REG-RING-003
+def test_a_covered_step_writes_the_ring_slot_its_step_took(on_cuda):
+    """Each real step takes the next slot of the output ring (the counter
+    advances once per real step); the covered step's cell writes that slot,
+    whose rows the step's report reads."""
     env = on_cuda(startup=True, lookahead=0, n=N)
     records = env.compare()
     d = g.Driver(env)
     d.add_stream("s1", [{}, {}, {}])
     d.add_stream("s2", [{}, {}])
-    d.step()
-    first = next(r for r in records if r.covered)
-    kept = first.rows.clone()
     d.run(20)
-    assert sum(r.covered for r in records) > 1
-    assert g.tx.same_bits(first.rows, kept), (
-        "a later step overwrote earlier escaped rows"
-    )
+    covered = [r for r in records if r.covered]
+    assert len(covered) > 1
+    slots = int(env.state._ring.num_slots)
+    taken = [r.slot_index for r in covered]
+    assert all(0 <= i < slots for i in taken), taken
+    for before, after in zip(taken, taken[1:]):
+        assert after == (before + 1) % slots, taken
+    for record in covered:
+        assert record.outcome is not None and not record.problems
 
 
 # @spec TXG-EXEC-006, TXG-EXEC-007, TXG-EXEC-011
@@ -212,13 +201,13 @@ def test_one_host_to_device_copy_per_covered_step(on_cuda, monkeypatch):
         ) as prof:
             out = real(*args, **kwargs)
             torch.cuda.synchronize()
-        profiles.append((out is not None, prof))
+        profiles.append((bool(out), prof))
         return out
 
     monkeypatch.setattr(binding, "execute", profiled)
     d = g.Driver(env)
-    d.add_stream("s1", [{}, {}])
-    d.add_file("f1", 5000)
+    d.add_stream("s1", [{}, {}, {}])
+    d.add_stream("s2", [{}, {}])
     d.run(10)
     covered = [prof for ok, prof in profiles if ok]
     assert covered
@@ -240,7 +229,7 @@ def test_covered_steps_are_one_token_steps_read_from_the_static_inputs(on_cuda):
     d = g.Driver(env)
     d.add_stream("s1", [{}, {}, {}])
     d.add_stream("s2", [{}, {}])
-    d.add_file("f1", 5000)
+    d.add_stream("s3", [{}, {}])
     d.run(15)
     covered = [r for r in records if r.covered]
     assert covered, "no step was covered"
@@ -252,8 +241,8 @@ def test_covered_steps_are_one_token_steps_read_from_the_static_inputs(on_cuda):
 
 
 # @spec TXG-EXEC-010
-def test_the_reservation_reads_the_views_bound_at_the_step(on_cuda):
-    """Every resident pool a covered step reserves and commits through is a
+def test_the_covered_step_reads_the_views_bound_at_the_step(on_cuda):
+    """Every resident pool a covered step reads and scatters through is a
     view of the state layer's per-state views as core bound them at that step
     (``component_pools``)."""
     from support import txgcap_harness as t
@@ -283,10 +272,10 @@ def test_the_reservation_reads_the_views_bound_at_the_step(on_cuda):
 
 
 # @spec TXG-EXEC-010, TXG-EXEC-003
-def test_a_commit_whose_rows_disagree_with_the_step_bindings_writes_nothing(on_cuda):
+def test_a_step_whose_rows_disagree_with_the_step_bindings_writes_nothing(on_cuda):
     """A covered step whose row order no longer equals the step's row
     bindings (REG-STATE-004) is refused before its first launch: it
-    propagates, launches no cell, changes no page and holds no reservation."""
+    propagates, launches no cell and changes no page."""
     import dataclasses
 
     from support import model_harness as h
@@ -319,37 +308,38 @@ def test_a_commit_whose_rows_disagree_with_the_step_bindings_writes_nothing(on_c
     with pytest.raises(Exception):
         d.step()
     assert not [e for e in events if e[0] == "replay"], "a cell launched"
-    assert records and all(r.cancelled for r in records[-1].sink.reservations)
+    assert records and not records[-1].covered
     assert torch.equal(start["pool"], h.pool_tensor(env.bindings)), "a page changed"
     assert env.binding.failed is False
 
 
 # @spec TXG-EXEC-010, TXG-QC-002
-def test_one_composite_reservation_per_covered_step(on_cuda):
+def test_one_cell_replays_per_covered_step(on_cuda):
+    """A covered step is one launch: exactly one cell replays and the
+    counters count the step once, whatever its population."""
     env = on_cuda(startup=True, lookahead=0, n=N)
     records = env.compare()
+    seen = []
+    real = env.binding.execute
+
+    def counted(core, input_ids, inputs_embeds, plan, **kwargs):
+        before = env.counters()
+        out = real(core, input_ids, inputs_embeds, plan, **kwargs)
+        after = env.counters()
+        seen.append((bool(out), before, after))
+        return out
+
+    env._patches.setattr(env.binding, "execute", counted)
     d = g.Driver(env)
     d.add_stream("s1", [{}, {}])
     d.add_stream("s2", [{}])
-    d.add_file("f1", 4000)
+    d.add_stream("s3", [{}, {}])
     d.run(15)
-    pointers = set()
-    for record in [r for r in records if r.covered]:
-        population = len(record.plan.request_ids)
-        assert len(record.sink.reservations) == 1
-        ticket = record.sink.reservations[0]
-        plan = ticket.plan
-        assert tuple(plan.bindings) == tuple(record.plan.bindings)
-        assert plan.records == () and plan.capture is None
-        assert tuple(plan.progress.shape) == (population, 3)
-        counts = plan.queue_counts
-        assert counts.dtype == torch.int32 and tuple(counts.shape) == (population,)
-        assert counts.device.type == "cuda"
-        pointers.add((plan.progress.data_ptr(), counts.data_ptr()))
-        assert tuple(ticket.staged.shape) == (population,)
-        events = [e[0] for e in record.sink.events]
-        assert events.count("reserve") == 1 and events.count("stage") == 1
-    assert len(pointers) == 1, "the reserved views moved between steps"
+    assert seen and all(ok for ok, _, _ in seen)
+    for _, before, after in seen:
+        assert sum(after["replays"].values()) - sum(before["replays"].values()) == 1
+        assert after["covered_steps"] - before["covered_steps"] == 1
+    assert all(r.covered and not r.problems for r in records)
 
 
 # @spec TXG-EXEC-012, TXG-COV-011
@@ -399,13 +389,13 @@ def test_execute_uses_the_runners_current_stream(on_cuda, monkeypatch):
     side = torch.cuda.Stream()
     created = g.spy_stream_creation(monkeypatch)
     d = g.Driver(env)
-    d.add_stream("s1", [{}, {}])
-    d.add_file("f1", 3000)
+    d.add_stream("s1", [{}, {}, {}])
+    d.add_stream("s2", [{}, {}])
     with torch.cuda.stream(side):
         d.run(8)
     torch.cuda.synchronize()
     assert not created, "execute created a stream"
-    streams = {e[-1] for e in events if e[0] in ("reserve", "stage", "replay")}
+    streams = {e[-1] for e in events if e[0] in ("execute", "replay")}
     assert streams == {side}, streams
 
 
@@ -459,7 +449,7 @@ def test_prepare_reads_no_device_memory(on_cuda, monkeypatch):
     monkeypatch.setattr(advance, api.PHASES[0], prepare)
     d = g.Driver(env)
     d.add_stream("s1", [{}, {}])
-    d.add_file("f1", 4000)
+    d.add_stream("s2", [{}, {}])
     d.run(6)
     assert not reads, f"the prepare phase read device memory: {sorted(set(reads))}"
 
@@ -484,6 +474,6 @@ def test_body_issues_no_host_to_device_copy_on_cuda(on_cuda, monkeypatch):
     monkeypatch.setattr(advance, api.PHASES[1], body)
     d = g.Driver(env)
     d.add_stream("s1", [{}, {}])
-    d.add_file("f1", 4000)
+    d.add_stream("s2", [{}, {}])
     d.run(6)
     assert counts and all(c == 0 for c in counts), counts

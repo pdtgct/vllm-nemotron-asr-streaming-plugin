@@ -30,7 +30,7 @@ slots, each holding, for rows `0` to `P_max − 1`, the label payload, `num_samp
 and the row status, plus one *scratch row* at index `P_max`; a real step's *output slot* is the
 slot registration assigns it at `prepare_inputs` (REG-RING-002, REG-RING-003). The *rejected-row output* is the output-slot row that the graphs-off transaction
 writes for a row whose status is nonzero, with its failure flag set. The *failure mark* is the page
-component `frontend.counters.failure_status` (REG-STATE-024, REG-FAIL-002).
+book slot 5, `decode.layers.0.replay.book.pending_echo` (REG-STATE-024, REG-FAIL-001).
 
 A CHUNK count's *encoder capture size* `S(K)` is the smallest encoder capture size of REG-MEM-029,
 for the served `encoder_capture_sizes`, that is at least `K` (under `"exact"`, `K`); it never

@@ -58,11 +58,11 @@ Modes (``spec["mode"]``):
   default (TXG-CAL-001, -002).
 * ``alone``: TXG-QUAL-028's served part in a fresh multiprocess engine
   (``AsyncLLM``): one stream served alone on the client path of core's
-  ``/v1/realtime``, then each of TXG-QUAL-004's files transcribed alone on
-  the idle server as core's transcription serving submits it
-  (:func:`run_alone`); per item, its outcome, token IDs, cell replays and
-  fallbacks by reason. Its worker extension (:data:`ALONE_READER`) installs
-  the startup probes in the engine-core process.
+  ``/v1/realtime``, then each of TXG-QUAL-004's clips served alone as a
+  stream on the idle server (:func:`run_alone`); per item, its outcome,
+  token IDs, cell replays and fallbacks by reason. Its worker extension
+  (:data:`ALONE_READER`) installs the startup probes in the engine-core
+  process.
 * ``uapi``: one leg of ``U_api`` (TXG-QUAL-016) in a multiprocess engine
   (``AsyncLLM``): repeats 0 to 3, each a fresh stream opened with
   ``AsyncLLM.generate`` and an input generator that yields the plugin
@@ -71,9 +71,9 @@ Modes (``spec["mode"]``):
 Audio is LibriSpeech test-clean (``spec["corpus"]``: the directory holding
 ``test-clean``), in a seeded permutation of the sorted utterance IDs. Stream
 units are built by the plugin's packer (``session.packer.Packer``) at the
-server's geometry and default locale, file prompts by the model's
-``get_generation_prompt``, and both pass through the engine's own input
-processor: the input is plugin-packed.
+server's geometry and default locale, and pass through the engine's own input
+processor: the input is plugin-packed. Every workload is streams only: a
+whole-file request fails at planning (input-driven streams).
 """
 
 from __future__ import annotations
@@ -175,7 +175,8 @@ class SyntheticCorpus(Corpus):
 
 
 class Requests:
-    """Builds the worker's ``NewRequestData`` from plugin-packed prompts:
+    """Builds the worker's ``NewRequestData`` from plugin-packed stream
+    units (a whole-file request fails at planning, so the driver sends none):
     through the engine's input processor when an engine is given, else
     directly (CPU tests, the runnable synthetic card)."""
 
@@ -190,8 +191,6 @@ class Requests:
         table = getattr(self.config, "prompt_dictionary", None) or {}
         self.locale_row = _default_locale_row(table)
         self._tasks = None if engine is None else engine.get_supported_tasks()
-        #: Files the input processor refused (built directly instead).
-        self.direct_files: list[dict[str, str]] = []
         c = self.config
         self.park = int(c.eos_token_id)
         self.controls = {
@@ -255,50 +254,6 @@ class Requests:
         processed = self.engine.input_processor.process_inputs(
             f"{req_id}-{tag}", unit.prompt, self._params(), supported_tasks=self._tasks
         )
-        return self._new(req_id, processed)
-
-    def file(self, req_id: str, samples: np.ndarray) -> Any:
-        if self.engine is None:
-            from support import model_harness as h
-
-            return h.new_request(
-                req_id,
-                int(self.config.file_carrier_token_id),
-                samples=samples.astype(np.float32),
-                header=[self.geometry, self.locale_row, int(samples.shape[0])],
-            )
-        stt = SimpleNamespace(
-            task_type="transcribe",
-            request_prompt="",
-            hotwords=None,
-            to_language=None,
-            model_config=self.engine.model_config,
-            extra_args=None,
-            language=None,
-            audio=samples,
-        )
-        prompt = type(self.model).get_generation_prompt(stt)
-        try:
-            processed = self.engine.input_processor.process_inputs(
-                req_id, prompt, self._params(), supported_tasks=self._tasks
-            )
-        except Exception as error:  # noqa: BLE001 - recorded, then built directly
-            if samples.shape[0]:
-                raise
-            # The input processor refuses an empty audio item; the model's
-            # prompt (samples and header) is delivered as an engine client
-            # would deliver it, and the substitution is recorded.
-            self.direct_files.append({"req_id": req_id, "error": repr(error)[:300]})
-            from support import model_harness as h
-
-            header = prompt["mm_processor_kwargs"]["file_header"]
-            return h.new_request(
-                req_id,
-                int(self.config.file_carrier_token_id),
-                samples=samples.astype(np.float32),
-                header=list(header),
-                identifier=prompt["multi_modal_uuids"]["audio"][0],
-            )
         return self._new(req_id, processed)
 
     def special(self, req_id: str, token: int) -> Any:
@@ -382,24 +337,25 @@ class Blocks:
 
 
 # ---------------------------------------------------------------------------
-# Streams and files
+# Streams
 
 
 @dataclasses.dataclass(eq=False)
 class Stream:
+    """A stream: one unit per step, each delivered as a new request with the
+    stream's request ID once its arrival time has passed."""
+
     req_id: str
     utt: str
     units: list[Any]
     arrivals: list[float]
     delivered: int = 0
-    busy: bool = False
-    position: int = 0
     tokens: list[int] = dataclasses.field(default_factory=list)
     retired: bool = False
     failed: bool = False
 
     def next_arrival(self) -> float | None:
-        if self.busy or self.delivered >= len(self.units):
+        if self.delivered >= len(self.units):
             return None
         return self.arrivals[self.delivered]
 
@@ -408,98 +364,59 @@ class Stream:
         return self.delivered >= len(self.units)
 
 
-@dataclasses.dataclass(eq=False)
-class FileItem:
-    req_id: str
-    name: str
-    samples: np.ndarray
-    started: bool = False
-    position: int = 0
-    tokens: list[int] = dataclasses.field(default_factory=list)
-    done: bool = False
-    failed: bool = False
-
-
-def _bits(plan: Any) -> tuple[list[bool], list[bool], list[bool]]:
+def _bits(plan: Any) -> tuple[list[bool], list[bool]]:
+    """Per row: a live CHUNK row, and a fresh row."""
     chunk = [bool(v) for v in plan.is_chunk.tolist()]
+    planned = getattr(plan, "planned_rejection", None)
+    if planned is not None and planned.numel():
+        chunk = [
+            c and not bool(p) for c, p in zip(chunk, planned.tolist(), strict=True)
+        ]
     fresh = [not bool(v) for v in plan.has_initial_states_p.tolist()]
-    file_mask = getattr(plan, "is_file", None)
-    if file_mask is None or not file_mask.numel():
-        file = [False] * len(chunk)
-    else:
-        file = [bool(v) for v in file_mask.tolist()]
-    return chunk, fresh, file
+    return chunk, fresh
 
 
-def step_cases(call: Any, requests: Requests, zero_files: set[str]) -> set[str]:
+def step_cases(call: Any, requests: Requests) -> set[str]:
     """The TXG-EQ-004 cases (``txgcap_qual.EQ004_CASES`` names) a compared
-    step exercises, from its row plan, inputs and outputs."""
+    step exercises, from its row plan, inputs and output ring rows."""
     from support import txg_transaction as tx
-    from vllm_nemotron_asr_streaming.nemotron_asr.rnnt import read_decision_carrier
 
-    if call is None or call.plan is None or call.rows is None:
+    if call is None or call.plan is None or call.outputs is None:
         return set()
-    plan, config = call.plan, requests.config
-    chunk, fresh, file = _bits(plan)
-    ids = call.input_ids.tolist()
+    plan = call.plan
+    chunk, fresh = _bits(plan)
     header = call.inputs_embeds[:, : tx.HEADER_SLOTS].cpu()
     final = [bool(header[i, tx.H_FINAL]) for i in range(len(chunk))]
     samples = [int(header[i, tx.H_SAMPLES]) for i in range(len(chunk))]
-    out = [int(t) for t in read_decision_carrier(call.rows).tolist()]
-    park, cont = requests.park, int(getattr(config, "continuation_token_id", -1))
-    label = [t not in requests.controls and t >= 0 for t in ids]
-    phase = (
-        call.progress[:, 2].tolist()
-        if call.progress is not None
-        else [None] * len(chunk)
-    )
-    flush = [not chunk[i] and phase[i] == 3 for i in range(len(chunk))]
+    reported = [int(n) for n in call.outputs["num_sampled"].tolist()]
+    status = [int(v) for v in call.outputs["status"].tolist()]
     rows = range(len(chunk))
     cases = set()
 
     def any_(pred):
         return any(pred(i) for i in rows)
 
-    if any_(lambda i: chunk[i] and fresh[i] and not file[i]) and any_(
+    if any_(lambda i: chunk[i] and fresh[i]) and any_(
         lambda i: chunk[i] and not fresh[i]
     ):
         cases.add("stream-first-chunk-among-continuing")
-    if any_(lambda i: chunk[i] and fresh[i] and file[i]):
-        cases.add("file-first-step")
     if any_(lambda i: chunk[i] and not fresh[i] and not final[i]):
         cases.add("regular-chunk")
-    if any_(lambda i: chunk[i] and out[i] == cont):
+    if any_(lambda i: chunk[i] and status[i] == 0 and reported[i] == 0):
         cases.add("silent-chunk")
     if any_(lambda i: chunk[i] and final[i] and samples[i] > 0):
         cases.add("final-tail-with-samples")
     if any_(lambda i: chunk[i] and final[i] and samples[i] == 0):
         cases.add("empty-final-tail")
-    if any(r in zero_files for r in plan.request_ids):
-        cases.add("zero-sample-file")
-    if any_(lambda i: not chunk[i] and label[i]):
-        cases.add("drain-step")
-    if any_(lambda i: not chunk[i] and file[i] and not flush[i] and out[i] == park):
-        cases.add("end-step-replay")
-    if any_(lambda i: file[i] and flush[i] and out[i] == park):
-        cases.add("end-step-flush")
-    if any_(lambda i: chunk[i] and file[i] and label[i]):
-        cases.add("armed-echo-on-file-chunk")
-    if (
-        any_(lambda i: chunk[i] and file[i])
-        and any_(lambda i: chunk[i] and not file[i])
-        and any_(lambda i: not chunk[i] and file[i])
-        and any_(lambda i: not chunk[i] and not file[i])
-    ):
-        cases.add("split-mixed-file-and-stream")
     if any_(lambda i: not chunk[i] and fresh[i]):
         cases.add("fresh-non-chunk-row")
     return cases
 
 
-def special_files(requests: Requests, corpus: Any) -> Iterator[tuple[str, np.ndarray]]:
-    """``M``'s files in order (TXG-QUAL-004): leading and trailing silence, a
-    whole number of chunks, zero samples, shorter than one chunk, then
-    test-clean utterances from the same permutation."""
+def special_clips(requests: Requests, corpus: Any) -> Iterator[tuple[str, np.ndarray]]:
+    """``M``'s clips in order (TXG-QUAL-004), each served as a stream: leading
+    and trailing silence, a whole number of chunks, zero samples, shorter than
+    one chunk, then test-clean utterances from the same permutation."""
     unit = requests.unit_samples
     utt, clip = corpus.take()
     pad = np.zeros(SAMPLE_RATE, dtype=np.float32)
@@ -520,8 +437,10 @@ def special_files(requests: Requests, corpus: Any) -> Iterator[tuple[str, np.nda
 
 
 class Workload:
-    """``Q`` (``n_files = 0``) or ``M``. ``durations`` replays a recorded
-    run's clock (the ``B_hook`` transcript run)."""
+    """``Q`` (``clips`` the run's permutation) or ``M`` (``special``: the
+    streams' clips in :func:`special_clips` order). Every step delivers each
+    arrived stream's next unit as one new request. ``durations`` replays a
+    recorded run's clock (the ``B_hook`` transcript run)."""
 
     def __init__(
         self,
@@ -529,38 +448,33 @@ class Workload:
         *,
         name: str,
         n_streams: int,
-        n_files: int,
         steps: int,
         seed: int,
-        files: Iterator[tuple[str, np.ndarray]] | None = None,
+        special: Iterator[tuple[str, np.ndarray]] | None = None,
         durations: Sequence[float] | None = None,
         clips: Clips | None = None,
     ) -> None:
         self.ctx = ctx
         self.name = name
         self.n_streams = n_streams
-        self.n_files = n_files
         self.steps = steps
         self.clips = ctx.corpus.clips(seed) if clips is None else clips
         self.rng = self.clips.rng
-        self.files = files
+        self.special = special
         self.durations = durations
         self.clock = 0.0
         self.streams: list[Stream | None] = [None] * n_streams
-        self.file_slots: list[FileItem | None] = [None] * n_files
         self.finished_streams: list[Stream] = []
-        self.finished_files: list[FileItem] = []
         self.pending_finish: list[str] = []
-        self.pending_free: list[str] = []
         self.counter = 0
         self.records: list[dict[str, Any]] = []
         self.problems: list[dict[str, Any]] = []
-        self.histogram: dict[tuple[int, int], int] = {}
+        #: Steps by their live CHUNK count ``K``.
+        self.histogram: dict[int, int] = {}
         self.cases: dict[str, int] = {}
-        self.counts = {"split": 0, "fresh_among_continuing": 0, "split_with_file": 0}
+        self.counts = {"split": 0, "fresh_among_continuing": 0}
         self.fallback_steps = 0
         self.failed_rows = 0
-        self.zero_files: set[str] = set()
         for i in range(n_streams):
             self._start_stream(i, 0.0)
 
@@ -570,7 +484,7 @@ class Workload:
         requests = self.ctx.requests
         c = requests.chunk_seconds
         start = after + float(self.rng.uniform(0.0, c))
-        utt, clip = self.clips.take()
+        utt, clip = next(self.special) if self.special else self.clips.take()
         units = requests.units(clip)
         arrivals = [start + (k + 1) * c for k in range(len(units) - 1)]
         arrivals.append(max(start + clip.shape[0] / SAMPLE_RATE, *arrivals[-1:], start))
@@ -579,55 +493,23 @@ class Workload:
             f"{self.name}-s{slot}-{self.counter}", utt, units, arrivals
         )
 
-    def _admit_files(self) -> None:
-        if self.files is None or len(self.records) >= self.steps:
-            return
-        if any(s is None or s.retired for s in self.streams):
-            return
-        for i, item in enumerate(self.file_slots):
-            if item is None or item.done:
-                name, samples = next(self.files)
-                self.counter += 1
-                req_id = f"{self.name}-f{i}-{self.counter}"
-                self.file_slots[i] = FileItem(req_id, name, samples)
-                if samples.shape[0] == 0:
-                    self.zero_files.add(req_id)
-
     def finished(self) -> bool:
-        if len(self.records) < self.steps:
-            return False
-        return all(f is None or f.done for f in self.file_slots)
+        return len(self.records) >= self.steps
 
     # -- one step ----------------------------------------------------------------
 
-    def _schedule(self) -> tuple[list, list, dict, list]:
+    def _schedule(self) -> tuple[list, list]:
         ctx = self.ctx
-        new, cached, computed, scheduled = [], [], {}, []
+        new, scheduled = [], []
         for s in self.streams:
             if s is None or s.retired:
                 continue
-            if s.busy:
-                cached.append(s.req_id)
-                computed[s.req_id] = s.position
-                scheduled.append(s)
-            elif not s.exhausted and s.arrivals[s.delivered] <= self.clock + 1e-12:
+            if not s.exhausted and s.arrivals[s.delivered] <= self.clock + 1e-12:
                 unit = s.units[s.delivered]
                 new.append(ctx.requests.unit(s.req_id, unit, str(s.delivered)))
                 s.delivered += 1
-                s.position = 0
                 scheduled.append(s)
-        for f in self.file_slots:
-            if f is None or f.done:
-                continue
-            if not f.started:
-                new.append(ctx.requests.file(f.req_id, f.samples))
-                f.started = True
-                f.position = 0
-            else:
-                cached.append(f.req_id)
-                computed[f.req_id] = f.position
-            scheduled.append(f)
-        return new, cached, computed, scheduled
+        return new, scheduled
 
     def _next_arrival(self) -> float | None:
         times = [
@@ -640,8 +522,7 @@ class Workload:
     def run(self) -> None:
         ctx = self.ctx
         while not self.finished():
-            self._admit_files()
-            new, cached, computed, scheduled = self._schedule()
+            new, scheduled = self._schedule()
             if not scheduled:
                 upcoming = self._next_arrival()
                 if upcoming is None:
@@ -651,15 +532,13 @@ class Workload:
             finished = list(self.pending_finish)
             for r in finished:
                 ctx.blocks.release(r)
-            blocks = ctx.blocks.of([*(x.req_id for x in new), *cached])
+            blocks = ctx.blocks.of([x.req_id for x in new])
             free = sorted({h for r in new for h in mm_hashes(r)})
             ctx.monitor.begin_step()
             result = ctx.adapter.step(
                 new=new,
-                cached=cached,
                 finished=finished,
                 blocks=blocks,
-                computed=computed,
                 free_mm_hashes=ctx.free_next,
             )
             ctx.free_next = free
@@ -690,7 +569,7 @@ class Workload:
         k = main.chunk_count if main is not None else 0
         p = main.population if main is not None else len(result.req_ids)
         e = p - k
-        self.histogram[(k, e)] = self.histogram.get((k, e), 0) + 1
+        self.histogram[k] = self.histogram.get(k, 0) + 1
         record = {
             "i": index,
             "t": round(self.clock, 6),
@@ -710,53 +589,38 @@ class Workload:
             record["failed"] = sorted(result.failed)
             self.failed_rows += len(result.failed)
         if main is not None and main.plan is not None:
-            cases = step_cases(main, ctx.requests, self.zero_files)
+            cases = step_cases(main, ctx.requests)
             for case in cases:
                 self.cases[case] = self.cases.get(case, 0) + 1
-            chunk, fresh, file = _bits(main.plan)
+            chunk, fresh = _bits(main.plan)
             if k and e:
                 self.counts["split"] += 1
-                if any(file):
-                    self.counts["split_with_file"] += 1
             if any(c and f for c, f in zip(chunk, fresh, strict=True)) and any(
                 c and not f for c, f in zip(chunk, fresh, strict=True)
             ):
                 self.counts["fresh_among_continuing"] += 1
-            if main.reference_rows is not None:
+            if main.reference_outputs is not None:
                 record["ref"] = True
         self.records.append(record)
         for item in scheduled:
-            token = result.sampled[item.req_id]
-            if token not in ctx.requests.controls and token >= 0:
-                item.tokens.append(int(token))
-            item.position += 1
-            if isinstance(item, FileItem):
-                if item.req_id in result.failed:
-                    item.failed = True
-                if token == ctx.requests.park or item.failed:
-                    item.done = True
-                    self.finished_files.append(item)
-                    self.pending_finish.append(item.req_id)
-                continue
+            tokens = result.labels[item.req_id]
+            item.tokens.extend(
+                int(t) for t in tokens if t not in ctx.requests.controls and t >= 0
+            )
             if item.req_id in result.failed:
                 item.failed = True
-            if token == ctx.requests.park or item.failed:
-                item.busy = False
-                if item.exhausted or item.failed:
-                    item.retired = True
-                    self.finished_streams.append(item)
-                    self.pending_finish.append(item.req_id)
-                    slot = self.streams.index(item)
-                    if len(self.records) < self.steps:
-                        self._start_stream(slot, self.clock)
-            else:
-                item.busy = True
+            if item.exhausted or item.failed:
+                item.retired = True
+                self.finished_streams.append(item)
+                self.pending_finish.append(item.req_id)
+                slot = self.streams.index(item)
+                if len(self.records) < self.steps:
+                    self._start_stream(slot, self.clock)
 
     def close(self) -> None:
         """Report every live request finished (one cleanup-only step)."""
         ctx = self.ctx
         live = [s.req_id for s in self.streams if s is not None and not s.retired]
-        live += [f.req_id for f in self.file_slots if f is not None and not f.done]
         finished = list(self.pending_finish) + live
         if finished:
             ctx.monitor.begin_step()
@@ -770,14 +634,11 @@ class Workload:
         transcripts = {}
         for s in [*self.finished_streams, *(x for x in self.streams if x)]:
             transcripts.setdefault(s.req_id, {"utt": s.utt, "tokens": s.tokens})
-        for f in [*self.finished_files, *(x for x in self.file_slots if x)]:
-            transcripts.setdefault(f.req_id, {"utt": f.name, "tokens": f.tokens})
         steps = len(self.records)
         covered = sum(1 for r in self.records if r["covered"])
         return {
             "name": self.name,
             "streams": self.n_streams,
-            "files": self.n_files,
             "steps": steps,
             "covered_steps": covered,
             "fallback_steps": self.fallback_steps,
@@ -786,9 +647,7 @@ class Workload:
             "problems": self.problems[:20],
             "counts": dict(self.counts),
             "cases": dict(sorted(self.cases.items())),
-            "histogram": {
-                f"{k},{e}": v for (k, e), v in sorted(self.histogram.items())
-            },
+            "histogram": {str(k): v for k, v in sorted(self.histogram.items())},
             "sim_seconds": round(self.clock, 3),
             "durations": [r["s"] for r in self.records],
             "schedule_sha256": hashlib.sha256(
@@ -812,17 +671,17 @@ def alone_items(
     requests: Requests, corpus: Any, spec: dict[str, Any]
 ) -> list[tuple[str, str, str, np.ndarray]]:
     """TXG-QUAL-028's items in order, each ``(name, kind, utterance,
-    samples)``: one stream (the run's first clip), then TXG-QUAL-004's files
-    from the same permutation (leading and trailing silence, a whole number
-    of chunks, zero samples, shorter than one chunk), then
-    ``alone_utterances`` test-clean utterances, default 1."""
+    samples)``: one stream (the run's first clip), then TXG-QUAL-004's clips
+    from the same permutation, each served as a stream (leading and trailing
+    silence, a whole number of chunks, zero samples, shorter than one chunk),
+    then ``alone_utterances`` test-clean utterances, default 1."""
     clips = corpus.clips(int(spec["seed"]))
     utt, clip = clips.take()
     items = [("alone-stream", "stream", utt, clip)]
-    files = special_files(requests, clips)
+    special = special_clips(requests, clips)
     for index in range(4 + int(spec.get("alone_utterances", 1))):
-        name, samples = next(files)
-        items.append((f"alone-file{index}", "file", name, samples))
+        name, samples = next(special)
+        items.append((f"alone-clip{index}", "stream", name, samples))
     return items
 
 
@@ -883,17 +742,14 @@ def alone_startup(worker: Any, spec: dict[str, Any], probes: Any) -> dict[str, A
 
 async def serve_alone_item(llm: Any, kind: str, samples: np.ndarray) -> dict:
     """One item alone on the idle server, through the client path: a stream
-    as core's ``/v1/realtime`` serving feeds it, a file as core's
-    transcription serving submits it (``support.served_clients``). Its
+    as core's ``/v1/realtime`` serving feeds it (``support.served_clients``).
+    Its
     finish reason, token IDs and failed rows (an ``error`` finish), or the
     error the client received."""
     from support import served_clients as served
 
     try:
-        if kind == "stream":
-            result = await served.transcribe_stream(llm, samples)
-        else:
-            result = await served.transcribe_file(llm, samples)
+        result = await served.transcribe_stream(llm, samples)
     except Exception as error:  # noqa: BLE001 - the client's error, recorded
         return {
             "finish_reason": None,
@@ -997,12 +853,11 @@ MULTI_TOKEN = "multi-token"
 
 
 def run_fallbacks(ctx: Any, n: int) -> dict[str, Any]:
-    """TXG-QUAL-007: ``K = N + 1`` fresh CHUNK rows, then the same requests as
-    ``N + 1`` non-CHUNK rows, then a row with an endpoint policy and a
-    forced-EOU candidate (the signature fallbacks of a direct engine client),
-    then a multi-token row among one-token rows (TXG-COV-014), which planning
-    fails alone. Every declined step's outputs are compared with the
-    option-off transaction on a detached pool copy. The run holds
+    """TXG-QUAL-007: ``K = N + 1`` fresh CHUNK rows (``chunk-uncovered``),
+    then a row with an endpoint policy (a cell covers every policy, so the
+    step is covered and compared), then a multi-token row among one-token
+    rows (TXG-COV-014), which planning fails alone. Every step's outputs are
+    compared with the option-off transaction on a detached pool copy. The run holds
     ``txgcap_qual.mode_max_requests("fallback", ...)`` requests, ``N + 4``;
     the committed pages above the copy's extent are digested before its
     first step and after its last, and a changed digest fails it."""
@@ -1014,16 +869,10 @@ def run_fallbacks(ctx: Any, n: int) -> dict[str, Any]:
     out: dict[str, Any] = {"steps": []}
     ctx.monitor.watch_untouched(tx.Pools({"views": list(ctx.adapter.views)}))
 
-    def step(new=(), cached=(), computed=None, tokens=None, label=""):
-        blocks = ctx.blocks.of([*(x.req_id for x in new), *cached])
+    def step(new=(), tokens=None, label=""):
+        blocks = ctx.blocks.of([x.req_id for x in new])
         ctx.monitor.begin_step()
-        result = ctx.adapter.step(
-            new=list(new),
-            cached=list(cached),
-            blocks=blocks,
-            computed=computed or {},
-            tokens=tokens,
-        )
+        result = ctx.adapter.step(new=list(new), blocks=blocks, tokens=tokens)
         calls = ctx.monitor.calls
         out["steps"].append(
             {
@@ -1048,7 +897,6 @@ def run_fallbacks(ctx: Any, n: int) -> dict[str, Any]:
     clips = [ctx.corpus.take() for _ in ids]
     units = {r: requests.units(clip) for r, (_, clip) in zip(ids, clips, strict=True)}
     step(new=[requests.unit(r, units[r][0], "0") for r in ids], label="K=N+1")
-    step(cached=ids, computed={r: 1 for r in ids}, label="E=N+1")
     _, clip = ctx.corpus.take()
     policy = requests.unit("fb-policy", requests.units(clip)[0], "0")
     # The policy rides in the sampling parameters' extra_args (REG-STATE-020).
@@ -1066,10 +914,6 @@ def run_fallbacks(ctx: Any, n: int) -> dict[str, Any]:
         },
     )
     step(new=[policy], label="endpoint policy")
-    # A forced-EOU candidate: the EOU token for a stream the worker serves,
-    # parked or not (the planner refuses a non-CHUNK row of an unseen stream).
-    eou = requests.special(ids[0], int(requests.config.eou_token_id))
-    step(new=[eou], label="forced EOU")
     # A multi-token row among one-token rows: a stream's next chunk and a
     # direct client's two-token request, scheduled whole (last, where core's
     # batch layout puts a row's extra token).
@@ -1090,12 +934,7 @@ def run_fallbacks(ctx: Any, n: int) -> dict[str, Any]:
     }
     expected = {
         "|".join(str(x) for x in txg_api.fallback_key(reason=r, kind=k, count=c)): 1
-        for r, k, c in (
-            ("chunk-uncovered", txg_api.CHUNK, n + 1),
-            ("echo-uncovered", txg_api.ECHO, n + 1),
-            ("signature", txg_api.CHUNK, 1),
-            ("signature", txg_api.ECHO, 1),
-        )
+        for r, k, c in (("chunk-uncovered", txg_api.CHUNK, n + 1),)
     }
     multi_grown = sum(
         value for key, value in grown.items() if key.split("|")[0] == MULTI_TOKEN
@@ -1103,9 +942,7 @@ def run_fallbacks(ctx: Any, n: int) -> dict[str, Any]:
     others = {k: v for k, v in grown.items() if k.split("|")[0] != MULTI_TOKEN}
     problems = [p for s in out["steps"] for c in s["calls"] for p in c["problems"]]
     uncompared = [
-        s["label"]
-        for s in out["steps"]
-        if not any(c["compared"] for c in s["calls"] if c["kind"] == "off")
+        s["label"] for s in out["steps"] if not any(c["compared"] for c in s["calls"])
     ]
     out.update(
         fallbacks_grown=grown,
@@ -1144,8 +981,9 @@ def _fallbacks(model: Any) -> dict[tuple, int]:
 
 
 def drain_positions(population: int, drains: int) -> list[int]:
-    """The preregistered evenly spaced step positions of ``E`` REPLAY drains
-    among the CHUNK rows: ``floor((2j + 1) P / (2E))``, ``j = 0 … E-1``."""
+    """The preregistered evenly spaced step positions of ``E`` rows that
+    failed at planning among the CHUNK rows: ``floor((2j + 1) P / (2E))``,
+    ``j = 0 … E-1``."""
     if drains == 0:
         return []
     out = [((2 * j + 1) * population) // (2 * drains) for j in range(drains)]
@@ -1162,81 +1000,46 @@ class PlanStream:
         self.utt = utt
         self.units = units
         self.delivered = 0
-        self.position = 0
-        self.busy = False
         self.request = None  # the CHUNK row's unit request
-        self.sampled = None  # the drain row's input token
+        self.chunk_index = 0
 
 
-def _one(ctx: Any, stream: PlanStream) -> tuple[Any, Any]:
-    """One prefix step of ``stream`` alone; returns (result, call)."""
-    if stream.busy:
-        new, cached, computed = [], [stream.req_id], {stream.req_id: stream.position}
-    else:
-        request = ctx.requests.unit(
-            stream.req_id, stream.units[stream.delivered], str(stream.delivered)
-        )
-        stream.delivered += 1
-        stream.position = 0
-        new, cached, computed = [request], [], {}
+def _one(ctx: Any, stream: PlanStream) -> Any:
+    """One prefix step of ``stream`` alone: its next unit, one new request."""
+    request = ctx.requests.unit(
+        stream.req_id, stream.units[stream.delivered], str(stream.delivered)
+    )
+    stream.delivered += 1
     ctx.monitor.begin_step()
     result = ctx.adapter.step(
-        new=new,
-        cached=cached,
+        new=[request],
         blocks=ctx.blocks.of([stream.req_id]),
-        computed=computed,
         free_mm_hashes=ctx.free_next,
     )
-    ctx.free_next = sorted({h for r in new for h in mm_hashes(r)})
-    stream.position += 1
-    token = result.sampled[stream.req_id]
-    stream.busy = token != ctx.requests.park
-    call = ctx.monitor.calls[-1] if ctx.monitor.calls else None
+    ctx.free_next = sorted({h for r in [request] for h in mm_hashes(r)})
     if result.failed:
         raise RuntimeError(f"prefix row {stream.req_id} was rejected")
-    return token, call
+    return result
 
 
-def _remaining(call: Any) -> int | None:
-    if call is None or call.queue_counts is None:
-        return None
-    return int(call.queue_counts.reshape(-1)[0].item())
-
-
-def prefix(ctx: Any, kind: str, tag: str, limit: int = 4000) -> PlanStream:
-    """Step one stream alone to its target state (TXG-QUAL-011): a CHUNK-row
-    stream has no armed echo, zero remaining queue and a regular next chunk
-    (it has delivered at least one chunk, so its row is continuing); a
-    drain-row stream has an armed echo and at least one remaining label.
-    A clip that never reaches the target is ended and the next one taken."""
-    for _attempt in range(50):
+def prefix(ctx: Any, tag: str, limit: int = 50) -> PlanStream:
+    """Step one stream alone to its target state (TXG-QUAL-011): it has
+    delivered one unit, so its row is continuing, and its next unit is a
+    regular chunk (the plan's request). A clip with fewer than two regular
+    units is ended and the next one taken."""
+    for _attempt in range(limit):
         utt, clip = ctx.corpus.take()
         units = ctx.requests.units(clip)
         ctx.counter += 1
         stream = PlanStream(f"{tag}-{ctx.counter}", utt, units)
-        regular = len(units) - 1
-        for _ in range(limit):
-            if not stream.busy and stream.delivered >= regular:
-                break
-            starting_chunk = not stream.busy
-            token, call = _one(ctx, stream)
-            if kind == "chunk" and not stream.busy and stream.delivered >= 1:
-                if stream.delivered < regular and _remaining(call) in (0, None):
-                    stream.request = ctx.requests.unit(
-                        stream.req_id,
-                        units[stream.delivered],
-                        f"plan-{stream.delivered}",
-                    )
-                    stream.chunk_index = stream.delivered
-                    return stream
-            if kind == "drain" and starting_chunk and stream.busy:
-                remaining = _remaining(call)
-                if remaining is not None and remaining >= 1:
-                    stream.sampled = int(token)
-                    stream.chunk_index = stream.delivered - 1
-                    return stream
-        _finish(ctx, [stream.req_id])
-    raise RuntimeError(f"no clip reached the {kind} target")
+        if len(units) - 1 >= 2:
+            _one(ctx, stream)
+            stream.chunk_index = stream.delivered
+            stream.request = ctx.requests.unit(
+                stream.req_id, units[stream.delivered], f"plan-{stream.delivered}"
+            )
+            return stream
+    raise RuntimeError("no clip held two regular units")
 
 
 def _finish(ctx: Any, req_ids: Sequence[str]) -> None:
@@ -1256,44 +1059,51 @@ def run_composition(
     warmup: int,
     counted: int,
 ) -> dict[str, Any]:
-    """The prefix, snapshot and legs of one composition ``(K, E)``. ``legs``
-    is the leg order (``OFF``/``ON`` names, e.g. two blocks of OFF1, ON,
-    OFF2). Every step runs the one recorded plan from the snapshot, restored
-    in place at the blocks of the plan's rows (TXG-QUAL-011)."""
+    """The prefix, snapshot and legs of one composition ``(K, E)``: ``K``
+    live CHUNK rows (each a stream's next unit, a new request) and ``E`` rows
+    that fail at planning (a request with no audio on a token that is not
+    the stream carrier), at the preregistered positions. ``legs`` is the leg
+    order (``OFF``/``ON`` names, e.g. two blocks of OFF1, ON, OFF2). Every
+    step runs the one recorded plan from the snapshot, restored in place at
+    the blocks of the plan's rows (TXG-QUAL-011). A planning-failed request
+    is finished and sent again for the next step."""
     from support.txg_qual_adapter import BlockSnapshot
 
     p = k + e
     positions = drain_positions(p, e)
-    chunk_streams = [prefix(ctx, "chunk", f"c{k}x{e}") for _ in range(k)]
-    drain_streams = [prefix(ctx, "drain", f"d{k}x{e}") for _ in range(e)]
+    chunk_streams = [prefix(ctx, f"c{k}x{e}") for _ in range(k)]
+    rejected_ids = [f"r{k}x{e}-{i}" for i in range(e)]
     order: list[str] = []
-    ci, di = iter(chunk_streams), iter(drain_streams)
+    ci, ri = iter(chunk_streams), iter(rejected_ids)
     for position in range(p):
-        order.append((next(di) if position in positions else next(ci)).req_id)
-    streams = {s.req_id: s for s in [*chunk_streams, *drain_streams]}
+        order.append(next(ri) if position in positions else next(ci).req_id)
+    streams = {s.req_id: s for s in chunk_streams}
     blocks = ctx.blocks.of(order)
     snapshot = BlockSnapshot()
     legs_out = []
     rejected = []
     uncovered = []
+    chunk_rows = [i for i, r in enumerate(order) if r in streams]
+    sent = False
     for leg in legs:
         # Every leg but ON runs the option-off transaction.
         off = leg.upper() != "ON"
         samples = []
         for index in range(warmup + counted):
-            for s in drain_streams:
-                ctx.adapter.sampled[s.req_id] = s.sampled
             ctx.monitor.force_off = off
             ctx.monitor.begin_step()
             result = ctx.adapter.step(
-                new=[s.request for s in chunk_streams],
-                cached=[s.req_id for s in drain_streams],
+                new=[
+                    *(s.request for s in chunk_streams),
+                    *(ctx.requests.special(r, ctx.requests.park) for r in rejected_ids),
+                ],
+                finished=rejected_ids if sent else (),
                 blocks=blocks,
-                computed={s.req_id: 1 for s in drain_streams},
                 order=order,
                 free_mm_hashes=ctx.free_next,
                 before_forward=snapshot,
             )
+            sent = True
             ctx.free_next = []
             ctx.monitor.force_off = False
             calls = ctx.monitor.calls
@@ -1301,10 +1111,9 @@ def run_composition(
             call = next((c for c in calls if c.kind == want), None)
             if call is None or (not off and not call.covered):
                 uncovered.append((leg, index))
-            if result.failed or (
-                call is not None
-                and call.status is not None
-                and bool((call.status != 0).any().item())
+            status = None if call is None else call.status
+            if (set(result.failed) - set(rejected_ids)) or (
+                status is not None and bool((status[chunk_rows] != 0).any().item())
             ):
                 rejected.append((leg, index))
             samples.append(None if call is None else call.seconds * 1000.0)
@@ -1319,12 +1128,12 @@ def run_composition(
         "drain_positions": positions,
         "audio": [
             {
-                "req": s.req_id,
-                "utterance_id": s.utt,
-                "chunk_index": s.chunk_index,
-                "role": "chunk" if s.request is not None else "drain",
+                "req": r,
+                "utterance_id": streams[r].utt if r in streams else None,
+                "chunk_index": streams[r].chunk_index if r in streams else None,
+                "role": "chunk" if r in streams else "rejected",
             }
-            for s in (streams[r] for r in order)
+            for r in order
         ],
         "legs": legs_out,
         "blocks": [blocks[r] for r in order],
@@ -1391,7 +1200,7 @@ def _served_counters(worker: Any) -> dict[str, Any]:
     replays per ``"<kind>:<count>"`` (a server serves one geometry,
     REG-LA-001, so the key names none, and a reading that names two raises
     rather than merge their counts), fallbacks summed per reason, the
-    ``(K, E)`` histogram per ``"K,E"`` and the captured cell count
+    histogram per ``"K"`` (the live CHUNK count) and the captured cell count
     (TXG-OBS-001). An empty mapping while transaction graphs are off."""
     from support import txg_api
 
@@ -1414,8 +1223,8 @@ def _served_counters(worker: Any) -> dict[str, Any]:
         },
         "fallbacks": fallbacks,
         "histogram": {
-            f"{chunk},{echo}": int(value)
-            for (chunk, echo), value in dict(counters["histogram"]).items()
+            str(chunk): int(value)
+            for chunk, value in dict(counters["histogram"]).items()
         },
         "captured_cells": int(counters["captured_cells"]),
     }
@@ -1449,8 +1258,8 @@ U_API_READER = "support.txg_qual_driver.UApiReader"
 
 
 def u_api_deltas(before: dict[str, Any], after: dict[str, Any]) -> dict[str, int]:
-    """Counter growth over one repeat: replays of the chunk and echo cells
-    at count 1, replays of every other cell, and fallbacks. A cell key is
+    """Counter growth over one repeat: replays of the chunk cell at count 1,
+    replays of every other cell, and fallbacks. A cell key is
     ``(geometry_index, kind, count)``."""
     old = {tuple(k): v for k, v in before["replays"]}
     new = {tuple(k): v for k, v in after["replays"]}
@@ -1459,11 +1268,10 @@ def u_api_deltas(before: dict[str, Any], after: dict[str, Any]) -> dict[str, int
     def at_one(kind: str) -> int:
         return sum(v for k, v in grown.items() if k[1] == kind and int(k[2]) == 1)
 
-    chunk, echo = at_one("chunk"), at_one("echo")
+    chunk = at_one("chunk")
     return {
         "chunk1": chunk,
-        "echo1": echo,
-        "other_replays": sum(grown.values()) - chunk - echo,
+        "other_replays": sum(grown.values()) - chunk,
         "fallbacks": int(after["fallbacks"]) - int(before["fallbacks"]),
     }
 
@@ -1473,9 +1281,12 @@ async def u_api_repeat(llm: Any, requests: Requests, samples: np.ndarray) -> dic
     input generator that yields ``StreamingInput`` units the plugin's packer
     built, timed from before the generator yields the stream's first unit (a
     fresh stream's first chunk, not final) to the arrival of that unit's
-    parked output (the output whose new token IDs end with the park token).
-    The stream's admission, the counter reads, its close and its terminal
-    output are outside the timer."""
+    output: a row reports all of its unit's labels at once and emits no park
+    token under input-driven streams, so the first output that carries a
+    label (or a finish) is the unit's. ``parks`` counts it (the key keeps its
+    name in :func:`txgcap_qual.u_api_leg_problems`). The stream's admission,
+    the counter reads, its close and its terminal output are outside the
+    timer."""
     import asyncio
     import uuid
 
@@ -1517,7 +1328,7 @@ async def u_api_repeat(llm: Any, requests: Requests, samples: np.ndarray) -> dic
         ids = [int(t) for t in completion.token_ids]
         if not parks:
             tokens.extend(ids)
-        if ids[-1:] == [requests.park]:
+        if not parks and (ids or completion.finish_reason is not None):
             parks += 1
             marks.setdefault("stop", time.perf_counter())
             parked.set()
@@ -2114,7 +1925,6 @@ def qm_result(
     counts = {
         "q_split_at_n": at_n["counts"]["split"],
         "q_fresh_among_continuing_at_n": at_n["counts"]["fresh_among_continuing"],
-        "m_split_with_file": runs[-1]["counts"]["split_with_file"],
         "m_cases": sorted(runs[-1]["cases"]),
     }
     return {
@@ -2149,7 +1959,6 @@ def run_mode(ctx: Any, spec: dict[str, Any]) -> dict[str, Any]:
                 ctx,
                 name=name,
                 n_streams=int(c),
-                n_files=0,
                 steps=int(spec["steps"]),
                 # Every concurrency plays the seed's permutation and offsets
                 # from the start, as the served Q run does at N.
@@ -2159,18 +1968,16 @@ def run_mode(ctx: Any, spec: dict[str, Any]) -> dict[str, Any]:
             w.run()
             w.close()
             runs.append(w.summary())
-        files = max(1, n // 4)
         durations = replay["runs"][len(runs)]["durations"] if replay else None
-        # M's streams and files draw from one permutation (TXG-QUAL-004).
+        # M's streams draw their clips from one permutation (TXG-QUAL-004).
         m_clips = ctx.corpus.clips(int(spec["seed"]))
         m = Workload(
             ctx,
             name="M",
-            n_streams=n - files,
-            n_files=files,
+            n_streams=n,
             steps=int(spec["m_steps"]),
             seed=int(spec["seed"]),
-            files=special_files(ctx.requests, m_clips),
+            special=special_clips(ctx.requests, m_clips),
             durations=durations,
             clips=m_clips,
         )
@@ -2251,8 +2058,6 @@ def main(spec_path: str, out_path: str) -> int:
     if probes is not None:
         reply["probes"] = _plain(probes.reply())
     reply["elapsed_s"] = round(time.time() - t0, 2)
-    if "ctx" in locals():
-        reply["direct_files"] = ctx.requests.direct_files
     Path(out_path).write_text(json.dumps(reply))
     sys.stdout.flush()
     sys.stderr.flush()

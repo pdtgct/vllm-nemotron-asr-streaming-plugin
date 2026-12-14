@@ -65,6 +65,21 @@ def scatter_warmups(env, mark):
     ]
 
 
+def arena_buffers(env):
+    """The binding-owned pinned host buffers of the step arena the fake
+    allocated so far (one ``int64`` vector of the arena's width each; the
+    model's host staging and the output ring are not the binding's)."""
+    from vllm_nemotron_asr_streaming.nemotron_asr.transaction_graph import (
+        BOOK_SLOTS,
+        SCALAR_FIELDS,
+    )
+
+    width = (SCALAR_FIELDS + BOOK_SLOTS) * env.n + 1 + env.max_num_seqs
+    return [
+        e for e in env.events if e[0] == "cuda.pinned.allocate" and e[1] == (width,)
+    ]
+
+
 def assert_option_recognized(env):
     """Positive control for the negative guards: the model state holds an
     option-on transaction-graph binding and asks core to capture."""
@@ -85,9 +100,12 @@ def assert_capture_creates_cells(env, core, capture="profiling"):
         # empty, and TXG-CAP-008 refuses a capture without one.
         core.bind_profiling()
         core.profiling_capture()
-    assert env.fake.capture_attempts == 2 * env.n, env.fake.capture_attempts
-    assert env.fake.replay_count >= 2 * env.n, env.fake.replay_count
-    assert env.fake.pinned_allocations > 0, "no binding-owned pinned buffer"
+    assert env.fake.capture_attempts == env.n, env.fake.capture_attempts
+    assert env.fake.replay_count >= env.n, env.fake.replay_count
+    in_flight = max(int(getattr(env.vllm_config, "max_concurrent_batches", 1)), 1)
+    assert len(arena_buffers(env)) == in_flight + 1, (
+        "the arena's B + 1 pinned host buffers"
+    )
     assert [c for c in env.scatter.calls if t.is_scatter_warmup(c)], (
         "no scatter warm-up"
     )
@@ -127,9 +145,7 @@ def test_prepare_execution_memory_allocates_nothing_for_transaction_graphs(on_cp
     env.runner.prepare_execution_memory()
     assert env.fake.graphs == [], "a cell graph was created in prepare_execution_memory"
     assert env.fake.margin_allocations == 0
-    assert env.fake.pinned_allocations == 0, (
-        "the step arena's pinned buffers were allocated"
-    )
+    assert arena_buffers(env) == [], "the step arena's pinned buffers were allocated"
     # Registration's segment part runs the default encoder's one-row profile
     # transactions here, on model-owned scratch; none is a transaction-graph
     # scatter warm-up.
@@ -190,7 +206,7 @@ def test_cells_exist_only_from_their_capture_over_the_current_layouts(on_cpu):
     profiling_pools = _component_addresses(env)
     assert t.fake_graph_count(env) == 0, "cells before the profiling capture"
     core.profiling_capture()
-    assert t.fake_graph_count(env) == 2 * env.n
+    assert t.fake_graph_count(env) == env.n
     core.clear()
     assert t.fake_graph_count(env) == 0, "profiling cells outlived clear_cudagraphs"
     held = _held(binding)
@@ -200,7 +216,7 @@ def test_cells_exist_only_from_their_capture_over_the_current_layouts(on_cpu):
     assert t.fake_graph_count(env) == 0, "cells before the serving capture"
     mark = len(env.events)
     core.serving_capture()
-    assert t.fake_graph_count(env) == 2 * env.n
+    assert t.fake_graph_count(env) == env.n
     warmed = {env.events[mark + i][1]["pool"] for i in scatter_warmups(env, mark)}
     assert serving_pools and serving_pools <= warmed, (warmed, serving_pools)
     assert not warmed & profiling_pools, "the serving capture used the profiling pools"
@@ -307,7 +323,7 @@ def test_profiling_capture_over_block_0_under_a_profiled_budget(
     names = names_since(env, mark)
     segments, cells = segment_captures(names), cell_begins(names)
     warmups = scatter_warmups(env, mark)
-    assert segments and warmups and len(cells) == 2 * env.n
+    assert segments and warmups and len(cells) == env.n
     assert max(segments) < min(warmups) < min(cells)
     assert first(names, "cuda.margin.allocate") > max(cells)
     pools = {e[1][1] for e in env.events[mark:] if e[0] == "cuda.graph.capture_begin"}
@@ -534,7 +550,7 @@ def test_a_rebinding_with_the_captured_layout_changes_nothing(on_cpu):
     assert h.call_with(core.rebind_views, core.serving_bindings) is None
     assert initialized == [], "the rebinding initialized the KV cache"
     assert t.captures_since(env, mark) == []
-    assert t.fake_graph_count(env) == 2 * env.n
+    assert t.fake_graph_count(env) == env.n
     assert binding.failed is False
     core.post_warmup()  # still verifies
     core.step(t.stream_unit(env, "s1"))
@@ -636,7 +652,7 @@ def test_cores_extension_with_no_more_pages_changes_nothing(on_cpu, final):
     binding = txg_api.binding_of(env.model)
     assert error is None, ("core's extension latched the binding", t.text(error))
     assert binding.failed is False
-    assert t.fake_graph_count(env) == 2 * env.n, "the extension recaptured"
+    assert t.fake_graph_count(env) == env.n, "the extension recaptured"
     assert int(t.state_layer_of(env).num_blocks) == final
     core.step(t.stream_unit(env, "s1"))
 
@@ -774,8 +790,8 @@ def test_shutdown_tolerates_incomplete_state(on_cpu, stage):
         # beside the bare object for uninitialized) a startup captures cells
         # this count sees, and shutdown releases them
         core.startup(profiling=False)
-        assert t.fake_graph_count(env) == 2 * env.n
-        assert t.counter(env, "captured_cells") == 2 * env.n
+        assert t.fake_graph_count(env) == env.n
+        assert t.counter(env, "captured_cells") == env.n
         env.state.shutdown()
         assert t.fake_graph_count(env) == 0
 
@@ -810,9 +826,7 @@ def test_option_off_hooks_allocate_capture_verify_and_release_nothing(
         "the transaction-graph part read the state-group layouts with the option off"
     )
     assert fake.graphs == [], "a transaction-graph cell was created with the option off"
-    assert fake.pinned_allocations == 0, (
-        "the step arena was allocated with the option off"
-    )
+    assert arena_buffers(env) == [], "the step arena was allocated with the option off"
     # A transaction-graph scatter warm-up writes one rejected row to page 1
     # (TXG-LIFE-004); the default encoder's one-row profile
     # transaction writes model-owned scratch and commits its row.
@@ -843,7 +857,7 @@ def _arm(env, where):
         fake.fail["margin"] = fake.margin_allocations
     elif where == "aggregate":
         # the serving call retains more than the profiling call, margin included
-        fake.capture_cost += fake.margin_bytes // (2 * env.n) + (1 << 20)
+        fake.capture_cost += fake.margin_bytes // env.n + (1 << 20)
 
 
 def _assert_nothing_of_the_call_remains(
@@ -874,7 +888,7 @@ def _assert_nothing_of_the_call_remains(
     elif where == "segment":
         assert env.graphs.failed_capture is not None, "no segment capture was attempted"
     elif where == "aggregate":
-        assert env.fake.capture_attempts - attempts == 2 * env.n, (
+        assert env.fake.capture_attempts - attempts == env.n, (
             "the serving cells were not all captured before the comparison"
         )
 
@@ -991,7 +1005,7 @@ def test_transaction_graph_part_is_released_before_the_segment_graphs(on_cpu, re
         mark = len(env.events)
         env.state.shutdown()
     else:
-        env.fake.fail["replay"] = env.fake.replay_count + 2 * env.n - 1  # the last cell
+        env.fake.fail["replay"] = env.fake.replay_count + env.n - 1  # the last cell
         watched = []
 
         def watch(graph):
@@ -1172,7 +1186,7 @@ def test_lifecycle_captures_releases_and_serves_on_cuda(on_cuda, request):
     core.bind_profiling()
     reserved_before, free_before = _released()
     core.profiling_capture()
-    assert len(t.record(env)[Record.PROFILING][Record.CELLS]) == 2 * env.n
+    assert len(t.record(env)[Record.PROFILING][Record.CELLS]) == env.n
     core.clear()
     reserved_after, free_after = _released()
     assert reserved_after <= reserved_before, (
@@ -1187,7 +1201,7 @@ def test_lifecycle_captures_releases_and_serves_on_cuda(on_cuda, request):
     )
     core.bind_serving()
     core.serving_capture()
-    assert len(t.record(env)[Record.SERVING][Record.CELLS]) == 2 * env.n
+    assert len(t.record(env)[Record.SERVING][Record.CELLS]) == env.n
     core.post_warmup()
     before = sum(t.counter(env, "replays").values())
     core.step(t.stream_unit(env, "s1"))

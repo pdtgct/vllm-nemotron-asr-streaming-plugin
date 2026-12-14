@@ -5,9 +5,9 @@ core's JIT monitors observe under ``jit_monitor_mode`` ``error``.
 
 The monitor is process-global once activated, so the scenario runs in a
 fresh interpreter. It runs a covered step and one step of every reachable
-fallback class, ``chunk-uncovered`` and ``echo-uncovered``, and two replayed
-steps a direct engine stream client produces: one with a request that sets an
-endpoint policy and one with a request that schedules the bare EOU token
+fallback class, ``chunk-uncovered``, a covered step with a request that sets an
+endpoint policy, and a step whose one row fails at planning (a request that
+schedules the bare EOU token), which takes the all-failed bypass
 (``txgcap_harness.run_fallback_classes``)."""
 
 from __future__ import annotations
@@ -48,7 +48,7 @@ SCRIPT = textwrap.dedent(
 
         activate(mode="error")
         classes = t.run_fallback_classes(env, core)
-        assert classes == ["chunk-uncovered", "echo-uncovered"], classes
+        assert classes == ["chunk-uncovered"], classes
         torch.cuda.synchronize()
     print("OK")
     """

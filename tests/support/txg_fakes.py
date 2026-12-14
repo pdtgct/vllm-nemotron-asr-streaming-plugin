@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Doubles for transaction-graph tests: engine configurations, row plans,
-cells and commit sinks. Imports no vLLM.
+"""Doubles for transaction-graph tests: engine configurations, row plans and
+cells. Imports no vLLM.
 
 * :func:`engine_config` builds a duck-typed engine configuration in the shape
   ``transaction_graph_config_errors`` reads (see ``support.txg_api``).
@@ -9,8 +9,6 @@ cells and commit sinks. Imports no vLLM.
   transaction.
 * :class:`FakeGraph` / :class:`FakeCell` / :func:`fake_inventory` stand for a
   captured cell inventory without CUDA (a fake-capture seam).
-* :class:`RecordingSink` is a ``CommitSink`` that records every reservation,
-  its plan, the staged status and cancellations.
 """
 
 from __future__ import annotations
@@ -162,13 +160,13 @@ def engine_config(
 class Row:
     """One row of a CPU row plan.
 
-    ``kind`` is ``"chunk"`` or ``"other"``. ``failed`` marks a planning-failed
-    row (bound non-CHUNK with its planned-rejection bit; TXG-COV-010).
+    ``kind`` is ``"chunk"`` or ``"other"`` (bound non-CHUNK). ``failed`` marks
+    a planning-failed row (bound non-CHUNK with its planned-rejection bit;
+    TXG-COV-010).
     """
 
     kind: str = "chunk"
     fresh: bool = False
-    file: bool = False
     geometry: int = 0
     failed: bool = False
     prompt: int = 0
@@ -252,7 +250,6 @@ def row_plan(
         endpoint_mode=torch.zeros(n, dtype=torch.int64),
         endpoint_threshold_frames=torch.zeros(n, dtype=torch.int64),
         endpoint_residue_frames=torch.zeros(n, dtype=torch.int64),
-        is_file=torch.tensor([r.file for r in plan_rows], dtype=torch.bool),
     )
     wants = (
         any(r.failed for r in plan_rows)
@@ -322,61 +319,17 @@ def fake_inventory(
     missing: Iterable[tuple[int, str, int]] = (),
     events: list | None = None,
 ) -> dict[tuple[int, str, int], FakeCell]:
-    """``2N`` fake cells; the keys in ``missing`` hold no graph."""
+    """``N`` fake cells; the keys in ``missing`` hold no graph."""
     missing = set(missing)
     events = events if events is not None else []
     cells = {}
-    for kind in ("chunk", "echo"):
-        for count in range(1, n + 1):
-            key = (geometry_index, kind, count)
-            graph = None if key in missing else FakeGraph(key, events)
-            cells[key] = FakeCell(key, graph)
+    for count in range(1, n + 1):
+        key = (geometry_index, "chunk", count)
+        graph = None if key in missing else FakeGraph(key, events)
+        cells[key] = FakeCell(key, graph)
     return cells
 
 
 def has_graph_of(cells: dict) -> Any:
     """The ``has_graph`` callable ``classify`` takes, over a fake inventory."""
     return lambda key: key in cells and cells[key].graph is not None
-
-
-# ---------------------------------------------------------------------------
-# Commit sinks
-
-
-class RecordingReservation:
-    def __init__(self, sink: RecordingSink, plan: Any) -> None:
-        self.sink = sink
-        self.plan = plan
-        self.staged: Any = None
-        self.cancelled = 0
-
-    def stage(self, row_status: Any) -> None:
-        self.sink.events.append(("stage", self))
-        self.staged = row_status.detach().clone()
-        progress = getattr(self.plan, "progress", None)
-        self.progress = None if progress is None else progress.detach().clone()
-        counts = getattr(self.plan, "queue_counts", None)
-        self.queue_counts = None if counts is None else counts.detach().clone()
-
-    def cancel(self) -> None:
-        self.sink.events.append(("cancel", self))
-        self.cancelled += 1
-
-
-class RecordingSink:
-    """A ``CommitSink`` that records reservations in order."""
-
-    def __init__(self, events: list | None = None) -> None:
-        self.events = events if events is not None else []
-        self.reservations: list[RecordingReservation] = []
-
-    def reserve(self, plan: Any) -> RecordingReservation:
-        reservation = RecordingReservation(self, plan)
-        self.reservations.append(reservation)
-        self.events.append(("reserve", reservation))
-        return reservation
-
-    @property
-    def last(self) -> RecordingReservation:
-        assert self.reservations, "no reservation was made"
-        return self.reservations[-1]

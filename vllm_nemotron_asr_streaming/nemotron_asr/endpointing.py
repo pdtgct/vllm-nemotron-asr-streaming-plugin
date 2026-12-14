@@ -248,10 +248,14 @@ def observe_chunk_tensors(
             rows, width_out, 2, dtype=token_values.dtype, device=token_values.device
         )
         next_values[:, :label_width] = token_values
-        control = torch.tensor(
-            (CONTROL_CONFIDENCE, float(CONTROL_FRAME)),
-            dtype=token_values.dtype,
-            device=token_values.device,
+        # Built by device fills, not from host data: this runs inside a
+        # transaction-graph cell's capture, where a host-to-device copy of a
+        # Python value is not allowed.
+        control = torch.stack(
+            (
+                torch.full_like(token_values[:1, :1, 0], CONTROL_CONFIDENCE).view(()),
+                torch.full_like(token_values[:1, :1, 0], float(CONTROL_FRAME)).view(()),
+            )
         )
         index = safe_index.view(rows, 1, 1).expand(rows, 1, 2)
         next_values.scatter_(

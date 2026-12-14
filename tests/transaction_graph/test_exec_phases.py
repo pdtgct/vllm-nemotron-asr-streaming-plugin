@@ -25,14 +25,10 @@ from support.txgcap_harness import TxgCoreOrder
 
 PREPARE, BODY, COMMIT = api.PHASES
 
-CC = ("chunk", False, False)
-CF = ("chunk", True, False)
-OC = ("other", False, False)
-OF = ("other", True, False)
-CCF = ("chunk", False, True)
-CFF = ("chunk", True, True)
-OCF = ("other", False, True)
-OFF = ("other", True, True)
+CC = ("chunk", False)
+CF = ("chunk", True)
+OC = ("other", False)
+OF = ("other", True)
 
 
 def fixtures(env, *configs):
@@ -81,27 +77,22 @@ def test_advance_model_rows_keeps_its_interface():
         "len_pools",
         "h_pool",
         "c_pool",
-        "queue_pool",
         "book_pool",
         "frontend_raw_pool",
         "frontend_mel_pool",
         "frontend_counter_pool",
-        "adapter",
         "decode_resolver",
         "placeholder_id",
-        "park_id",
+        "row_bound",
     }
-    false_default = {"capture", "graph_covers_decode", "memory_profile"}
+    false_default = {"graph_covers_decode", "memory_profile"}
     none_default = {
         "endpoint_book_pool",
         "eou_token_id",
         "encoder_transition",
         "bucket_transition",
-        "commit_sink",
+        "output",
         "staging",
-        "native_burst_handoff",
-        "file_carrier_id",
-        "continuation_id",
         "geometry_order",
     }
     assert set(keyword) == required | false_default | none_default
@@ -112,7 +103,11 @@ def test_advance_model_rows_keeps_its_interface():
         assert keyword[name].default is False, name
     for name in none_default:
         assert keyword[name].default is None, name
-    assert signature.return_annotation in (torch.Tensor, "torch.Tensor")
+    # The transaction writes the step's output ring slot: it has no commit
+    # sink, queue pool, file ID or capture parameter.
+    for removed in ("commit_sink", "queue_pool", "file_carrier_id", "capture"):
+        assert removed not in keyword, removed
+    assert "BodyResult" in str(signature.return_annotation)
 
 
 # @spec TXG-TXN-006, TXG-TXN-007
@@ -133,7 +128,7 @@ def test_advance_model_rows_is_composed_of_the_three_phases():
 @pytest.mark.engine
 # @spec TXG-TXN-006
 @pytest.mark.parametrize(
-    "configs", [(CC, OC, CFF), (OC, OCF), (CF,)], ids=["split", "echo", "chunk"]
+    "configs", [(CC, OC, CF), (CF,), (OF, CC)], ids=["mixed", "chunk", "rejected-first"]
 )
 def test_option_off_runs_prepare_body_commit_once_in_order(
     txn_env, monkeypatch, configs
@@ -169,9 +164,11 @@ def test_the_model_runs_the_phases_through_its_host_staging(tmp_path, monkeypatc
     TxgCoreOrder(runner, spy=False).startup(verify=False)
     log = []
     spy_phases(monkeypatch, log)
-    stream = tx._stream(model.config, "p1", 0, 0, False)
-    file = tx._file(model.config, "f1", 0, 3000)
-    runner.real_step(h.scheduler_output(new=(stream, file), handles={"p1": 1, "f1": 2}))
+    first = tx._stream(model.config, "p1", 0, 0, False)
+    second = tx._stream(model.config, "p2", 0, 0, False)
+    runner.real_step(
+        h.scheduler_output(new=(first, second), handles={"p1": 1, "p2": 2})
+    )
     assert isinstance(seen["staging"], advance.HostStaging)
     assert [name for name, _, _ in log] == list(api.PHASES)
 
@@ -182,7 +179,7 @@ def test_prepare_receives_no_resident_pool(txn_env, monkeypatch):
     env = txn_env(0)
     log = []
     spy_phases(monkeypatch, log)
-    step = env.compose(fixtures(env, CC, OC, CFF, OCF))
+    step = env.compose(fixtures(env, CC, OC, CF, OF))
     pools = step.pools.clone()
     env.run(step, pools=pools)
     _, args, kwargs = next(entry for entry in log if entry[0] == PREPARE)
@@ -209,7 +206,7 @@ def test_prepare_produces_the_body_vectors_on_the_host(txn_env, monkeypatch):
         return out
 
     monkeypatch.setattr(advance, PREPARE, spy)
-    env.run(env.compose(fixtures(env, CC, CF, OC, CFF, OCF)))
+    env.run(env.compose(fixtures(env, CC, CF, OC, OF, OC)))
     vectors = [
         t
         for t in tensors_in(
@@ -256,7 +253,7 @@ def test_body_issues_no_host_to_device_copy(txn_env, monkeypatch):
                 method,
                 watch(method, getattr(advance.HostStaging, method)),
             )
-    env.run(env.compose(fixtures(env, CC, CF, OC, OF, CCF, CFF, OCF)))
+    env.run(env.compose(fixtures(env, CC, CF, OC, OF, CC, CF, OC)))
     assert copies == [], f"the body staged host data itself: {copies}"
 
 
@@ -265,19 +262,18 @@ def _body_trace(env, configs):
 
 
 @pytest.mark.engine
-# @spec TXG-TXN-003, TXG-MASK-003
+# @spec TXG-TXN-003
 @pytest.mark.parametrize(
     "variants",
     [
-        [(CC, CC, OC), (CFF, CCF, OCF), (CF, CC, OF), (CCF, CF, OFF)],
-        [(OC, OC), (OCF, OC), (OF, OFF)],
-        [(CC,), (CF,), (CCF,), (CFF,)],
+        [(CC, CC, OC), (CF, CC, OF), (CC, CF, OC), (CF, CF, OF)],
+        [(CC,), (CF,)],
     ],
-    ids=["split", "echo", "chunk"],
+    ids=["mixed", "chunk"],
 )
-def test_body_control_flow_ignores_file_and_fresh_bits(txn_env, variants):
+def test_body_control_flow_ignores_fresh_bits(txn_env, variants):
     """At a fixed sequence of row kinds, the body runs the same operations on
-    the same shapes whatever the rows' file and fresh bits."""
+    the same shapes whatever the rows' fresh bits."""
     env = txn_env(0)
     reference = _body_trace(env, variants[0])
     for configs in variants[1:]:
@@ -346,7 +342,7 @@ def test_scatter_plan_is_validated_before_the_first_scatter(txn_env, monkeypatch
         return real(*args, **kwargs)
 
     monkeypatch.setattr(advance, "execute_masked_page_scatter_", watch)
-    step = env.compose(fixtures(env, CC, OC, CCF))
+    step = env.compose(fixtures(env, CC, OC, CF))
     refused = 0
     for name, _ in step.pools.flat():
         pools = step.pools.clone()
@@ -366,30 +362,35 @@ def test_scatter_plan_is_validated_before_the_first_scatter(txn_env, monkeypatch
         assert not before.differences(pools), (
             f"{name}: a pool changed before the refusal"
         )
-        assert not outcome.sink.reservations or outcome.sink.last.cancelled, name
     assert refused, "no invalid scatter descriptor was refused"
 
 
 @pytest.mark.engine
-# @spec TXG-TXN-008
-def test_option_off_commit_reserves_then_scatters_then_stages(txn_env, monkeypatch):
+# @spec TXG-TXN-008, REG-RING-004
+def test_option_off_commit_scatters_then_writes_the_output_slot(txn_env, monkeypatch):
+    """The commit phase issues every scatter, then writes the step's output
+    ring slot: no output row is written before the last scatter, and the
+    slot's rows are all written after it. There is no commit sink."""
     env = txn_env(0)
     advance = api.advance_module()
-    from support.txg_fakes import RecordingSink
-
-    sink = RecordingSink()
+    rows = fixtures(env, CC, OC, CF, OF)
+    step = env.compose(rows)
+    slot = tx.output_slot(step.population, env.row_bound, env.device)
+    sentinel = -12345
+    slot.status[:].fill_(sentinel)
+    at_scatter: list[list[int]] = []
     real = advance.execute_masked_page_scatter_
 
     def watch(*args, **kwargs):
-        sink.events.append(("scatter", None))
+        at_scatter.append(slot.status[: step.population].tolist())
         return real(*args, **kwargs)
 
     monkeypatch.setattr(advance, "execute_masked_page_scatter_", watch)
-    env.run(env.compose(fixtures(env, CC, OC, CFF, OCF)), commit_sink=sink)
-    kinds = [kind for kind, _ in sink.events]
-    assert kinds.count("reserve") == 1 and kinds.count("stage") == 1, kinds
-    assert kinds[0] == "reserve" and kinds[-1] == "stage", kinds
-    assert set(kinds[1:-1]) == {"scatter"}, kinds
+    out = env.run(step, output=slot)
+    assert at_scatter, "the commit issued no scatter"
+    assert all(seen == [sentinel] * step.population for seen in at_scatter), at_scatter
+    assert sentinel not in out.status.tolist()
+    assert out.status.tolist() == slot.status[: step.population].tolist()
 
 
 # ---------------------------------------------------------------------------
@@ -402,16 +403,19 @@ def test_outputs_follow_the_runner_order(txn_env):
     """Moving the non-CHUNK rows among the CHUNK rows (whose relative order is
     kept) moves each row's output with it."""
     env = txn_env(0)
-    rows = fixtures(env, CC, OC, CFF, OCF, OF)
+    rows = fixtures(env, CC, OC, CF, OF, OC)
     blocks = [1, 2, 3, 4, 5]
     base = env.compose(rows, blocks=blocks)
     order = [1, 0, 4, 3, 2]  # CHUNK rows 0 and 2 keep their order
     moved = env.compose([rows[i] for i in order], blocks=[blocks[i] for i in order])
     a, b = env.run(base), env.run(moved)
     for new, old in enumerate(order):
-        assert tx.same_bits(a.rows[old], b.rows[new]), (old, new)
-        assert int(a.status[old]) == int(b.status[new]), (old, new)
-        assert tx.same_bits(a.progress[old], b.progress[new]), (old, new)
+        for field in tx.OUTPUTS:
+            assert tx.same_bits(getattr(a, field)[old], getattr(b, field)[new]), (
+                field,
+                old,
+                new,
+            )
     assert not a.pools.differences(b.pools)
 
 
@@ -419,9 +423,9 @@ def test_outputs_follow_the_runner_order(txn_env):
 # @spec TXG-TXN-010
 def test_a_row_reads_only_its_own_inputs(txn_env):
     """Changing one row's scheduled token and carrier row changes no other
-    row's output, status, progress or pages."""
+    row's output ring row or pages."""
     env = txn_env(0)
-    rows = fixtures(env, CC, OC, CF, OCF)
+    rows = fixtures(env, CC, OC, CF, OF)
     step = env.compose(rows)
     base = env.run(step)
     for j in range(len(rows)):
@@ -433,9 +437,12 @@ def test_a_row_reads_only_its_own_inputs(txn_env):
         out = env.run(changed)
         others = [i for i in range(len(rows)) if i != j]
         for i in others:
-            assert tx.same_bits(base.rows[i], out.rows[i]), (j, i)
-            assert int(base.status[i]) == int(out.status[i]), (j, i)
-            assert tx.same_bits(base.progress[i], out.progress[i]), (j, i)
+            for field in tx.OUTPUTS:
+                assert tx.same_bits(getattr(base, field)[i], getattr(out, field)[i]), (
+                    field,
+                    j,
+                    i,
+                )
         blocks = [i + 1 for i in others]
         assert not base.pools.differences(out.pools, blocks=blocks), j
 
@@ -444,30 +451,46 @@ def test_a_row_reads_only_its_own_inputs(txn_env):
 # @spec TXG-TXN-010
 def test_output_has_one_row_per_scheduled_row(txn_env):
     env = txn_env(0)
-    for configs in [(CC,), (OC, OF), (CC, OC, CFF, OCF, OF, CF)]:
+    for configs in [(CC,), (OC, CC, OF), (CC, OC, CF, OF, OC, CF)]:
         step = env.compose(fixtures(env, *configs))
         out = env.run(step)
-        assert out.rows.shape[0] == step.population
+        assert out.labels.shape[0] == step.population
+        assert out.values.shape[0] == step.population
+        assert out.num_sampled.shape == (step.population,)
         assert out.status.shape == (step.population,)
 
 
 @pytest.mark.engine
-# @spec TXG-TXN-010
+# @spec TXG-TXN-010, TXG-FAIL-009
 def test_a_planning_failed_row_gets_the_rejected_row_output(txn_env):
+    """A row bound non-CHUNK, and a row bound CHUNK whose planned-rejection
+    bit is set, each report labels 0, values 0, num_sampled 0, failed and the
+    planned-rejection status; the rows beside them are unaffected."""
     from support.txg_fakes import with_planned_rejection
 
-    from vllm_nemotron_asr_streaming.nemotron_asr.rnnt import read_decision_carrier
+    from vllm_nemotron_asr_streaming.nemotron_asr.advance import (
+        ROW_STATUS_PLANNED_REJECTION,
+    )
 
     env = txn_env(0)
-    rows = fixtures(env, CC, OC, OCF)
-    failed = rows[1].but(kind="other")
-    step = env.compose([rows[0], failed, rows[2]])
-    step.plan = with_planned_rejection(step.plan, [False, True, False])
-    out = env.run(step)
-    assert out.rows.shape[0] == 3
-    assert int(out.status[1]) != 0
-    decisions = read_decision_carrier(out.rows)
-    assert int(decisions[1]) == env.park
+    rows = fixtures(env, CC, OC, CF)
+    bound_other = env.compose(rows)
+    bound_chunk = env.compose([rows[0], env.accepted(CC), rows[2]])
+    bound_chunk.plan = with_planned_rejection(bound_chunk.plan, [False, True, False])
+    for step in (bound_other, bound_chunk):
+        out = env.run(step)
+        assert out.labels.shape[0] == 3
+        assert int(out.status[1]) == ROW_STATUS_PLANNED_REJECTION
+        assert bool(out.failed[1]) and int(out.num_sampled[1]) == 0
+        assert not bool(out.labels[1].any()) and not bool(out.values[1].any())
+        assert int(out.status[0]) == 0 and int(out.status[2]) == 0
+        assert not bool(out.failed[0]) and not bool(out.failed[2])
+
+
+def _ring_rows(env, rows: int) -> dict[str, torch.Tensor]:
+    """The rows ``0..rows-1`` of the latest real step's output ring slot."""
+    slot = env.state._ring.sampled_slot()
+    return {name: getattr(slot, name)[:rows].clone() for name in tx.OUTPUTS}
 
 
 def _token_env(off_cpu):
@@ -482,17 +505,20 @@ def _token_env(off_cpu):
 @pytest.mark.engine
 # @spec TXG-TXN-010
 def test_rows_read_and_write_at_their_own_token_positions(off_cpu):
-    """A step of rows scheduling one, two and one tokens: the runner-facing
-    output has one row per scheduled token; each one-token row's output, at
-    its last token position (``query_start_loc[i + 1] - 1``), and its pages
-    equal those of the same rows in a one-token step, so the row after the
-    multi-token row read its own token position and not its step position;
-    both token positions of the multi-token row, which fails at planning
-    (REG-STATE-014), hold the rejected-row output, and its pages stay as the
-    fresh-page initialization left them."""
+    """A step of rows scheduling one, two and one tokens: the forward return
+    has one element per scheduled token, and the step's output ring slot one
+    row per request; each one-token row's ring row and its pages equal those
+    of the same rows in a one-token step, so the row after the multi-token row
+    read its own token position and not its step position; the multi-token
+    row, which fails at planning (REG-STATE-014), holds the rejected-row
+    output, and its pages stay as the fresh-page initialization left them."""
     from support import model_harness as h
     from support import txg_steps as steps
     from support import txgcap_harness as t
+
+    from vllm_nemotron_asr_streaming.nemotron_asr.advance import (
+        ROW_STATUS_PLANNED_REJECTION,
+    )
 
     env = _token_env(off_cpu)
     fails = t.FailSpy(env.state)
@@ -509,43 +535,37 @@ def test_rows_read_and_write_at_their_own_token_positions(off_cpu):
         counts={"b": 2},
         handles={"a": 1, "b": 2, "c": 3},
     )
-    assert hidden.shape[0] == sum(counts), "not one output row per scheduled token"
-    positions = steps.token_positions(counts)
+    assert hidden.shape[0] == sum(counts), "not one output per scheduled token"
     assert fails.failed == {"b"}, fails.calls
     statuses, _ = env.runner.commit_log[-1]
     assert statuses.get("a", 0) == 0 and statuses.get("c", 0) == 0, statuses
     assert torch.equal(h.slot_bytes(env.runner.bindings, 2), before[2]), (
         "the multi-token row's page changed"
     )
+    ring = _ring_rows(env, 3)
 
     reference = _token_env(off_cpu)
-    alone, _ = steps.token_step(
+    steps.token_step(
         reference.runner,
         t.stream_unit(reference, "a"),
         t.stream_unit(reference, "c"),
         handles={"a": 1, "c": 3},
     )
-    assert torch.equal(hidden[positions[0][-1]], alone[0]), "row 0's output moved"
-    assert torch.equal(hidden[positions[2][-1]], alone[1]), (
-        "the row after the multi-token row did not read its own token position"
-    )
+    alone = _ring_rows(reference, 2)
+    for row, other in ((0, 0), (2, 1)):
+        for field in tx.OUTPUTS:
+            assert tx.same_bits(ring[field][row], alone[field][other]), (
+                f"row {row}'s {field} differs from the same row in a one-token step"
+            )
     for slot in (1, 3):
         assert torch.equal(
             h.slot_bytes(env.runner.bindings, slot),
             h.slot_bytes(reference.runner.bindings, slot),
         ), f"slot {slot}'s pages differ"
-    # the rejected-row output, from a step with a planning-failed file row
-    mixed, _ = steps.token_step(
-        reference.runner,
-        t.stream_unit(reference, "g"),
-        t.file_item(reference, "f", n_samples=4000, header_samples=3999),
-        handles={"g": 4, "f": 5},
-    )
-    for position in positions[1]:
-        assert torch.equal(hidden[position], mixed[1]), (
-            f"token position {position} of the multi-token row is not the "
-            "rejected-row output"
-        )
+    # the multi-token row's output ring row is the rejected-row output
+    assert int(ring["status"][1]) == ROW_STATUS_PLANNED_REJECTION
+    assert bool(ring["failed"][1]) and int(ring["num_sampled"][1]) == 0
+    assert not bool(ring["labels"][1].any()) and not bool(ring["values"][1].any())
 
 
 @pytest.mark.engine

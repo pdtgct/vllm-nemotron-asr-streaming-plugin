@@ -12,7 +12,7 @@ close that gap without CUDA:
   uncaptured paths as they do inside a real capture. A covered step then
   computes exactly what a real replay records: the arena packing, the
   ``int64`` vectors, the gathers by position, the body, its predicated
-  scatters and the ``index_copy_`` of the outputs. What it does not test is
+  scatters and its writes of the output ring slot. What it does not test is
   the graph itself (capture, replay of recorded kernels, allocation in the
   graph pool); those are ``gpu`` tests.
 * :class:`SyncDetector` is a ``TorchDispatchMode`` that raises on every
@@ -45,7 +45,6 @@ POOL_ARGUMENTS = (
     "len_pools",
     "h_pool",
     "c_pool",
-    "queue_pool",
     "book_pool",
     "frontend_raw_pool",
     "frontend_mel_pool",
@@ -66,7 +65,7 @@ class EagerCells:
         self.pools: dict[str, Any] | None = None
         self.runs: list[tuple[int, str, int]] = []
         self.inside: Any = None
-        self._programs: dict[tuple[str, int], Any] = {}
+        self._programs: dict[int, Any] = {}
 
     def install(self, monkeypatch: Any) -> EagerCells:
         """After the serving capture: record each step's pools at ``execute``
@@ -79,6 +78,8 @@ class EagerCells:
             self.pools = pools_of(transaction)
             return execute(core, input_ids, inputs_embeds, plan, **transaction)
 
+        recording_execute.__wrapped__ = execute
+
         monkeypatch.setattr(binding, "execute", recording_execute)
         for key, cell in binding.cells.items():
             real = cell.graph.replay
@@ -90,24 +91,22 @@ class EagerCells:
             monkeypatch.setattr(cell.graph, "replay", replay)
         return self
 
-    def program(self, kind: str, count: int, pools: dict[str, Any]) -> Any:
+    def program(self, count: int, pools: dict[str, Any]) -> Any:
         """The cell's program over ``pools`` (``_cell_program``), built once.
         Building it runs the prepare phase on the cell's capture row plan,
         which restages the module-level batch statistics; the step's own are
         put back."""
         advance = api.advance_module()
-        key = (kind, count)
-        if key not in self._programs:
+        if count not in self._programs:
             staged = advance._batch_stats_slot
-            self._programs[key] = self.binding._cell_program(
-                kind,
+            self._programs[count] = self.binding._cell_program(
                 count,
-                capacity=int(pools["queue_pool"].shape[0]),
+                capacity=int(pools["book_pool"].shape[0]),
                 resident=advance.resident_layout(**pools),
                 pools=(),
             )
             advance._batch_stats_slot = staged
-        return self._programs[key]
+        return self._programs[count]
 
     def run(self, key: tuple[int, str, int], pools: dict[str, Any] | None = None):
         """Run the body of the cell at ``key`` over ``pools`` (default: the
@@ -115,18 +114,18 @@ class EagerCells:
         advance = api.advance_module()
         pools = self.pools if pools is None else pools
         assert pools is not None, "no step recorded its pools"
-        _geometry, kind, count = key
-        program = self.program(kind, count, pools)
+        _geometry, _kind, count = key
+        program = self.program(count, pools)
         self.runs.append(key)
         with advance.flat_capture():
             if self.inside is None:
                 self.binding._run_cell(
-                    kind, count, program.prepared, pools, program.encoder_transition
+                    count, program.prepared, pools, program.encoder_transition
                 )
             else:
                 with self.inside(key):
                     self.binding._run_cell(
-                        kind, count, program.prepared, pools, program.encoder_transition
+                        count, program.prepared, pools, program.encoder_transition
                     )
 
 
@@ -146,13 +145,12 @@ class CoveredSteps:
         self.cells = cells
 
     def run(self, step: Any, *, plan: Any = None, **overrides: Any) -> Any:
-        """The covered step's outcome (``txg_transaction.Outcome``) with the
-        serving pools' content after it, or ``None`` when ``execute``
-        declined the step."""
+        """The covered step's outcome (``txg_transaction.Outcome``): its rows
+        of output ring slot 0, which the cell writes, with the serving pools'
+        content after it, or ``None`` when ``execute`` declined the step."""
         import dataclasses
 
         from support import txg_transaction as tx
-        from support.txg_fakes import RecordingSink
 
         env, binding = self.env, self.cells.binding
         plan = step.plan if plan is None else plan
@@ -163,42 +161,37 @@ class CoveredSteps:
             plan = dataclasses.replace(
                 plan, execution_tier=graphs.execution_tier(chunks)
             )
-        sink = RecordingSink()
         kwargs = dict(env.kwargs)
         kwargs.update(overrides)
+        slot = binding._ring._slot(0)
+        population = step.population
         with torch.inference_mode():
             for (name, live), (other, composed) in zip(
                 env.serving.flat(), step.pools.flat(), strict=True
             ):
                 assert name == other
                 live.copy_(composed)
-            out = binding.execute(
+            covered = binding.execute(
                 env.core,
                 step.input_ids.clone(),
                 step.inputs_embeds.clone(),
                 plan,
                 **env.serving.kwargs(),
                 **kwargs,
-                commit_sink=sink,
-                staging=None,
+                output=slot,
             )
-            if out is None:
+            if not covered:
                 return None
-            last = sink.last
-            return tx.Outcome(
-                rows=out.detach().clone(),
-                status=last.staged,
-                progress=last.progress,
-                queue_counts=last.queue_counts,
-                pools=env.serving.clone(),
-                sink=sink,
-            )
+            outputs = {
+                name: getattr(slot, name)[:population].detach().clone()
+                for name in tx.OUTPUTS
+            }
+            return tx.Outcome(**outputs, pools=env.serving.clone())
 
     def compare(self, step: Any) -> list[str]:
-        """Every difference between the covered step and the option-off
-        transaction of the same row plan on a copy of the same pools: the
-        escaped rows, the staged status, progress and remaining queue counts,
-        and every resident page of every pool."""
+        """Every difference between the covered step and the graphs-off
+        transaction of the same row plan on a copy of the same pools: every
+        output ring row of the step and every resident page of every pool."""
         from support import txg_transaction as tx
 
         off = self.env.run(step)
@@ -206,14 +199,12 @@ class CoveredSteps:
         if on is None:
             return ["execute declined the step"]
         problems = []
-        for field in ("rows", "status", "progress", "queue_counts"):
+        for field in tx.OUTPUTS:
             if not tx.same_bits(getattr(on, field), getattr(off, field)):
-                problems.append(f"{field} differs from the option-off transaction")
+                problems.append(f"{field} differs from the graphs-off transaction")
         differing = on.pools.differences(off.pools)
         if differing:
             problems.append(f"resident pages differ in {differing}")
-        if len(on.sink.reservations) != 1 or on.sink.last.cancelled:
-            problems.append("the covered step did not hold exactly one staged ticket")
         return problems
 
 

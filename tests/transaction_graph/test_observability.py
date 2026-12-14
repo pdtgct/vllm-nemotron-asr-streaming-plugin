@@ -109,7 +109,7 @@ def test_the_capture_line_is_distinguishable_from_the_measured_line(on_cpu, capl
     serving = _info_lines(caplog, "serving", api.KEY)
     measured = [m for m in serving if re.search(r"(?i)after the captures", m)]
     assert len(measured) == 1, serving
-    needles = ("serving", f"{2 * n} cells", "transient peak", "capture time")
+    needles = ("serving", f"{n} cells", "transient peak", "capture time")
     captured = _info_lines(caplog, *needles, api.KEY)
     assert len(captured) == 1, serving
     assert captured[0] not in measured, captured
@@ -152,7 +152,7 @@ def test_the_served_reader_returns_json_safe_counters(on_cpu, monkeypatch, off_m
     driver's ``UApiReader``) returns a reply that ``json.dumps`` accepts and
     that equals, exactly, the replays per chunk count, the fallbacks summed
     per reason (two ``uncaptured`` keys of different counts and one
-    ``memory-profile`` key), the ``(K, E)`` histogram and the captured cell
+    ``memory-profile`` key), the ``K`` histogram and the captured cell
     count; reading changes no counter; with transaction graphs off the reply
     is empty; a reading that names two geometries raises."""
     import copy
@@ -167,8 +167,7 @@ def test_the_served_reader_returns_json_safe_counters(on_cpu, monkeypatch, off_m
     geometry = run.env.geometry
     binding = api.binding_of(run.env.model)
     chunk_steps = {
-        count: tx.replay_set(steps.env, "chunk", count, seed=count)[1][1]
-        for count in (1, 2)
+        count: tx.replay_set(steps.env, count, seed=count)[1][1] for count in (1, 2)
     }
     for count, step in chunk_steps.items():
         assert steps.compare(step) == [], count
@@ -193,8 +192,8 @@ def test_the_served_reader_returns_json_safe_counters(on_cpu, monkeypatch, off_m
     assert reply == {
         "replays": {"chunk:1": 1, "chunk:2": 1},
         "fallbacks": {"uncaptured": 2, "memory-profile": 1},
-        "histogram": {"1,0": 3, "2,0": 2},
-        "captured_cells": 4,
+        "histogram": {"1": 3, "2": 2},
+        "captured_cells": 2,
     }, reply
     # Reading resets nothing: a second reply and the counters are unchanged.
     assert UApiReader.served_counters(runner) == reply

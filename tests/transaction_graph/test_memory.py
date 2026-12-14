@@ -112,8 +112,8 @@ def test_record_holds_call_transaction_kind_cell_and_peak_figures(on_cpu, captur
     assert [(c["kind"], c["count"]) for c in cells] == t.largest_first(3)
     assert all(c["growth"] == 2 * MiB for c in cells), cells
     assert all(c["geometry"] == env.geometry for c in cells)
-    assert rec[Record.KIND_TOTALS] == {"chunk": 3 * 2 * MiB, "echo": 3 * 2 * MiB}
-    assert rec[Record.TXN_TOTAL] == 6 * 2 * MiB
+    assert rec[Record.KIND_TOTALS] == {"chunk": 3 * 2 * MiB}
+    assert rec[Record.TXN_TOTAL] == 3 * 2 * MiB
     margin = MARGIN_BYTES + MiB if capture == Record.PROFILING else 0
     assert rec[Record.CALL_TOTAL] == rec[Record.TXN_TOTAL] + margin
     assert (
@@ -189,8 +189,8 @@ def test_serving_over_profiling_fails_startup_with_both_totals(on_cpu):
     run = on_cpu(n=2, **ESTIMATE)
     env, core = profiled(run, capture_cost=MiB, rounding=MiB)
     profiling = t.record(env)[Record.PROFILING][Record.CALL_TOTAL]
-    env.fake.capture_cost = MiB + MARGIN_BYTES // 4 + MiB
-    serving = 4 * env.fake.capture_cost
+    env.fake.capture_cost = MARGIN_BYTES // 2 + 2 * MiB
+    serving = 2 * env.fake.capture_cost
     error = h.call_with(core.serving_capture)
     assert error is not None, "a serving total above the profiling total was accepted"
     message = t.text(error)
@@ -484,8 +484,8 @@ def test_the_estimate_setting_decides_the_requirement(
         assert t.captures_since(env, mark), "the continued serving call captured none"
         rec = t.record(env)
         assert rec[Record.REQUIRED] is True and rec[Record.RAN] is True
-        assert t.counter(env, "captured_cells") == 2 * env.n
-        assert t.fake_graph_count(env) == 2 * env.n
+        assert t.counter(env, "captured_cells") == env.n
+        assert t.fake_graph_count(env) == env.n
         return
     assert error is None, error
     rec = t.record(env)
@@ -582,7 +582,7 @@ def test_a_transaction_graph_part_failure_names_its_phase_and_figures(
         assert GEOMETRY_LABEL.search(message), message
         assert re.search(r"chunk\D{0,24}\b1\b", message), message
     else:
-        assert not re.search(r"\b(chunk|echo) cell\b", message), message
+        assert not re.search(r"\bchunk cell\b", message), message
     assert t.mentions_bytes(message, peak), (peak, message)
     assert ALLOC_CONF in message
     # The budget setting: a block count fixed at the given
@@ -691,12 +691,12 @@ def test_serving_failure_under_a_profiled_budget_or_the_extensible_cache_remedie
 @pytest.mark.parametrize(
     "fail_at,remainder,unavailable",
     [
-        # N = 3: chunk 3 captured, fails at chunk 2; chunk mean × 2 left; echo none
-        (1, 2, True),
-        # chunk 3, 2, 1 and echo 3 captured, fails at echo 2; echo mean × 2 left
-        (4, 2, False),
+        # N = 3: chunk 3 captured, fails at chunk 2; chunk mean × 2 left
+        (1, 2, False),
+        # the first cell fails: no chunk cell was captured, so no estimate
+        (0, None, True),
     ],
-    ids=["chunk-cell", "echo-cell"],
+    ids=["after-one-cell", "first-cell"],
 )
 # @spec TXG-MEM-013
 def test_serving_failure_under_a_fixed_budget_projects_the_remainder(
@@ -714,7 +714,8 @@ def test_serving_failure_under_a_fixed_budget_projects_the_remainder(
     assert error is not None
     message = str(error)
     assert "--kv-cache-memory-bytes" in message and "estimate" in message.lower()
-    assert t.mentions_bytes(message, remainder * growth), message
+    if remainder is not None:
+        assert t.mentions_bytes(message, remainder * growth), message
     if unavailable:
         assert "unavailable" in message.lower(), message
     assert "fixed" in message.lower() and t.mentions_bytes(message, budget), message
@@ -753,7 +754,7 @@ def test_too_few_pages_fail_the_serving_pool_access_with_a_larger_budget_or_lowe
     message, full = str(error), t.text(error)
     assert t.OPTION in message and "serving" in message.lower(), message
     assert "pool access" in message.lower(), message
-    assert not re.search(r"\b(chunk|echo) cell\b", message), message
+    assert not re.search(r"\bchunk cell\b", message), message
     assert "layout" in full.lower() and c.shows_number(full, 3), full
     assert c.shows_number(full, 4) or c.shows_number(full, 5), full
     assert c.found(c.RAISES_BUDGET, message), message
@@ -782,7 +783,7 @@ def test_capture_record_figures_are_consistent_on_cuda(on_cuda):
     rec = t.record(env)
     for capture in (Record.PROFILING, Record.SERVING):
         figures = rec[capture]
-        assert len(figures[Record.CELLS]) == 2 * env.n
+        assert len(figures[Record.CELLS]) == env.n
         assert figures[Record.TXN_TOTAL] <= figures[Record.CALL_TOTAL]
         assert sum(figures[Record.KIND_TOTALS].values()) <= figures[Record.TXN_TOTAL]
         assert figures[Record.PEAK] >= 0

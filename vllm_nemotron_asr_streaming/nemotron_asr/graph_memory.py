@@ -371,6 +371,10 @@ class CaptureCall:
     #: transaction-graph part reaches the state pools, and only during this
     #: call (TXG-CAP-008, TXG-LIFE-003). ``None`` when the caller has none.
     state_group_layouts: Any = None
+    #: The model state's output ring, allocated in ``prepare_execution_memory``
+    #: before any capture; the transaction-graph cells write its slots
+    #: (REG-RING-008). ``None`` when the caller has none.
+    output_ring: Any = None
 
     @property
     def segment_total(self) -> int | None:

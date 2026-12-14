@@ -7,20 +7,25 @@ the EOU token, with transaction graphs on or off, so ``B_hook`` is unchanged:
 its transaction always runs with ``endpoint_enabled`` true. A row's endpoint
 policy is a per-row input in the step arena, so a step whose rows carry a
 policy replays its cell, which runs the endpoint decision exactly as the
-graphs-off transaction does. The model has no forced-EOU path: a row whose
-scheduled token is the bare EOU token fails alone (PORT-SEG-004).
+graphs-off transaction does: there is no fallback for a policy row. The model
+has no forced-EOU path: a row whose scheduled token is not the stream carrier
+fails alone (PORT-SEG-004, ``ROW_STATUS_ROLE_MISMATCH``).
 
 * Cell body: a step of policy rows, with endpoint books primed to fire,
-  equals the option-off transaction of the same plan bit for bit.
-* Full-forward comparison: one schedule runs through the model's forward on
-  an option-on engine whose cells compute (``support.txg_eager``) and on
-  ``B_hook``; every step's outputs, statuses and every byte of the state pool,
-  the endpoint pages included, are equal, and the option-on arm records no
-  fallback. The schedule holds a bare EOU row and a policy row.
+  equals the graphs-off transaction of the same plan bit for bit.
+* Full-forward comparison: one schedule of input-driven streams (one input per
+  stream per step, a new request with the same request ID) runs through the
+  model's forward on an option-on engine whose cells compute
+  (``support.txg_eager``) and on ``B_hook``; every step's output ring rows,
+  reports and every byte of the state pool, the endpoint pages included, are
+  equal, and the option-on arm records no fallback. The schedule holds a
+  non-carrier row, a policy row and a policy row that FIRES its end of
+  utterance.
 """
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import logging
 
@@ -34,9 +39,9 @@ from support import txgcap_harness as t
 
 pytestmark = pytest.mark.engine
 
-CC = ("chunk", False, False)
-CF = ("chunk", True, False)
-OC = ("other", False, False)
+CC = ("chunk", False)
+CF = ("chunk", True)
+OC = ("other", False)
 
 
 # ---------------------------------------------------------------------------
@@ -45,8 +50,10 @@ OC = ("other", False, False)
 
 # @spec TXG-EXEC-005
 def test_the_arena_holds_the_endpoint_vectors_of_its_rows(on_cpu, monkeypatch):
-    """Each section holds, with the other per-row vectors, the endpoint mode,
-    threshold and residue frames of its rows in ascending step position."""
+    """The arena holds, with the other per-row vectors, the endpoint mode,
+    threshold and residue frames of its live CHUNK rows in ascending step
+    position, the output slot index and the rejection mask over the step's
+    positions (set at the row that failed at planning)."""
     graph = api.graph_module()
     advance = api.advance_module()
     run = on_cpu(n=3, max_num_seqs=3)
@@ -72,27 +79,27 @@ def test_the_arena_holds_the_endpoint_vectors_of_its_rows(on_cpu, monkeypatch):
         encoder_transition=kwargs["encoder_transition"],
         bucket_transition=kwargs.get("bucket_transition"),
         graph_covers_decode=kwargs["graph_covers_decode"],
-        file_carrier_id=kwargs["file_carrier_id"],
-        continuation_id=kwargs["continuation_id"],
+        row_bound=kwargs["row_bound"],
     )
-    chunk, echo = (torch.tensor(p, dtype=torch.int64) for p in api.arena_rows(plan))
-    assert (chunk.tolist(), echo.tolist()) == ([1, 2], [0])
+    chunk = torch.tensor(api.arena_rows(plan), dtype=torch.int64)
+    assert chunk.tolist() == [1, 2]
     host = torch.full_like(binding._hosts[0], -9)
+    slot = 1
     with torch.inference_mode():
-        binding._pack_arena(prepared, chunk, echo, host)
+        binding._pack_arena(prepared, chunk, slot, host)
     n = binding.n
-    for section, positions in ((0, chunk), (1, echo)):
-        for field, source in (
-            (graph.F_ENDPOINT_MODE, plan.endpoint_mode),
-            (graph.F_ENDPOINT_THRESHOLD, plan.endpoint_threshold_frames),
-            (graph.F_ENDPOINT_RESIDUE, plan.endpoint_residue_frames),
-            (graph.F_POSITION, torch.arange(3)),
-        ):
-            stored = host[section, field * n : field * n + len(positions)]
-            assert stored.tolist() == source.index_select(0, positions).tolist(), (
-                section,
-                field,
-            )
+    for field, source in (
+        (graph.F_ENDPOINT_MODE, plan.endpoint_mode),
+        (graph.F_ENDPOINT_THRESHOLD, plan.endpoint_threshold_frames),
+        (graph.F_ENDPOINT_RESIDUE, plan.endpoint_residue_frames),
+        (graph.F_POSITION, torch.arange(3)),
+    ):
+        stored = host[field * n : field * n + len(chunk)]
+        assert stored.tolist() == source.index_select(0, chunk).tolist(), field
+    assert int(host[binding._slot_offset]) == slot
+    rejected = host[binding._rejection_offset :]
+    assert rejected[:3].tolist() == [1, 0, 0]
+    assert not bool(rejected[3:].any())
 
 
 def signature_fields(cell) -> dict:
@@ -105,16 +112,15 @@ def test_every_cell_is_captured_with_the_endpoint_arguments(on_cpu):
     env, core = run.env, run.core
     core.startup()
     binding = api.binding_of(env.model)
-    assert len(binding.cells) == 2 * env.n
+    assert len(binding.cells) == env.n
     for key, cell in binding.cells.items():
         fields = signature_fields(cell)
         assert fields["endpoint_enabled"] is True, key
         # A row's policy is an arena input, not a signature field.
         assert "endpoint_policy" not in fields and "forced_eou" not in fields
-        # The emission adapter, the evidence-capture flag and, for a chunk
-        # cell, the bucket transition are part of the signature.
-        assert "adapter" in fields and fields["capture"] is False, key
-        assert ("bucket_transition" in fields) == (key[1] == api.CHUNK), key
+        # The bucket transition and the layouts of the arena, the static
+        # inputs and the output ring are part of the signature.
+        assert "bucket_transition" in fields and "buffers" in fields, key
     # The capture's transactions received the endpoint book pool: the cells'
     # signatures list it with the other projected resident-pool views.
     pools = signature_fields(next(iter(binding.cells.values())))["pools"]
@@ -129,9 +135,10 @@ def test_every_cell_is_captured_with_the_endpoint_arguments(on_cpu):
 def test_policy_rows_replay_their_cells_bit_for_bit(on_cpu, monkeypatch, threshold):
     """A covered step whose rows carry an endpoint policy, with each
     continuing row's endpoint book primed at the firing count and a label
-    seen, replays its cells, records no fallback, and equals the option-off
-    transaction of the same plan in rows, statuses, progress and every page,
-    the endpoint book included."""
+    seen, replays its cell, records no fallback, and equals the graphs-off
+    transaction of the same plan in every output ring row and every page,
+    the endpoint book included. The primed row FIRES inside the cell, beside
+    a row that failed at planning and a fresh live row."""
     from vllm_nemotron_asr_streaming.nemotron_asr.endpointing import (
         BOOK_HAS_LABEL,
         BOOK_RUN,
@@ -195,17 +202,14 @@ def test_policy_rows_replay_their_cells_bit_for_bit(on_cpu, monkeypatch, thresho
 
 class Schedule:
     """One schedule of streams over a started environment, step by step, as
-    core's scheduler would: a new unit or a bare EOU request as a new
-    request, a request with queued work as a cached one. ``log`` holds each
-    step's hidden rows, statuses, failed requests, sampled tokens and state
-    pool."""
+    core's scheduler delivers inputs: every unit of every stream is a new
+    request with the stream's request ID, one per stream per step. ``log``
+    holds each step's output ring rows, reports and state pool."""
 
     def __init__(self, env, core) -> None:
         self.env, self.core = env, core
-        self.park = int(env.config.eos_token_id)
         self.eou = int(env.config.eou_token_id)
         self.slots: dict[str, int] = {}
-        self.positions: dict[str, int] = {}
         self.sequence: dict[str, int] = {}
         self.log: list[dict] = []
 
@@ -213,44 +217,72 @@ class Schedule:
         sequence = self.sequence.get(req_id, -1) + 1
         self.sequence[req_id] = sequence
         request = t.stream_unit(self.env, req_id, sequence=sequence)
-        return t.with_endpoint_policy(request) if policy else request
+        if not policy:
+            return request
+        request = t.with_endpoint_policy(request, threshold_frames=1)
+        extra = dict(request.sampling_params.extra_args or {})
+        extra["label_confidence"] = True
+        return h.with_extra_args(request, extra)
 
-    def eou_request(self, req_id: str):
-        return h.new_request(req_id, self.eou)
+    def non_carrier(self, req_id: str):
+        """A later unit whose scheduled token is not the stream carrier: it
+        fails alone on the device with ``ROW_STATUS_ROLE_MISMATCH``."""
+        sequence = self.sequence.get(req_id, -1) + 1
+        self.sequence[req_id] = sequence
+        return h.new_request(
+            req_id,
+            int(self.env.config.eos_token_id),
+            audio=h.stream_envelope(geometry=self.env.geometry, sequence=sequence),
+            identifier=f"uuid-{req_id}-{sequence}",
+        )
 
-    def step(self, *new, cached=()) -> dict:
+    def step(self, *new) -> dict:
         for request in new:
             self.slots.setdefault(request.req_id, len(self.slots) + 1)
-        ids = [r.req_id for r in new] + list(cached)
-        hidden, _ = self.core.step(
-            *new,
-            cached=tuple(cached),
-            handles={r: self.slots[r] for r in ids},
-            computed={r: self.positions[r] for r in cached},
-        )
-        for r in cached:
-            self.positions[r] += 1
-        for request in new:
-            self.positions[request.req_id] = 1
-        statuses, failed = self.env.runner.commit_log[-1]
+        ids = [r.req_id for r in new]
+        self.core.step(*new, handles={r: self.slots[r] for r in ids})
+        runner = self.env.runner
+        statuses, failed = runner.commit_log[-1]
+        slot = self.env.state._ring.sampled_slot()
         record = {
             "rows": ids,
-            "hidden": hidden.clone(),
+            "ring": {
+                name: getattr(slot, name)[: len(ids)].clone() for name in tx.OUTPUTS
+            },
             "statuses": dict(statuses),
             "failed": set(failed),
-            "sampled": {r: self.env.runner._sampled.get(r) for r in ids},
+            "labels": dict(runner.label_log[-1]),
+            "values": dict(runner.value_log[-1]),
+            "taken": set(runner.failed_log[-1] or ()),
             "pool": h.pool_tensor(self.core.serving_bindings).clone(),
         }
         self.log.append(record)
         return record
 
-    def drain(self, *ids: str) -> None:
-        for _ in range(80):
-            waiting = [r for r in ids if self.env.runner._sampled.get(r) != self.park]
-            if not waiting:
-                return
-            self.step(cached=waiting)
-        raise AssertionError(f"{ids} never parked")
+
+@contextlib.contextmanager
+def blank_bias(env):
+    """Bias the joint's final linear toward blank, as the cell body test
+    above does: the test model's untrained weights emit a label on every
+    frame, so with the bias every frame of a unit is blank and a stream that
+    emitted labels in its earlier unit fires its end of utterance. The bias
+    is a value change in place: every captured address stays."""
+    from vllm_nemotron_asr_streaming.nemotron_asr.rnnt import Joint
+
+    joints = [m for m in env.model.modules() if isinstance(m, Joint)]
+    assert joints, "the model has no joint"
+    saved = []
+    with torch.no_grad():
+        for joint in joints:
+            bias = joint.joint_net[-1].bias
+            saved.append((bias, bias.detach().clone()))
+            bias[-1] += 1.0e4
+    try:
+        yield
+    finally:
+        with torch.no_grad():
+            for bias, value in saved:
+                bias.copy_(value)
 
 
 def run_endpoint_schedule(schedule: Schedule) -> dict[str, int]:
@@ -264,19 +296,24 @@ def run_endpoint_schedule(schedule: Schedule) -> dict[str, int]:
 
     s.step(s.unit("a"), s.unit("b"))
     mark("two first chunks")
-    s.drain("a", "b")
-    # A bare EOU row next to a stream unit: the EOU row fails alone.
-    s.step(s.unit("a"), s.eou_request("b"))
-    mark("bare eou")
-    s.drain("a")
-    # A policy row next to a policy-free row.
+    # A non-carrier row next to a stream unit: the row fails alone.
+    s.step(s.unit("a"), s.non_carrier("b"))
+    mark("non-carrier")
+    # A policy row next to a policy-free row; the policy row emitted labels.
     s.step(s.unit("c", policy=True), s.unit("a"))
     mark("policy row")
-    s.drain("a", "c")
-    for _ in range(3):
-        s.step(s.unit("c", policy=True))
-        s.drain("c")
+    # Blank units until the policy row's run reaches its threshold and it
+    # fires inside a cell, emitting the EOU token alone.
+    with blank_bias(s.env):
+        for _ in range(3):
+            record = s.step(s.unit("c", policy=True), s.unit("a"))
+            if record["labels"]["c"]:
+                mark("fired")
+                break
+    s.step(s.unit("c", policy=True), s.unit("a"))
     mark("policy stream afterwards")
+    s.step(s.unit("c", policy=True))
+    mark("policy row alone")
     return marks
 
 
@@ -300,19 +337,29 @@ def counters_of(env, name):
 def test_the_forward_with_the_option_on_equals_b_hook_endpoint_pages_included(
     on_cpu, monkeypatch, caplog
 ):
+    from vllm_nemotron_asr_streaming.nemotron_asr.advance import (
+        ROW_STATUS_ROLE_MISMATCH,
+    )
+
     caplog.set_level(logging.WARNING)
     env, core, cells = start(on_cpu, monkeypatch, on=True)
     on = Schedule(env, core)
     before = counters_of(env, "fallbacks")
-    replays = sum(counters_of(env, "replays").values())
+    covered = t.counter(env, "covered_steps")
     marks = run_endpoint_schedule(on)
-    # Every real step replayed its cells (a step of CHUNK and non-CHUNK
-    # rows replays two): no policy row and no bare EOU row declines a step.
+    # Every real step replayed its cell: no policy row and no non-carrier row
+    # declines a step, and there is no fallback for a policy row.
     assert counters_of(env, "fallbacks") == before
-    assert sum(counters_of(env, "replays").values()) - replays >= len(on.log)
-    bare = on.log[marks["bare eou"]]
-    assert "b" in bare["failed"] and bare["statuses"]["a"] == 0, bare["statuses"]
+    assert t.counter(env, "covered_steps") - covered == len(on.log)
+    bare = on.log[marks["non-carrier"]]
+    assert bare["failed"] == {"b"} and bare["statuses"]["a"] == 0, bare["statuses"]
+    assert bare["statuses"]["b"] & ROW_STATUS_ROLE_MISMATCH
     assert on.log[marks["policy row"]]["statuses"] == {"c": 0, "a": 0}
+    # The policy row FIRED: its unit emitted the EOU token alone.
+    assert "fired" in marks, "the policy row never fired"
+    fired = on.log[marks["fired"]]
+    assert fired["labels"]["c"] == [on.eou], fired["labels"]
+    assert fired["values"]["c"] == [[0.0, -1.0]], fired["values"]
     # Policy-free and policy rows store endpoint pages in covered steps.
     book = cells.pools["endpoint_book_pool"]
     assert book.shape[1] == 2
@@ -325,16 +372,20 @@ def test_the_forward_with_the_option_on_equals_b_hook_endpoint_pages_included(
     assert len(on.log) == len(off.log)
     for index, (mine, theirs) in enumerate(zip(on.log, off.log, strict=True)):
         assert mine["rows"] == theirs["rows"], index
-        assert torch.equal(mine["hidden"], theirs["hidden"]), (
-            f"step {index} {mine['rows']}: the hidden rows differ from B_hook"
-        )
+        for field in tx.OUTPUTS:
+            assert tx.same_bits(mine["ring"][field], theirs["ring"][field]), (
+                f"step {index} {mine['rows']}: the ring {field} differs from B_hook"
+            )
         assert mine["statuses"] == theirs["statuses"], (index, mine, theirs)
         assert mine["failed"] == theirs["failed"], index
-        assert mine["sampled"] == theirs["sampled"], index
+        assert mine["taken"] == theirs["taken"], index
+        assert mine["labels"] == theirs["labels"], index
+        assert mine["values"] == theirs["values"], index
         assert torch.equal(mine["pool"], theirs["pool"]), (
             f"step {index} {mine['rows']}: the state pool differs from B_hook"
         )
-    assert "b" in off.log[marks["bare eou"]]["failed"]
+    assert off.log[marks["non-carrier"]]["failed"] == {"b"}
+    assert off.log[marks["fired"]]["labels"]["c"] == [on.eou]
 
 
 @pytest.mark.parametrize("on", [True, False], ids=["option-on", "b-hook"])
@@ -355,12 +406,12 @@ def test_every_transaction_of_a_real_step_receives_the_endpoint_arguments(
         monkeypatch.setattr(binding, "execute", recording)
     schedule = Schedule(env, core)
     schedule.step(schedule.unit("a"), schedule.unit("b", policy=True))
-    schedule.drain("a", "b")
+    schedule.step(schedule.unit("a"), schedule.unit("b", policy=True))
     received += [("advance", kwargs) for kwargs in env.advance.kwargs]
     assert received, "no transaction ran"
-    assert {name for name, _ in received} == (
-        {"execute", "advance"} if on else {"advance"}
-    )
+    # With the option on every step of this schedule is covered, so the
+    # graphs-off transaction runs none.
+    assert {name for name, _ in received} == ({"execute"} if on else {"advance"})
     views = t.state_layer_of(env).component_pools
     for name, transaction in received:
         assert transaction["eou_token_id"] == int(env.config.eou_token_id), name

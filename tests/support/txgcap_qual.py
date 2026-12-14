@@ -215,13 +215,13 @@ def u_api_schedule() -> list[dict[str, Any]]:
 
 def u_api_leg_problems(leg: Mapping[str, Any]) -> list[str]:
     """TXG-QUAL-016's checks of one recorded leg (``arm`` ``"on"`` or
-    ``"off"``; ``repeats``, each with ``ms``, ``parks``, ``errors``,
-    ``tokens`` (the unit's output tokens, the park included) and, for an ON
-    leg, the counter ``deltas`` over the repeat: ``chunk1`` and ``echo1``
-    (replays of the cells at count 1), ``other_replays`` and ``fallbacks``):
-    repeats 0 to 3, each reaching exactly one park with no error output, and
-    for an ON leg one more chunk-cell replay at 1, one more echo-cell replay
-    at 1 per later step and no fallback."""
+    ``"off"``; ``repeats``, each with ``ms``, ``parks`` (the unit's output
+    arrivals: a row reports all of its unit's labels at once, with no park
+    token), ``errors``, ``tokens`` (the unit's labels) and, for an ON leg,
+    the counter ``deltas`` over the repeat: ``chunk1`` (replays of the chunk
+    cell at count 1), ``other_replays`` and ``fallbacks``): repeats 0 to 3,
+    each reaching exactly one unit output with no error output, and for an ON
+    leg one chunk-cell replay at 1 (the unit's one step) and no fallback."""
     problems: list[str] = []
     repeats = list(leg.get("repeats") or ())
     if len(repeats) != U_API_REPEATS:
@@ -234,8 +234,7 @@ def u_api_leg_problems(leg: Mapping[str, Any]) -> list[str]:
         if leg.get("arm") != "on":
             continue
         deltas = repeat.get("deltas") or {}
-        later = int(repeat.get("tokens", 0)) - 1
-        expected = {"chunk1": 1, "echo1": later, "other_replays": 0, "fallbacks": 0}
+        expected = {"chunk1": 1, "other_replays": 0, "fallbacks": 0}
         for name, value in expected.items():
             if deltas.get(name) != value:
                 problems.append(
@@ -275,21 +274,13 @@ def u_api_gain(brackets: Sequence[Bracket]) -> bool:
 #: TXG-QUAL-005 minimum case coverage.
 MIN_Q_SPLIT = 200
 MIN_Q_FRESH_AMONG_CONTINUING = 50
-MIN_M_SPLIT_WITH_FILE = 100
 #: The cases of TXG-EQ-004, each of which a run of ``M`` must contain.
 EQ004_CASES = (
     "stream-first-chunk-among-continuing",
-    "file-first-step",
     "regular-chunk",
     "silent-chunk",
     "final-tail-with-samples",
     "empty-final-tail",
-    "zero-sample-file",
-    "drain-step",
-    "end-step-replay",
-    "end-step-flush",
-    "armed-echo-on-file-chunk",
-    "split-mixed-file-and-stream",
 )
 
 
@@ -299,7 +290,6 @@ def run_void(counts: Mapping[str, Any]) -> bool:
     return (
         counts["q_split_at_n"] < MIN_Q_SPLIT
         or counts["q_fresh_among_continuing_at_n"] < MIN_Q_FRESH_AMONG_CONTINUING
-        or counts["m_split_with_file"] < MIN_M_SPLIT_WITH_FILE
         or not set(EQ004_CASES) <= cases
     )
 
@@ -373,19 +363,21 @@ def missing_frozen_parameters(record: Mapping[str, Any]) -> list[str]:
     return [name for name in FROZEN_PARAMETERS if name not in frozen]
 
 
-def coverage(histogram: Mapping[tuple[int, int], int], n: int) -> float:
+def coverage(histogram: Mapping[int, int], n: int) -> float:
+    """The share of served steps with ``K ≤ N`` live CHUNK rows (the
+    histogram is keyed by ``K``)."""
     total = sum(histogram.values())
     if not total:
         return 0.0
-    covered = sum(c for (k, e), c in histogram.items() if k <= n and e <= n)
+    covered = sum(c for k, c in histogram.items() if k <= n)
     return covered / total
 
 
 def tier5_inventory(
-    histogram: Mapping[tuple[int, int], int], fits: Mapping[int, bool]
+    histogram: Mapping[int, int], fits: Mapping[int, bool]
 ) -> int | None:
     """TXG-QUAL-025: the smallest fitting ``N ≥ 63`` whose steps with
-    ``K ≤ N`` and ``E ≤ N`` are at least 99 % of served steps; ``None``
+    ``K ≤ N`` are at least 99 % of served steps; ``None``
     (no tier 5 claim) when none qualifies."""
     for n in sorted(n for n, ok in fits.items() if ok and n >= TIER5_FLOOR):
         if coverage(histogram, n) >= COVERAGE:
@@ -394,7 +386,7 @@ def tier5_inventory(
 
 
 def deployment_choice(
-    histogram: Mapping[tuple[int, int], int], fits: Mapping[int, bool]
+    histogram: Mapping[int, int], fits: Mapping[int, bool]
 ) -> dict[str, Any] | None:
     """TXG-QUAL-027: a deployment ``N`` below 63 by the same rule, reported
     with its histogram, carrying no tier 5 claim."""

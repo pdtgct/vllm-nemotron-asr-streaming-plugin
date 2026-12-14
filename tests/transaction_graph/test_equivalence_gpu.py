@@ -4,10 +4,12 @@ TXG-EQ-003 to TXG-EQ-005, TXG-MASK-002, TXG-MASK-005, TXG-COV-008,
 TXG-CELL-005 to TXG-CELL-007).
 
 Each test builds the runnable synthetic card's model with transaction graphs
-on (``on_cuda``, ``support.txg_gpu``), drives scheduled steps, and
-compares every covered step with the option-off transaction of the same row
-plan on a copy of the pools (``GpuEnv.compare``). ``N = P_max`` unless a test
-says otherwise, so every step is covered. The environments run the default
+on (``on_cuda``, ``support.txg_gpu``), drives scheduled steps (one unit per
+stream per step, each a new request, as core delivers input-driven streams),
+and compares every covered step with the option-off transaction of the same
+row plan on a copy of the pools (``GpuEnv.compare``): the rows of the step's
+output ring slot and every page, bit for bit. ``N = P_max`` unless a test says
+otherwise, so every step is covered. The environments run the default
 encoder capture sizes (no ``encoder_capture_sizes`` key) unless a test names
 ``"exact"``: at ``max_num_seqs`` 8 the sizes are 1, 2, 4 and 8, so the chunk
 cells at 3 and at 5 to 7 nest a padded encoder entry. The environments run core's
@@ -35,11 +37,6 @@ pytestmark = [pytest.mark.gpu, pytest.mark.engine]
 
 N = 8
 
-#: The scheduled token of the stream FLUSH row: a label of the runnable
-#: synthetic card (a base-vocabulary token, below ``blank``), so neither a
-#: carrier, the park (EOS) nor the continuation token.
-FLUSH_TOKEN = 7
-
 
 def assert_all_equal(records, *, covered=True):
     assert records, "no step reached execute"
@@ -51,41 +48,32 @@ def assert_all_equal(records, *, covered=True):
 
 
 def mixed_scenario(env, driver, *, silent_phase: bool = True):
-    """Streams and files that exercise every case of TXG-EQ-004 (see
-    ``txg_gpu.step_cases``), and two streams that each end with a non-CHUNK
-    row as a direct engine stream client sends one (a park token and a
-    label). A fresh request whose row is not a CHUNK fails at planning
-    (REG-STATE-015), so no served step holds a fresh non-CHUNK row for the
-    transaction's protocol checks to judge."""
-    chunk = tx.chunk_samples(env.lookahead)
-    park, label = int(env.config.eos_token_id), 7
+    """Streams that exercise every case of TXG-EQ-004 (see
+    ``txg_gpu.step_cases``): fresh first units beside continuing rows, a
+    final tail with samples, an empty final tail, planning-failed rows beside
+    CHUNK rows, and a stream with an endpoint policy and the label-confidence
+    opt-in whose end of utterance fires inside the silent phase (the joint's
+    blank logit is biased in place, so every captured address stays). A
+    planning-failed row rides in its step at its position and reports the
+    rejected-row output."""
     d = driver
-    d.add_stream("s1", [{}, {}, {}, {"samples": 600, "final": True}])
-    d.add_file("f1", int(2.5 * chunk))
-    # Two streams that end below with a non-CHUNK row each.
-    d.add_stream("p1", [{}, {}, {}, {}])
-    d.add_stream("p2", [{}, {}, {}, {}])
-    d.step()
-    d.until_parked(["s1"])
-    d.add_stream("s2", [{}, {"samples": 0, "final": True}], prompt=1)
-    d.add_file("f2", 0)
-    d.step()  # s1's next unit (continuing CHUNK) beside s2's first (fresh CHUNK)
-    d.add_stream("s3", [{}, {}, {}])
-    d.add_file("f3", 700)
-    d.until_parked(["p1", "p2"])
-    d.step(
-        extra_new=[
-            d.special("p1", park),
-            d.special("p2", label),
-        ]
+    d.add_stream("s1", [{}, {}, {}, {}, {"samples": 600, "final": True}])
+    d.add_stream(
+        "pol", [{} for _ in range(8)], endpoint_threshold=1, label_confidence=True
     )
-    d.run(120)
+    d.step()
+    d.add_stream("s2", [{}, {"samples": 0, "final": True}], prompt=1)
+    d.step()  # s1's next unit (continuing) beside s2's first (fresh)
+    d.add_stream("s3", [{}, {}, {}])
+    d.step(extra_new=[g.foreign_unit(env, "x1")])  # a planning-failed row
     if silent_phase:
         with env.silent():
-            d.add_stream("s4", [{}, {}, {"samples": 300, "final": True}])
-            d.add_file("f4", int(1.5 * chunk))
-            d.add_stream("s5", [{}, {}])
-            d.run(80)
+            d.run(60)
+    d.run(60)
+    d.add_stream("s4", [{}, {}, {"samples": 300, "final": True}])
+    d.add_stream("s5", [{}, {}])
+    d.step(extra_new=[g.foreign_unit(env, "x2")])
+    d.run(60)
 
 
 # @spec TXG-EQ-001, TXG-EXEC-008, TXG-COV-008, TXG-CELL-005
@@ -96,16 +84,33 @@ def test_every_covered_step_equals_the_option_off_transaction(on_cuda, lookahead
     driver = g.Driver(env)
     mixed_scenario(env, driver)
     assert_all_equal(records)
-    splits = [
-        r for r in records if 0 < int(r.plan.is_chunk.sum()) < len(r.plan.request_ids)
-    ]
-    assert splits, "no split step ran"
-    interleaved = [
+    mixed = [
         r
-        for r in splits
-        if r.plan.is_chunk.tolist() != sorted(r.plan.is_chunk.tolist(), reverse=True)
+        for r in records
+        if bool(r.plan.planned_rejection.numel())
+        and bool(r.plan.planned_rejection.any())
+        and bool(r.plan.is_chunk.any())
     ]
-    assert interleaved, "no split step interleaved CHUNK and echo rows"
+    assert mixed, "no planning-failed row ran beside CHUNK rows"
+    for record in mixed:
+        bad = record.plan.planned_rejection.to(record.outcome.failed.device)
+        # The failed row reports the rejected-row output, its neighbours do not.
+        assert bool(record.outcome.failed[bad].all())
+        assert bool((record.outcome.num_sampled[bad] == 0).all())
+        assert bool((record.outcome.status[~bad] == 0).all())
+
+
+#: The cases the mixed scenario covers (``txg_gpu.step_cases``).
+MASKED_ROW_CASES = {
+    "fresh first unit",
+    "fresh first unit among continuing rows",
+    "continuing unit",
+    "final tail with samples",
+    "empty final tail",
+    "planning-failed row beside CHUNK rows",
+    "endpoint-policy row firing EOU",
+    "label-confidence row",
+}
 
 
 # @spec TXG-EQ-004, TXG-MASK-005
@@ -117,22 +122,8 @@ def test_each_masked_row_case_is_exact(on_cuda):
     assert_all_equal(records)
     seen = set()
     for record in records:
-        seen |= g.step_cases(record, env, driver)
-    required = {
-        "first chunk among continuing rows",
-        "file first step",
-        "regular chunk",
-        "silent chunk",
-        "final tail with samples",
-        "empty final tail",
-        "zero-sample file",
-        "drain step",
-        "end step as REPLAY",
-        "end step as FLUSH",
-        "armed echo on a file CHUNK row",
-        "split step mixing file and stream rows in both kinds",
-    }
-    missing = required - seen
+        seen |= g.step_cases(record, env)
+    missing = MASKED_ROW_CASES - seen
     assert not missing, f"the scenario never covered {sorted(missing)}"
 
 
@@ -146,30 +137,21 @@ def test_160_ms_rows_are_exact(on_cuda):
     d.add_stream("one", [{"samples": 1500, "final": True}])
     d.add_stream("a", [{}, {}, {"samples": 800, "final": True}])
     d.add_stream("b", [{}, {}, {}, {}])
+    d.step()  # one's only unit is its final tail, a fresh row
     d.step()
-    d.lockstep(["a", "b"])
-    d.lockstep(["a", "b"])  # a's final tail beside b's regular chunk
-    d.until_parked(["a"])  # a's drains: the last REPLAY drain emits park
-    # a's FLUSH: a non-CHUNK row of the drained, finalized stream with no
-    # pending echo, as a direct engine stream client sends it. After REPLAY
-    # drains, plugin scheduling sends no FLUSH row: the last drain already
-    # parked the stream. (Plugin scheduling ends with a FLUSH row only when
-    # the final tail queued nothing; transcription design, role derivation.)
-    d.step(only=["a"], extra_new=[d.special("a", FLUSH_TOKEN)])
+    d.step()  # a's final tail beside b's regular continuing unit
     d.add_stream("big", [{}, {"samples": oversize, "final": True, "oversize": True}])
     d.add_stream("c", [{}, {}])
-    d.step(only=["big", "c"])
-    d.lockstep(["big", "c"])
+    d.step()
+    d.step()  # big's oversized final tail beside c's continuing unit
     d.run(60)
     assert_all_equal(records)
     seen = set()
     for record in records:
-        seen |= g.step_cases(record, env, d)
+        seen |= g.step_cases(record, env)
     required = {
         "one-chunk session",
         "final tail among regular continuing rows",
-        "drain step",
-        "stream FLUSH",
         "oversized final tail",
     }
     assert not required - seen, sorted(required - seen)
@@ -196,49 +178,34 @@ def test_160_ms_rows_are_exact(on_cuda):
     )
 
 
-def one_kind_steps(env, driver, kind: str, n: int):
-    """For each count 1..n, one step of exactly that many rows of ``kind``:
-    CHUNK rows are units delivered to parked streams; echo rows are drains of
-    streams with queued labels. Streams take slots in descending order and
-    alternate prompts, so block indices, row orders and prompts differ from
-    the capture rows (every one on block 0). The counts rise from 1 to ``n``
-    and fall
-    back to 1, so a cell at ``k`` runs after larger steps left rows beyond
-    ``k`` in its arena section."""
+def chunk_count_steps(driver, n: int):
+    """For each count 1..n, one step of exactly that many CHUNK rows: units
+    delivered to the first ``k`` streams. Streams take slots in descending
+    order and alternate prompts, so block indices, row orders and prompts
+    differ from the capture rows (every one on block 0). The counts rise from
+    1 to ``n`` and fall back to 1, so a cell at ``k`` runs after larger steps
+    left rows beyond ``k`` in its arena section."""
     d = driver
-    ids = [f"{kind[0]}{i}" for i in range(n)]
+    ids = [f"c{i}" for i in range(n)]
     for i, r in enumerate(ids):
         d.add_stream(r, [{} for _ in range(2 * n + 2)], prompt=i % 2)
-    d.step(only=ids)  # every first chunk
+    d.step(only=ids)  # every first unit
     for k in [*range(1, n + 1), *range(n - 1, 0, -1)]:
-        if kind == "chunk":
-            d.until_parked(ids)
-            d.step(only=ids[:k])
-        else:
-            d.until_parked(ids)
-            d.step(only=ids)  # next units: every stream queues labels
-            waiting = [r for r in ids if not d.parked(r)]
-            if len(waiting) < k:
-                continue
-            d.step(only=waiting[:k])
+        d.step(only=ids[:k])
 
 
 # @spec TXG-EQ-003, TXG-CELL-003, TXG-EXEC-005, TXG-MASK-002
-@pytest.mark.parametrize("kind", [api.CHUNK, api.ECHO])
-def test_each_cell_equals_its_sub_plan_at_every_count(on_cuda, kind):
+def test_each_cell_equals_its_sub_plan_at_every_count(on_cuda):
     env = on_cuda(startup=True, lookahead=0, n=N)
     records = env.compare()
     driver = g.Driver(env)
-    one_kind_steps(env, driver, kind, N)
+    chunk_count_steps(driver, N)
     assert_all_equal(records)
     counts = set()
     for record in records:
         k = int(record.plan.is_chunk.sum())
-        e = len(record.plan.request_ids) - k
-        if kind == api.CHUNK and e == 0:
+        if k == len(record.plan.request_ids):
             counts.add(k)
-        if kind == api.ECHO and k == 0:
-            counts.add(e)
     assert set(range(1, N + 1)) <= counts, sorted(counts)
 
 
@@ -275,11 +242,10 @@ EQ003_CUDA = {
 }
 
 
-@pytest.mark.parametrize("kind", [api.CHUNK, api.ECHO])
 @pytest.mark.parametrize("config", list(EQ003_CUDA))
 # @spec TXG-EQ-003, TXG-MASK-001, TXG-CAP-005
 def test_each_captured_cell_equals_its_fresh_continuing_and_mixed_sub_plans(
-    on_cuda, monkeypatch, config, kind
+    on_cuda, monkeypatch, config
 ):
     """For the same captured cell at every count from 1 to ``N``: one
     sub-plan of fresh rows whose recycled pages hold sentinel patterns (NaN,
@@ -302,9 +268,9 @@ def test_each_captured_cell_equals_its_fresh_continuing_and_mixed_sub_plans(
     steps = covered_cuda(env, monkeypatch)
     failures = []
     for count in range(1, n + 1):
-        key = (env.geometry, kind, count)
+        key = (env.geometry, api.CHUNK, count)
         before = dict(env.counters().get("replays", {}))
-        sub_plans = tx.replay_set(steps.env, kind, count, seed=count)
+        sub_plans = tx.replay_set(steps.env, count, seed=count)
         assert len(sub_plans) == (3 if count >= 2 else 2)
         for label, step in sub_plans:
             problems = steps.compare(step)
@@ -326,7 +292,6 @@ def test_fresh_and_continuing_chunk_rows_replay_one_chunk_cell(on_cuda):
     d = g.Driver(env)
     d.add_stream("s1", [{}, {}])
     d.step()
-    d.until_parked(["s1"])
     d.add_stream("s2", [{}])
     before = env.counters().get("replays", {})
     d.step(only=["s1", "s2"])
@@ -363,7 +328,7 @@ def cell_and_option_off_runs(on_cuda, monkeypatch, **kwargs):
             requests=[t for c, t in spy.decoder_requests if c == key],
         )
         encoder_mark, decoder_mark = len(spy.encoder), len(spy.decoder)
-        label, step = tx.replay_set(steps.env, api.CHUNK, count, seed=count)[1]
+        label, step = tx.replay_set(steps.env, count, seed=count)[1]
         assert label.endswith("continuing"), label
         steps.env.run(step)
         off = SimpleNamespace(

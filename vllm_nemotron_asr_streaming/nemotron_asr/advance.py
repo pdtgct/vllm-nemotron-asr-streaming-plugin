@@ -539,9 +539,10 @@ ROW_STATUS_PLANNED_REJECTION = 524288
 _ROW_STATUS_VOCABULARY = (ROW_STATUS_PLANNED_REJECTION << 1) - 1
 
 #: The book slot that holds a stream's failure mark (Input-driven streams,
-#: Failure): the failing row's status bits, 0 meaning none. Stage 1 of the
-#: port keeps the page layout and uses the retired pending-echo slot; the
-#: design's ninth frontend counter replaces it with the layout change.
+#: Failure): the failing row's status bits, 0 meaning none. The port keeps
+#: the page layout and uses the retired pending-echo slot (REG-STATE-024); a
+#: later layout change gives the mark its own component (registration design,
+#: Future roadmap).
 BOOK_FAILURE_MARK = 5
 
 
@@ -1370,6 +1371,24 @@ def _h2d(t: torch.Tensor, device: torch.device) -> torch.Tensor:
 
 
 @dataclass
+class _StagingBuffers:
+    """One step's pinned staging buffers: every purpose of
+    :class:`HostStaging` once, sized ``capacity`` rows."""
+
+    arena: torch.Tensor
+    book_init: torch.Tensor
+    is_chunk: torch.Tensor
+    label_confidence: torch.Tensor
+    is_fresh: torch.Tensor
+    planned_rejection: torch.Tensor
+    bucket_arena: torch.Tensor
+    #: The event recorded on the issuing stream behind this set's copies;
+    #: ``None`` when no copy is outstanding (or on a host without one).
+    copied: Any = None
+
+
+# @spec REG-STAGE-002
+@dataclass
 class HostStaging:
     """Model-owned reusable pinned H2D staging (PORT-PERF-001).
 
@@ -1400,9 +1419,26 @@ class HostStaging:
     dedicated buffer PER GEOMETRY (each geometry resolves at most once
     per call), which is both allocation-free and free of the
     overwrite race a single shared bucket slot would carry.
+
+    Steps in flight (REG-STAGE-002): with core's asynchronous scheduling a
+    step's host planning runs while earlier steps' copies may still be
+    outstanding, so the same race spans steps. The staging is a ring of
+    ``depth`` buffer sets (``B + 1`` for ``B = max_concurrent_batches``);
+    :meth:`begin_step` moves to the next set, and :meth:`end_step` records
+    an event on the issuing stream behind the step's copies. A set is
+    reused only after its event completed: :meth:`begin_step` waits on the
+    host only when the set it moves to still has a copy outstanding, which
+    happens only when all ``depth`` sets are pending (one stream completes
+    its copies in order). On a host without a CUDA device the copies are
+    synchronous and no event is recorded.
     """
 
     capacity: int
+    depth: int = 1
+    #: Builds the event that :meth:`end_step` records; ``None`` records
+    #: ``torch.cuda.Event`` on a CUDA device and nothing elsewhere. Tests
+    #: substitute an event whose completion they control.
+    event_factory: Callable[[], Any] | None = None
 
     #: The single-occurrence-per-call int64 purposes, in arena row
     #: order. ``is_chunk`` (bool) and ``fresh_init_book`` ((n, 7))
@@ -1419,54 +1455,75 @@ class HostStaging:
         "endpoint_residue",
     )
 
-    _arena: torch.Tensor = field(init=False, repr=False)
-    _book_init: torch.Tensor = field(init=False, repr=False)
-    _is_chunk_buf: torch.Tensor = field(init=False, repr=False)
-    _label_confidence_buf: torch.Tensor = field(init=False, repr=False)
-    _is_fresh_buf: torch.Tensor = field(init=False, repr=False)
-    _planned_rejection_buf: torch.Tensor = field(init=False, repr=False)
-    _bucket_arena: torch.Tensor = field(init=False, repr=False)
+    _sets: list[_StagingBuffers] = field(init=False, repr=False)
+    _current: int = field(init=False, repr=False, default=0)
+    #: How many times :meth:`begin_step` waited for an outstanding copy.
+    waits: int = field(init=False, default=0)
 
     def __post_init__(self) -> None:
         if self.capacity <= 0:
             raise ValueError("HostStaging capacity must be positive")
+        if self.depth <= 0:
+            raise ValueError("HostStaging depth must be positive")
+        self._sets = [self._allocate() for _ in range(self.depth)]
+        self._current = self.depth - 1
+
+    def _allocate(self) -> _StagingBuffers:
         from vllm_nemotron_asr_streaming.nemotron_asr.manifests import (
             CADENCES,
         )
 
         pin = torch.cuda.is_available()
-        self._arena = torch.empty(
-            (len(self._INT64_SLOTS), self.capacity),
-            dtype=torch.int64,
-            pin_memory=pin,
+
+        def empty(shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
+            return torch.empty(shape, dtype=dtype, pin_memory=pin)
+
+        return _StagingBuffers(
+            arena=empty((len(self._INT64_SLOTS), self.capacity), torch.int64),
+            book_init=empty((self.capacity, 7), torch.int64),
+            is_chunk=empty((self.capacity,), torch.bool),
+            # The confidence opt-in vector: its own buffer, never
+            # ``is_chunk``'s, whose transfer may still be outstanding.
+            label_confidence=empty((self.capacity,), torch.bool),
+            # The freshness and planned-rejection masks: their own buffers too.
+            is_fresh=empty((self.capacity,), torch.bool),
+            planned_rejection=empty((self.capacity,), torch.bool),
+            # One dedicated bucket-position buffer PER GEOMETRY: each
+            # geometry resolves at most once per call, so a per-geometry
+            # buffer's in-flight non-blocking copy is never overwritten
+            # within a call — which is exactly what a single shared slot
+            # could not guarantee, and why the per-bucket vector used to
+            # fall back to the un-pooled (pin_memory-per-call) _h2d path.
+            bucket_arena=empty((len(CADENCES), self.capacity), torch.int64),
         )
-        self._book_init = torch.empty(
-            (self.capacity, 7), dtype=torch.int64, pin_memory=pin
-        )
-        self._is_chunk_buf = torch.empty(
-            (self.capacity,), dtype=torch.bool, pin_memory=pin
-        )
-        # The confidence opt-in vector: its own buffer, never
-        # ``is_chunk``'s, whose transfer may still be outstanding.
-        self._label_confidence_buf = torch.empty(
-            (self.capacity,), dtype=torch.bool, pin_memory=pin
-        )
-        # The freshness and planned-rejection masks: their own buffers too.
-        self._is_fresh_buf = torch.empty(
-            (self.capacity,), dtype=torch.bool, pin_memory=pin
-        )
-        self._planned_rejection_buf = torch.empty(
-            (self.capacity,), dtype=torch.bool, pin_memory=pin
-        )
-        # One dedicated bucket-position buffer PER GEOMETRY: each
-        # geometry resolves at most once per call, so a per-geometry
-        # buffer's in-flight non-blocking copy is never overwritten
-        # within a call — which is exactly what a single shared slot
-        # could not guarantee, and why the per-bucket vector used to
-        # fall back to the un-pooled (pin_memory-per-call) _h2d path.
-        self._bucket_arena = torch.empty(
-            (len(CADENCES), self.capacity), dtype=torch.int64, pin_memory=pin
-        )
+
+    @property
+    def _buffers(self) -> _StagingBuffers:
+        return self._sets[self._current]
+
+    def begin_step(self) -> None:
+        """Move to the next buffer set, waiting on the host for its last
+        copy when that copy is still outstanding."""
+        self._current = (self._current + 1) % self.depth
+        buffers = self._sets[self._current]
+        event = buffers.copied
+        if event is not None:
+            if not event.query():
+                self.waits += 1
+                event.synchronize()
+            buffers.copied = None
+
+    def end_step(self, device: torch.device) -> None:
+        """Record the event behind the current set's copies on the issuing
+        stream (a CUDA device, or the test's ``event_factory``)."""
+        if self.event_factory is not None:
+            event = self.event_factory()
+        elif device.type == "cuda":
+            event = torch.cuda.Event()
+        else:
+            return
+        event.record()
+        self._buffers.copied = event
 
     def stage(
         self,
@@ -1489,22 +1546,23 @@ class HostStaging:
                 f"staged vector of {n} rows exceeds HostStaging capacity "
                 f"{self.capacity}"
             )
+        buffers = self._buffers
         if slot_name == "fresh_init_book":
-            buf = self._book_init[:n]
+            buf = buffers.book_init[:n]
         elif slot_name == "is_chunk":
-            buf = self._is_chunk_buf[:n]
+            buf = buffers.is_chunk[:n]
         elif slot_name == "label_confidence":
-            buf = self._label_confidence_buf[:n]
+            buf = buffers.label_confidence[:n]
         elif slot_name == "is_fresh":
-            buf = self._is_fresh_buf[:n]
+            buf = buffers.is_fresh[:n]
         elif slot_name == "planned_rejection":
-            buf = self._planned_rejection_buf[:n]
+            buf = buffers.planned_rejection[:n]
         else:
             try:
                 row = self._INT64_SLOTS.index(slot_name)
             except ValueError:
                 raise ValueError(f"unknown HostStaging slot {slot_name!r}") from None
-            buf = self._arena[row, :n]
+            buf = buffers.arena[row, :n]
         buf.copy_(cpu_tensor)
         return buf.to(device, non_blocking=True)
 
@@ -1533,9 +1591,10 @@ class HostStaging:
                 f"staged bucket of {n} rows exceeds HostStaging capacity "
                 f"{self.capacity}"
             )
-        if not 0 <= geometry < self._bucket_arena.shape[0]:
+        bucket_arena = self._buffers.bucket_arena
+        if not 0 <= geometry < bucket_arena.shape[0]:
             raise ValueError(f"bucket geometry {geometry} outside the staging arena")
-        buf = self._bucket_arena[geometry, :n]
+        buf = bucket_arena[geometry, :n]
         buf.copy_(cpu_tensor)
         return buf.to(device, non_blocking=True)
 
@@ -2987,6 +3046,12 @@ def model_rows_body(
     ) * ROW_STATUS_BOOK_IDENTITY
     book_bad = (last < 0) | (last > blank)
     status |= (book_bad | counter_bad).to(torch.int32) * ROW_STATUS_BOOK_INVARIANT
+    # A planning-failed row's status is its planned-rejection bit alone
+    # (TXG-MASK-006), whatever its page holds: the value the transaction
+    # graphs' rejected-row select and the all-failed bypass write.
+    status = torch.where(
+        planned_dev, torch.full_like(status, ROW_STATUS_PLANNED_REJECTION), status
+    )
     # Safe substitution: a corrupt book's last label never reaches the
     # predictor embedding.
     safe_last = torch.where(
@@ -3330,6 +3395,10 @@ def advance_model_rows(
 
     # ---- upload the prepared host vectors (the body stages nothing) ----
     device = prepared.device
+    if staging is not None:
+        # REG-STAGE-002: this step's own buffer set, reused only after its
+        # earlier copies completed.
+        staging.begin_step()
 
     def _stage(slot_name: str, cpu_tensor: torch.Tensor) -> torch.Tensor:
         """Route one once-per-call vector through ``staging`` when given,
@@ -3374,6 +3443,8 @@ def advance_model_rows(
             else None
         ),
     )
+    if staging is not None:
+        staging.end_step(device)
     body = model_rows_body(
         core,
         input_ids,

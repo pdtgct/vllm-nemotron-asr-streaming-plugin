@@ -18,7 +18,7 @@ uncharged WARNING under a fixed ``--kv-cache-memory-bytes`` and the
 required-but-suppressed profiling capture (TXG-QUAL-022); core's
 graph-memory estimate against ``B_hook`` under the fixed block count
 (TXG-QUAL-021); the block-0 capture under each of the three sizings with one
-stream and each file served alone on the client path, through a
+stream and each of TXG-QUAL-004's clips served alone as a stream, through a
 multiprocess engine, equal to ``B_hook``'s under the same sizing
 (TXG-QUAL-028, through the qualification driver's ``alone`` mode, on
 LibriSpeech test-clean named by ``TXG_QUAL_CORPUS``); an
@@ -476,14 +476,14 @@ ALONE_N = 8
 def driver_spec(lookahead: int, sizing: str, *, option: bool) -> dict[str, Any]:
     """The driver's ``alone`` mode on LibriSpeech test-clean
     (``TXG_QUAL_CORPUS``, the directory holding ``test-clean``), whose
-    utterances TXG-QUAL-004's files take."""
+    utterances TXG-QUAL-004's clips take."""
     card = os.environ.get("NEMOTRON_CARD_DIR")
     if not card:
         pytest.skip("NEMOTRON_CARD_DIR not set")
     corpus = os.environ.get("TXG_QUAL_CORPUS")
     if not corpus:
         pytest.skip(
-            "TXG_QUAL_CORPUS not set: TXG-QUAL-028 serves TXG-QUAL-004's files, "
+            "TXG_QUAL_CORPUS not set: TXG-QUAL-028 serves TXG-QUAL-004's clips, "
             "which take LibriSpeech test-clean utterances"
         )
     hf = {"num_lookahead_tokens": lookahead}
@@ -536,8 +536,8 @@ def test_block_0_capture_serves_alone_equal_to_b_hook_under_each_sizing(
     startup's reduced mode (``txgcap_harness.profiling_block_count``, ``ALONE_N``
     here); under a fixed block count both captures pass. Under each sizing one
     stream, served alone through the client path of core's ``/v1/realtime``
-    as TXG-QUAL-024 serves it, and each of TXG-QUAL-004's files, each alone
-    on the idle server as core's transcription serving submits it, completes
+    as TXG-QUAL-024 serves it, and each of TXG-QUAL-004's clips, each alone
+    on the idle server as a stream, completes
     with no failed row, replays cells with no ``signature`` fallback, each
     item checked on its own, and produces ``B_hook``'s tokens under the same
     sizing (``txgcap_qual.alone_problems``)."""
@@ -669,8 +669,7 @@ def uncovered_schedule(env):
     ids = [f"s{i}" for i in range(env.n + 1)]
     handles = {r: i + 1 for i, r in enumerate(ids)}
     return [
-        dict(new=tuple(t.stream_unit(env, r) for r in ids), cached=(), handles=handles),
-        dict(new=(), cached=tuple(ids), handles=handles),
+        dict(new=tuple(t.stream_unit(env, r) for r in ids), handles=handles),
     ]
 
 
@@ -678,9 +677,7 @@ def run_steps(env, schedule):
     env.core.startup()
     outputs = []
     for item in schedule(env):
-        hidden, _ = env.core.step(
-            *item["new"], cached=item["cached"], handles=item["handles"]
-        )
+        hidden, _ = env.core.step(*item["new"], handles=item["handles"])
         outputs.append(hidden.clone())
     return outputs, h.pool_tensor(env.runner.bindings).clone()
 
@@ -690,9 +687,9 @@ def test_uncovered_steps_fall_back_once_with_option_off_outputs(on_cuda):
     on = on_cuda(n=2, max_num_seqs=3)
     on_out, on_pool = run_steps(on, uncovered_schedule)
     fallbacks = t.counter(on, "fallbacks")
-    for reason, kind in (("chunk-uncovered", "chunk"), ("echo-uncovered", "echo")):
-        key = txg_api.fallback_key(reason=reason, kind=kind, count=3)
-        assert fallbacks.get(key) == 1, fallbacks
+    key = txg_api.fallback_key(reason="chunk-uncovered", kind="chunk", count=3)
+    assert fallbacks.get(key) == 1, fallbacks
+    assert sum(fallbacks.values()) == 1, fallbacks
     off_out, off_pool = run_steps(
         b_hook(on_cuda, n=2, max_num_seqs=3), uncovered_schedule
     )
@@ -716,6 +713,8 @@ def test_a_fresh_process_recovers_after_a_worker_fatal_fault(on_cuda, monkeypatc
             raise RuntimeError("test-only fault after the first launch")
 
     monkeypatch.setattr(torch.cuda.CUDAGraph, "replay", replay)
+    # A stream and a request that fails at planning (a whole-file request):
+    # the step replays the chunk cell at 1, which faults.
     split = (t.stream_unit(env, "s1"), t.file_item(env, "f1", header_samples=1))
     assert h.call_with(core.step, *split) is not None
     later = h.call_with(core.step, t.stream_unit(env, "s2"), handles={"s2": 3})
@@ -724,7 +723,7 @@ def test_a_fresh_process_recovers_after_a_worker_fatal_fault(on_cuda, monkeypatc
     env.state.shutdown()
 
     def one_stream(env):
-        return [dict(new=(t.stream_unit(env, "r1"),), cached=(), handles={"r1": 1})]
+        return [dict(new=(t.stream_unit(env, "r1"),), handles={"r1": 1})]
 
     fresh_out, _ = run_steps(on_cuda(n=2), one_stream)
     off_out, _ = run_steps(b_hook(on_cuda, n=2), one_stream)
@@ -773,9 +772,9 @@ def test_a_u_api_leg_parks_each_repeat_once_with_the_counted_replays(arm, tmp_pa
     """One ``U_api`` leg in a fresh multiprocess engine (the driver's
     ``uapi`` mode): ``AsyncLLM.generate`` with an input generator of the
     plugin packer's ``StreamingInput`` units, repeats 0 to 3, each timed to
-    its unit's parked output and reaching exactly one park with no error; an
-    ON leg replays the chunk cell at 1 once and the echo cell at 1 once per
-    later step, with no fallback. The audio here is seeded noise; the
+    its unit's output and reaching exactly one unit output with no error; an
+    ON leg replays the chunk cell at 1 once (the unit's one step), with no
+    fallback. The audio here is seeded noise; the
     qualifying brackets run test-clean under their frozen record."""
     card = os.environ.get("NEMOTRON_CARD_DIR")
     if not card:

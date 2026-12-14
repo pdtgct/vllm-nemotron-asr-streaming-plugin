@@ -381,3 +381,225 @@ def test_a_file_request_fails_at_planning_with_the_refusal(env):
     assert "f1" in failed and statuses["s1"] == 0
     with pytest.raises(ValueError, match="exact-sample split"):
         type(env.model).get_generation_prompt(SimpleNamespace())
+
+
+# ---------------------------------------------------------------------------
+# Steps in flight (Stage 2): asynchronous scheduling keeps up to
+# ``B = max_concurrent_batches`` steps in flight
+
+
+class _PendingCopy:
+    """A host-to-device copy event whose completion the test controls."""
+
+    def __init__(self, log: list) -> None:
+        self.done = False
+        self.waited = False
+        log.append(self)
+
+    def record(self) -> None:
+        pass
+
+    def query(self) -> bool:
+        return self.done
+
+    def synchronize(self) -> None:
+        self.waited = True
+        self.done = True
+
+
+def test_host_staging_reuses_a_buffer_set_only_after_its_copy_completed():
+    """REG-STAGE-002: the staging is a ring of ``B + 1`` buffer sets; a set
+    is rewritten only after the event behind its last copy completed, and the
+    host waits only when every set is pending. While a step's copy is
+    outstanding, the next ``B`` steps leave its buffers as they were."""
+    from vllm_nemotron_asr_streaming.nemotron_asr.advance import HostStaging
+
+    events: list[_PendingCopy] = []
+    in_flight = 2
+    staging = HostStaging(
+        4, depth=in_flight + 1, event_factory=lambda: _PendingCopy(events)
+    )
+    cpu = torch.device("cpu")
+    staged = []
+    for step in range(in_flight + 1):
+        staging.begin_step()
+        # On the CPU the "device" copy aliases the pinned buffer, so a later
+        # rewrite of the buffer would show in the earlier step's vector.
+        staged.append(staging.stage("geometry", torch.full((3,), step), cpu))
+        staging.end_step(cpu)
+    assert staging.waits == 0
+    assert [v.tolist() for v in staged] == [[0] * 3, [1] * 3, [2] * 3]
+    # Every set is pending: the next step waits for the oldest copy, once.
+    staging.begin_step()
+    assert staging.waits == 1 and events[0].waited
+    assert not events[1].waited and not events[2].waited
+    staging.stage("geometry", torch.full((3,), 3), cpu)
+    staging.end_step(cpu)
+    assert [v.tolist() for v in staged[1:]] == [[1] * 3, [2] * 3]
+    # A completed copy frees its set without a wait.
+    events[1].done = True
+    staging.begin_step()
+    assert staging.waits == 1
+
+
+@pytest.fixture
+def async_env(monkeypatch, tmp_path):
+    """``env`` under core's asynchronous scheduling: two steps in flight,
+    so a ring of two slots and a staging ring of three buffer sets."""
+    torch.manual_seed(20261213)
+    card = h.write_runnable_card(tmp_path / "card")
+    vllm_config = h.build_vllm_config(
+        card, overrides=dict(EAGER), right_context=RIGHT_CONTEXT, max_num_seqs=2
+    )
+    vllm_config.scheduler_config.async_scheduling = True
+    assert vllm_config.max_concurrent_batches == 2
+    model = h.build_model(vllm_config)
+    state = h.build_model_state(vllm_config, model)
+    runner = h.Runner(vllm_config, model, state)
+    runner.profile_run(core_embeds=False)
+    runner.bind_pool(h.real_bindings(h.model_spec(model), capacity=8))
+    return SimpleNamespace(model=model, state=state, runner=runner, config=model.config)
+
+
+def _slot_contents(sampled) -> tuple:
+    """The labels, values, counts and failure flags a delayed device-to-host
+    copy of the step's ``SamplerOutput`` would read now."""
+    counts = sampled.num_sampled.tolist()
+    labels = [
+        sampled.sampled_token_ids[row, :n].tolist() for row, n in enumerate(counts)
+    ]
+    values = getattr(sampled, "token_values", None)
+    values = (
+        None
+        if values is None
+        else [values[row, :n].tolist() for row, n in enumerate(counts)]
+    )
+    failed = None if sampled.failed is None else sampled.failed.tolist()
+    return labels, values, counts, failed
+
+
+@pytest.mark.engine
+def test_steps_in_flight_keep_their_labels_and_values_until_copied(env, async_env):
+    """Stage 2, REG-RING-002, REG-RING-003: with two steps in flight each
+    step writes its own ring slot, so a step's sampler output, copied only
+    after the next step ran, still holds that step's labels, values, counts
+    and flags in order; they equal the synchronous engine's, step by step,
+    and so does the resident state afterwards.
+
+    Core issues step ``N + B`` only after step ``N``'s output was copied
+    (the engine's batch queue holds ``B`` steps), which is why ``B`` slots
+    suffice; the last assertion shows the slot that step ``N + B`` reuses."""
+    streams = {"a": 1, "b": 2}
+    units = 4
+    in_flight = 2
+    reference = []
+    delayed = []
+    for sequence in range(units):
+        final = sequence == units - 1
+        for e in (env, async_env):
+            new = tuple(unit(e, r, sequence, final=final) for r in streams)
+            e.runner.real_step(h.scheduler_output(new=new, handles=dict(streams)))
+        # The synchronous engine copies each step's output before the next.
+        reference.append(_slot_contents(env.runner.sampler_log[-1]))
+        log = async_env.runner.sampler_log
+        if len(log) >= in_flight:
+            # The step issued ``in_flight - 1`` steps ago is copied now.
+            delayed.append(_slot_contents(log[-in_flight]))
+    delayed.append(_slot_contents(async_env.runner.sampler_log[-1]))
+    assert delayed == reference
+    assert async_env.runner.commit_log == env.runner.commit_log
+
+    def pools(e):
+        return e.model._persistent_state_layer.component_pools
+
+    for name, view in pools(env).items():
+        assert torch.equal(view, pools(async_env)[name]), name
+    # Step N + B takes step N's slot: the slot indices cycle with period B.
+    log = async_env.runner.sampler_log
+    assert (
+        log[-1].sampled_token_ids.data_ptr()
+        == log[-1 - in_flight].sampled_token_ids.data_ptr()
+    )
+    assert log[-1].sampled_token_ids.data_ptr() != log[-2].sampled_token_ids.data_ptr()
+
+
+@pytest.mark.engine
+def test_a_planning_failure_ends_its_stream_once(async_env):
+    """Ruling (d): a planning-failed row is reported through
+    ``take_failed_requests`` and through its ring failure flag. Core's
+    ``AsyncOutput`` merges the two into one ``failed_req_ids`` per step, and
+    the scheduler records an error only for a request it still holds, so the
+    stream gets exactly one terminal error, also when asynchronous
+    scheduling scheduled the stream's next unit before the failure arrived."""
+    import numpy as np
+    from vllm.v1.core.sched.scheduler import Scheduler
+    from vllm.v1.outputs import ModelRunnerOutput
+    from vllm.v1.worker.gpu.async_utils import AsyncOutput
+
+    env = async_env
+    streams = {"bad": 1, "good": 2}
+
+    def bad_unit(sequence: int):
+        # A unit at another geometry fails at planning (REG-STATE-015).
+        return h.new_request(
+            "bad",
+            int(env.config.audio_chunk_token_id),
+            audio=h.stream_envelope(
+                env.config, geometry=GEOMETRY - 1, sequence=sequence
+            ),
+            identifier=f"uuid-bad-{sequence}",
+        )
+
+    class _Held:
+        """The scheduler's request: finished once it ended with an error."""
+
+        def __init__(self) -> None:
+            self.finished = False
+
+        def is_finished(self) -> bool:
+            return self.finished
+
+    scheduler = SimpleNamespace(requests={r: _Held() for r in streams})
+    terminal: dict[str, int] = {r: 0 for r in streams}
+
+    def deliver(sampled, host: set[str] | None, req_ids: list[str]) -> None:
+        """Core's ``AsyncOutput.get_output`` for one step's sampler output and
+        host-reported failures, then the scheduler's failed-row errors."""
+        output = ModelRunnerOutput(req_ids=req_ids, failed_req_ids=host)
+        copied = object.__new__(AsyncOutput)
+        copied.model_runner_output = output
+        copied.failed_np = np.asarray(sampled.failed.tolist())
+        copied.row_bound_exceeded_np = None
+        copied._add_row_statuses()
+        errors: dict = {}
+        Scheduler._add_failed_row_errors(scheduler, output.failed_req_ids or (), errors)
+        for req_id in errors:
+            terminal[req_id] += 1
+            scheduler.requests[req_id].finished = True
+
+    # Step 1 fails "bad" at planning. Under asynchronous scheduling step 2,
+    # issued before step 1's output arrived, carries "bad"'s next unit.
+    env.runner.real_step(
+        h.scheduler_output(
+            new=(bad_unit(0), unit(env, "good", 0)), handles=dict(streams)
+        )
+    )
+    first_host = env.runner.failed_log[-1]
+    first_flags = set(
+        r
+        for r, f in zip(("bad", "good"), env.runner.sampler_log[-1].failed.tolist())
+        if f
+    )
+    env.runner.real_step(
+        h.scheduler_output(
+            new=(bad_unit(1), unit(env, "good", 1)), handles=dict(streams)
+        )
+    )
+    # Both channels name the row in step 1; the model reports it on the host
+    # once per request.
+    assert first_host == {"bad"} and first_flags == {"bad"}
+    assert not env.runner.failed_log[-1]
+    # Outputs arrive in step order, as core's batch queue delivers them.
+    for sampled, host in zip(env.runner.sampler_log[-2:], env.runner.failed_log[-2:]):
+        deliver(sampled, host, ["bad", "good"])
+    assert terminal == {"bad": 1, "good": 0}

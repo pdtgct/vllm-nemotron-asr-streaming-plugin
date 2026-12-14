@@ -43,22 +43,22 @@ Model module
 
 ``vllm_nemotron_asr_streaming.nemotron_asr.transaction_graph``:
 
-* ``CHUNK = "chunk"``, ``ECHO = "echo"``; a cell key is the tuple
-  ``(geometry_index, kind, count)`` (TXG-CELL-001).
-* ``cell_keys(n, geometry_index) -> list[tuple[int, str, int]]``: the ``2N``
-  keys of the inventory.
-* ``classify(plan, *, n, geometry_index, has_graph, memory_profile=False,
-  native_burst=False) -> Classification`` (TXG-COV-001): ``plan`` is a CPU
-  ``advance.RowPlan``; ``has_graph(key) -> bool`` says whether the serving
-  cell at ``key`` holds a graph. ``Classification`` has ``population`` (P),
-  ``chunk_count`` (K), ``echo_count`` (E), ``cells`` (the needed keys, the
-  chunk cell first), ``reason`` (``None`` when every needed cell holds a
-  graph, else one of :data:`REASONS`), and ``kind`` / ``count`` (the
-  fallback counter's key fields, ``None`` when the reason has no kind).
+* ``CHUNK = "chunk"``, the one cell kind; a cell key is the tuple
+  ``(geometry_index, CHUNK, count)`` (TXG-CELL-001; Stage 3 of the
+  input-driven port keeps one count-exact cell per CHUNK count).
+* ``cell_keys(n, geometry_index) -> list[tuple[int, str, int]]``: the ``N``
+  keys of the inventory, from ``n`` down to 1.
+* ``classify(plan, *, n, geometry_index, has_graph, memory_profile=False)
+  -> Classification`` (TXG-COV-001): ``plan`` is a CPU ``advance.RowPlan``;
+  ``has_graph(key) -> bool`` says whether the serving cell at ``key`` holds
+  a graph. ``Classification`` has ``population`` (P), ``chunk_count`` (K,
+  the live CHUNK rows), ``rejected_count`` (``P - K``), ``cells`` (the
+  needed key), ``reason`` (``None`` when the needed cell holds a graph,
+  else one of :data:`REASONS`), and ``kind`` / ``count`` (the fallback
+  counter's key fields, ``None`` when the reason has no kind).
   Classification does not compare signatures: ``execute`` does (TXG-EXEC-001).
-* ``arena_rows(plan) -> tuple[list[int], list[int]]`` (TXG-EXEC-009): the
-  step positions the chunk section and the echo section list, in that
-  order.
+* ``arena_rows(plan) -> list[int]`` (TXG-EXEC-009): the step positions of
+  the live CHUNK rows the arena lists, ascending.
 * A chunk cell has ``decoder_tier``, the dense decoder tier it replays
   (TXG-CELL-006), and ``encoder_size``, the encoder capture size its nested
   encoder runs (TXG-CELL-007); a test that checks which entry or tier a
@@ -71,10 +71,11 @@ Model module
   off). The binding has ``cells`` (key -> cell; a cell has ``graph``, an
   object with ``replay()``, or ``None``, and ``signature``), ``failed`` (the
   latch), ``verified`` (TXG-EXEC-015) and
-  ``execute(core, input_ids, inputs_embeds, plan, **transaction_kwargs)``,
-  which takes ``advance_model_rows``'s parameters and returns the escaped row
-  tensor of a covered step, or ``None`` when it declines the step (the caller
-  then runs the option-off transaction).
+  ``execute(core, input_ids, inputs_embeds, plan, *, output,
+  **transaction_kwargs)``, which takes ``advance_model_rows``'s parameters
+  with ``output`` a slot of the model state's output ring, and returns
+  ``True`` for a covered step, whose cell wrote that slot, or ``None`` when
+  it declines the step (the caller then runs the graphs-off transaction).
 * The binding's ``static_inputs`` (TXG-EXEC-007): the pair ``(ids_static,
   embeds_static)`` of binding-owned step static inputs, ``ids_static`` of
   shape ``(P_max,)`` and ``embeds_static`` of shape ``(P_max, H)`` (``H``
@@ -87,8 +88,7 @@ Transaction module (``nemotron_asr.advance``)
 ---------------------------------------------
 
 * ``RowPlan.planned_rejection``: a per-row ``bool`` vector, empty when no row
-  failed at planning (TXG-COV-010, TXG-MASK-006). It has the default of
-  ``is_file``.
+  failed at planning (TXG-COV-010, TXG-MASK-006).
 * ``RowPlan.is_fresh``: the per-row ``bool`` freshness mask (the designs'
   name; TXG-MASK-001, TXG-EXEC-005). A fresh row gathers its zero-initial
   state from the null page and its book row through
@@ -104,8 +104,6 @@ Transaction module (``nemotron_asr.advance``)
   raises ``ValueError`` naming the first structural defect. Only a capture
   call's cell programs pass it, through ``prepare_model_rows``;
   ``advance_model_rows`` has no such parameter.
-* ``CommitPlan.queue_counts``: the device ``int32`` ``(P,)`` remaining-count
-  view (FILE-QC-001, TXG-QC-001, TXG-QC-002).
 """
 
 from __future__ import annotations
@@ -121,19 +119,16 @@ ADVANCE_MODULE = "vllm_nemotron_asr_streaming.nemotron_asr.advance"
 
 KEY = "transaction_graph_populations"
 CHUNK = "chunk"
-ECHO = "echo"
 
 #: Fallback reasons (TXG-COV-003 to TXG-COV-007, TXG-COV-012, TXG-COV-014).
 REASONS = (
     "multi-token",
     "chunk-uncovered",
-    "echo-uncovered",
     "signature",
     "multi-geometry",
     "uncaptured",
     "empty",
     "memory-profile",
-    "native-burst",
 )
 
 #: The counters of TXG-OBS-001, as the reader names them.
@@ -147,13 +142,12 @@ COUNTER_KEYS = (
 )
 
 #: The key shape of the ``fallbacks`` counter: ``(reason, kind, count)``, with
-#: ``reason`` one of :data:`REASONS`, ``kind`` :data:`CHUNK`, :data:`ECHO` or
-#: ``None``, and ``count`` an ``int`` (TXG-COV-003, TXG-OBS-001). The
-#: ``replays`` counter is keyed by cell key ``(geometry_index, kind, count)``;
-#: the ``histogram`` by ``(K, E)``; ``covered_steps`` by ``"one_kind"`` and
-#: ``"split"``.
+#: ``reason`` one of :data:`REASONS`, ``kind`` :data:`CHUNK` or ``None``, and
+#: ``count`` an ``int`` (TXG-COV-003, TXG-OBS-001). The ``replays`` counter is
+#: keyed by cell key ``(geometry_index, kind, count)``; the ``histogram`` by
+#: ``K`` (an all-failed step at 0, TXG-COV-013); ``covered_steps`` is one
+#: count.
 FALLBACK_KEY_FIELDS = ("reason", "kind", "count")
-COVERED_SHAPES = ("one_kind", "split")
 
 
 class Record:
@@ -161,7 +155,7 @@ class Record:
     (TXG-OBS-003, TXG-MEM-002 to TXG-MEM-008).
 
     Per capture (``PROFILING``, ``SERVING``): ``CALL_TOTAL``, ``TXN_TOTAL``,
-    ``KIND_TOTALS`` (``{"chunk": int, "echo": int}``), ``CELLS`` (capture
+    ``KIND_TOTALS`` (``{"chunk": int}``), ``CELLS`` (capture
     order, each ``{"geometry", "kind", "count", "growth"}``), ``PEAK``,
     ``SECONDS`` and ``PAGE_COUNT`` (the page count of the capture's
     state-group layout, the first dimension of its component tensors;
@@ -361,9 +355,8 @@ def classify(plan: Any, **kwargs: Any) -> Any:
     return graph_module().classify(plan, **kwargs)
 
 
-def arena_rows(plan: Any) -> tuple[list[int], list[int]]:
-    chunk, echo = graph_module().arena_rows(plan)
-    return list(chunk), list(echo)
+def arena_rows(plan: Any) -> list[int]:
+    return list(graph_module().arena_rows(plan))
 
 
 def counters(obj: Any) -> Mapping[str, Any]:

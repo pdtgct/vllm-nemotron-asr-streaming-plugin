@@ -331,6 +331,8 @@ class NemotronASRModelState(ModelState):
             # TXG-CAP-008: core's state-group layout, read during this call
             # only, is how the transaction-graph part reaches the pools.
             state_group_layouts=lambda: self.state_group_layouts,
+            # REG-RING-008: the cells write the output ring's slots.
+            output_ring=self._ring,
         )
 
     # @spec REG-MEM-021, REG-STATE-018

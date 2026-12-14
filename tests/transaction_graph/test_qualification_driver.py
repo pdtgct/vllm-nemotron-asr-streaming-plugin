@@ -132,78 +132,52 @@ STEP_END = [("prepare_inputs",), ("postprocess_state",), ("take_failed_requests"
 
 # @spec TXG-QUAL-026
 def test_the_adapter_drives_cores_step_lifecycle(off_cpu):
-    """Finished requests are removed in ascending ID order; each delivered
-    ``NewRequestData`` is removed then added before the next one (a stream's
-    next turn with its compacted prompt and ``num_computed_tokens`` 1, on
-    the block it kept); a cached request (a file's later step, a label drain
-    within a turn) gets neither call; then ``prepare_inputs``, the forward,
-    ``postprocess_state`` and ``take_failed_requests``."""
-    import numpy as np
-
+    """Finished requests are removed in ascending ID order; each new request
+    is removed then added before the next one; a stream's later input (the
+    same request ID delivered again) is a cached delivery with the compacted
+    layout, ``num_computed_tokens`` 1 and the block it kept, and gets neither
+    call; then ``prepare_inputs``, the forward, ``postprocess_state`` and
+    ``take_failed_requests``."""
     env = off_cpu(right_context=0, max_num_seqs=4)
     ctx = context(env)
     log = LifecycleLog(env.state)
     req, adapter = ctx.requests, ctx.adapter
     units = {r: req.units(ctx.corpus.take()[1]) for r in ("zz-s", "aa-s")}
-    samples = (np.random.default_rng(7).standard_normal(20000) * 0.1).astype(np.float32)
     try:
-        first = [req.unit("zz-s", units["zz-s"][0], "0"), req.file("mm-f", samples)]
-        adapter.step(new=first, blocks=ctx.blocks.of(["zz-s", "mm-f"]))
+        first = [req.unit("zz-s", units["zz-s"][0], "0")]
+        adapter.step(new=first, blocks=ctx.blocks.of(["zz-s"]))
         assert log.take() == [
             ("remove_request", "zz-s"),
             ("add_request", "zz-s"),
-            ("remove_request", "mm-f"),
-            ("add_request", "mm-f"),
             *STEP_END,
         ]
         assert log.added["zz-s"][0].num_computed_tokens == 0
         assert log.added["zz-s"][0].block_ids == ([1],)
-        # Cached steps: the file's later steps and the stream's label drains
-        # until it parks.
-        position = {"zz-s": 1, "mm-f": 1}
-        for _ in range(40):
-            if adapter.sampled["zz-s"] == req.park:
-                break
-            adapter.step(
-                cached=["zz-s", "mm-f"],
-                blocks=ctx.blocks.of(["zz-s", "mm-f"]),
-                computed=dict(position),
-            )
-            assert log.take() == STEP_END, "a cached request got a lifecycle call"
-            position = {r: p + 1 for r, p in position.items()}
-        assert adapter.sampled["zz-s"] == req.park, "the stream never parked"
-        assert adapter.sampled["mm-f"] != req.park, "the file ended too soon"
-        # The stream's next turn, a new stream and the file's later step.
-        frontier = adapter.last_fed("zz-s")
+        # The stream's next unit and a new stream, in one step: only the new
+        # request is added.
+        frontier = adapter.frontier("zz-s")
         turn = req.unit("zz-s", units["zz-s"][1], "1")
         fresh = req.unit("aa-s", units["aa-s"][0], "0")
-        adapter.step(
-            new=[turn, fresh],
-            cached=["mm-f"],
-            blocks=ctx.blocks.of(["zz-s", "aa-s", "mm-f"]),
-            computed={"mm-f": position["mm-f"]},
-        )
+        result = adapter.step(new=[turn, fresh], blocks=ctx.blocks.of(["zz-s", "aa-s"]))
         assert log.take() == [
-            ("remove_request", "zz-s"),
-            ("add_request", "zz-s"),
             ("remove_request", "aa-s"),
             ("add_request", "aa-s"),
             *STEP_END,
-        ], "a cached request got a lifecycle call"
-        continued = log.added["zz-s"][1]
-        assert continued.num_computed_tokens == 1
-        assert continued.block_ids == ([1],), "the stream's block changed"
-        assert len(continued.prompt_token_ids) == 2
-        # core keeps the last computed token, not the final sampled one
-        assert continued.prompt_token_ids[0] == frontier != req.park
-        assert continued.prompt_token_ids[1] == turn.prompt_token_ids[0]
-        assert [int(f.mm_position.offset) for f in continued.mm_features] == [1]
+        ], "a later input got a lifecycle call"
+        assert len(log.added["zz-s"]) == 1, "a later input was added again"
+        assert set(result.labels) == {"zz-s", "aa-s"}
+        assert result.req_ids == ("aa-s", "zz-s")
+        # core keeps the last reported label (or the last token fed) as the
+        # frontier, followed by the input's token
+        layout = adapter._prompts["zz-s"]
+        assert len(layout) == 2 and layout[0] == frontier
+        assert layout[1] == turn.prompt_token_ids[0]
+        assert adapter.blocks["zz-s"] == 1, "the stream's block changed"
         # Terminal finishes, in ascending request-ID order, on a cleanup-only
         # step that runs no forward work.
-        adapter.step(finished=["zz-s", "mm-f", "aa-s"], blocks={})
+        adapter.step(finished=["zz-s", "aa-s"], blocks={})
         assert log.take() == [
             ("remove_request", "aa-s"),
-            ("remove_request", "mm-f"),
             ("remove_request", "zz-s"),
             ("take_failed_requests",),
         ]
@@ -216,7 +190,7 @@ def test_paced_streams_run_through_the_adapter(off_cpu):
     env = off_cpu(right_context=0, max_num_seqs=4)
     ctx = context(env)
     try:
-        run = d.Workload(ctx, name="Q2", n_streams=2, n_files=0, steps=14, seed=3)
+        run = d.Workload(ctx, name="Q2", n_streams=2, steps=14, seed=3)
         run.run()
         run.close()
         summary = run.summary()
@@ -246,13 +220,17 @@ def test_a_plan_restores_its_snapshot_on_every_step(off_cpu):
     assert result["restores"] == 2 * 3 - 1
     assert len(set(result["blocks"])) == result["P"] == 2
     assert all(sorted(b) == sorted(result["blocks"]) for b in result["restored"])
-    assert sorted(a["role"] for a in result["audio"]) == ["chunk", "drain"]
+    assert sorted(a["role"] for a in result["audio"]) == ["chunk", "rejected"]
     assert all(len(leg["ms"]) == 3 for leg in result["legs"])
     assert not ctx.blocks.held, "the plan's requests were not finished"
 
 
 # @spec TXG-QUAL-003, TXG-QUAL-004
-def test_mixed_files_run_in_order_and_match_the_reference(off_cpu):
+def test_mixed_clips_run_in_order_and_match_the_reference(off_cpu):
+    """``M``'s streams take their clips in TXG-QUAL-004's order (silence,
+    whole chunks, zero samples, shorter than a chunk), each served as a
+    stream; every step's option-off transaction equals the reference on a
+    detached pool copy."""
     env = off_cpu(right_context=0, max_num_seqs=4)
     ctx = context(env, lengths=(3000, 2600, 4100, 3300, 2900), check_off=True)
     clips = ctx.corpus.clips(5)
@@ -261,10 +239,9 @@ def test_mixed_files_run_in_order_and_match_the_reference(off_cpu):
             ctx,
             name="M",
             n_streams=1,
-            n_files=1,
-            steps=700,
+            steps=60,
             seed=5,
-            files=d.special_files(ctx.requests, clips),
+            special=d.special_clips(ctx.requests, clips),
             clips=clips,
         )
         run.run()
@@ -272,13 +249,13 @@ def test_mixed_files_run_in_order_and_match_the_reference(off_cpu):
         summary = run.summary()
     finally:
         ctx.monitor.uninstall()
-    names = [f.name.split(":")[0] for f in run.finished_files]
+    names = [s["utt"].split(":")[0] for s in summary["transcripts"].values()]
     assert names[:4] == ["silence-padded", "whole-chunks", "zero-samples", "short"]
     # the option-off reference on a detached pool copy equals the live
     # option-off call, and never reached the serving pools
     assert summary["mismatched_steps"] == 0, summary["problems"]
     assert all(r.get("ref") for r in run.records)
-    for case in ("file-first-step", "empty-final-tail", "zero-sample-file"):
+    for case in ("regular-chunk", "empty-final-tail"):
         assert summary["cases"].get(case), (case, summary["cases"])
 
 
@@ -336,7 +313,7 @@ def test_a_run_uses_the_served_q_convention_for_clips_and_offsets(off_cpu):
     env = off_cpu(right_context=0, max_num_seqs=4)
     ctx = context(env)
     try:
-        run = d.Workload(ctx, name="Q3", n_streams=3, n_files=0, steps=1, seed=11)
+        run = d.Workload(ctx, name="Q3", n_streams=3, steps=1, seed=11)
     finally:
         ctx.monitor.uninstall()
     rng = np.random.default_rng(11)
@@ -587,7 +564,7 @@ def test_a_write_above_the_admission_limit_fails_the_run_through_the_digest():
         )
         clean = {
             "name": "Q4",
-            "counts": {"split": 0, "fresh_among_continuing": 0, "split_with_file": 0},
+            "counts": {"split": 0, "fresh_among_continuing": 0},
             "cases": {},
             "mismatched_steps": 0,
             "fallback_steps": 0,
@@ -741,7 +718,7 @@ def test_an_exactness_run_assigns_and_writes_only_pages_up_to_the_limit(off_cpu)
     try:
         assert ctx.monitor.copy_extent == 3
         ctx.monitor.watch_untouched(tx.Pools({"views": list(ctx.adapter.views)}))
-        run = d.Workload(ctx, name="Q2", n_streams=2, n_files=0, steps=14, seed=3)
+        run = d.Workload(ctx, name="Q2", n_streams=2, steps=14, seed=3)
         run.run()
         run.close()
         summary = run.summary()
@@ -818,18 +795,18 @@ def test_the_driver_reads_the_engines_admission_limit():
 
 
 # @spec TXG-QUAL-028
-def test_the_alone_items_are_one_stream_then_each_file_in_order(off_cpu):
-    """One stream (the run's first clip), then TXG-QUAL-004's files in order
+def test_the_alone_items_are_one_stream_then_each_clip_in_order(off_cpu):
+    """One stream (the run's first clip), then TXG-QUAL-004's clips in order
     from the same permutation, then ``alone_utterances`` utterances; each is
-    served alone, its own request, on the client path."""
+    served alone as a stream, its own request, on the client path."""
     env = off_cpu(right_context=0, max_num_seqs=4)
     requests = d.Requests(env.model, lookahead=0)
     corpus = d.SyntheticCorpus(0, (3000, 2600, 4100, 3300, 2900, 3100, 2700))
     items = d.alone_items(requests, corpus, {"seed": 5, "alone_utterances": 2})
     names = [name for name, *_ in items]
-    assert names == ["alone-stream", *(f"alone-file{i}" for i in range(6))]
+    assert names == ["alone-stream", *(f"alone-clip{i}" for i in range(6))]
     kinds = [kind for _, kind, *_ in items]
-    assert kinds == ["stream"] + ["file"] * 6
+    assert kinds == ["stream"] * 7
     utterances = [utt.split(":")[0] for _, _, utt, _ in items[1:]]
     assert utterances == [
         "silence-padded",
@@ -839,7 +816,7 @@ def test_the_alone_items_are_one_stream_then_each_file_in_order(off_cpu):
         "utterance",
         "utterance",
     ]
-    assert items[3][3].shape[0] == 0, "the third file has zero samples"
+    assert items[3][3].shape[0] == 0, "the third clip has zero samples"
     assert 0 < items[4][3].shape[0] < requests.unit_samples
     assert items[2][3].shape[0] % requests.unit_samples == 0
     first = corpus.clips(5).take()[0]

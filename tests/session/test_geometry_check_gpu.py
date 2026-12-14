@@ -9,13 +9,20 @@ off (``--enforce-eager``) and on (the hook configuration with
 ``transaction_graph_populations`` under the plain serve command's scheduling
 and runner settings, TXG-CFG-018: no scheduling and no runner setting, at
 core's default KV-cache sizing; TXG-CFG-006 serves
-them only at 80 and 160 ms). The target core admits each
-stream when ``AsyncLLM.generate`` is given an input generator; there is no
-admission argument, and a failed request ends with finish reason ``error``
-through the model state's ``take_failed_requests`` (REG-MS-003, REG-MS-004).
-Units for another geometry are built with the session packer: correct
-``valid_samples`` for that geometry and the stream's next ``chunk_sequence``,
-so the geometry check, not the envelope check, is what fails the row.
+them only at 80 and 160 ms). Every stream is an input-driven stream: the
+target core admits it when ``AsyncLLM.generate`` is given an input generator,
+delivers each yielded unit to the stream's one live request as a new input
+(one unit per stream per step, in order), and publishes one completion report
+per applied input: an output that is not finished, with finish reason
+``"stop"`` (``FinishReason.INPUT_COMPLETE``), carrying that unit's labels,
+possibly none. The model emits no end-of-sequence token, the stream's
+sampling parameters set no ``max_tokens``, and a stream closes when the input
+generator is exhausted, with one finished output of finish reason ``"stop"``.
+A failed row ends its stream alone: ``generate`` raises the failure or ends
+with finish reason ``error`` (REG-MS-003, REG-MS-004), and the units before it
+keep their reports. Units for another geometry are built with the session
+packer: correct ``valid_samples`` for that geometry, so the geometry check,
+not the envelope check, is what fails the row.
 
 The A40 round installs the plugin with ``pip install -e .`` so the engine-core
 process loads the ``vllm.general_plugins`` entry point; the fixture also calls
@@ -32,6 +39,7 @@ from typing import Any
 
 import numpy as np
 import pytest
+import torch
 
 pytestmark = [pytest.mark.gpu, pytest.mark.card, pytest.mark.engine]
 
@@ -111,11 +119,10 @@ def server_prompts(served, units: int, seed: int = 0) -> list[Any]:
     return served.loop.run_until_complete(collect())
 
 
-def repacked(prompt: Any, right_context: int, geometry: int, sequence: int):
+def repacked(prompt: Any, right_context: int, geometry: int):
     """A copy of ``prompt`` whose audio row is a regular unit of another
     geometry (``1280 * (right_context + 1)`` samples), packed by the session
-    packer with the given ``chunk_sequence`` and the prompt's own locale row,
-    carrier token and stamp."""
+    packer with the prompt's own locale row, carrier token and stamp."""
     from support.fake_engine import unit_of
 
     from vllm_nemotron_asr_streaming.session.packer import Packer
@@ -127,7 +134,6 @@ def repacked(prompt: Any, right_context: int, geometry: int, sequence: int):
         locale_row=template.prompt_index,
         carrier_token_id=template.token_ids[0],
         clock_ms=lambda: template.admission_ms_mod,
-        first_chunk_sequence=sequence,
     )
     samples = np.full(1280 * (right_context + 1), 0.01, dtype=np.float32)
     (unit,) = packer.append(samples)
@@ -137,74 +143,86 @@ def repacked(prompt: Any, right_context: int, geometry: int, sequence: int):
     }
 
 
+def with_envelope_version(prompt: Any, version: int):
+    """A copy of ``prompt`` whose envelope header carries ``version``, a value
+    the model does not accept (REG-INPUT-009); every other value stays."""
+    row = torch.as_tensor(np.asarray(prompt["multi_modal_data"]["audio"])).clone()
+    row[0] = float(version)
+    return {
+        "prompt_token_ids": list(prompt["prompt_token_ids"]),
+        "multi_modal_data": {"audio": row},
+    }
+
+
 async def drive(served, prompts: list[Any]):
-    """Send ``prompts`` as one stream, one at a time, each after the previous
-    unit's park (core admits the stream when ``generate`` is given the input
-    generator). Return the outputs received."""
+    """Send ``prompts`` as one input-driven stream: the input generator yields
+    every unit in order (core reads ahead only within its credits and applies
+    one unit per step), and the stream closes when the generator is
+    exhausted. Returns every output received and the exception ``generate``
+    raised, if any."""
     from vllm.engine.protocol import StreamingInput
     from vllm.sampling_params import RequestOutputKind, SamplingParams
 
-    from vllm_nemotron_asr_streaming.nemotron_asr.manifests import (
-        REALTIME_MAX_TOKENS,
-    )
-
-    llm = served.llm
-    park = llm.model_config.hf_config.eos_token_id
-    parked = asyncio.Event()
-    ended = asyncio.Event()
-
     async def inputs():
         for prompt in prompts:
-            parked.clear()
             yield StreamingInput(prompt=prompt)
-            await asyncio.wait_for(_first(parked, ended), timeout=120)
-            if ended.is_set():
-                return
 
+    # No ``max_tokens``: core applies no token limit to an input-driven
+    # stream, and the model's row bound governs each row.
     params = SamplingParams(
         n=1,
         temperature=0,
-        max_tokens=REALTIME_MAX_TOKENS,
         output_kind=RequestOutputKind.DELTA,
         skip_special_tokens=True,
     )
-    outputs = []
-    async for out in llm.generate(inputs(), params, str(uuid.uuid4())):
-        outputs.append(out)
-        completion = out.outputs[0]
-        if list(completion.token_ids)[-1:] == [park]:
-            parked.set()
-        if out.finished:
-            ended.set()
-    return outputs
-
-
-async def _first(a: asyncio.Event, b: asyncio.Event) -> None:
-    tasks = [asyncio.ensure_future(a.wait()), asyncio.ensure_future(b.wait())]
+    outputs: list[Any] = []
+    error: Exception | None = None
     try:
-        await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-    finally:
-        for task in tasks:
-            task.cancel()
+        async for out in served.llm.generate(inputs(), params, str(uuid.uuid4())):
+            outputs.append(out)
+    except Exception as exc:  # noqa: BLE001 - a failed row ends the stream
+        error = exc
+    return SimpleNamespace(outputs=outputs, error=error)
 
 
-def finish_reason(outputs) -> str | None:
-    return outputs[-1].outputs[0].finish_reason
+def reports(run) -> int:
+    """The completion reports received: outputs that are not finished and
+    whose finish reason is ``"stop"`` (one per applied input)."""
+    return sum(
+        1
+        for o in run.outputs
+        if not o.finished and o.outputs and o.outputs[0].finish_reason == "stop"
+    )
 
 
-def parked_units(served, outputs) -> int:
-    """The outputs whose new token IDs end with the park token: one per unit
-    whose outcome arrived (SESS-ENG-003). The realtime hook packs a stream's
-    audio into its units and a final-tail unit, and the tail parks too
-    (SESS-FLUSH-001), so a stream that closes normally parks once per prompt
-    it sent."""
-    park = served.llm.model_config.hf_config.eos_token_id
-    return sum(1 for o in outputs if list(o.outputs[0].token_ids)[-1:] == [park])
+def closed_normally(run) -> bool:
+    """The stream ended with one finished output of finish reason ``"stop"``
+    and no exception."""
+    last = run.outputs[-1] if run.outputs else None
+    return (
+        run.error is None
+        and last is not None
+        and last.finished
+        and last.outputs[0].finish_reason == "stop"
+    )
+
+
+def failed(run) -> bool:
+    """The stream ended as a failure: ``generate`` raised, or its last output
+    is finished with finish reason ``error``."""
+    if run.error is not None:
+        return True
+    last = run.outputs[-1] if run.outputs else None
+    return (
+        last is not None and last.finished and last.outputs[0].finish_reason == "error"
+    )
 
 
 def run_streams(served, *streams):
     async def both():
-        return await asyncio.gather(*(drive(served, p) for p in streams))
+        return await asyncio.wait_for(
+            asyncio.gather(*(drive(served, p) for p in streams)), timeout=240
+        )
 
     return served.loop.run_until_complete(both())
 
@@ -212,27 +230,25 @@ def run_streams(served, *streams):
 # @spec SESS-MODEL-001, SESS-GEOM-001
 def test_a_stream_at_the_servers_geometry_runs_to_a_normal_close(served_engine):
     prompts = server_prompts(served_engine, 2)
-    (outputs,) = run_streams(served_engine, prompts)
-    assert outputs[-1].finished and finish_reason(outputs) == "stop"
-    assert parked_units(served_engine, outputs) == len(prompts)
+    (run,) = run_streams(served_engine, prompts)
+    assert closed_normally(run), run.error
+    assert reports(run) == len(prompts)
 
 
 # @spec SESS-MODEL-001, SESS-MODEL-003, REG-MS-005
 def test_a_later_unit_at_another_geometry_fails_its_row_alone(served_engine):
     faulty = server_prompts(served_engine, 2, seed=1)
-    faulty[1] = repacked(faulty[1], LATER_RIGHT_CONTEXT, LATER_GEOMETRY, 1)
+    faulty[1] = repacked(faulty[1], LATER_RIGHT_CONTEXT, LATER_GEOMETRY)
     clean = server_prompts(served_engine, 3, seed=2)
     bad, good = run_streams(served_engine, faulty, clean)
-    assert bad[-1].finished and finish_reason(bad) == "error"
-    assert parked_units(served_engine, bad) == 1, (
-        "the first unit parked before the second failed"
-    )
+    assert failed(bad)
+    assert reports(bad) == 1, "the first unit reported before the second failed"
     # The other stream, sent alongside, is unaffected. Whether the two shared
     # a step cannot be asserted here: the engine core runs in another
     # process and no output names its step. test_startup_gpu's REG-MS-005
     # check records each step's rows in the worker and asserts it.
-    assert good[-1].finished and finish_reason(good) == "stop"
-    assert parked_units(served_engine, good) == len(clean)
+    assert closed_normally(good), good.error
+    assert reports(good) == len(clean)
 
 
 # @spec SESS-MODEL-002
@@ -245,29 +261,28 @@ def test_a_first_unit_at_another_geometry_fails_its_row(
     served_engine, right_context, geometry
 ):
     faulty = server_prompts(served_engine, 1, seed=3)
-    faulty[0] = repacked(faulty[0], right_context, geometry, 0)
+    faulty[0] = repacked(faulty[0], right_context, geometry)
     clean = server_prompts(served_engine, 2, seed=4)
     bad, good = run_streams(served_engine, faulty, clean)
-    assert bad[-1].finished and finish_reason(bad) == "error"
-    assert parked_units(served_engine, bad) == 0
-    assert good[-1].finished and finish_reason(good) == "stop"
+    assert failed(bad)
+    assert reports(bad) == 0
+    assert closed_normally(good), good.error
+    assert reports(good) == len(clean)
 
 
 # @spec SESS-MODEL-003, REG-MS-005
 def test_a_row_status_of_another_class_fails_that_request_alone(served_engine):
-    """A later unit at the server's geometry whose ``chunk_sequence`` skips
-    ahead: the transaction's sequence status (a collected row status of
-    another class than geometry) fails that request with ``error``; the
-    other stream, sent alongside, continues to a normal close. That the two
-    shared a step is not visible to this client (see the note in
+    """A later unit at the server's geometry whose envelope carries a version
+    the model does not accept (a collected row status of another class than
+    geometry) fails that request; the other stream, sent alongside, continues
+    to a normal close. That the two shared a step is not visible to this
+    client (see the note in
     ``test_a_later_unit_at_another_geometry_fails_its_row_alone``)."""
     faulty = server_prompts(served_engine, 2, seed=5)
-    faulty[1] = repacked(
-        faulty[1], SERVER_RIGHT_CONTEXT, SERVER_RIGHT_CONTEXT, sequence=7
-    )
+    faulty[1] = with_envelope_version(faulty[1], 7)
     clean = server_prompts(served_engine, 3, seed=6)
     bad, good = run_streams(served_engine, faulty, clean)
-    assert bad[-1].finished and finish_reason(bad) == "error"
-    assert parked_units(served_engine, bad) == 1
-    assert good[-1].finished and finish_reason(good) == "stop"
-    assert parked_units(served_engine, good) == len(clean)
+    assert failed(bad)
+    assert reports(bad) == 1
+    assert closed_normally(good), good.error
+    assert reports(good) == len(clean)

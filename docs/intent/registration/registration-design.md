@@ -1153,7 +1153,7 @@ the faults of the request's shape and of that resolution fall in both classes (R
 | an envelope smaller than its header | fail the request | the request's item is truncated |
 | an envelope wider than the carrier row (`hidden_size`) | fail the request | the request's item is oversized |
 | a header slot the model reads (every slot but the reserved slot 5) that holds no finite integer value | fail the request | the request writes the header's values |
-| an envelope version other than 3 | fail the request | the request writes the header's values (Input-driven streams, Sequence rule) |
+| an envelope version other than 2 or 3 | fail the request | the request writes the header's values (Input-driven streams, Sequence rule); version 2 is accepted for the transition (Future roadmap, item 18) |
 | `valid_samples` below 0 or above the row's sample capacity, the envelope's length minus the 7-value header (at most 17,920) | fail the request | the request writes the count and chooses the envelope's length |
 | `final_tail` other than 0 or 1 | fail the request | the request writes the header's values |
 | `geometry_id` other than the server's geometry index | fail the request | the request writes the header's values (the `session` design, Geometry check in the model) |
@@ -1468,30 +1468,33 @@ Every row applies one unit: a regular chunk, or the final tail with `final_tail 
 empty. The final tail is its own input, the producer's close unit, so finalization needs no other
 row. The close of a stream is a lifecycle signal with no row: core ends the stream after the last
 input's completion report (PSTATE-END-006, PSTATE-END-007). A row returns every label its input
-yields in its own report (Row bound), so the page holds no label queue.
+yields in its own report (Row bound), so no row reads the page's label queue; the page keeps it
+until the layout shrinks (Future roadmap, item 19).
 
-**Page layout.** The state manifest (`nemotron_asr/manifests.py`) lays out each page in this order:
-the encoder layer caches (`encoder.layers.*`), `frontend.raw_tail`, `frontend.mel_tail`, a
-three-field `int32` book, `int32` padding when it is not empty, nine `int64` frontend counters,
-the predictor's `h` and `c` (`predictor.layers.0.lstm_state.*`) and the two-field `int32` endpoint
-book `endpoint.book.{run, has_label}` (Endpoint policy):
-- **Book.** `decode.layers.0.replay.book.{last_label, prompt, geometry}` at book indices 0, 1
-  and 2: `last_label` is predictor state, initialized to the blank label; `prompt` is the admitted
-  prompt row and `geometry` the admitted geometry, which the transition reads. The page holds no
-  label queue.
+**Page layout.** Input-driven streams keep the page layout (Pete's ruling, 2026-12-13). The
+state manifest (`nemotron_asr/manifests.py`) lays out each page in this order: the encoder layer
+caches (`encoder.layers.*`), `frontend.raw_tail`, `frontend.mel_tail`, the label queue
+`decode.layers.0.replay.queue`, a seven-field `int32` book, `int32` padding when it is not empty,
+eight `int64` frontend counters, the predictor's `h` and `c` (`predictor.layers.0.lstm_state.*`)
+and the two-field `int32` endpoint book `endpoint.book.{run, has_label}` (Endpoint policy):
+- **Book.** `decode.layers.0.replay.book.{queue_head, queue_length, last_label, prompt, geometry,
+  pending_echo, expected_label}` at book indices 0 to 6: `last_label` is predictor state,
+  initialized to the blank label; `prompt` is the admitted prompt row and `geometry` the admitted
+  geometry, which the transition reads. Book slot 5 (`pending_echo`) holds the stream's failure
+  mark (`advance.BOOK_FAILURE_MARK`; Failure). No row reads the label queue or book slots 0, 1
+  and 6; they stay zero until the layout shrinks (Future roadmap, item 19).
 - **Counters.** `frontend.counters.*` in the order `total_valid_samples`, `committed_mel_frames`,
   `encoded_mel_frames`, `raw_tail_origin`, `raw_tail_length`, `mel_tail_length`,
-  `expected_chunk_sequence`, `finalized`, `failure_status`, indices `range(9)`, one contiguous run
-  of same-dtype scalars, as the state profile's adjacent-matrix view requires
-  (`nemotron_asr/state_profile.py:173`, `:254`). `failure_status` is the failure mark
-  (`CTR_FAILURE_STATUS`; Failure).
+  `expected_chunk_sequence`, `finalized`, indices `range(8)`, one contiguous run of same-dtype
+  scalars, as the state profile's adjacent-matrix view requires
+  (`nemotron_asr/state_profile.py:173`, `:254`).
 - **Alignment.** The counters start 8-byte aligned. The manifest computes the `int32` padding
   over every component before the counters, which is 0 bytes at the published card (`n_layers` 24; `manifests.py:288-291`), and
   publishes no padding descriptor when the padding is empty.
 
 The page size is the manifest's `total_page_bytes`; `tests/registration/test_state_layer.py:181`
 checks the layer's page size against it, and `tests/transaction_graph/test_qualification_rules.py:512`
-pins the published card's value, which this layout changes. A bare EOU
+pins the published card's value. A bare EOU
 token as input is a fault of the request (Model-state interface, Request shape); a forced end of
 utterance, if one is needed, is a unit header flag, not a token.
 
@@ -1597,9 +1600,9 @@ them. The ring is the model's only per-step output path: the host collects no st
 ### Failure
 
 A row failure is final for its stream. There are two marks, one per channel:
-- **On the device.** The failure mark is the page's `frontend.counters.failure_status` entry, the
-  ninth `frontend_counters` column `CTR_FAILURE_STATUS` (`int64`, initializer zeros), which holds
-  the failing row's status bits, 0 meaning none. The transaction reads it for each live row
+- **On the device.** The failure mark is book slot 5 of the page,
+  `decode.layers.0.replay.book.pending_echo` (`advance.BOOK_FAILURE_MARK`, `int32`, initializer
+  zeros), which holds the failing row's status bits, 0 meaning none. The transaction reads it for each live row
   through `where(is_fresh, 0, gathered)`, so a fresh row on a recycled page never reads an earlier
   owner's mark; a row whose mark is nonzero gets a nonzero status. A row with a nonzero status
   commits no state and emits no token, writes the mark into its page and never into block 0, so
@@ -1640,8 +1643,9 @@ the row fails and its count never counts as fresh. A `gpu` test fails a stream's
 second input already delivered and checks that the second row fails on the device and commits
 nothing. Because core delivers a stream's inputs in
 order, one per step (PSTATE-INPUT-007), no producer stamps a sequence. Producers write 0 in the
-header's reserved slot, and the envelope version is 3; the model state fails a row of another
-version at planning (`nemotron_asr/plan.py:516-519`). An `int64` count at 80 ms per unit lasts
+header's reserved slot, and the envelope version is 3. For the transition the model state also
+accepts version 2, whose header has the same layout, and fails a row of any other version at
+planning (`nemotron_asr/plan.py:524-528`; Future roadmap, item 18). An `int64` count at 80 ms per unit lasts
 about 2.3 × 10^10 years, so a stream has no length limit.
 
 ## Model-adapter dependencies
@@ -1739,7 +1743,7 @@ adding it here and to the import-time check.
 | Core's synthetic warmup | Declined: `persistent_state_accepts_synthetic_warmup = False` | Core's default, True; recognizing warmup requests in the model state and serving them | Warmup requests schedule two tokens with non-greedy sampling, which the model state refuses, and they run by default on CUDA, where the extensible KV cache defaults on, even under `--enforce-eager`. No contract names a warmup request, so the model state could recognize one only by guessing. The cost is JIT compilation on the first serving steps |
 | Chunked prefill | Off: the model does not declare `persistent_state_chunked_prefill`, and core refuses an explicit `--enable-chunked-prefill` (Pete, 2026-12-12) | Declare it with a one-token clause | Core refuses the declaration for an input-driven model (PSTATE-DECL-020), which applies each input whole in one row; no token count grows with a file, so the token budget needs no chunking |
 | Stream mode | `persistent_state_stream_mode = "input_driven"` only, with the row bound 141 | The turn mode beside it; two architecture keys, one per mode | One path: completion reports, one row kind and no host wait. Two keys double every acceptance tier; the rollback is the release pair of the last turn-mode plugin and its core (HLD, Constraints) |
-| Sequence of a stream's units | The model's input counter in the page, zeroed at admission; envelope version 3 with slot 5 reserved | Producers stamp a sequence that the model checks; remove the header slot | A chunk prompt rendered one at a time cannot know its index, and a failed row ends its stream, so the count of applied inputs is the sequence; keeping the slot leaves `admission_ms_mod` and every header reader in place for 4 bytes per row |
+| Sequence of a stream's units | The model's input counter in the page, zeroed at admission; envelope version 3 with slot 5 reserved, version 2 accepted for the transition | Producers stamp a sequence that the model checks; remove the header slot | A chunk prompt rendered one at a time cannot know its index, and a failed row ends its stream, so the count of applied inputs is the sequence; keeping the slot leaves `admission_ms_mod` and every header reader in place for 4 bytes per row |
 | Row bound | 141 for every geometry, one definition in the manifest | A per-geometry bound | Core reads one class attribute; the bound sizes the sampler output, and a smaller geometry's rows fit within it |
 | Output ring | `max_concurrent_batches` device slots of `P_max` rows plus a scratch row, taken once per real step at `prepare_inputs`, the slot index written as device data, one slot layout for every path (Input-driven streams, Output ring) | One output buffer with a host wait per step; a host status path that reserves, stages and collects each step's status; a slot layout per path | Core copies outputs on its own stream while later steps launch, so a shared buffer races; with one slot per step in flight no step's outputs race another's, and the host never waits. One layout makes graphs on and off report identically |
 | Row-bound check | The model reports a count above the bound with its failure flag (PSTATE-DECL-023); core's runner derives the invalid-count flag and ends the stream with `row_bound_exceeded` | A model-side clamp; a model-side invalid-count flag | A clamp hides lost labels; core already derives the flag and zeroes the count before any copy, so a model-side flag duplicates core's check |
@@ -1915,3 +1919,13 @@ Each item names what is deferred, the trigger that reopens it and the shape of t
     Trigger: a measurement showing that identical rows across streams are frequent enough for the
     sharing to matter. Shape: producers give each unit a content identifier instead, so identical
     rows share one entry and different rows never do; it needs a measured gain.
+18. **Envelope version 2 refused.** The model state accepts envelope versions 2 and 3 while the
+    session packer still writes version 2 (Input-driven streams, Sequence rule). Trigger: the
+    session packer writes envelope version 3. Shape: the model state refuses version 2, failing
+    such a row at planning like any other unsupported version.
+19. **Page layout shrink.** Input-driven streams read no label queue and no book slot but
+    `last_label`, `prompt`, `geometry` and the failure mark in slot 5, yet the page keeps the
+    queue and the seven-field book (Input-driven streams, Page layout). Trigger: Stage 4 of the
+    input-driven port, the page-layout change. Shape: the page drops the label queue and the
+    unread book slots, the failure mark moves to its own page component, and the page size and
+    the published card's pinned value change with it.
