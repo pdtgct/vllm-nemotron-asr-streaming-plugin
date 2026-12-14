@@ -561,11 +561,12 @@ def test_a_label_after_the_eou_token_fails_the_stream(build):
 
 
 # @spec SESS-SEG-004, SESS-SEG-008
-@pytest.mark.parametrize("tail", [5119, 1120, 960, 100])
+@pytest.mark.parametrize("tail", [5119, 2560, 1120, 960])
 def test_a_later_final_tail_accepts_labels_on_every_frame_it_commits(build, tail):
-    """320 ms: after one unit, the final tail of ``tail`` samples commits
-    ``n_u`` frames (4, 2, 2, 1); a label on its last frame is valid."""
-    n_u = {5119: 4, 1120: 2, 960: 2, 100: 1}[tail]
+    """320 ms: after one unit, the final tail of ``tail`` samples yields
+    ``n_u = g(9 + floor(tail / 160)) − 2`` encoder frames (4, 2, 1, 1); a
+    label on its last frame is valid."""
+    n_u = {5119: 4, 2560: 2, 1120: 1, 960: 1}[tail]
 
     async def scenario():
         engine = FakeEngine(outcomes=[Park(), labelled(("▁hello",), (n_u - 1,))])
