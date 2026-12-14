@@ -86,6 +86,12 @@ STALE_CLAIMS: dict[str, tuple[str, str | None]] = {
     "max-model-len holds the longest file": (r"holds the longest file", None),
     "raise max-model-len with the file": (r"raise `--max-model-len` with", None),
     "core stops a file at max-model-len": (r"stops a file request at", None),
+    # A generation exception ends a realtime stream with one processing_error
+    # event and no transcription.done (core's realtime route at fab1cba836).
+    "done whatever the finish reason": (
+        r"whatever (?:the|its) finish reason|regardless of (?:the )?finish reason",
+        None,
+    ),
     "stage 1 serves the release": (r"\bstage 1 serves the model\b", None),
 }
 
@@ -1264,6 +1270,9 @@ STALE_MUTATIONS = {
     ),
     "core stops a file at max-model-len": (
         "Core stops a file request at the `--max-model-len`."
+    ),
+    "done whatever the finish reason": (
+        "Core sends `transcription.done` whatever the finish reason."
     ),
     "stage 1 serves the release": "Stage 1 serves the model alone.",
 }

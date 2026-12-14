@@ -63,12 +63,12 @@ the record states; the README's current serve command sets neither flag.
   input-driven streams (D4), `token_values` (vllm#74077) and RFC 2, over the precompiled wheel of
   upstream `842f74fa8d` (cu132). Chunked prefill is off for this model and core refuses
   `--enable-chunked-prefill`. Its GPU records are
-  [v0.2.0rc2 on an A40](#v020rc2-on-an-a40), which ran v0.2.0rc2's code, and three rounds of
-  pre-release plugin builds:
+  [v0.2.0rc2 on an A40](#v020rc2-on-an-a40), which ran v0.2.0rc2's code, and pre-release plugin
+  builds `5b582ed` and `83a24c9`, recorded in
   [cuDNN FP32 precision and repeatability on an A40](#cudnn-fp32-precision-and-repeatability-on-an-a40),
   [Default encoder arm on an A40](#default-encoder-arm-on-an-a40) and
-  [Labels against NeMo's cache-aware inference pipeline](#labels-against-nemos-cache-aware-inference-pipeline).
-  No acceptance tier has run on it.
+  [Labels against NeMo's cache-aware inference pipeline](#labels-against-nemos-cache-aware-inference-pipeline)
+  (whose TF32 leg ran v0.2.0rc2's code). No acceptance tier has run on it.
 - Stage 2 (historical): `pdtgct/vllm` `stage2-build-20261208` @ `bd06e77e058fc7baf019087e119d9a5b37551423`
   (`bd06e77e05`), stage 1 (`9503e3b878`) plus RFC 2 applied without moving the upstream base:
   vllm#65546 as merged upstream (`33d6db79bc`) and vllm#67294's own changes (its head `59a263c92b`

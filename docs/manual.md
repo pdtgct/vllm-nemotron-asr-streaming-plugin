@@ -264,8 +264,9 @@ The plugin accepts asynchronous scheduling, with transaction graphs on or off. O
 core, core runs an input-driven stream one input per step, in order, and issues a step before it
 has processed the outputs of earlier steps. The model never waits on the host for a step's result:
 each row reports its labels and its failure on the device, into output-ring slots that the step
-selects by its index, and a failed row marks its stream's page so that a later row of the stream,
-one already launched included, commits nothing (the
+selects by its index, and a row that fails on the device marks its stream's page so that a later
+row of the stream, one already launched included, commits nothing. A failure found while planning
+a step sets a host flag and reaches core through `take_failed_requests`, with no page mark (the
 [`registration` design](intent/registration/registration-design.md)). On the target core
 (historical), asynchronous scheduling with no runner flag or with `--enforce-eager` gave served
 transcripts equal to `--enforce-eager --no-async-scheduling` at every chunk size
@@ -394,7 +395,7 @@ Chunked prefill is off for this model on the release core, and core refuses
 `persistent_state_chunked_prefill`, so core reports chunked prefill unsupported for it, leaves it
 off by default and refuses an explicit `--enable-chunked-prefill` for this model with
 "enable_chunked_prefill is not supported for this model". With chunked prefill off, core raises an unset `--max-num-batched-tokens` to at least
-`--max-model-len`: the README's serve command, at `--max-model-len 77000`, runs with a
+`--max-model-len` and rejects an explicit budget below it: the README's serve command, at `--max-model-len 77000`, runs with a
 77,000-token budget, and core sizes its per-token buffers from it (below). This budget and its
 memory cost are not yet re-measured on the release core.
 
@@ -568,7 +569,8 @@ encoder capture size from those frames, and checks each captured graph against t
 captures. No step compiles; a startup that would compile a further frame, or that runs with
 `torch.compile` disabled, fails. On one A40 with `--max-num-seqs 64`, startup took 183 to 192 s
 with it and 15 to 23 s with `eager-graphed`, and it retained 108 to 356 MiB more segment-graph
-memory at 80 to 560 ms and 130 MiB less at 1120 ms (chunked prefill off), which a fixed `--kv-cache-memory-bytes` must
+memory at 80 to 560 ms and 130 MiB less at 1120 ms (core `fab1cba836`, pre-release plugin
+`5b582ed`, cuDNN IEEE FP32, chunked prefill off), which a fixed `--kv-cache-memory-bytes` must
 leave room for. Its transcripts equalled `eager-graphed`'s at every chunk size from 80 to 1120 ms,
 and its p95 and p99 latencies were no higher beyond run-to-run variation, measured with cuDNN in IEEE FP32 on pre-release plugin `5b582ed`; under PyTorch's TF32 default, which v0.2.0rc2 serves, the two arms were compared at 160 ms only, with label sequences equal on 400 of 400 streams and
 `dense-graphed` latency lower at every percentile ([evidence](evidence.md#default-encoder-arm-on-an-a40)). The difference, about 190 s of startup
@@ -833,8 +835,8 @@ at the release core's commit, uses this event sequence:
    in `"audio"`.
 5. The client sends `input_audio_buffer.commit` with `"final": true` to end the input.
 6. The server sends `transcription.delta` events with text in `"delta"`, then one
-   `transcription.done` with the whole transcript in `"text"`. A failure arrives as an `error`
-   event.
+   `transcription.done` with the whole transcript in `"text"`. A failure arrives instead as one
+   `error` event, with no `transcription.done` after it.
 
 On this route the model runs at the server's lookahead. It uses the locale `auto` when the card's
 locale table has it, and otherwise the table's only locale. Core's behaviour on this route
@@ -850,8 +852,12 @@ matters in three ways:
   (for example a unit at another lookahead, or a malformed unit from a client that bypasses the
   plugin's packer), core ends that request alone with finish reason `error`; the server's other
   streams continue.
-- Core sends `transcription.done` whenever generation ends, whatever the finish reason. A stream
-  stopped by `length`, `error` or `abort` is also reported done.
+- Core sends `transcription.done` when the engine's output for the stream ends normally, a stream
+  stopped at a length cap included. When generation raises instead (an input that core refuses,
+  or a model-row failure such as `model_failure` or `row_bound_exceeded`), core sends one `error`
+  event with code `processing_error` and the exception's sanitized message, after the deltas
+  already sent, and no `transcription.done`. Treat that `error` event as the end of the current
+  transcription; a client that waits for `transcription.done` after it waits forever.
 
 You can run vLLM's example against the server directly. It imports from `vllm`, so run it in the
 vLLM environment, from the directory that holds the `vllm` checkout of the installation step:
@@ -1202,7 +1208,9 @@ which only a client that bypasses the plugin's packer and processor can send.
   before it admits the stream, so a server that cannot admit it (reason `active_limit`, at core's
   admission limit, or `engine_paused`) refuses a stream only after the client's first commit, as an
   `error` event with code `processing_error` whose message names the reason. An input that core
-  refuses ends the stream, and core reports a stream done whatever its finish reason.
+  refuses, or a model-row failure, ends the stream with one `error` event (code
+  `processing_error`) and no `transcription.done`; a stream whose output ends normally, a length
+  cap included, ends with `transcription.done`.
 - The historical stage 2 round of the session factory (plugin `5f1ca15`, v0.4.0b4) ran at 320 ms with the plain serve command, and its
   qualification states no stage 2 latency figure. The round exercised gRPC `Recognize` and
   `StreamingRecognize` only. The Riva Realtime WebSocket has a stage 2 record from the v0.2.0rc2

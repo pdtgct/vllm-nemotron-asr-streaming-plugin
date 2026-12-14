@@ -182,7 +182,8 @@ vllm serve nvidia/nemotron-3.5-asr-streaming-0.6b \
   `--max-model-len`. The
   [user manual's Serving configurations](docs/manual.md#serving-configurations) derives
   `--max-model-len` and core's token budget, and names the build each memory figure was measured
-  on; none was measured on the release core. On the release core `--max-model-len` bounds no
+  on; none was measured with v0.2.0rc2's code, and only the compiled encoder's segment-graph memory
+  was measured on the release core, on a pre-release build. On the release core `--max-model-len` bounds no
   stream's length, so any server, one that takes files through a frontend included, can run
   `--max-model-len 143`; that command is unmeasured on the release core
   ([user manual, Serving streams only](docs/manual.md#serving-streams-only)).
