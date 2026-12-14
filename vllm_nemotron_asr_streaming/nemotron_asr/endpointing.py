@@ -2,23 +2,38 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Model-derived end of utterance for cache-aware RNN-T streams.
 
-At the end of a regular unit the detector fires when a label arrived since the
-last end of utterance and at least a fraction 0.98 of the encoder frames in the
-trailing window of ``T`` frames emitted no label. The public Riva ASR proto
-(``riva/proto/riva_asr.proto`` in the public ``nvidia-riva/common`` repository)
-defines, for ``EndpointingConfig``, a window of ``stop_history`` milliseconds
-and a fraction ``stop_threshold``; its comment states the end-of-utterance
-condition as that fraction of the window's acoustic-model output having
-non-blank tokens, says the decoder is then reset, and gives no value for either
-field. This detector reads the condition as a blank fraction and uses 0.98:
-both the reading and the value come from measured behaviour of the public
-Speech NIM, whose finals the harness experiment
+At the end of a regular unit the detector fires when a counted label arrived
+since the last end of utterance and at least a fraction 0.98 of the encoder
+frames in the trailing window of ``T`` frames emitted no counted label. The
+public Riva ASR proto (``riva/proto/riva_asr.proto`` in the public
+``nvidia-riva/common`` repository) defines, for ``EndpointingConfig``, a window
+of ``stop_history`` milliseconds and a fraction ``stop_threshold``; its comment
+states the end-of-utterance condition as that fraction of the window's
+acoustic-model output having non-blank tokens, says the decoder is then reset,
+and gives no value for either field. This detector reads the condition as a
+blank fraction and uses 0.98: both the reading and the value come from measured
+behaviour of the public Speech NIM, whose finals the harness experiment
 ``experiments/2026-12-13-t6-nim-blackbox`` (``replay/rev12_replay.py``) matches
-on 42 of 63 separating runs with them, where 0.5 mispredicts. On firing this
-plugin resets only the detector's window state (``hist``, ``seen``,
-``has_label``), never the decoder or encoder state; the final-tail rule is also
-this plugin's choice. NeMo's cache-aware RNN-T streaming (public NVIDIA-NeMo)
-supplies the model; the detector reads only which frames emitted a label.
+on 43 of 63 separating runs with them and the counted labels below (42 when
+every label counts), where 0.5 mispredicts. On firing this plugin resets only
+the detector's window state (``hist``, ``seen``, ``has_label``), never the
+decoder or encoder state; the final-tail rule is also this plugin's choice.
+NeMo's cache-aware RNN-T streaming (public NVIDIA-NeMo) supplies the model; the
+detector reads only which frames emitted a counted label.
+
+A counted label is any non-blank output except a punctuation label without an
+opening mark: ``▁`` labels, special-token labels and opening marks count. The
+punctuation set is NeMo's model set (public NVIDIA-NeMo,
+``extract_punctuation_from_vocab`` and the ASR inference wrapper's
+``supported_punctuation``): every character of Unicode category P in a
+vocabulary piece that is not a special token and that NeMo does not skip (no
+leading ``▁``), minus the apostrophe. A punctuation label is a piece that, with
+a leading ``▁`` removed, consists of one or more marks of the set; an opening
+mark is ``¿``, ``¡`` or a character of Unicode category Ps or Pi. The measured
+basis is the public Speech NIM's: its sentence mark does not delay its end of
+utterance. The model builds the per-ID table once per vocabulary when it is
+constructed (:func:`punctuation_blank_ids`, :func:`punctuation_table`), so the
+lookup is a fixed-shape gather inside a captured cell.
 
 A request names ``T`` (``window_frames``, 1 to 64); the model computes, on
 the host at admission, ``K = ceil(0.98 T) = (98 T + 99) // 100`` and the window
@@ -26,20 +41,20 @@ mask ``(1 << T) - 1`` as an ``int64`` bit pattern (``T = 64`` gives all ones).
 Each row keeps three integers, the book of schema v3:
 
 * ``hist``: bit ``i`` is 1 iff the ``(i + 1)``-th newest encoder frame since
-  the last reset emitted no label; 0 at stream start;
+  the last reset emitted no counted label; 0 at stream start;
 * ``seen``: encoder frames since the last reset, saturating at 64;
-* ``has_label``: whether a label arrived since the last reset.
+* ``has_label``: whether a counted label arrived since the last reset.
 
 Per unit of ``n_u`` frames, after its labels, ``hist = (hist << n_u) | blank``
 (the low 64 bits; ``hist`` is never shifted right), where bit ``j`` of
-``blank`` is 1 iff frame ``n_u - 1 - j`` emitted no label, ``seen`` adds
-``n_u`` and ``has_label`` records a label. A regular unit fires when
-``has_label``, ``seen >= T`` and ``popcount(hist & mask) >= K``: the EOU token
-follows the unit's labels and ``hist``, ``seen`` and ``has_label`` reset, so
-the next end of utterance waits for ``T`` frames after this one. A final-tail
-unit never fires. Encoder caches and predictor state continue. Every quantity
-is a fixed-shape per-row integer, so the decision runs inside a captured
-graph and depends only on its row.
+``blank`` is 1 iff frame ``n_u - 1 - j`` emitted no counted label, ``seen``
+adds ``n_u`` and ``has_label`` records a counted label. A regular unit fires
+when ``has_label``, ``seen >= T`` and ``popcount(hist & mask) >= K``: the EOU
+token follows the unit's labels and ``hist``, ``seen`` and ``has_label`` reset,
+so the next end of utterance waits for ``T`` frames after this one. A
+final-tail unit never fires. Encoder caches and predictor state continue. Every
+quantity is a fixed-shape per-row integer, so the decision runs inside a
+captured graph and depends only on its row.
 
 A forced end of utterance is a serving-layer signal handled by the session
 (it pads the remainder to an ordinary unit); the model has no forced path.
@@ -47,7 +62,12 @@ A forced end of utterance is a serving-layer signal handled by the session
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+import hashlib
+import json
+import re
+import unicodedata
+from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
@@ -87,6 +107,23 @@ DISABLED_MODE = "disabled"
 WINDOW_FRAMES_KEY = "window_frames"
 
 _UINT64 = (1 << 64) - 1
+
+#: The word-start marker of a Metaspace (SentencePiece) vocabulary.
+WORD_START = "▁"
+#: NeMo excludes the apostrophe from the punctuation it extracts from a
+#: vocabulary (the ASR inference wrapper's ``supported_punctuation``).
+EXCLUDED_MARKS = frozenset("'")
+#: Opening marks besides the characters of Unicode category Ps and Pi.
+OPENING_MARKS = frozenset("¿¡")
+#: Pieces NeMo's punctuation extraction skips
+#: (``tokenizer_utils.extract_punctuation_from_vocab``).
+_NEMO_SKIPPED_PIECES = (
+    re.compile(r"^\[.*\]$"),
+    re.compile(r"^<.*>$"),
+    re.compile(r"^##"),
+    re.compile(r"^▁"),
+    re.compile(r"^\s*$"),
+)
 
 
 def _as_int64(value: int) -> int:
@@ -147,6 +184,76 @@ def valid_policy_columns(
     index = window.clamp(min=0, max=MAX_WINDOW_FRAMES)
     expected = _HOST_POLICY_TABLE.index_select(0, index)
     return in_range & (min_blank == expected[:, 0]) & (mask == expected[:, 1])
+
+
+def is_opening_mark(char: str) -> bool:
+    """``¿``, ``¡``, or a character of Unicode category Ps or Pi."""
+    return char in OPENING_MARKS or unicodedata.category(char) in ("Ps", "Pi")
+
+
+# @spec PORT-SEG-002
+def punctuation_blank_ids(
+    pieces: Sequence[str], special_ids: Iterable[int]
+) -> tuple[int, ...]:
+    """The IDs, in order, of the punctuation labels without an opening mark:
+    the labels the detector does not count.
+
+    ``pieces`` are the vocabulary's label pieces in ID order (IDs ``0`` to
+    ``blank - 1``); ``special_ids`` the IDs of its special tokens. The
+    punctuation set is every character of Unicode category P in a piece that
+    is not a special token and that NeMo does not skip, minus the apostrophe;
+    a piece is a punctuation label when, with a leading ``▁`` removed, it
+    consists of one or more marks of the set. A special token is never one.
+    """
+    special = frozenset(int(i) for i in special_ids)
+    marks: set[str] = set()
+    for i, piece in enumerate(pieces):
+        if i in special or any(p.match(piece) for p in _NEMO_SKIPPED_PIECES):
+            continue
+        marks.update(c for c in piece if unicodedata.category(c).startswith("P"))
+    marks -= EXCLUDED_MARKS
+    blank_ids: list[int] = []
+    for i, piece in enumerate(pieces):
+        if i in special:
+            continue
+        body = piece[len(WORD_START) :] if piece.startswith(WORD_START) else piece
+        if (
+            body
+            and all(c in marks for c in body)
+            and not any(is_opening_mark(c) for c in body)
+        ):
+            blank_ids.append(i)
+    return tuple(blank_ids)
+
+
+def punctuation_table(
+    blank_ids: Iterable[int],
+    size: int,
+    device: torch.device | str | None = None,
+) -> torch.Tensor:
+    """``[size]`` ``bool``: True at each ID of ``blank_ids``
+    (:func:`punctuation_blank_ids`). Built on the host once per vocabulary,
+    when the model is constructed, and kept as a device buffer whose address a
+    captured graph reads; ``size`` covers every ID the decode emits, the blank
+    included, which is never punctuation. ``device`` ``None`` follows the
+    default device, as a module's buffer built in its constructor does."""
+    ids = sorted({int(i) for i in blank_ids})
+    if size < 1 or any(not 0 <= i < size for i in ids):
+        raise ValueError(
+            f"punctuation label IDs {ids} do not fit a table of {size} IDs"
+        )
+    table = [False] * size
+    for i in ids:
+        table[i] = True
+    return torch.tensor(table, dtype=torch.bool, device=device)
+
+
+def punctuation_table_digest(blank_ids: Iterable[int], size: int) -> str:
+    """``"sha256:" + hex`` over the table's canonical JSON (its size and its
+    sorted IDs): the detector's vocabulary identity."""
+    body = {"size": int(size), "ids": sorted({int(i) for i in blank_ids})}
+    text = json.dumps(body, sort_keys=True, separators=(",", ":"))
+    return "sha256:" + hashlib.sha256(text.encode("ascii")).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -240,25 +347,32 @@ def observe_chunk(
     frames: Sequence[Sequence[int]],
     *,
     policy: EndpointPolicy,
+    punctuation: AbstractSet[int],
     final_tail: bool = False,
 ) -> EndpointTransition:
     """Host reference of the detector for one unit's per-frame labels.
 
     ``frames`` holds, for each valid encoder frame of the unit in order, the
-    labels that frame's decode emitted (empty for a blank frame). A disabled
-    policy never fires and leaves the book as it was.
+    labels that frame's decode emitted (empty for a frame that emitted none).
+    ``punctuation`` holds the IDs of the punctuation labels without an opening
+    mark (:func:`punctuation_blank_ids`): such a label is not counted, so a
+    frame whose labels are all in it is blank and it sets no ``has_label``.
+    A disabled policy never fires and leaves the book as it was.
     """
     emitted = tuple(int(label) for labels in frames for label in labels)
     if not policy.enabled:
         return EndpointTransition(emitted_labels=emitted, next_book=book, is_eou=False)
     n = len(frames)
     blank = 0
+    counted_any = False
     for index, labels in enumerate(frames):
-        if not labels:
+        counted = any(int(label) not in punctuation for label in labels)
+        counted_any = counted_any or counted
+        if not counted:
             blank |= 1 << (n - 1 - index)
     hist = _as_int64((book.hist << n) | blank)
     seen = min(max(book.seen, 0) + n, MAX_WINDOW_FRAMES)
-    has_label = book.has_label or bool(emitted)
+    has_label = book.has_label or counted_any
     blanks = bin((hist & policy.mask) & _UINT64).count("1")
     is_eou = (
         not final_tail
@@ -314,11 +428,20 @@ def observe_chunk_tensors(
     min_blank_frames: torch.Tensor,
     mask: torch.Tensor,
     policy_table: torch.Tensor,
+    punctuation_table: torch.Tensor,
     eou_token_id: int,
     row_clean: torch.Tensor,
     token_values: torch.Tensor | None = None,
 ) -> TensorEndpointTransition:
     """Tensor form of :func:`observe_chunk`: no host readback, no loop.
+
+    ``frame_emission_counts`` ``[rows, width]`` counts the labels each frame
+    emitted, and ``token_ids`` holds the row's labels in emission order, so
+    frame ``f``'s labels are positions ``sum(counts[:f])`` to
+    ``sum(counts[:f + 1]) - 1``. ``punctuation_table`` (:func:`punctuation_table`
+    on the book's device) marks the labels the detector does not count: a
+    fixed-shape gather of the labels through it, a prefix sum and two gathers
+    at the frames' bounds give each frame's counted labels.
 
     ``book`` is ``[rows, 3]`` ``int64`` (``hist``, ``seen``, ``has_label``);
     ``window_frames``, ``min_blank_frames`` and ``mask`` are the rows'
@@ -356,6 +479,13 @@ def observe_chunk_tensors(
         or policy_table.device != book.device
     ):
         raise ValueError("endpoint policy table disagrees with its host tables")
+    if (
+        punctuation_table.dim() != 1
+        or punctuation_table.shape[0] < 1
+        or punctuation_table.dtype != torch.bool
+        or punctuation_table.device != token_ids.device
+    ):
+        raise ValueError("endpoint punctuation table must be a non-empty bool vector")
 
     device = book.device
     t = window_frames.long()
@@ -371,11 +501,29 @@ def observe_chunk_tensors(
     stored_seen = book[:, BOOK_SEEN]
     stored_has = book[:, BOOK_HAS_LABEL]
 
-    # The unit's blank bits: bit j is 1 iff frame n - 1 - j emitted no label.
+    # Each frame's counted labels: the labels through the punctuation table,
+    # a prefix sum over the row's labels, and its value at the frame's bounds.
+    label_width = int(token_ids.shape[1])
+    ids = token_ids.long().clamp(min=0, max=punctuation_table.shape[0] - 1)
+    in_row = torch.arange(label_width, device=device).unsqueeze(
+        0
+    ) < token_lengths.long().unsqueeze(1)
+    counted = in_row & ~punctuation_table.index_select(0, ids.reshape(-1)).view(
+        rows, label_width
+    )
+    prefix = torch.zeros(rows, label_width + 1, dtype=torch.int64, device=device)
+    prefix[:, 1:] = counted.long().cumsum(1)
+    per_frame = frame_emission_counts.long().clamp(min=0)
+    ends = per_frame.cumsum(1).clamp(max=label_width)
+    starts = (ends - per_frame).clamp(min=0)
+    counted_per_frame = prefix.gather(1, ends) - prefix.gather(1, starts)
+
+    # The unit's blank bits: bit j is 1 iff frame n - 1 - j emitted no counted
+    # label.
     n = valid_frame_lengths.long().clamp(min=0, max=width)
     cols = torch.arange(width, device=device).unsqueeze(0)
     valid = cols < n.unsqueeze(1)
-    nonblank = (frame_emission_counts > 0) & valid
+    nonblank = (counted_per_frame > 0) & valid
     shift = (n.unsqueeze(1) - 1 - cols).clamp(min=0)
     weight = torch.bitwise_left_shift(torch.ones_like(shift), shift)
     blank = torch.where(valid & ~nonblank, weight, torch.zeros_like(weight)).sum(1)
@@ -392,7 +540,6 @@ def observe_chunk_tensors(
     seen = torch.where(is_eou, torch.zeros_like(seen), seen)
     has_label = has_label & ~is_eou
 
-    label_width = int(token_ids.shape[1])
     # The row bound keeps one column beyond the complete label capacity, so
     # the EOU token never takes the last legal label slot.
     width_out = label_width + 1

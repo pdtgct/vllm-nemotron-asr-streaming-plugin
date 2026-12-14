@@ -56,7 +56,12 @@ from vllm_nemotron_asr_streaming.nemotron_asr.encoder import (
 from vllm_nemotron_asr_streaming.nemotron_asr.encoder_execution import (
     build_encoder_execution,
 )
-from vllm_nemotron_asr_streaming.nemotron_asr.endpointing import policy_table
+from vllm_nemotron_asr_streaming.nemotron_asr.endpointing import (
+    policy_table,
+    punctuation_blank_ids,
+    punctuation_table,
+    punctuation_table_digest,
+)
 from vllm_nemotron_asr_streaming.nemotron_asr.featurizer import (
     MelFeaturizer,
 )
@@ -156,6 +161,61 @@ _WIN_LENGTH = 400
 
 
 # @spec REG-LA-009, SESS-GEOM-001
+# @spec PORT-SEG-002
+def read_label_vocabulary(
+    model_config: Any, blank: int
+) -> tuple[list[str], frozenset[int]]:
+    """The served tokenizer's label pieces (IDs ``0`` to ``blank - 1``) and
+    the IDs among them of its special tokens, read once from its
+    ``tokenizer.json`` (the tokenizer path and revision of ``model_config``,
+    a local directory or a Hub repository), for the endpoint detector's
+    punctuation table (PORT-SEG-002). A tokenizer without that file, or with
+    fewer than ``blank`` pieces, is refused."""
+    from tokenizers import Tokenizer
+    from transformers.utils import cached_file
+
+    source = getattr(model_config, "tokenizer", None) or getattr(
+        model_config, "model", None
+    )
+    revision = getattr(model_config, "tokenizer_revision", None)
+    if source is None:
+        raise ValueError(
+            "the endpoint detector's punctuation table needs the served "
+            "tokenizer; the model configuration names none"
+        )
+    local = Path(str(source)) / "tokenizer.json"
+    try:
+        path = (
+            str(local)
+            if local.is_file()
+            else cached_file(
+                str(source),
+                "tokenizer.json",
+                revision=revision,
+                _raise_exceptions_for_missing_entries=False,
+            )
+        )
+    except OSError:
+        path = None
+    if not path:
+        raise ValueError(
+            f"the served tokenizer {str(source)!r} has no tokenizer.json; the "
+            "endpoint detector's punctuation table is built from it"
+        )
+    backend = Tokenizer.from_file(str(path))
+    pieces = [backend.id_to_token(i) for i in range(blank)]
+    if any(piece is None for piece in pieces):
+        raise ValueError(
+            f"the served tokenizer {str(source)!r} has fewer than {blank} label pieces"
+        )
+    special = frozenset(
+        i
+        for i, added in backend.get_added_tokens_decoder().items()
+        if added.special and 0 <= i < blank
+    )
+    return [str(piece) for piece in pieces], special
+
+
 def _server_geometry(hf_config: Any) -> int:
     """The server's one geometry index: ``geometry_index`` of
     ``served_lookahead``, the one definition the factory, the realtime hook,
@@ -190,6 +250,7 @@ class NemotronASRCore(nn.Module):
         filterbank: torch.Tensor,
         window: torch.Tensor,
         policy: PrecisionPolicy = FP32_BRINGUP,
+        punctuation_ids: tuple[int, ...] = (),
     ) -> None:
         super().__init__()
         # @spec PORT-PREC-018, PORT-PREC-028: resolve before building components.
@@ -221,6 +282,22 @@ class NemotronASRCore(nn.Module):
         # captured cell checks each row's policy without computing K
         # (PORT-SEG-002). Not a checkpoint tensor.
         self.register_buffer("endpoint_policy_table", policy_table(), persistent=False)
+        # The endpoint detector's per-ID table of the punctuation labels
+        # without an opening mark, which it does not count (PORT-SEG-002),
+        # over every ID the decode emits, the blank included. Built on the
+        # host once per vocabulary and read on the device at a fixed address
+        # by a gather inside the captured cell. Not a checkpoint tensor.
+        # ``punctuation_ids`` empty (a core built without the served
+        # tokenizer, as the dump loader's) counts every label.
+        self.register_buffer(
+            "endpoint_punctuation_table",
+            punctuation_table(punctuation_ids, vocab_size + 1),
+            persistent=False,
+        )
+        self.endpoint_punctuation_ids = tuple(sorted(set(punctuation_ids)))
+        self.endpoint_punctuation_digest = punctuation_table_digest(
+            punctuation_ids, vocab_size + 1
+        )
         self._pred_layers = pred_rnn_layers
         self._pred_hidden = pred_hidden
 
@@ -482,6 +559,12 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
         # physical capacity or mutate ``num_gpu_blocks_override``.
         self.config = hf_config
         self.num_logits = int(hf_config.vocab_size)
+        # PORT-SEG-002: the detector's punctuation table, from the served
+        # tokenizer's pieces, once per vocabulary.
+        label_pieces, special_ids = read_label_vocabulary(
+            vllm_config.model_config, int(hf_config.num_asr_labels)
+        )
+        punctuation_ids = punctuation_blank_ids(label_pieces, special_ids)
         self.core = NemotronASRCore(
             vocab_size=hf_config.num_asr_labels,
             att_context=(
@@ -497,6 +580,13 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
             filterbank=torch.zeros(_N_MELS, _STFT_FREQ_BINS),
             window=torch.zeros(_WIN_LENGTH),
             policy=policy,
+            punctuation_ids=punctuation_ids,
+        )
+        logger.info(
+            "Nemotron endpoint detector: %d punctuation labels without an "
+            "opening mark leave their frames blank (table %s)",
+            len(punctuation_ids),
+            self.core.endpoint_punctuation_digest,
         )
         # The core's construction bound batch-invariant mode; the settings
         # the model runs under are final from here.
