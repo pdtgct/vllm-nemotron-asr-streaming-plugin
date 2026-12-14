@@ -405,7 +405,7 @@ def test_evidence_records_tier_1_for_the_current_pair(evidence):
 
 # @spec REG-DOC-006
 def test_manual_installs_the_plugin_at_the_release_tag(manual):
-    tag = "v0.2.0rc1"
+    tag = "v0.2.0rc2"
     install = section(manual, "Installation")
     assert f"vllm-nemotron-asr-streaming-plugin.git@{tag}" in install, (
         "the installation does not pin the plugin at the release tag"
@@ -415,7 +415,7 @@ def test_manual_installs_the_plugin_at_the_release_tag(manual):
 
 # @spec REG-DOC-006
 def test_quickstart_installs_the_plugin_at_the_release_tag(quickstart):
-    tag = "v0.2.0rc1"
+    tag = "v0.2.0rc2"
     assert f"vllm-nemotron-asr-streaming-plugin.git@{tag}" in quickstart, (
         "the quick start's install command does not pin the plugin release tag"
     )
@@ -427,8 +427,8 @@ def test_quickstart_installs_the_plugin_at_the_release_tag(quickstart):
 # @spec REG-DOC-006
 def test_manual_opening_names_the_release_and_its_core(manual):
     opening = manual.split("\n## ", 1)[0]
-    assert "v0.2.0rc1" in opening
-    assert "19abffca4fda2491040886167d8d3e03f100d191" in opening
+    assert "v0.2.0rc2" in opening
+    assert "fab1cba8362a36f888c1fccd2c4e9f6c5b881782" in opening
     assert "at `main`" not in opening
 
 

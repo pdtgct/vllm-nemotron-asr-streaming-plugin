@@ -44,16 +44,17 @@ The builds below are defined on `pdtgct/vllm`. Neither includes RFC 3.
 
 ## Builds
 
-**The current release.** Plugin v0.2.0rc1 pairs with `vllm-riva-frontend` v0.5.0rc1 (commit
+**The current release.** Plugin v0.2.0rc2 pairs with `vllm-riva-frontend` v0.5.0rc1 (commit
 `6cd0a5c9e22971b560363959ed207922e72bcd7b`) and runs on core `pdtgct/vllm`, branch `stage2-d4-token-values-20261214`, at
-`19abffca4fda2491040886167d8d3e03f100d191`. That core is RFC 1 persistent state, plus
+`fab1cba8362a36f888c1fccd2c4e9f6c5b881782`. That core is RFC 1 persistent state, plus
 input-driven streams (D4), plus `token_values`
 ([vllm#74077](https://github.com/vllm-project/vllm/pull/74077)), plus RFC 2. It is built on the
 same upstream commit, `842f74fa8dff2c6792bd68b021c92d8fbf2b93bc`, as the builds below, so it
 installs over the same precompiled wheel. The previous release, v0.1.0b2, paired with frontend
 v0.4.0b3 and ran on the state-pool build. The stage 1 and stage 2 builds below are the earlier
-builds that the recorded measurements ran on; the evidence document marks each record with its
-build, and it records no measurement of v0.2.0rc1 on the current core.
+builds that most recorded measurements ran on; the evidence document marks each record with its
+build. One A40 round ran v0.2.0rc2's code on the current core
+([evidence](docs/evidence.md#v020rc2-on-an-a40)); the acceptance tiers are not yet rerun there.
 
 Stage 1 serves the model alone, on core's `/v1/realtime` and `/v1/audio/transcriptions`. It is
 `pdtgct/vllm` at `9503e3b878` (branch `pstate-impl-20261122`) alone, called the target core: RFC 1's state layer with vllm#67583's
