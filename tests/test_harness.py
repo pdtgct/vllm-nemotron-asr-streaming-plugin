@@ -416,7 +416,6 @@ def test_pinning_a_vllm_setting_leaves_no_module_attribute_after_the_test():
     would shadow the environment for every later test in the process."""
     import vllm.envs as envs
     from _pytest.monkeypatch import MonkeyPatch
-
     from support.txgcap_harness import set_estimate
 
     name = "VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS"
