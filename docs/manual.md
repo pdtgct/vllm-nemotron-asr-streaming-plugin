@@ -933,6 +933,32 @@ This round establishes equivalence at matched `en-US` settings. Core's route wit
 The `en-US` and no-language whole-file transcripts matched on 1 of 8 clips; the no-language file
 route uses the default locale.
 
+#### Transcript differences from the Speech NIM
+
+The frontend opens its streams with `punctuation_cleanup=True`. The session then applies the
+text rules observed on the NIM: no report begins with punctuation, a run of marks with only
+spaces between them keeps one, no text holds a run of two spaces, no final ends with a space (the
+space moves to the start of the next final), and no leading space comes before a Han, Hiragana or
+Katakana first word. The session builds text only from the model's labels, which follow the NeMo
+reference, so the following differences from the public Speech NIM remain. The harness
+experiment `experiments/2026-12-14-e2e-utterance-finals-a40` measured them against NIM 1.5.1
+(`analysis/nim-text-rules.md` for the text rules, `analysis/rev12-2/` for the mark timing).
+
+- **Sentence marks.** The NIM ends a final closed 8 or more frames after its last word with a
+  mark (129 of 133 such finals), and writes marks at longer interior pauses. The NeMo reference
+  model emits a sentence's closing mark with what follows it: the next word or the end of the
+  audio. A mark belongs to the segment that is open when it arrives, and a mark that opens a
+  segment is removed, so a final often has no closing mark where the NIM's has one. The session
+  writes no mark that no label carries.
+- **Letter case.** The NIM capitalises some words that the model does not, for example `How` at
+  the start of finals at `stop_history` 160 ms, and the word after a forced end of utterance.
+- **Forced end of utterance inside a word.** The NIM drops the content up to the next word
+  boundary. The session keeps every label before the forced boundary instead of dropping the rest
+  of the word, and resets no model state.
+- **Inverse text normalisation.** With `verbatim_transcripts=false` the NIM applies inverse text
+  normalisation (its final in run `g_p05_itn` begins `It costs $20.`). The frontend accepts the
+  field and the transcript does not change.
+
 ## Operations
 
 ### Startup log lines
@@ -1205,6 +1231,10 @@ Each item names a limit this manual states, the trigger that lifts it and what c
   with a final tail, as one input-driven stream). Change: Limits and the support boundary drops
   the refusal and the interim file path; the model stops refusing core's route, and the frontend
   sends files there instead of through `transcribe_file`.
+- **Inverse text normalisation.** `verbatim_transcripts=false` changes no transcript. Trigger:
+  inverse text normalisation is put in scope after v0.2.0rc2. Change: the stack applies NeMo text
+  processing to each final's text when the field asks for it, with a rule that maps word strings
+  and times to the normalised text, and Transcript differences from the Speech NIM drops the item.
 - **The transcription route's guards and terminal forms.** Trigger: a build the plugin targets
   carries vllm#67144 and vllm#67151. Change: Limits and the support boundary drops the
   partial-text and inactive-guard limits for that build.
