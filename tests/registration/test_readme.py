@@ -82,6 +82,10 @@ STALE_CLAIMS: dict[str, tuple[str, str | None]] = {
     "qualified for the current pair": (r"qualified for the current pair", None),
     # The model refuses core's file route on every core.
     "max-model-len holds a file": (r"holds a 600 s file", None),
+    # On the release core --max-model-len bounds no stream, a file included.
+    "max-model-len holds the longest file": (r"holds the longest file", None),
+    "raise max-model-len with the file": (r"raise `--max-model-len` with", None),
+    "core stops a file at max-model-len": (r"stops a file request at", None),
     "stage 1 serves the release": (r"\bstage 1 serves the model\b", None),
 }
 
@@ -1252,6 +1256,15 @@ STALE_MUTATIONS = {
     "chunked prefill on by default": "Chunked prefill is on by default for this model.",
     "qualified for the current pair": "The factory is qualified for the current pair.",
     "max-model-len holds a file": "`--max-model-len 77000` holds a 600 s file.",
+    "max-model-len holds the longest file": (
+        "Send files to a server whose `--max-model-len` holds the longest file."
+    ),
+    "raise max-model-len with the file": (
+        "For long files, raise `--max-model-len` with the duration."
+    ),
+    "core stops a file at max-model-len": (
+        "Core stops a file request at the `--max-model-len`."
+    ),
     "stage 1 serves the release": "Stage 1 serves the model alone.",
 }
 

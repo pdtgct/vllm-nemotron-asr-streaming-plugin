@@ -182,8 +182,9 @@ vllm serve nvidia/nemotron-3.5-asr-streaming-0.6b \
   `--max-model-len`. The
   [user manual's Serving configurations](docs/manual.md#serving-configurations) derives
   `--max-model-len` and core's token budget, and names the build each memory figure was measured
-  on; none was measured on the release core. A server that serves only streams can run
-  `--max-model-len 143` instead
+  on; none was measured on the release core. On the release core `--max-model-len` bounds no
+  stream's length, so any server, one that takes files through a frontend included, can run
+  `--max-model-len 143`; that command is unmeasured on the release core
   ([user manual, Serving streams only](docs/manual.md#serving-streams-only)).
 - The plugin turns vLLM's multimodal processor cache off for this model (`mm_processor_cache_gb`
   0), so `--mm-processor-cache-gb` has no effect; startup logs one INFO line saying so. The cache

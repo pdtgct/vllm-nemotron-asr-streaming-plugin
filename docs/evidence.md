@@ -62,8 +62,13 @@ the record states; the README's current serve command sets neither flag.
   `fab1cba8362a36f888c1fccd2c4e9f6c5b881782` (`fab1cba836`): RFC 1 persistent state with
   input-driven streams (D4), `token_values` (vllm#74077) and RFC 2, over the precompiled wheel of
   upstream `842f74fa8d` (cu132). Chunked prefill is off for this model and core refuses
-  `--enable-chunked-prefill`. Its only GPU record is
-  [v0.2.0rc2 on an A40](#v020rc2-on-an-a40); no acceptance tier has run on it.
+  `--enable-chunked-prefill`. Its GPU records are
+  [v0.2.0rc2 on an A40](#v020rc2-on-an-a40), which ran v0.2.0rc2's code, and three rounds of
+  pre-release plugin builds:
+  [cuDNN FP32 precision and repeatability on an A40](#cudnn-fp32-precision-and-repeatability-on-an-a40),
+  [Default encoder arm on an A40](#default-encoder-arm-on-an-a40) and
+  [Labels against NeMo's cache-aware inference pipeline](#labels-against-nemos-cache-aware-inference-pipeline).
+  No acceptance tier has run on it.
 - Stage 2 (historical): `pdtgct/vllm` `stage2-build-20261208` @ `bd06e77e058fc7baf019087e119d9a5b37551423`
   (`bd06e77e05`), stage 1 (`9503e3b878`) plus RFC 2 applied without moving the upstream base:
   vllm#65546 as merged upstream (`33d6db79bc`) and vllm#67294's own changes (its head `59a263c92b`
@@ -73,9 +78,9 @@ the record states; the README's current serve command sets neither flag.
   plugin `5f1ca15` (historical;
   [Tier 1 and the stage 2 `Recognize` round](#tier-1-and-the-stage-2-recognize-round-on-plugin-5f1ca15)).
 - Stage 1 (target core, historical): `pdtgct/vllm` `pstate-impl-20261122` @ `9503e3b878`, the persistent-state
-  layer with the #67583 model-state hooks. Tier 2 is met on it with chunked prefill off
+  layer with the #67583 model-state hooks. Tier 2 was met on it with chunked prefill off
   ([Tier 2 on the target core](#tier-2-on-the-target-core)); with chunked prefill on, the README
-  command's default now, tier 2 is met at 320 ms for `--enforce-eager --no-async-scheduling` and
+  command's default from plugin `4dbbc2c` until the input-driven port, tier 2 was met at 320 ms for `--enforce-eager --no-async-scheduling` and
   tier 3's core-route file and stream equivalence leg at 320 and 80 ms
   ([Tiers 1 to 4 on plugin `61ffe98`](#tiers-1-to-4-on-plugin-61ffe98)) and at 160, 560 and
   1120 ms ([Tier 3 at 160, 560 and 1120 ms](#tier-3-at-160-560-and-1120-ms-on-plugin-7f77fab)), and
@@ -85,8 +90,9 @@ the record states; the README's current serve command sets neither flag.
   the parent of `cbf13fed4a`, which differs only in core's persistent-state detokenizer. Plugin
   revisions before `4dbbc2c` did not declare `persistent_state_chunked_prefill`, so this core kept
   chunked prefill off for the model, raised the unset token budget to at least `--max-model-len`
-  and refused an explicit `enable_chunked_prefill`. From `4dbbc2c` on (REG-TASK-006), core turns
-  chunked prefill on by default; each record below states the configuration it measured.
+  and refused an explicit `enable_chunked_prefill`. From plugin `4dbbc2c` until the input-driven
+  port, core turned chunked prefill on by default for the model; each record below states the
+  configuration it measured.
   Cores `cbf13fed4a` and `de0b0bccdb` predate that refusal and ran the model with chunked prefill
   on.
 - State-pool build (historical; the baseline for retiring the state pool, with plugin `v0.1.0b2`):

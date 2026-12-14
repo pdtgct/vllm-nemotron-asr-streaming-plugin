@@ -29,9 +29,9 @@ runner flag and asynchronous scheduling with or without `--enforce-eager` gave s
 equal to `--enforce-eager --no-async-scheduling` at every chunk size, and under batch invariance a
 session's transcript did not depend on how many sessions shared its batches
 ([evidence](evidence.md#runner-mode-matrix-on-the-target-core)). These tier results were measured
-with the `eager-graphed` encoder; with the compiled default, transcripts equal `eager-graphed`'s at
-every chunk size ([evidence](evidence.md#default-encoder-arm-on-an-a40)), and the tiers are not yet
-rerun. The previous release, `v0.1.0b2`, ran
+with the `eager-graphed` encoder. The compiled default's transcripts equalled `eager-graphed`'s at
+every chunk size with cuDNN in IEEE FP32 on pre-release plugin `5b582ed`; under PyTorch's TF32 default, which v0.2.0rc2 serves, the two arms were compared at 160 ms only, with label sequences equal on 400 of 400 streams ([evidence](evidence.md#default-encoder-arm-on-an-a40)). The tiers are not
+yet rerun. The previous release, `v0.1.0b2`, ran
 on the earlier state-pool build (`hook-build-20261114b`), where it partly met tier 2 (the installed-engine
 cycle) at 320 ms in the hook configuration and did not meet tier 5 (transaction graphs), on one
 NVIDIA A40 at FP32. Those runs are a historical record for this plugin until they are repeated on
@@ -64,7 +64,7 @@ same model serves:
 
 - live streams, on core's `/v1/realtime`;
 - complete files, through a frontend's file routes; core's `POST /v1/audio/transcriptions`
-  refuses every file on the release core ([Limits](#limits-and-the-support-boundary)).
+  refuses every file on every core ([Limits](#limits-and-the-support-boundary)).
 
 A frontend's streaming routes use the session factory (Riva gRPC `StreamingRecognize` uses it).
 Tier 1 (CPU) qualified it for v0.2.0rc1 with v0.5.0rc1 and is not rerun for v0.2.0rc2; one A40
@@ -186,7 +186,7 @@ plugin.
 ## Installation
 
 Use a fresh virtual environment, with Python 3.11 or 3.12. The plugin declares Python
-`>=3.11,<3.15`.
+`>=3.11`.
 
 1. Install the release core. `setup.py` reads `VLLM_PRECOMPILED_WHEEL_COMMIT` and
    `VLLM_PRECOMPILED_WHEEL_VARIANT`. The commit must be the full 40-character hash of the upstream
@@ -260,9 +260,13 @@ harmless.
 
 ### Scheduling
 
-The plugin accepts asynchronous scheduling, with transaction graphs on or off: core's
-per-request barrier for state models advances each stream one step at a time, and the worker
-collects each step's commit status before it prepares the next step. On the target core
+The plugin accepts asynchronous scheduling, with transaction graphs on or off. On the release
+core, core runs an input-driven stream one input per step, in order, and issues a step before it
+has processed the outputs of earlier steps. The model never waits on the host for a step's result:
+each row reports its labels and its failure on the device, into output-ring slots that the step
+selects by its index, and a failed row marks its stream's page so that a later row of the stream,
+one already launched included, commits nothing (the
+[`registration` design](intent/registration/registration-design.md)). On the target core
 (historical), asynchronous scheduling with no runner flag or with `--enforce-eager` gave served
 transcripts equal to `--enforce-eager --no-async-scheduling` at every chunk size
 ([evidence](evidence.md#runner-mode-matrix-on-the-target-core)). The serve command leaves the option
@@ -326,7 +330,9 @@ server's lookahead.
 A larger lookahead gives the encoder more right context per chunk, so two lookaheads can give
 different transcripts for the same audio. On the target core (historical), tier 2 was met at all
 five lookaheads ([evidence](evidence.md#tier-2-on-the-target-core)); the earlier state-pool
-measurement covered only 320 ms. On the release core, the v0.2.0rc2 round ran 160 ms only.
+measurement covered only 320 ms. On the release core, the v0.2.0rc2 round's frontend probes and
+transaction-graph comparison ran at 160 ms only; its label comparisons against NeMo ran at all
+five lookaheads, and its paced latency at 160 and 560 ms.
 
 ### Sizing `--max-model-len`
 
@@ -340,8 +346,8 @@ refuses a `--max-model-len` below 143, the context that holds one stream unit
 budget to at least `--max-model-len`, and sizes its per-token buffers from that budget
 ([Chunked prefill and the token budget](#chunked-prefill-and-the-token-budget)), so a
 `--max-model-len` above 143 costs memory on the release core and serves no longer audio. The
-README's serve command keeps `--max-model-len 77000`; the v0.2.0rc2 round's servers ran at
-77,000 and 78,773 ([evidence](evidence.md#v020rc2-on-an-a40)). A serve command at 143 is not yet
+README's serve command keeps `--max-model-len 77000`, at which the v0.2.0rc2 round's
+transaction-graph servers ran ([evidence](evidence.md#v020rc2-on-an-a40)). A serve command at 143 is not yet
 measured on the release core.
 
 The derivation below sized `--max-model-len` for files on core's transcription route, under plugin
@@ -366,8 +372,10 @@ then) at 80, 320 and 1120 ms on core
 `9503e3b878`, measured with chunked prefill off, matched the startup-memory figures and all 200
 transcripts of the corresponding servers on core `cbf13fed4a`, which ran with chunked prefill on at
 the manual's full context lengths
-([evidence](evidence.md#stream-only-servers-at---max-model-len-144)). Core stops a file request at the `--max-model-len`, so send files to a server whose `--max-model-len` holds the
-longest file. The stream-only measurements ran under `--enforce-eager` at 144; the serve command at
+([evidence](evidence.md#stream-only-servers-at---max-model-len-144)). On the release core
+`--max-model-len` bounds no stream's length, so a server that takes files through a frontend's
+`transcribe_file` can also run 143 ([Sizing `--max-model-len`](#sizing---max-model-len)). The
+stream-only measurements ran under `--enforce-eager` at 144; the serve command at
 `--max-model-len 143` is unmeasured. Change only the last flag of the serve command:
 
 ```bash
@@ -436,8 +444,9 @@ and 24.19 GiB with chunked prefill off and a 77,000-token budget; the encoder ca
 2048 and 77,000 tokens
 ([evidence](evidence.md#chunked-prefill-on-and-off-on-the-target-core)).
 
-Every other measurement on core `9503e3b878` in this manual was taken with chunked prefill off,
-because the plugin revisions measured did not declare `persistent_state_chunked_prefill`. The
+Every measurement on core `9503e3b878` in this manual with a plugin revision before `4dbbc2c` was
+taken with chunked prefill off, because those revisions did not declare
+`persistent_state_chunked_prefill`. The
 measurements on the state-pool build and on core `cbf13fed4a` were taken with chunked prefill on,
 which those cores turned on for the model by default.
 
@@ -559,10 +568,10 @@ encoder capture size from those frames, and checks each captured graph against t
 captures. No step compiles; a startup that would compile a further frame, or that runs with
 `torch.compile` disabled, fails. On one A40 with `--max-num-seqs 64`, startup took 183 to 192 s
 with it and 15 to 23 s with `eager-graphed`, and it retained 108 to 356 MiB more segment-graph
-memory at 80 to 560 ms and 130 MiB less at 1120 ms (chunked prefill on), which a fixed `--kv-cache-memory-bytes` must
-leave room for. Its transcripts equal `eager-graphed`'s at every chunk
-size from 80 to 1120 ms, and its p95 and p99 latencies are no higher beyond run-to-run variation
-([evidence](evidence.md#default-encoder-arm-on-an-a40)). The difference, about 190 s of startup
+memory at 80 to 560 ms and 130 MiB less at 1120 ms (chunked prefill off), which a fixed `--kv-cache-memory-bytes` must
+leave room for. Its transcripts equalled `eager-graphed`'s at every chunk size from 80 to 1120 ms,
+and its p95 and p99 latencies were no higher beyond run-to-run variation, measured with cuDNN in IEEE FP32 on pre-release plugin `5b582ed`; under PyTorch's TF32 default, which v0.2.0rc2 serves, the two arms were compared at 160 ms only, with label sequences equal on 400 of 400 streams and
+`dense-graphed` latency lower at every percentile ([evidence](evidence.md#default-encoder-arm-on-an-a40)). The difference, about 190 s of startup
 against about 20 s, is the expected compile time. Transaction graphs accept it; that pairing is
 measured at 160 ms ([evidence](evidence.md#v020rc2-on-an-a40)) and not yet at 80 ms.
 
@@ -1088,7 +1097,8 @@ Core's upload and decode caps are operator settings, not the model's:
 | `VLLM_MAX_AUDIO_DECODE_DURATION_S` | 600 s |
 | `VLLM_MAX_AUDIO_DECODE_BYTES` | 256 MiB |
 
-Raise them for long files, and raise `--max-model-len` with the duration. A frontend checks its own
+Raise them for long files. Under the historical core file route, `--max-model-len` had to rise with
+the duration; on the release core it bounds no stream's length. A frontend checks its own
 file limits against these at startup; its deployment guide states the rules.
 
 ### Engine ready timeout
@@ -1214,8 +1224,9 @@ which only a client that bypasses the plugin's packer and processor can send.
   `transcribe_file`, which sends the decoded file, unpaced, as one input-driven stream of the
   model's units and a final tail, and joins the stream's finals into one transcript. Word offsets
   come from the finals' words, in stream time. A file transcript's equality with the transcript
-  of the same audio streamed in real time, or with an offline transcript, is measured, not
-  guaranteed.
+  of the same audio streamed in real time, or with an offline transcript, is not guaranteed, and
+  on the `transcribe_file` path it is not yet measured; the equality records on core's file route
+  are historical ([compatibility, Model output](compatibility.md#model-output-nemo-speech-and-hugging-face-transformers)).
 - A file decodes one unit per engine step, about `duration / chunk` steps (some 540 steps for
   300 s of audio at 560 ms), so its latency grows with its length. Its steps share the engine with
   realtime streams and can raise their final latency. Not yet measured: a file's RTFx alone and
