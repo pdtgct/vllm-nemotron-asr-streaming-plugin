@@ -982,6 +982,12 @@ def build_env(
                 # hold (block 0 is the null page).
                 max_num_seqs=capacity - 1,
                 device=device,
+                # The arm transaction graphs were measured with. On CPU the
+                # compiled dense-graphed default cannot cover the 2..17 row
+                # range: NNPACK's convolution heuristic guards it to fewer
+                # than 16 rows (CUDA never selects NNPACK; see
+                # test_execution_memory's _no_nnpack).
+                overrides={"encoder_execution_arm": "eager-graphed"},
             )
             # Seeded weights: the drive must reach every configuration the
             # planner produces whatever ran earlier in the process.
