@@ -10,19 +10,20 @@ off (``--enforce-eager``) and on (the hook configuration with
 and runner settings, TXG-CFG-018: no scheduling and no runner setting, at
 core's default KV-cache sizing; TXG-CFG-006 serves
 them only at 80 and 160 ms). Every stream is an input-driven stream: the
-target core admits it when ``AsyncLLM.generate`` is given an input generator,
-delivers each yielded unit to the stream's one live request as a new input
-(one unit per stream per step, in order), and publishes one completion report
-per applied input: an output that is not finished, with finish reason
-``"stop"`` (``FinishReason.INPUT_COMPLETE``), carrying that unit's labels,
-possibly none. The model emits no end-of-sequence token, the stream's
-sampling parameters set no ``max_tokens``, and a stream closes when the input
-generator is exhausted, with one finished output of finish reason ``"stop"``.
-A failed row ends its stream alone: ``generate`` raises the failure or ends
-with finish reason ``error`` (REG-MS-003, REG-MS-004), and the units before it
-keep their reports. Units for another geometry are built with the session
-packer: correct ``valid_samples`` for that geometry, so the geometry check,
-not the envelope check, is what fails the row.
+target core admits it when ``AsyncLLM.generate`` is given an input generator
+(there is no admission argument), delivers each yielded unit to the stream's
+one live request as a new input (one unit per stream per step, in order), and
+publishes one completion report per applied input: an output that is not
+finished, with finish reason ``"stop"`` (``FinishReason.INPUT_COMPLETE``),
+carrying that unit's labels, possibly none. The model emits no end-of-sequence
+token, the stream's sampling parameters set no ``max_tokens``, and a stream
+closes when the input generator is exhausted, with one finished output of
+finish reason ``"stop"``. A failed row ends its stream alone, through the
+model state's ``take_failed_requests`` (REG-MS-003, REG-MS-004), with core's
+``model_failure`` error, which ``generate()`` raises; the units before it keep
+their reports. Units for another geometry are built with the session packer:
+correct ``valid_samples`` for that geometry and envelope version 3, so the
+geometry check, not the envelope check, is what fails the row.
 
 The A40 round installs the plugin with ``pip install -e .`` so the engine-core
 process loads the ``vllm.general_plugins`` entry point; the fixture also calls
@@ -119,10 +120,11 @@ def server_prompts(served, units: int, seed: int = 0) -> list[Any]:
     return served.loop.run_until_complete(collect())
 
 
-def repacked(prompt: Any, right_context: int, geometry: int):
+def repacked(prompt: Any, right_context: int, geometry: int, *, version=None):
     """A copy of ``prompt`` whose audio row is a regular unit of another
     geometry (``1280 * (right_context + 1)`` samples), packed by the session
-    packer with the prompt's own locale row, carrier token and stamp."""
+    packer with the prompt's own locale row, carrier token and stamp; with
+    ``version``, the envelope carries that version instead."""
     from support.fake_engine import unit_of
 
     from vllm_nemotron_asr_streaming.session.packer import Packer
@@ -137,9 +139,13 @@ def repacked(prompt: Any, right_context: int, geometry: int):
     )
     samples = np.full(1280 * (right_context + 1), 0.01, dtype=np.float32)
     (unit,) = packer.append(samples)
+    row = np.array(unit.row, copy=True)
+    if version is not None:
+        row[0] = version
     return {
         "prompt_token_ids": list(unit.prompt_token_ids),
-        "multi_modal_data": {"audio": unit.row},
+        "multi_modal_data": {"audio": row},
+        "multi_modal_uuids": {"audio": [unit.identifier]},
     }
 
 
@@ -148,18 +154,27 @@ def with_envelope_version(prompt: Any, version: int):
     the model does not accept (REG-INPUT-009); every other value stays."""
     row = torch.as_tensor(np.asarray(prompt["multi_modal_data"]["audio"])).clone()
     row[0] = float(version)
-    return {
+    copy = {
         "prompt_token_ids": list(prompt["prompt_token_ids"]),
         "multi_modal_data": {"audio": row},
     }
+    if "multi_modal_uuids" in prompt:
+        # The unit's own identifier (SESS-PACK-009); the original unit is
+        # never sent, so the identifier stays unique.
+        copy["multi_modal_uuids"] = {
+            "audio": list(prompt["multi_modal_uuids"]["audio"])
+        }
+    return copy
 
 
 async def drive(served, prompts: list[Any]):
-    """Send ``prompts`` as one input-driven stream: the input generator yields
-    every unit in order (core reads ahead only within its credits and applies
-    one unit per step), and the stream closes when the generator is
-    exhausted. Returns every output received and the exception ``generate``
-    raised, if any."""
+    """Send ``prompts`` as the inputs of one input-driven stream, without
+    waiting for any outcome: the input generator yields every unit in order
+    (core admits the stream when ``generate`` is given the input generator,
+    reads ahead only within its credits and applies one unit per step), and
+    exhausting the generator is the close. Return every output received and
+    the exception that ended the stream, if any: a failed row ends it with
+    core's ``GenerationError``."""
     from vllm.engine.protocol import StreamingInput
     from vllm.sampling_params import RequestOutputKind, SamplingParams
 
@@ -174,6 +189,7 @@ async def drive(served, prompts: list[Any]):
         temperature=0,
         output_kind=RequestOutputKind.DELTA,
         skip_special_tokens=True,
+        detokenize=False,
     )
     outputs: list[Any] = []
     error: Exception | None = None
@@ -185,36 +201,52 @@ async def drive(served, prompts: list[Any]):
     return SimpleNamespace(outputs=outputs, error=error)
 
 
-def reports(run) -> int:
-    """The completion reports received: outputs that are not finished and
-    whose finish reason is ``"stop"`` (one per applied input)."""
+def reported_units(stream) -> int:
+    """The completion reports: outputs that are not finished, with finish
+    reason ``"stop"``; one per applied input, that is, per unit whose outcome
+    arrived (SESS-ENG-003). The realtime hook packs a stream's audio into its
+    units and a final-tail unit, which reports too (SESS-FLUSH-001), so a
+    stream that closes normally reports once per prompt it sent."""
     return sum(
         1
-        for o in run.outputs
+        for o in stream.outputs
         if not o.finished and o.outputs and o.outputs[0].finish_reason == "stop"
     )
 
 
-def closed_normally(run) -> bool:
+def closed_normally(stream) -> bool:
     """The stream ended with one finished output of finish reason ``"stop"``
     and no exception."""
-    last = run.outputs[-1] if run.outputs else None
+    last = stream.outputs[-1] if stream.outputs else None
     return (
-        run.error is None
+        stream.error is None
         and last is not None
         and last.finished
         and last.outputs[0].finish_reason == "stop"
     )
 
 
-def failed(run) -> bool:
+def failed(stream) -> bool:
     """The stream ended as a failure: ``generate`` raised, or its last output
     is finished with finish reason ``error``."""
-    if run.error is not None:
+    if stream.error is not None:
         return True
-    last = run.outputs[-1] if run.outputs else None
+    last = stream.outputs[-1] if stream.outputs else None
     return (
         last is not None and last.finished and last.outputs[0].finish_reason == "error"
+    )
+
+
+def failed_its_row(stream) -> bool:
+    """The stream ended with core's failed-row error (PSTATE-FAIL-002): the
+    request error ``model_failure``, which ``generate()`` raises as a
+    ``GenerationError`` that is not retryable."""
+    from vllm.exceptions import GenerationError, RetryableRequestError
+
+    return (
+        isinstance(stream.error, GenerationError)
+        and not isinstance(stream.error, RetryableRequestError)
+        and "could not advance the request's state" in str(stream.error)
     )
 
 
@@ -230,9 +262,9 @@ def run_streams(served, *streams):
 # @spec SESS-MODEL-001, SESS-GEOM-001
 def test_a_stream_at_the_servers_geometry_runs_to_a_normal_close(served_engine):
     prompts = server_prompts(served_engine, 2)
-    (run,) = run_streams(served_engine, prompts)
-    assert closed_normally(run), run.error
-    assert reports(run) == len(prompts)
+    (stream,) = run_streams(served_engine, prompts)
+    assert closed_normally(stream), stream.error
+    assert reported_units(stream) == len(prompts)
 
 
 # @spec SESS-MODEL-001, SESS-MODEL-003, REG-MS-005
@@ -242,13 +274,14 @@ def test_a_later_unit_at_another_geometry_fails_its_row_alone(served_engine):
     clean = server_prompts(served_engine, 3, seed=2)
     bad, good = run_streams(served_engine, faulty, clean)
     assert failed(bad)
-    assert reports(bad) == 1, "the first unit reported before the second failed"
+    assert failed_its_row(bad), bad.error
+    assert reported_units(bad) == 1, "the first unit reported before the second failed"
     # The other stream, sent alongside, is unaffected. Whether the two shared
     # a step cannot be asserted here: the engine core runs in another
     # process and no output names its step. test_startup_gpu's REG-MS-005
     # check records each step's rows in the worker and asserts it.
     assert closed_normally(good), good.error
-    assert reports(good) == len(clean)
+    assert reported_units(good) == len(clean)
 
 
 # @spec SESS-MODEL-002
@@ -265,24 +298,42 @@ def test_a_first_unit_at_another_geometry_fails_its_row(
     clean = server_prompts(served_engine, 2, seed=4)
     bad, good = run_streams(served_engine, faulty, clean)
     assert failed(bad)
-    assert reports(bad) == 0
+    assert failed_its_row(bad), bad.error
+    assert reported_units(bad) == 0
     assert closed_normally(good), good.error
-    assert reports(good) == len(clean)
+    assert reported_units(good) == len(clean)
+
+
+#: The two ways a later unit at the server's geometry carries an envelope
+#: version the model does not accept (REG-INPUT-009 check 2): the realtime
+#: hook's own unit with its header's version rewritten, and a unit the session
+#: packer packs afresh at the server's geometry with that version.
+BAD_VERSION_UNITS = {
+    "hook-unit-v7": lambda prompt: with_envelope_version(prompt, 7),
+    "packed-unit-v9": lambda prompt: repacked(
+        prompt, SERVER_RIGHT_CONTEXT, SERVER_RIGHT_CONTEXT, version=9
+    ),
+}
 
 
 # @spec SESS-MODEL-003, REG-MS-005
-def test_a_row_status_of_another_class_fails_that_request_alone(served_engine):
+@pytest.mark.parametrize("bad_unit", list(BAD_VERSION_UNITS))
+def test_a_row_status_of_another_class_fails_that_request_alone(
+    served_engine, bad_unit
+):
     """A later unit at the server's geometry whose envelope carries a version
-    the model does not accept (a collected row status of another class than
-    geometry) fails that request; the other stream, sent alongside, continues
-    to a normal close. That the two shared a step is not visible to this
-    client (see the note in
+    the model does not accept: the envelope status (a collected row status
+    of another class than geometry) fails that request with core's
+    ``model_failure`` error; the other stream, sent alongside, continues to
+    a normal close. That the two shared a step is not visible to this client
+    (see the note in
     ``test_a_later_unit_at_another_geometry_fails_its_row_alone``)."""
     faulty = server_prompts(served_engine, 2, seed=5)
-    faulty[1] = with_envelope_version(faulty[1], 7)
+    faulty[1] = BAD_VERSION_UNITS[bad_unit](faulty[1])
     clean = server_prompts(served_engine, 3, seed=6)
     bad, good = run_streams(served_engine, faulty, clean)
     assert failed(bad)
-    assert reports(bad) == 1
+    assert failed_its_row(bad), bad.error
+    assert reported_units(bad) == 1
     assert closed_normally(good), good.error
-    assert reports(good) == len(clean)
+    assert reported_units(good) == len(clean)

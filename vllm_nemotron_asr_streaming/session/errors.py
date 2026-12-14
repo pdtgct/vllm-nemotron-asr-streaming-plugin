@@ -18,6 +18,7 @@ REFUSED_REASONS = (
     "engine_paused",
     "locale",
     "retirement_failed",
+    "endpointing",
 )
 FAILED_REASONS = (
     "rejected_input",

@@ -56,7 +56,7 @@ def test_unit_envelope(r, g):
     assert unit.prompt_token_ids == [CARRIER]
     assert unit.row.dtype == np.float32
     assert unit.row.shape == (WIDTH,)
-    assert [int(v) for v in unit.row[:7]][:6] == [2, seg(r), g, 0, 5, 0]
+    assert [int(v) for v in unit.row[:7]][:6] == [3, seg(r), g, 0, 5, 0]
     np.testing.assert_array_equal(unit.row[7 : 7 + seg(r)], audio[: seg(r)])
     assert not unit.row[7 + seg(r) :].any(), "zero padded"
     assert unit.final_tail is False or unit.final_tail == 0
@@ -67,13 +67,24 @@ def test_unit_envelope(r, g):
     assert not tail.row[107:].any()
 
 
-# @spec SESS-PACK-001
-def test_unit_fields_chunk_sequence_and_final_tail():
+# @spec SESS-PACK-001, SESS-PACK-010
+def test_unit_fields_reserved_slot_and_final_tail():
     packer = make_packer(0, 0)
-    (unit,) = packer.append(ramp(1280))
-    assert unit.chunk_sequence == 0 and not unit.final_tail
+    units = packer.append(ramp(1280 * 3))
     tail = packer.close()
-    assert tail.chunk_sequence == 1 and tail.final_tail
+    assert [u.final_tail for u in units] == [False] * 3 and tail.final_tail
+    assert [int(u.row[5]) for u in units + [tail]] == [0] * 4, "no sequence"
+
+
+# @spec SESS-PACK-009
+def test_each_unit_names_its_audio_item_uniquely():
+    packer = make_packer(0, 0)
+    silence = np.zeros(1280 * 3, dtype=np.float32)
+    units = packer.append(silence) + packer.append(silence)
+    units.append(packer.close())
+    names = [u.prompt["multi_modal_uuids"]["audio"] for u in units]
+    assert all(len(n) == 1 and isinstance(n[0], str) for n in names)
+    assert len({n[0] for n in names}) == len(units), "identical content, new name"
 
 
 # @spec SESS-PACK-002
@@ -100,7 +111,6 @@ def test_segmentation_independent_of_append_sizes():
     assert len(pieces) == len(whole) == 3
     for a, b in zip(whole, pieces, strict=True):
         np.testing.assert_array_equal(samples_of(a), samples_of(b))
-        assert a.chunk_sequence == b.chunk_sequence
 
 
 # @spec SESS-PACK-002
@@ -111,17 +121,6 @@ def test_buffered_counts_incomplete_samples():
     assert packer.buffered == 1000
     assert len(packer.append(ramp(500))) == 1
     assert packer.buffered == 220
-
-
-# @spec SESS-PACK-003
-def test_chunk_sequence_counts_from_zero():
-    packer = make_packer(0, 0)
-    units = packer.append(ramp(1280 * 2))
-    units += packer.append(ramp(1280))
-    assert [u.chunk_sequence for u in units] == [0, 1, 2]
-    assert [int(u.row[5]) for u in units] == [0, 1, 2]
-    tail = packer.close()
-    assert tail.chunk_sequence == 3 and int(tail.row[5]) == 3
 
 
 # @spec SESS-PACK-004
@@ -141,7 +140,7 @@ def test_final_tail_may_be_empty_and_is_last():
     packer = make_packer(0, 0)
     assert len(packer.append(ramp(1280))) == 1
     tail = packer.close()
-    assert tail.final_tail and int(tail.row[1]) == 0 and tail.chunk_sequence == 1
+    assert tail.final_tail and int(tail.row[1]) == 0
     assert not tail.row[7:].any()
     try:
         extra = packer.append(ramp(1280))
@@ -153,7 +152,7 @@ def test_final_tail_may_be_empty_and_is_last():
 # @spec SESS-PACK-004
 def test_empty_stream_closes_with_empty_tail():
     tail = make_packer(3, 2).close()
-    assert tail.final_tail and int(tail.row[1]) == 0 and tail.chunk_sequence == 0
+    assert tail.final_tail and int(tail.row[1]) == 0
 
 
 # @spec SESS-PACK-005
@@ -220,29 +219,3 @@ def test_header_values_are_nonnegative_integers_below_2_24():
         assert (header >= 0).all() and (header < (1 << 24)).all()
         assert (header == np.floor(header)).all()
         assert header.astype(np.int64).astype(np.float32).tolist() == header.tolist()
-
-
-# @spec SESS-PACK-008
-def test_capacity_error_instead_of_wrapping_sequence():
-    from vllm_nemotron_asr_streaming.session import PackerCapacityError
-
-    # Layout addition: a way to start the sequence near its limit, since
-    # reaching 2**24 units with real audio takes 21e9 samples.
-    packer = make_packer(0, 0, first_chunk_sequence=(1 << 24) - 2)
-    (last_ok,) = packer.append(ramp(1280))
-    assert last_ok.chunk_sequence == (1 << 24) - 2
-    (last_regular,) = packer.append(ramp(1280))
-    assert last_regular.chunk_sequence == (1 << 24) - 1
-    with pytest.raises(PackerCapacityError):
-        packer.append(ramp(1280))
-
-
-# @spec SESS-PACK-008
-def test_capacity_error_on_final_tail():
-    from vllm_nemotron_asr_streaming.session import PackerCapacityError
-
-    packer = make_packer(0, 0, first_chunk_sequence=(1 << 24) - 1)
-    (regular,) = packer.append(ramp(1280))
-    assert regular.chunk_sequence == (1 << 24) - 1
-    with pytest.raises(PackerCapacityError):
-        packer.close()

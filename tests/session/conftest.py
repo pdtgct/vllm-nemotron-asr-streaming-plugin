@@ -27,19 +27,25 @@ if SEAM_SUITE_SRC:
 pytest.register_assert_rewrite("vllm_riva_frontend_dev.seam_conformance")
 
 from support.fake_engine import FakeEngine, make_hf_config  # noqa: E402
+from support.vocab import make_vocabulary  # noqa: E402
+
 
 @pytest.fixture
 def build():
-    """Return ``build(engine=None, hf=None) -> (engine, factory)``: the
-    session factory over ``engine`` (a fresh ``FakeEngine`` by default)."""
+    """Return ``build(engine=None, hf=None, **options) -> (engine,
+    factory)``: the session factory over ``engine`` (a fresh ``FakeEngine``
+    by default) with the synthetic vocabulary (``support.vocab``)."""
 
-    def _build(engine=None, hf=None):
+    def _build(engine=None, hf=None, **options):
         from vllm_nemotron_asr_streaming.session.factory import (
             StreamingSessionFactory,
         )
 
         engine = engine if engine is not None else FakeEngine()
-        factory = StreamingSessionFactory(engine, hf or make_hf_config())
+        hf = hf or make_hf_config()
+        factory = StreamingSessionFactory(
+            engine, hf, vocabulary=make_vocabulary(hf.blank_token_id), **options
+        )
         return engine, factory
 
     return _build
@@ -54,3 +60,23 @@ def layout(request, monkeypatch):
 
     monkeypatch.setattr(fake_engine, "DEFAULT_BLANK", request.param)
     return request.param
+
+
+@pytest.fixture(autouse=True)
+def synthetic_tokenizer(monkeypatch):
+    """``create_session_factory`` reads the served tokenizer through core;
+    the engine double's model configuration has none, so the session tests
+    give the factory the synthetic vocabulary. ``test_segments`` checks the
+    real reader on the served tokenizer. The factory module imports vLLM;
+    without vLLM no test can build a factory, and the tests that need none
+    (the segment rules) run without this fixture's import."""
+    try:
+        from vllm_nemotron_asr_streaming.session import factory
+    except ImportError:
+        return
+
+    monkeypatch.setattr(
+        factory,
+        "_vocabulary",
+        lambda model_config: make_vocabulary(model_config.hf_config.blank_token_id),
+    )

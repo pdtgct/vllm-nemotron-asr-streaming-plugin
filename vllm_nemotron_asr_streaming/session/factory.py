@@ -18,6 +18,7 @@ does not do until a factory is created.
 from __future__ import annotations
 
 import asyncio
+import collections
 import contextlib
 import logging
 import time
@@ -46,12 +47,36 @@ from vllm_nemotron_asr_streaming.locales import default_locale
 from vllm_nemotron_asr_streaming.lookahead import geometry_index, served_lookahead
 
 from .errors import SessionFailed, SessionRefused
-from .packer import Packer, PackerCapacityError, Unit, wall_clock_ms
+from .options import (
+    parse_default_stop_history,
+    resolve_window,
+    stream_extra_args,
+)
+from .packer import Packer, Unit, wall_clock_ms
+from .segments import (
+    PUNCT_RUN_KEEP,
+    FileTranscript,
+    ReportRejected,
+    Segmenter,
+    SegmentReport,
+    UnitFrames,
+    join_finals,
+)
+from .timebase import FrameGeometry, TimeBase
+from .vocabulary import Vocabulary
 
 logger = logging.getLogger(__name__)
 
-#: Retained transcript limit per session, in UTF-8 bytes.
-TRANSCRIPT_LIMIT_BYTES = 1 << 20
+#: The per-label value columns the session reads from ``token_values``.
+VALUE_COLUMNS = ("confidence", "frame")
+
+#: Units ``transcribe_file`` packs and queues per ``feed``: a file is packed a
+#: piece at a time, so the rows queued at once stay bounded however long the
+#: file is (SESS-FILE-002); core's input credits bound its own read-ahead.
+FILE_FEED_UNITS = 32
+#: The served configuration's attribute that sets the server's default
+#: ``stop_history`` in milliseconds, or ``"disabled"`` (``--hf-overrides``).
+DEFAULT_STOP_HISTORY_KEY = "endpoint_stop_history_ms"
 
 OPEN, FLUSHED, FAILED, ABORTED, RELEASED = (
     "open",
@@ -86,18 +111,34 @@ class RetirementUnestablishedError(Exception):
     cancellation or reached a caller (SESS-OWN-012)."""
 
 
-# @spec SESS-ENG-001
-def _sampling_params() -> SamplingParams:
-    from vllm_nemotron_asr_streaming.nemotron_asr.manifests import (
-        REALTIME_MAX_TOKENS,
-    )
+def _check_samples(samples: Any) -> None:
+    if (
+        not isinstance(samples, np.ndarray)
+        or samples.dtype != np.float32
+        or samples.ndim != 1
+        or not np.isfinite(samples).all()
+    ):
+        raise ValueError("samples must be a finite one-dimensional float32 array")
 
+
+def _accept_all(count: int) -> None:
+    """``transcribe_file`` accepts all of the file's audio."""
+    del count
+
+
+# @spec SESS-ENG-001, SESS-ENG-013
+def _sampling_params(extra_args: dict[str, Any] | None = None) -> SamplingParams:
+    # No ``max_tokens``: an input-driven stream ignores it, and each row's
+    # count is bounded by the model's row bound.
     return SamplingParams(
         n=1,
         temperature=0,
-        max_tokens=REALTIME_MAX_TOKENS,
         output_kind=RequestOutputKind.DELTA,
         skip_special_tokens=True,
+        # The session decodes each segment from its own labels (SESS-TXT-001),
+        # so core builds the token-only detokenizer for the stream.
+        detokenize=False,
+        extra_args=extra_args,
     )
 
 
@@ -119,6 +160,9 @@ class SessionLease:
         caller_id: str,
         packer: Packer,
         locale: str,
+        segmenter: Segmenter,
+        timebase: TimeBase,
+        extra_args: dict[str, Any] | None = None,
     ) -> None:
         self._factory = factory
         self.caller_id = caller_id
@@ -136,7 +180,6 @@ class SessionLease:
         #: Resolved at the input generator's first read or the task's end.
         self._ready: asyncio.Future[None] = self._loop.create_future()
         self._units: asyncio.Queue[Unit | None] = asyncio.Queue()
-        self._outcome: asyncio.Future[str | None] | None = None
         self._busy = False
         #: A feed or flush is running.
         self._active = False
@@ -146,8 +189,17 @@ class SessionLease:
         self._input_exhausted = False
         #: The session requested the task's cancellation (SESS-LEASE-009).
         self._cancel_requested = False
-        self._text = ""
-        self._text_bytes = 0
+        self._segmenter = segmenter
+        self._timebase = timebase
+        self._extra_args = extra_args
+        #: The units yielded or queued whose completion reports have not
+        #: arrived, in order, each with its frame counts and its outcome:
+        #: ``None`` when its report was applied, else the lease's reason.
+        self._outstanding: collections.deque[
+            tuple[UnitFrames, asyncio.Future[str | None]]
+        ] = collections.deque()
+        #: Reports built from completion reports, not yet returned.
+        self._reports: list[SegmentReport] = []
         self._finished = False
         #: The terminal output was observed after the input generator ended.
         self._finished_after_close = False
@@ -172,9 +224,10 @@ class SessionLease:
 
     # @spec SESS-ENG-002, SESS-ENG-008, SESS-OWN-001
     async def _inputs(self) -> AsyncIterator[StreamingInput]:
-        """The input generator: its first read is the admission; then one
-        unit at a time, only once the previous unit's outcome has arrived.
-        It runs in core's input task, so it touches no factory state."""
+        """The input generator: its first read is the admission; then each
+        unit as soon as it is queued, without waiting for an earlier unit's
+        outcome (core's credits bound how far ahead it is read). It runs in
+        core's input task, so it touches no factory state."""
         if not self._first_read:
             self._first_read = True
             self.admission = ACCEPTED
@@ -196,7 +249,7 @@ class SessionLease:
         try:
             async with contextlib.aclosing(
                 self._factory._engine.generate(
-                    self._inputs(), _sampling_params(), self.caller_id
+                    self._inputs(), _sampling_params(self._extra_args), self.caller_id
                 )
             ) as stream:
                 async for output in stream:
@@ -218,31 +271,52 @@ class SessionLease:
     def _on_output(self, output: Any) -> None:
         """Handle one engine output without awaiting."""
         completion = output.outputs[0] if output.outputs else None
-        if completion is not None and completion.text and self.state == OPEN:
-            size = len(completion.text.encode())
-            if self._text_bytes + size > TRANSCRIPT_LIMIT_BYTES:
-                self._fail_and_cancel("output_capacity")
-                self._resolve("output_capacity")
-            else:
-                self._text_bytes += size
-                self._text += completion.text
         if output.finished:
             self._finished = True
             self._finished_after_close = self._input_exhausted
             self._finish_reason = completion.finish_reason if completion else None
             return
-        if completion is None or completion.finish_reason is None:
+        if self.state != OPEN:
             return
-        # The end of the unit's turn: a park, or the lease fails.
-        if completion.finish_reason == "stop":
-            self._resolve(None)
-        else:
-            self._fail_and_cancel("abnormal_end")
-            self._resolve("abnormal_end")
+        if completion is None or completion.finish_reason != "stop":
+            # Every output before the terminal one is a completion report.
+            self._reject(
+                "an output that is not a completion report: finish reason "
+                f"{None if completion is None else completion.finish_reason!r}"
+            )
+            return
+        self._take_report(completion)
 
-    def _resolve(self, failure: str | None) -> None:
-        if self._outcome is not None and not self._outcome.done():
-            self._outcome.set_result(failure)
+    # @spec SESS-ENG-003, SESS-SEG-004, SESS-TXT-001, SESS-TXT-004
+    def _take_report(self, completion: Any) -> None:
+        """Apply a completion report to the oldest outstanding unit."""
+        if not self._outstanding:
+            self._reject("a completion report with no unit outstanding")
+            return
+        frames, outcome = self._outstanding.popleft()
+        ids = completion.token_ids
+        values = getattr(completion, "token_values", None)
+        rows = None if values is None else len(values)
+        try:
+            if (rows is None and ids) or (rows is not None and rows != len(ids)):
+                raise ReportRejected(
+                    "abnormal_end",
+                    f"an output has {len(ids)} tokens and "
+                    f"{'no' if rows is None else rows} token_values rows",
+                )
+            if values is None:
+                values = np.empty((0, len(VALUE_COLUMNS)), np.float32)
+            self._reports.extend(self._segmenter.take(ids, values, frames))
+        except ReportRejected as error:
+            outcome.set_result(error.reason)
+            self._reject(str(error), error.reason)
+            return
+        outcome.set_result(None)
+
+    def _reject(self, why: str, reason: str = "abnormal_end") -> None:
+        """Fail the lease, and every outstanding unit, with ``reason``."""
+        logger.warning("session %s: %s", self.caller_id, why)
+        self._fail_and_cancel(reason)
 
     # @spec SESS-EXP-001, SESS-OWN-012
     def _on_end(self) -> None:
@@ -328,11 +402,21 @@ class SessionLease:
         if self.state == OPEN:
             self.state = FAILED
             self.failure = reason
+        self._fail_outstanding(self.failure or reason)
+
+    # @spec SESS-ENG-012
+    def _fail_outstanding(self, reason: str) -> None:
+        """Fail every unit whose report has not arrived with ``reason``."""
+        while self._outstanding:
+            _, outcome = self._outstanding.popleft()
+            if not outcome.done():
+                outcome.set_result(reason)
 
     # @spec SESS-LEASE-008, SESS-LEASE-009
     def _request_cancel(self) -> None:
         """Request the task's cancellation, once: the session's only path for
-        it (``abort``, a cancelled ``open``, a lease failure); ``teardown`` and
+        it (``abort``, a cancelled ``open``, a lease failure, a failed
+        ``transcribe_file``); ``teardown`` and
         ``teardown_all`` cancel the task directly."""
         task = self.task
         if task is not None and not task.done() and not self._cancel_requested:
@@ -412,59 +496,89 @@ class SessionLease:
     # --------------------------------------------------------- unit sending
 
     # @spec SESS-ENG-002, SESS-ENG-003, SESS-ENG-008, SESS-ENG-009
-    async def _send(self, unit: Unit) -> None:
-        """Send one unit and await its outcome; nothing is resent."""
+    async def _send(
+        self, units: list[tuple[Unit, UnitFrames]], *, close: bool = False
+    ) -> None:
+        """Queue ``units`` at once (and, with ``close``, the end of the input
+        generator after them), then await their outcomes in order; nothing is
+        resent. A lease that fails meanwhile raises, whatever outcomes
+        arrived first."""
         task = self.task
         assert task is not None
         if task.done():
             raise self._take_unit_end()
-        outcome = self._outcome = self._loop.create_future()
-        self._units.put_nowait(unit)
-        await asyncio.wait({outcome, task}, return_when=asyncio.FIRST_COMPLETED)
-        self._outcome = None
-        if not outcome.done():
-            raise self._take_unit_end()
-        failure = outcome.result()
-        if failure is not None:
-            raise self._failure(failure)
-
-    def _capacity_failure(self, error: PackerCapacityError) -> SessionFailed:
-        self._fail_and_cancel("input_capacity")
-        failure = self._failure()
-        failure.__cause__ = error
-        return failure
+        outcomes = []
+        for unit, frames in units:
+            outcome: asyncio.Future[str | None] = self._loop.create_future()
+            self._outstanding.append((frames, outcome))
+            outcomes.append(outcome)
+            self._units.put_nowait(unit)
+        if close:
+            # Exhausting the input generator is the close (SESS-ENG-008).
+            self._units.put_nowait(None)
+        for outcome in outcomes:
+            if not outcome.done():
+                await asyncio.wait({outcome, task}, return_when=asyncio.FIRST_COMPLETED)
+            if self.state != OPEN:
+                raise self._failure()
+            if not outcome.done():
+                raise self._take_unit_end()
+            failure = outcome.result()
+            if failure is not None:
+                raise self._failure(failure)
+        if not close and task.done():
+            # The stream ended while the input was open, after the units'
+            # reports: the feed fails instead of returning them (SESS-EXP-001).
+            if self.state == OPEN:
+                self._fail(self._idle_reason())
+                self._end_taken = True
+            raise self._failure()
 
     # ----------------------------------------------------------- lease API
 
+    def _regular_frames(self, real_samples: int, *, padded: bool) -> UnitFrames:
+        n_u = self._timebase.regular()
+        b = self._timebase.padded_frames(real_samples) if padded else None
+        return UnitFrames(n_u=n_u, real_samples=real_samples, padded_b=b)
+
+    def _take_reports(self) -> list[SegmentReport]:
+        reports, self._reports = self._reports, []
+        return reports
+
     # @spec SESS-IN-001, SESS-IN-002, SESS-IN-003, SESS-IN-004
+    # @spec SESS-EP-003, SESS-SEG-001, SESS-SEG-002, SESS-SEG-007
     async def feed(
-        self, samples: np.ndarray, *, on_accepted: Callable[[int], Any]
-    ) -> list[str]:
+        self,
+        samples: np.ndarray,
+        *,
+        on_accepted: Callable[[int], Any],
+        force_segment: bool = False,
+    ) -> list[SegmentReport]:
         with self._call("feed"):
-            if (
-                not isinstance(samples, np.ndarray)
-                or samples.dtype != np.float32
-                or samples.ndim != 1
-                or not np.isfinite(samples).all()
-            ):
-                raise ValueError(
-                    "samples must be a finite one-dimensional float32 array"
-                )
+            _check_samples(samples)
             # The caller accepts the audio first: if it raises, nothing was
             # packed or sent and the lease is unchanged (SESS-IN-003).
             on_accepted(len(samples))
             with self._io():
-                try:
-                    units = self._packer.append(samples)
-                except PackerCapacityError as error:
-                    raise self._capacity_failure(error) from error
-                texts = []
-                for unit in units:
-                    before = self._text_bytes
-                    await self._send(unit)
-                    if self._text_bytes != before:
-                        texts.append(self._text)
-                return texts
+                size = self._packer.unit_samples
+                units = [
+                    (unit, self._regular_frames(size, padded=False))
+                    for unit in self._packer.append(samples)
+                ]
+                if force_segment:
+                    # A forced end of utterance: the remainder, padded with
+                    # zeros to one ordinary unit, then the forced boundary.
+                    remainder = self._packer.buffered
+                    padded = self._packer.pad()
+                    if padded is not None:
+                        units.append(
+                            (padded, self._regular_frames(remainder, padded=True))
+                        )
+                await self._send(units)
+                reports = self._take_reports()
+                if force_segment:
+                    reports.append(self._segmenter.force())
+                return reports
 
     # @spec SESS-LOC-001, SESS-LOC-002, SESS-LOC-003
     async def update_locale(self, locale: str) -> None:
@@ -475,16 +589,20 @@ class SessionLease:
             self._packer.set_locale_row(row)
             self.locale = locale
 
-    # @spec SESS-FLUSH-001, SESS-FLUSH-002, SESS-FLUSH-003
-    async def flush(self) -> str:
+    # @spec SESS-FLUSH-001, SESS-FLUSH-002, SESS-FLUSH-003, SESS-SEG-008
+    async def flush(self) -> SegmentReport:
         with self._call("flush"), self._io():
-            try:
-                tail = self._packer.close()
-            except PackerCapacityError as error:
-                raise self._capacity_failure(error) from error
-            await self._send(tail)
-            # Exhausting the input generator is the close (SESS-ENG-008).
-            self._units.put_nowait(None)
+            valid = self._packer.buffered
+            tail = self._packer.close()
+            frames = UnitFrames(
+                n_u=self._timebase.final_tail(valid),
+                real_samples=valid,
+                final_tail=True,
+            )
+            # The final tail is the stream's last input; the close follows it
+            # at once (SESS-FLUSH-001).
+            await self._send([(tail, frames)], close=True)
+            self._take_reports()
             task = self.task
             assert task is not None
             await asyncio.wait({task})
@@ -496,7 +614,7 @@ class SessionLease:
                 and self._finish_reason == "stop"
             ):
                 self.state = FLUSHED
-                return self._text
+                return self._segmenter.terminal()
             self._end_taken = True
             self._fail(
                 "abnormal_end" if self._end_error is None else self._unit_end_reason()
@@ -524,6 +642,7 @@ class SessionLease:
             # stays allowed; ``release`` keeps the session owned until the
             # task has ended.
             self.state = ABORTED
+            self._fail_outstanding("cancelled")
             await asyncio.wait({self.task})
 
     # @spec SESS-REL-001, SESS-REL-002, SESS-REL-003, SESS-LEASE-010
@@ -559,14 +678,58 @@ class StreamingSessionFactory:
     """Opens sessions on an engine client and owns them until their
     ``generate()`` tasks have ended."""
 
+    supports_endpointing = True
+    supports_word_time_offsets = True
+    supports_punctuation_cleanup = True
+    supports_transcribe_file = True
+
     # @spec SESS-FAC-004, SESS-OWN-001, SESS-GEOM-001, SESS-GEOM-002
-    def __init__(self, engine_client: Any, hf_config: Any) -> None:
+    # @spec SESS-FAC-009, SESS-TOK-001
+    def __init__(
+        self,
+        engine_client: Any,
+        hf_config: Any,
+        *,
+        vocabulary: Vocabulary,
+        value_columns: tuple[str, ...] = VALUE_COLUMNS,
+        default_stop_history_ms: int | None | str = None,
+        punct_run_keep: str = PUNCT_RUN_KEEP,
+    ) -> None:
         self._engine = engine_client
+        self._vocabulary = vocabulary
+        #: Strip inserts a bare ``▁`` separator, so it needs one in the
+        #: vocabulary (SESS-SEG-015).
+        self.supports_strip_punctuation: bool = vocabulary.space_id is not None
+        missing = [name for name in VALUE_COLUMNS if name not in value_columns]
+        if missing:
+            raise TypeError(
+                "the served model declares no token_values column "
+                f"{', '.join(map(repr, missing))}; it declares {value_columns!r}"
+            )
+        self._confidence_column = value_columns.index("confidence")
+        self._frame_column = value_columns.index("frame")
+        self._eou_token_id: int = int(hf_config.eou_token_id)
+        self._punct_run_keep = punct_run_keep
         self._locale_table: dict[str, int] = dict(hf_config.prompt_dictionary)
         self._carrier_token_id: int = hf_config.audio_chunk_token_id
         # The server's geometry, read once: every session packs at it.
         self._right_context: int = served_lookahead(hf_config)
         self._geometry_index: int = geometry_index(self._right_context)
+        self._frames = _frame_geometry(self._right_context)
+        if vocabulary.blank != int(hf_config.blank_token_id):
+            raise TypeError(
+                f"the session vocabulary has {vocabulary.blank} labels; the "
+                f"served blank_token_id is {hf_config.blank_token_id}"
+            )
+        #: The server's detector window ``T`` in frames, from its
+        #: ``stop_history``, or ``None``: endpointing disabled unless a
+        #: stream sets one.
+        self.default_window_frames: int | None = parse_default_stop_history(
+            default_stop_history_ms
+            if default_stop_history_ms is not None
+            else getattr(hf_config, DEFAULT_STOP_HISTORY_KEY, None),
+            frame_ms=self._frames.frame_ms,
+        )
         self.locales: frozenset[str] = frozenset(self._locale_table)
         self.default_locale: str | None = default_locale(self._locale_table)
         self.sessions: dict[str, SessionLease] = {}
@@ -578,8 +741,17 @@ class StreamingSessionFactory:
 
     # @spec SESS-FAC-006, SESS-OPEN-001, SESS-OPEN-002, SESS-OPEN-003
     # @spec SESS-OPEN-004, SESS-OPEN-005, SESS-OPEN-006, SESS-OPEN-008
-    # @spec SESS-OWN-006, SESS-OWN-012
-    async def open(self, *, locale: str) -> SessionLease:
+    # @spec SESS-OWN-006, SESS-OWN-012, SESS-OPEN-009, SESS-EP-002
+    async def open(
+        self,
+        *,
+        locale: str,
+        endpointing: Any = None,
+        word_time_offsets: bool = False,
+        punctuation_cleanup: bool = False,
+        strip_punctuation: bool = False,
+        leading_space: bool = True,
+    ) -> SessionLease:
         # Python binds the arguments before this body runs: a call with any
         # other argument, or without ``locale``, raises ``TypeError`` first.
         if self.closed:
@@ -592,6 +764,24 @@ class StreamingSessionFactory:
             )
         if locale not in self._locale_table:
             raise SessionRefused("locale", f"locale {locale!r} is not served")
+        frame_ms = self._frames.frame_ms
+        window = resolve_window(
+            endpointing, default_frames=self.default_window_frames, frame_ms=frame_ms
+        )
+        words = bool(word_time_offsets)
+        segmenter = Segmenter(
+            self._vocabulary,
+            eou_id=self._eou_token_id,
+            frame_ms=frame_ms,
+            frame_samples=self._frames.frame_samples,
+            words=words,
+            cleanup=bool(punctuation_cleanup),
+            strip=bool(strip_punctuation),
+            leading_space=bool(leading_space),
+            run_keep=self._punct_run_keep,
+            confidence_column=self._confidence_column,
+            frame_column=self._frame_column,
+        )
         caller_id = str(uuid.uuid4())
         lease = SessionLease(
             self,
@@ -604,6 +794,9 @@ class StreamingSessionFactory:
                 clock_ms=wall_clock_ms,
             ),
             locale,
+            segmenter,
+            TimeBase(self._frames),
+            stream_extra_args(window=window, word_time_offsets=words),
         )
         self.sessions[caller_id] = lease
         task = asyncio.ensure_future(lease._run())
@@ -644,6 +837,63 @@ class StreamingSessionFactory:
         reason = "engine_dead" if isinstance(error, EngineDeadError) else "abnormal_end"
         raise SessionFailed(reason, f"the stream ended before admission: {reason}")
 
+    # @spec SESS-FILE-001, SESS-FILE-002, SESS-FILE-003, SESS-FILE-004
+    async def transcribe_file(
+        self,
+        samples: np.ndarray,
+        *,
+        locale: str,
+        endpointing: Any = None,
+        word_time_offsets: bool = False,
+        punctuation_cleanup: bool = False,
+        strip_punctuation: bool = False,
+    ) -> FileTranscript:
+        """Transcribe a complete file as one stream, unpaced: its units, then
+        the final tail, through the same lease calls as a realtime stream.
+        The stream keeps leading spaces, so its finals concatenate into the
+        transcript."""
+        _check_samples(samples)
+        lease = await self.open(
+            locale=locale,
+            endpointing=endpointing,
+            word_time_offsets=word_time_offsets,
+            punctuation_cleanup=punctuation_cleanup,
+            strip_punctuation=strip_punctuation,
+        )
+        finals: list[SegmentReport] = []
+        try:
+            step = lease._packer.unit_samples * FILE_FEED_UNITS
+            for start in range(0, len(samples), step):
+                reports = await lease.feed(
+                    samples[start : start + step], on_accepted=_accept_all
+                )
+                finals.extend(r for r in reports if r.reason is not None and r.text)
+            # The final tail is sent whatever the file's length.
+            terminal = await lease.flush()
+        except BaseException:
+            # The factory owns the stream until its task ends; the caller
+            # gets the exception now (SESS-FILE-004). The cancellation is
+            # requested once: a lease failure may have requested it already,
+            # and a second one could interrupt the abort ``generate()`` is
+            # sending.
+            lease._request_cancel()
+            self._start_cleanup(lease)
+            raise
+        if terminal.text:
+            finals.append(terminal)
+        await lease.release()
+        words = (
+            tuple(w for r in finals for w in (r.words or ()))
+            if word_time_offsets
+            else None
+        )
+        return FileTranscript(
+            finals=tuple(finals),
+            text=join_finals(finals),
+            words=words,
+            processed_samples=len(samples),
+        )
+
     def _drop(self, lease: SessionLease) -> None:
         if self.sessions.get(lease.caller_id) is lease:
             del self.sessions[lease.caller_id]
@@ -673,8 +923,9 @@ class StreamingSessionFactory:
     # @spec SESS-OWN-003, SESS-LEASE-010
     async def _cleanup(self, lease: SessionLease, task: asyncio.Task) -> None:
         # No deadline of its own and no cancellation: the owner's ``abort``
-        # or ``teardown``, the cancelled ``open`` or the lease's failure
-        # already requested the task's cancellation, or the stream is ending.
+        # or ``teardown``, the cancelled ``open``, the lease's failure or a
+        # failed ``transcribe_file`` already requested the task's
+        # cancellation, or the stream is ending.
         await asyncio.wait({task})
         self._drop(lease)
 
@@ -797,6 +1048,37 @@ class StreamingSessionFactory:
         return tasks
 
 
+def _frame_geometry(right_context: int) -> FrameGeometry:
+    """The served model's front end, read from the model package."""
+    from vllm_nemotron_asr_streaming.nemotron_asr.advance import PRE_ENCODE_DROP
+    from vllm_nemotron_asr_streaming.nemotron_asr.frontend import MEL_TAIL_FRAMES
+
+    from .packer import FRAME_SAMPLES
+
+    geometry = FrameGeometry(
+        right_context=right_context,
+        mel_tail_frames=MEL_TAIL_FRAMES,
+        pre_encode_drop=PRE_ENCODE_DROP,
+    )
+    if geometry.frame_samples != FRAME_SAMPLES:
+        raise TypeError(
+            f"the encoder frame spans {geometry.frame_samples} samples; the "
+            f"packer's frame is {FRAME_SAMPLES}"
+        )
+    return geometry
+
+
+# @spec SESS-TOK-001
+def _vocabulary(model_config: Any) -> Vocabulary:
+    """The served tokenizer, read and checked once (SESS-TOK-001)."""
+    from vllm.tokenizers import cached_tokenizer_from_config
+
+    tokenizer = cached_tokenizer_from_config(model_config)
+    return Vocabulary.from_tokenizer(
+        tokenizer, blank=int(model_config.hf_config.blank_token_id)
+    )
+
+
 # @spec SESS-FAC-002, SESS-FAC-003
 def create_session_factory(engine_client: Any, model_config: Any):
     """The factory for the served model, or ``None`` for another model."""
@@ -813,4 +1095,15 @@ def create_session_factory(engine_client: Any, model_config: Any):
             "the engine client's persistent_state is not True: it does not "
             "admit persistent-state streams"
         )
-    return StreamingSessionFactory(engine_client, model_config.hf_config)
+    names = getattr(model_config, "token_value_names", None)
+    if not names:
+        raise TypeError(
+            "the served model declares no token_values columns; the session "
+            f"needs {VALUE_COLUMNS!r} (a core with token_values is required)"
+        )
+    return StreamingSessionFactory(
+        engine_client,
+        model_config.hf_config,
+        vocabulary=_vocabulary(model_config),
+        value_columns=tuple(names),
+    )

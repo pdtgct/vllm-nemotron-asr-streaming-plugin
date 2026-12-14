@@ -36,9 +36,10 @@ A test scripts the engine with *outcomes*, one entry per input read, in read
 order (an entry may be a list emitted in order; ``default`` applies after the
 list; ``close_outcome`` answers the close):
 
-* ``Park(label_ids, text)``: the unit's labels and text, then its turn end with
-  finish reason ``stop`` (the park token, the configuration's EOS, ends it).
-* ``TurnEnd(finish_reason, text)``: a turn end with another finish reason.
+* ``Park(label_ids, text)``: the unit's completion report: its labels and
+  text, finish reason ``stop`` (core's ``INPUT_COMPLETE``), not finished.
+* ``TurnEnd(finish_reason, text)``: a non-finished output with another finish
+  reason.
 * ``Text(label_ids, text)``: output without a finish reason.
 * ``Finish(finish_reason, text)``: the terminal output (``finished=True``).
 * ``RequestError(exception)``: core refuses the input: the slot is freed and
@@ -74,6 +75,11 @@ import numpy as np
 from support.card import BLANK, CARD_LOOKAHEADS, LOCALES
 
 ROW_WIDTH = 17_927
+
+#: The ``token_values`` row the double gives a label a test does not script:
+#: ``(confidence, frame)``. A control token's row is ``(0.0, -1.0)``.
+DEFAULT_VALUE = (0.5, 0.0)
+CONTROL_VALUE = (0.0, -1.0)
 
 #: The label count a fake engine and a fake served configuration use when a
 #: test does not name one. The session tests run once per layout (see
@@ -116,15 +122,22 @@ def vx() -> SimpleNamespace:
 
 @dataclass
 class Park:
-    """A unit's labels and text, then its turn end (``stop``: the park)."""
+    """A unit's completion report: its labels and text, finish reason
+    ``stop`` (``INPUT_COMPLETE``), not finished."""
 
     label_ids: tuple[int, ...] = ()
     text: str = ""
     delay: float = 0.0
-    #: Emit the labels and text, then the turn end, as two outputs.
+    #: Emit the labels and text without a finish reason, then the report, as
+    #: two outputs (not a completion report: the lease fails).
     split: bool = False
-    #: Put the park token (EOS) at the end of the turn end's token IDs.
-    park_token: bool = True
+    #: Put a control token (``blank + 1``) at the end of the report's tokens.
+    park_token: bool = False
+    #: ``token_values`` rows ``(confidence, frame)`` for ``label_ids``;
+    #: ``None``: ``DEFAULT_VALUE`` for each label.
+    values: tuple[tuple[float, float], ...] | None = None
+    #: Give one ``token_values`` row fewer than ``token_ids``.
+    misaligned: bool = False
 
 
 @dataclass
@@ -143,6 +156,7 @@ class Text:
     label_ids: tuple[int, ...] = ()
     text: str = ""
     delay: float = 0.0
+    values: tuple[tuple[float, float], ...] | None = None
 
 
 @dataclass
@@ -179,7 +193,9 @@ class Die:
 
 @dataclass
 class Silent:
-    pass
+    """The unit's report never arrives; core publishes in input order, so
+    nothing scripted after it (later reports, the close's end) arrives
+    either."""
 
 
 # --------------------------------------------------------------- recording
@@ -203,8 +219,10 @@ class _InputStreamError(Exception):
 
 
 class _Collector:
-    """Core's ``StreamingInputOutputCollector``, reduced: an exception
-    discards undelivered outputs; taking a turn end returns a credit."""
+    """Core's ``StreamingInputOutputCollector`` for an input-driven stream,
+    reduced: an exception ends the stream behind the outputs it holds
+    (PSTATE-END-011), and nothing is put after it; taking a completion
+    report returns a credit."""
 
     def __init__(self) -> None:
         self.items: deque[Any] = deque()
@@ -212,8 +230,8 @@ class _Collector:
         self.credits: asyncio.Semaphore | None = None
 
     def put(self, item: Any) -> None:
-        if isinstance(item, BaseException):
-            self.items.clear()
+        if self.items and isinstance(self.items[-1], BaseException):
+            return
         self.items.append(item)
         self.ready.set()
 
@@ -244,6 +262,11 @@ class FakeStream:
     input_task: asyncio.Task | None = None
     #: The ``generate()`` body has exited.
     generator_exited: bool = False
+    #: The latest emission: core publishes a stream's reports in input
+    #: order (PSTATE-REPORT-004), so each emission waits for the one before.
+    emit_tail: asyncio.Future | None = None
+    #: A ``Silent`` outcome was emitted: later emissions are held.
+    stuck: bool = False
 
 
 def is_turn_end(output: Any) -> bool:
@@ -375,6 +398,9 @@ class FakeEngine:
         self.refusals: list[str] = []
         #: Gates on the next unit outcome of one request.
         self.outcome_gates: dict[str, Any] = {}
+        #: Outcomes for the next unit reads of one request, before
+        #: ``outcomes`` and ``default`` (the seam's ``script_unit``).
+        self.scripted: dict[str, deque[Any]] = {}
         #: Tasks currently parked in an abort send.
         self.in_handler: set[asyncio.Task] = set()
         #: Called with the GenerateCall when the generate body starts running.
@@ -431,6 +457,8 @@ class FakeEngine:
         token_ids: tuple[int, ...] = (),
         finish_reason: str | None = None,
         finished: bool = False,
+        values: tuple[tuple[float, float], ...] | None = None,
+        misaligned: bool = False,
     ) -> Any:
         v = vx()
         completion = v.CompletionOutput(
@@ -441,6 +469,14 @@ class FakeEngine:
             logprobs=None,
             finish_reason=finish_reason,
         )
+        # The core field ``token_values`` (float32 ``[len(token_ids), 2]``):
+        # scripted rows for the labels, then the control rows.
+        rows = list(values) if values is not None else []
+        for token in token_ids[len(rows) :]:
+            rows.append(CONTROL_VALUE if token >= self.blank else DEFAULT_VALUE)
+        if misaligned:
+            rows = rows[:-1]
+        completion.token_values = np.asarray(rows, dtype=np.float32).reshape(-1, 2)
         return v.RequestOutput(
             request_id=request_id,
             prompt=None,
@@ -456,12 +492,23 @@ class FakeEngine:
             park = (self.park_id,) if outcome.park_token else ()
             if outcome.split:
                 return [
-                    self._output(rid, text=outcome.text, token_ids=ids),
+                    self._output(
+                        rid,
+                        text=outcome.text,
+                        token_ids=ids,
+                        values=outcome.values,
+                        misaligned=outcome.misaligned,
+                    ),
                     self._output(rid, token_ids=park, finish_reason="stop"),
                 ]
             return [
                 self._output(
-                    rid, text=outcome.text, token_ids=ids + park, finish_reason="stop"
+                    rid,
+                    text=outcome.text,
+                    token_ids=ids + park,
+                    finish_reason="stop",
+                    values=outcome.values,
+                    misaligned=outcome.misaligned,
                 )
             ]
         if isinstance(outcome, TurnEnd):
@@ -472,7 +519,12 @@ class FakeEngine:
             ]
         if isinstance(outcome, Text):
             return [
-                self._output(rid, text=outcome.text, token_ids=tuple(outcome.label_ids))
+                self._output(
+                    rid,
+                    text=outcome.text,
+                    token_ids=tuple(outcome.label_ids),
+                    values=outcome.values,
+                )
             ]
         if isinstance(outcome, Finish):
             return [
@@ -508,6 +560,7 @@ class FakeEngine:
     def _apply(self, s: FakeStream, position: int, item: Any) -> None:
         v = vx()
         if isinstance(item, Silent):
+            s.stuck = True
             return
         if isinstance(item, Die):
             self.kill()
@@ -535,6 +588,16 @@ class FakeEngine:
         for out in self._outputs_for(s.request_id, item):
             self._publish(s, out, position, type(item).__name__)
 
+    def _emit_in_order(self, s: FakeStream, position: int, outcome: Any) -> None:
+        previous = s.emit_tail
+
+        async def emit() -> None:
+            if previous is not None:
+                await asyncio.wait({previous})
+            await self._emit(s, position, outcome)
+
+        s.emit_tail = asyncio.ensure_future(emit())
+
     async def _emit(self, s: FakeStream, position: int, outcome: Any) -> None:
         items = outcome if isinstance(outcome, list) else [outcome]
         gate = self.outcome_gates.pop(s.request_id, None)
@@ -548,7 +611,7 @@ class FakeEngine:
                 return
         for item in items:
             await asyncio.sleep(getattr(item, "delay", 0.0))
-            if not s.registered:
+            if not s.registered or s.stuck:
                 return
             self._apply(s, position, item)
 
@@ -806,6 +869,7 @@ class FakeEngine:
             await asyncio.sleep(self.first_read_delay)
         cancelled = errored = False
         position = 0
+        close_outcome = self.close_outcome
         try:
             async for chunk in self._with_credits(s, inputs):
                 if not s.registered:
@@ -822,18 +886,28 @@ class FakeEngine:
                 s.inputs.append(chunk)
                 self.inputs.append(chunk)
                 self._log("read", s.request_id, position, time.monotonic())
-                outcome = (
-                    self.outcomes[position]
-                    if position < len(self.outcomes)
-                    else self.default
-                )
-                asyncio.ensure_future(self._emit(s, position, outcome))
+                scripted = self.scripted.get(s.request_id)
+                if scripted:
+                    outcome = scripted.popleft()
+                elif position < len(self.outcomes):
+                    outcome = self.outcomes[position]
+                else:
+                    outcome = self.default
+                self._emit_in_order(s, position, outcome)
                 position += 1
         except (asyncio.CancelledError, GeneratorExit):
             cancelled = True
         except Exception as error:  # noqa: BLE001
-            s.collector.put(_InputStreamError(error))
-            errored = True
+            if position:
+                # AL ``fail_at_close`` (PSTATE-END-013): the read that failed
+                # sends nothing and returns its credit; the close follows the
+                # inputs sent, and the error takes the place of its terminal
+                # output, behind every earlier report.
+                s.collector.credits.release()
+                close_outcome = Fail(_InputStreamError(error))
+            else:
+                s.collector.put(_InputStreamError(error))
+                errored = True
         finally:
             if cancelled or errored:
                 if s.registered:
@@ -842,7 +916,7 @@ class FakeEngine:
                 # The close (AL 836-841): the stream's last input.
                 s.input_exhausted = True
                 self._log("close", s.request_id)
-                asyncio.ensure_future(self._emit(s, position, self.close_outcome))
+                self._emit_in_order(s, position, close_outcome)
 
     # ------------------------------------------------------------ generate
 
@@ -1054,7 +1128,7 @@ def unit_of(streaming_input: Any) -> SimpleNamespace:
         geometry_id=header[2],
         final_tail=header[3],
         prompt_index=header[4],
-        chunk_sequence=header[5],
+        reserved=header[5],
         admission_ms_mod=header[6],
         samples=row[7 : 7 + valid].copy(),
     )
@@ -1168,6 +1242,7 @@ def make_model_config(hf_config: SimpleNamespace | None = None) -> SimpleNamespa
         hf_text_config=hf,
         architectures=list(hf.architectures),
         architecture=hf.architectures[0],
+        token_value_names=("confidence", "frame"),
     )
 
 

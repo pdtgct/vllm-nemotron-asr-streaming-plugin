@@ -11,14 +11,18 @@ from __future__ import annotations
 from typing import Any
 
 from .errors import SessionFailed, SessionRefused
-from .packer import Packer, PackerCapacityError, Unit
+from .packer import Packer, Unit
+from .segments import EndpointingOptions, FileTranscript, SegmentReport, WordTiming
 
 __all__ = [
+    "EndpointingOptions",
+    "FileTranscript",
     "Packer",
-    "PackerCapacityError",
+    "SegmentReport",
     "SessionFailed",
     "SessionRefused",
     "Unit",
+    "WordTiming",
     "create_session_factory",
 ]
 

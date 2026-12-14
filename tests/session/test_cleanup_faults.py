@@ -471,8 +471,9 @@ def test_an_engine_death_after_a_failure_requested_cancellation_is_one_fault(
 
     async def scenario():
         from support.fake_engine import Park
+        from support.vocab import LONG
 
-        engine, factory = build(FakeEngine(outcomes=[Park((), "a" * ((1 << 20) + 1))]))
+        engine, factory = build(FakeEngine(outcomes=[Park((LONG,) * 17)]))
         gate = engine.hold_abort()
         lease = await factory.open(locale=LOCALE)
         error = await raised(lease.feed(audio(UNIT), on_accepted=lambda n: None))
