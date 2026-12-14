@@ -5,9 +5,10 @@
 Precision is a value, never structure: every dtype or quantization
 declaration in this model (spec pages, weights, compute) delegates to
 one ``PrecisionPolicy``; no call site hardcodes a dtype. The policy's
-identifier is a content hash over the per-tensor-class mapping and keys
-golden/run provenance and parity tolerances in the evaluation harness,
-so the hash scheme here must stay byte-compatible with it.
+identifier is a content hash over the per-tensor-class mapping and the
+cuDNN FP32 precision value (PORT-PREC-034), and keys golden/run
+provenance and parity tolerances in the evaluation harness, so the hash
+scheme here must stay byte-compatible with it.
 
 Recurrent per-session state (predictor LSTM ``(h, c)``, depthwise-conv
 page) is an independent precision axis that defaults fp32 and is never
@@ -46,6 +47,31 @@ _DTYPES: Final = {
 
 _SUB_FP32: Final = frozenset({"bf16", "fp16"})
 
+#: The model configuration key (``--hf-overrides``) selecting torch's
+#: per-operation cuDNN FP32 precision for convolutions and RNNs.
+CUDNN_FP32_PRECISION_KEY: Final = "cudnn_fp32_precision"
+CUDNN_FP32_PRECISIONS: Final = ("ieee", "tf32")
+#: The value when the key is omitted: IEEE FP32, so the declared float32
+#: model computes its cuDNN convolutions in float32.
+DEFAULT_CUDNN_FP32_PRECISION: Final = "ieee"
+#: The torch settings the value selects, in the order they are set.
+CUDNN_FP32_PRECISION_SETTINGS: Final = (
+    "torch.backends.cudnn.conv.fp32_precision",
+    "torch.backends.cudnn.rnn.fp32_precision",
+)
+
+_ABSENT: Final = object()
+
+
+def _refusal(value: object) -> str:
+    return f"{CUDNN_FP32_PRECISION_KEY}={value!r} is not supported for this model"
+
+
+def _check_cudnn_fp32_precision(value: object) -> None:
+    # ``type(...) is str`` refuses str subclasses whose equality could differ.
+    if type(value) is not str or value not in CUDNN_FP32_PRECISIONS:
+        raise ValueError(_refusal(value))
+
 
 class RecurrentStatePrecisionError(ValueError):
     """A recurrent-state dtype below fp32 without an explicit override."""
@@ -64,7 +90,11 @@ class PrecisionPolicy:
         mapping: Mapping[str, str],
         *,
         allow_sub_fp32_recurrent: bool = False,
+        cudnn_fp32_precision: str = DEFAULT_CUDNN_FP32_PRECISION,
     ) -> None:
+        _check_cudnn_fp32_precision(cudnn_fp32_precision)
+        self._cudnn_fp32_precision = cudnn_fp32_precision
+        self._allow_sub_fp32_recurrent = allow_sub_fp32_recurrent
         for tensor_class, dtype_name in mapping.items():
             if tensor_class != "*" and tensor_class not in TENSOR_CLASSES:
                 raise KeyError(f"unknown tensor class: {tensor_class!r}")
@@ -109,10 +139,34 @@ class PrecisionPolicy:
         return self._mapping.get("encoder_compute")
 
     @property
+    def cudnn_fp32_precision(self) -> str:
+        """@spec PORT-PREC-034: the cuDNN conv and RNN FP32 precision."""
+        return self._cudnn_fp32_precision
+
+    def with_cudnn_fp32_precision(self, value: str) -> "PrecisionPolicy":
+        """This policy with another cuDNN FP32 precision; itself when equal."""
+        if value == self._cudnn_fp32_precision:
+            return self
+        return PrecisionPolicy(
+            self._mapping,
+            allow_sub_fp32_recurrent=self._allow_sub_fp32_recurrent,
+            cudnn_fp32_precision=value,
+        )
+
+    @property
     def content_hash(self) -> str:
-        """Full canonical mapping digest used in run provenance."""
+        """@spec PORT-PREC-034: canonical digest used in run provenance.
+
+        The canonical schema is ``{"cudnn_fp32_precision": <value>,
+        "tensor_dtypes": <mapping>}`` serialized with sorted keys, compact
+        separators and ASCII, so the harness can repeat it byte for byte.
+        """
         canonical = json.dumps(
-            {key: self._mapping[key] for key in sorted(self._mapping)},
+            {
+                "tensor_dtypes": dict(self._mapping),
+                "cudnn_fp32_precision": self._cudnn_fp32_precision,
+            },
+            sort_keys=True,
             separators=(",", ":"),
             ensure_ascii=True,
         )
@@ -146,24 +200,113 @@ FP16_ENCODER_EXPERIMENT: Final = PrecisionPolicy(
 
 
 def resolve_precision_policy(hf_config: object) -> PrecisionPolicy:
-    """@spec PORT-PREC-009, PORT-PREC-013: resolve the startup-only selector.
+    """@spec PORT-PREC-009, PORT-PREC-013, PORT-PREC-034: resolve the
+    startup-only selectors.
 
     The effective HF configuration already includes stage-local overrides.
     Keep omission, null and explicit float32 byte-identical to the bring-up
     policy; public selector spellings do not alias the internal dtype names.
+    An omitted ``cudnn_fp32_precision`` and an explicit ``"ieee"`` give the
+    same policy object.
     """
+    cudnn_fp32_precision = resolve_cudnn_fp32_precision(hf_config)
     selection = getattr(hf_config, "experimental_encoder_compute_dtype", None)
+    base: PrecisionPolicy | None = None
     if selection is None:
-        return FP32_BRINGUP
-    if isinstance(selection, str):
+        base = FP32_BRINGUP
+    elif isinstance(selection, str):
         if selection == "float32":
-            return FP32_BRINGUP
-        if selection == "float16":
-            return FP16_ENCODER_EXPERIMENT
-    raise ValueError(
-        "experimental_encoder_compute_dtype must be None (null), 'float32' or "
-        f"'float16'; got {selection!r}"
+            base = FP32_BRINGUP
+        elif selection == "float16":
+            base = FP16_ENCODER_EXPERIMENT
+    if base is None:
+        raise ValueError(
+            "experimental_encoder_compute_dtype must be None (null), 'float32' or "
+            f"'float16'; got {selection!r}"
+        )
+    if cudnn_fp32_precision == base.cudnn_fp32_precision:
+        return base
+    return _with_cudnn(base, cudnn_fp32_precision)
+
+
+_VARIANTS: dict[tuple[int, str], PrecisionPolicy] = {}
+
+
+def _with_cudnn(base: PrecisionPolicy, value: str) -> PrecisionPolicy:
+    """One policy object per (named policy, value), so repeated resolution
+    returns the same object."""
+    key = (id(base), value)
+    variant = _VARIANTS.get(key)
+    if variant is None:
+        variant = _VARIANTS[key] = base.with_cudnn_fp32_precision(value)
+    return variant
+
+
+def cudnn_fp32_precision_errors(hf_config: object) -> list[str]:
+    """@spec PORT-PREC-034: the configuration hook's pure check.
+
+    Reads the configuration only; changes no configuration value and no
+    process setting. Omitted is accepted; null, a non-string and any string
+    other than ``"ieee"`` or ``"tf32"`` are refused.
+    """
+    value = getattr(hf_config, CUDNN_FP32_PRECISION_KEY, _ABSENT)
+    if value is _ABSENT:
+        return []
+    try:
+        _check_cudnn_fp32_precision(value)
+    except ValueError as error:
+        return [str(error)]
+    return []
+
+
+def resolve_cudnn_fp32_precision(hf_config: object) -> str:
+    """@spec PORT-PREC-034: the configured value, ``"ieee"`` when omitted."""
+    value = getattr(hf_config, CUDNN_FP32_PRECISION_KEY, _ABSENT)
+    if value is _ABSENT:
+        return DEFAULT_CUDNN_FP32_PRECISION
+    _check_cudnn_fp32_precision(value)
+    return value
+
+
+def cudnn_fp32_flags() -> tuple[tuple[str, str], ...]:
+    """The cuDNN conv and RNN FP32 precision settings, read through the
+    per-operation getters only (the legacy aggregate getter raises once the
+    per-operation values are set)."""
+    cudnn = torch.backends.cudnn
+    return (
+        (CUDNN_FP32_PRECISION_SETTINGS[0], cudnn.conv.fp32_precision),
+        (CUDNN_FP32_PRECISION_SETTINGS[1], cudnn.rnn.fp32_precision),
     )
+
+
+def apply_cudnn_fp32_precision(
+    policy: PrecisionPolicy, *, batch_invariant: bool
+) -> None:
+    """@spec PORT-PREC-034: set the policy's cuDNN FP32 precision.
+
+    In order: refuse ``"tf32"`` under batch-invariant mode before any setting
+    changes; set the conv and RNN settings through the per-operation API only
+    (never the legacy ``allow_tf32`` setters); read both back and refuse a
+    mismatch. The settings are process-wide; the worker hosts one model.
+    """
+    value = policy.cudnn_fp32_precision
+    if batch_invariant and value != "ieee":
+        raise ValueError(
+            f"{_refusal(value)} with batch-invariant mode "
+            "(VLLM_BATCH_INVARIANT=1), which requires IEEE FP32 cuDNN "
+            f"convolutions: remove {CUDNN_FP32_PRECISION_KEY} or set it to "
+            "'ieee'"
+        )
+    cudnn = torch.backends.cudnn
+    cudnn.conv.fp32_precision = value
+    cudnn.rnn.fp32_precision = value
+    for setting, actual in cudnn_fp32_flags():
+        if actual != value:
+            raise RuntimeError(
+                f"{setting} reads back {actual!r} after it was set to "
+                f"{value!r}; the model's cuDNN FP32 precision "
+                f"({CUDNN_FP32_PRECISION_KEY}) did not take effect"
+            )
 
 
 BF16_COMPUTE: Final = PrecisionPolicy(
@@ -177,7 +320,7 @@ BF16_COMPUTE: Final = PrecisionPolicy(
         # Frontend tails stay fp32 under reduced compute: they are the
         # golden input boundary (adding this key restamps this
         # policy's content-hash identifier; only FP32_BRINGUP's id is
-        # pinned by value, and its mapping is unchanged).
+        # pinned by value).
         "frontend_state": "fp32",
     }
 )

@@ -47,7 +47,10 @@ from vllm_nemotron_asr_streaming.nemotron_asr.encoder import (
     StreamingCaches,
     stream_step,
 )
-from vllm_nemotron_asr_streaming.nemotron_asr.precision import FP32_BRINGUP
+from vllm_nemotron_asr_streaming.nemotron_asr.precision import (
+    FP32_BRINGUP,
+    cudnn_fp32_flags,
+)
 from vllm_nemotron_asr_streaming.nemotron_asr.profiling import phase
 
 logger = logging.getLogger(__name__)
@@ -1910,12 +1913,14 @@ class ResolvedEncoderExecution:
             receipt["capture_sizes"] = list(self.warmup_populations)
         if self._memory_diagnostics:
             receipt["memory_diagnostics"] = list(self._memory_diagnostics)
-        if (
-            self._core is not None
-            and getattr(self._core.policy, "encoder_compute_override", None) == "fp16"
-        ):
+        if self._core is not None:
+            # @spec PORT-PREC-034: every policy, with the effective cuDNN FP32
+            # precision settings read now.
             receipt["precision_policy"] = self._core.policy.identifier
             receipt["precision_policy_hash"] = self._core.policy.content_hash
+            for setting, value in cudnn_fp32_flags():
+                name = setting.removeprefix("torch.backends.").replace(".", "_")
+                receipt[name] = value
         return self._batch_invariant_mode.readiness_receipt(receipt)
 
 

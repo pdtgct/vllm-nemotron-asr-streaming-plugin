@@ -288,7 +288,9 @@ The configuration hook runs twice during startup:
   A default `max_tokens` from the generation configuration is accepted: core applies no token
   limit to an input-driven stream (PSTATE-DECL-027). It logs each language
   that complete-file transcription cannot map (several distinct rows, no locale named for the
-  language itself, and no `language_locales` entry). On a configuration it accepts, it then sets
+  language itself, and no `language_locales` entry). It refuses a `cudnn_fp32_precision` other
+  than `"ieee"` or `"tf32"` (null and non-strings included; Implementation notes, Precision) with
+  a pure check that changes no process setting. On a configuration it accepts, it then sets
   the multimodal processor cache's size to 0 (Engine settings, Multimodal processor cache).
 - `verify_and_update_config(vllm_config)` runs once while the engine configuration is resolved,
   after `verify_and_update_model_config`, and refuses the engine settings below. It also calls the
@@ -923,7 +925,7 @@ segment graph.
 | `capture_cudagraphs(profile_only=True)` | Runs only when core's graph-memory estimate runs, over core's minimal profiling KV cache and into the estimate's throwaway pool. Captures the segment graphs for the server's geometry, then the transaction-graph part; with transaction graphs off, it ends with the charged margin. Logs the capture line. |
 | `clear_cudagraphs()` | Releases every segment graph and its buffers, after the transaction-graph part, and, with transaction graphs off, the margin the profiling capture created (with them on, the transaction-graph part releases it); keeps the profiling figures as host integers. Core calls it also when the profiling capture raised or was never reached, so it tolerates nothing captured. Core also clears every registered static graph wrapper after the estimate, so no profiling entry survives either way. The model state also drops the state layer's views (State-slot access, View lifetime), whether or not anything was captured. |
 | `capture_cudagraphs(profile_only=False)` | The serving capture: rebuilds the segment graphs by the same procedure, into core's global graph pool, then the transaction-graph part; then the memory comparison. Logs the capture line. |
-| `post_warmup()` | Before the worker serves: every expected segment-graph entry holds its graph; then the transaction-graph verification. The segment-graph check allocates nothing; neither part allocates device memory or replays a graph. Under `--enforce-eager` it makes the same segment-graph check. |
+| `post_warmup()` | Before the worker serves: every expected segment-graph entry holds its graph, and `torch.backends.cudnn.conv.fp32_precision` and `torch.backends.cudnn.rnn.fp32_precision` equal their values when the segment graphs were captured; then the transaction-graph verification. The segment-graph check allocates nothing; neither part allocates device memory or replays a graph. Under `--enforce-eager` it makes the same segment-graph check. |
 | `shutdown()` | Releases every segment graph and binding-owned buffer; tolerates a model state whose initialization did not complete. |
 
 A serving capture is *attempted* once a serving call has passed every check at its entry (the
@@ -1789,7 +1791,22 @@ adding it here and to the import-time check.
   rule of runner configurations (Runner configurations), which the configuration hook, the model
   state's construction and model construction call; no other module judges a runner mode.
 - **Precision.** The supported deployment runs at float32 (`--dtype float32`); the model's
-  precision check at load refuses any other dtype.
+  precision check at load refuses any other dtype. vLLM's worker sets FP32 matmuls to IEEE
+  (`"highest"`), while torch leaves cuDNN convolutions and RNNs permitting TF32, so the model sets
+  `torch.backends.cudnn.conv.fp32_precision` and `torch.backends.cudnn.rnn.fp32_precision` itself,
+  from the model configuration value `cudnn_fp32_precision` (`--hf-overrides`): `"ieee"` (the
+  default when omitted) or `"tf32"`; any other value, null or a non-string is refused with
+  "cudnn_fp32_precision=<value> is not supported for this model", in the configuration hook and
+  again in the constructor. The constructor applies the value right after it resolves the
+  precision policy, before any execution arm is built or weights load: it refuses `"tf32"` under
+  batch-invariant mode before either setting changes, sets both settings through the
+  per-operation API (never the legacy `allow_tf32` setters) and reads both back. After the core
+  binds batch-invariant mode, it logs the effective reduced-precision settings once at INFO. The
+  settings are process-wide; the worker hosts one model and the model owns these two. The value is
+  part of the precision policy's identity (its content hash), and the encoder readiness receipt
+  records the policy, its hash and both settings. `post_warmup()` refuses readiness when either
+  setting differs from its value at the segment-graph capture (REG-MEM-025); with transaction
+  graphs on, TXG-CAP-016 compares them on every call.
 
 ## Decisions & Alternatives
 

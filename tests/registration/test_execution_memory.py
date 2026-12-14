@@ -3816,6 +3816,42 @@ def test_post_warmup_verifies_every_segment_graph_without_replaying(
     env.state.post_warmup()
 
 
+@pytest.mark.parametrize(
+    "flag",
+    [
+        "torch.backends.cudnn.conv.fp32_precision",
+        "torch.backends.cudnn.rnn.fp32_precision",
+    ],
+)
+@pytest.mark.parametrize("runner", ["enforce-eager", "hook"])
+# @spec REG-MEM-025, PORT-PREC-034
+def test_post_warmup_refuses_a_cudnn_precision_changed_since_capture(
+    build, hook, runner, flag
+):
+    """The segment graphs were captured under the model's cuDNN FP32
+    precision; a later change in the process refuses readiness, naming the
+    setting and both values, and replays nothing."""
+    env = hook() if runner == "hook" else build(arm="default")
+    if runner == "hook":
+        _startup(env)
+    else:
+        env.runner.profile_run(core_embeds=False)
+    env.state.post_warmup()
+    owner = torch.backends.cudnn.conv if ".conv." in flag else torch.backends.cudnn.rnn
+    captured = owner.fp32_precision
+    assert captured == "ieee"
+    replays = len(env.graphs.replays)
+    owner.fp32_precision = "tf32"
+    error = h.call_with(env.state.post_warmup)
+    assert error is not None, "post_warmup accepted a changed cuDNN precision"
+    message = str(error)
+    assert flag in message, message
+    assert "'ieee'" in message and "'tf32'" in message, message
+    assert len(env.graphs.replays) == replays
+    owner.fp32_precision = captured
+    env.state.post_warmup()
+
+
 # @spec REG-MEM-025
 def test_post_warmup_before_the_serving_capture_is_refused(hook):
     env = hook()
