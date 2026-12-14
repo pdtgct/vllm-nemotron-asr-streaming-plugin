@@ -5,6 +5,10 @@ The ``gpu`` modules run only on a CUDA device, so a missing harness method
 would surface only there. These checks read those modules' source and
 require every name they use on ``support.txg_gpu`` (the module, ``GpuEnv``
 and ``Driver``) to exist. They test the harness, not a spec.
+
+The harness has no file, echo, park or cached-replay machinery: core delivers
+every stream unit as a new request, one per step, and the output ring slot is
+the only report of a step.
 """
 
 from __future__ import annotations
@@ -51,6 +55,14 @@ def test_gpu_modules_exist():
     assert GPU_MODULES
 
 
+def test_the_harness_has_no_removed_machinery():
+    """No commit sink, file driver or park scheduling remains."""
+    for name in ("RecordingSink", "ProxySink", "ProxyReservation"):
+        assert not hasattr(g, name), name
+    for name in ("add_file", "until_parked", "lockstep", "special", "parked"):
+        assert not hasattr(g.Driver, name), name
+
+
 @pytest.mark.parametrize("module", GPU_MODULES, ids=lambda p: p.name)
 def test_every_module_level_harness_name_exists(module):
     for node in ast.walk(ast.parse(module.read_text())):
@@ -86,14 +98,5 @@ def test_methods_the_tests_call_are_methods():
         "counters",
     ):
         assert callable(getattr(g.GpuEnv, name, None)), name
-    for name in (
-        "step",
-        "run",
-        "until_parked",
-        "lockstep",
-        "special",
-        "add_stream",
-        "add_file",
-        "parked",
-    ):
+    for name in ("step", "run", "add_stream"):
         assert callable(getattr(g.Driver, name, None)), name

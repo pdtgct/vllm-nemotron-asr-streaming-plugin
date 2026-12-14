@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Document statements the registration specs require (REG-DOC-001 to
-REG-DOC-005, REG-ENG-007, REG-ENG-010). Text checks only: each looks for one
+REG-DOC-008, REG-ENG-007, REG-ENG-010). Text checks only: each looks for one
 passage (a paragraph or a list item) that carries every element of the
 required statement in the document that owns it, or reads the README's serve
 command. The README owns the overview, the build definitions, the serve
@@ -26,6 +26,11 @@ def manual(repo_root) -> str:
 
 
 @pytest.fixture
+def quickstart(repo_root) -> str:
+    return (repo_root / "docs" / "quickstart.md").read_text()
+
+
+@pytest.fixture
 def evidence(repo_root) -> str:
     path = repo_root / "docs" / "evidence.md"
     assert path.exists(), "docs/evidence.md does not exist"
@@ -43,6 +48,17 @@ def find(text: str, *needles: str) -> list[str]:
     return [p for p in passages(text) if all(n.lower() in p.lower() for n in needles)]
 
 
+def qualification(text: str, *needles: str) -> list[str]:
+    """Passages that state the factory is qualified (the whole word,
+    never "unqualified") and carry every needle."""
+    return [
+        p
+        for p in find(text, "factory", *needles)
+        if re.search(r"\bqualified\b", p, re.I)
+        and not re.search(r"unqualified|not qualified", p, re.I)
+    ]
+
+
 def section(text: str, title: str) -> str:
     match = re.search(rf"^## {re.escape(title)}\n(.*?)(?=^## |\Z)", text, re.S | re.M)
     assert match, f"the document has no '{title}' section"
@@ -51,12 +67,108 @@ def section(text: str, title: str) -> str:
 
 # @spec REG-DOC-001
 def test_readme_defines_stage_1(readme):
+    """Stage 1 is ``pdtgct/vllm`` at ``9503e3b878`` alone: RFC 1's state
+    layer with vllm#67583's model-state hooks and the state-group layout
+    accessor."""
     assert find(
-        readme, "stage 1", "main", "67374", "67375", "67583", "67144", "67151"
+        readme,
+        "stage 1",
+        "pdtgct/vllm",
+        "9503e3b878",
+        "alone",
+        "state layer",
+        "67583",
+        "ModelState.state_group_layouts",
     ), (
-        "no passage defines stage 1 as upstream main with vllm#67374, #67375, "
-        "#67583, #67144 and #67151"
+        "no passage defines stage 1 as pdtgct/vllm at 9503e3b878 alone, with "
+        "RFC 1's state layer, vllm#67583's hooks and the state-group layout accessor"
     )
+
+
+# @spec REG-DOC-001, REG-DOC-003
+def test_readme_says_stage_1_carries_neither_stt_fix_so_the_limits_apply(readme):
+    assert find(readme, "neither", "67144", "67151", "limits"), (
+        "no passage states that stage 1 carries neither vllm#67144 nor #67151 and "
+        "that the limits of a core without them therefore apply"
+    )
+
+
+# @spec REG-DOC-001
+def test_readme_defines_stage_2_with_its_commit(readme):
+    assert find(readme, "stage 2", "bd06e77e05", "stage 1", "65546", "67294"), (
+        "no passage defines stage 2 as stage 1 plus RFC 2 (#65546, #67294) at "
+        "commit bd06e77e05"
+    )
+    assert find(
+        readme, "bd06e77e05", "65546", "merged upstream", "33d6db79bc", "67294"
+    ), "the stage 2 definition does not state that #65546 is merged upstream"
+    assert find(readme, "bd06e77e05", "without", "/health_generate"), (
+        "the stage 2 definition does not exclude #67294's /health_generate changes"
+    )
+
+
+# @spec REG-DOC-001
+def test_readme_separates_pin_historical_record_and_current_qualification(readme):
+    """Three things, kept apart: the current pin (v0.5.0rc1 at 6cd0a5c), the
+    historical record (5f1ca15 with v0.4.0b4, 2026-12-08) and the current
+    pair's tier 1 qualification; the GPU rounds are historical."""
+    assert find(
+        readme,
+        "factory",
+        "v0.5.0rc1",
+        "6cd0a5c",
+        "current compatibility pin",
+        "qualified for that pair by tier 1",
+        "no GPU round",
+        "v0.4.0b4",
+        "5f1ca15",
+        "2026-12-08",
+        "historical",
+    ), (
+        "no passage separates the current pin, the current pair's tier 1 "
+        "qualification and the historical 2026-12-08 record"
+    )
+
+
+# @spec REG-DOC-001
+def test_readme_states_which_stage_2_routes_have_no_record(readme):
+    covered = [
+        p
+        for p in find(
+            readme,
+            "exercised",
+            "`StreamingRecognize`",
+            "Riva Realtime WebSocket",
+            "file route",
+            "mixed concurrent traffic",
+            "shutdown with open streams",
+            "no stage 2 record",
+        )
+        if re.search(r"`Recognize`", p)
+    ]
+    assert covered, (
+        "no passage states the stage 2 round's coverage (`StreamingRecognize` and "
+        "`Recognize`) and the routes without a stage 2 record (Riva Realtime "
+        "WebSocket, file route, mixed concurrent traffic, shutdown with open streams)"
+    )
+    assert not find(readme, "Riva Realtime WebSocket", "qualified"), (
+        "a passage pairs the Riva Realtime WebSocket with qualification"
+    )
+
+
+# @spec REG-DOC-001
+def test_readme_names_neither_state_pool_draft_as_part_of_a_build(readme):
+    """vllm#67374 and #67375 are the drafts the state layer replaces: no
+    passage that defines stage 1 or stage 2 names them."""
+    defining = [
+        p
+        for p in passages(readme)
+        if re.search(r"\bstage [12]\b", p, re.I)
+        and re.search(r"\bstage [12]\b[^.]*\b(is|adds|plus)\b", p, re.I)
+    ]
+    assert defining, "no passage defines a build"
+    bad = [p for p in defining if "67374" in p or "67375" in p]
+    assert not bad, "a build definition names #67374 or #67375:\n" + "\n".join(bad)
 
 
 # @spec REG-DOC-001
@@ -76,32 +188,49 @@ def claims(evidence: str) -> list[str]:
     return [p.lstrip("- ") for p in passages(evidence) if CLAIM.match(p.lstrip("- "))]
 
 
+def historical_builds(evidence: str) -> list[str]:
+    """The builds the evidence's Builds section marks historical: the name
+    that opens each list item reading ``<name> (historical...``."""
+    names = re.findall(r"^- ([^(\n]+?) \(historical", section(evidence, "Builds"), re.M)
+    return [name.strip().lower() for name in names]
+
+
+def marked_historical(claim: str, evidence: str) -> bool:
+    """A claim is marked historical when it says so or names a build the
+    Builds section marks historical."""
+    text = claim.lower()
+    return "historical" in text or any(b in text for b in historical_builds(evidence))
+
+
 # @spec REG-DOC-002
 def test_every_acceptance_claim_names_its_tier_build_and_revisions(evidence):
     found = claims(evidence)
     assert found, "docs/evidence.md has no acceptance claim"
     bad = []
     for claim in found:
-        historical = "historical" in claim.lower()
         names_build = re.search(r"stage [12]\b", claim, re.I) is not None
         names_revision = re.search(r"\b[0-9a-f]{7,40}\b", claim) is not None
         if not re.search(r"\btier \d", claim, re.I):
             bad.append(f"no tier: {claim}")
         elif not names_revision:
             bad.append(f"no source revision: {claim}")
-        elif not (names_build or historical):
+        elif not (names_build or marked_historical(claim, evidence)):
             bad.append(f"neither a stage 1/2 build nor marked historical: {claim}")
     assert not bad, "\n".join(bad)
 
 
 # @spec REG-DOC-002
-def test_claims_from_the_superseded_integration_build_are_marked_historical(evidence):
-    """Evidence gathered on the earlier RFC 1 + RFC 2 integration build is
-    historical; it is not a claim about stage 1 or stage 2."""
+def test_claims_from_earlier_builds_are_marked_historical(evidence):
+    """Evidence gathered on an earlier build (the state-pool build, the
+    RFC 1 + RFC 2 integration build) is historical: each such claim says so
+    or names a build that the Builds section marks historical."""
+    assert "state-pool build" in historical_builds(evidence), historical_builds(
+        evidence
+    )
     for claim in claims(evidence):
         if re.search(r"stage [12]\b", claim, re.I):
             continue
-        assert "historical" in claim.lower(), claim
+        assert marked_historical(claim, evidence), claim
 
 
 # @spec REG-DOC-002
@@ -149,14 +278,19 @@ def test_readme_names_the_complete_audio_work_and_how_this_plugin_differs(readme
 
 
 # @spec REG-DOC-005
-def test_readme_lists_the_rfcs_and_their_prs_as_unmerged(readme):
+def test_readme_lists_the_rfcs_and_their_prs_with_merge_status(readme):
     for number in ("65543", "65545", "9848"):
         assert number in readme, f"RFC issue {number} missing"
-    for number in ("67374", "67375", "67583", "65546", "67294", "65549", "9849"):
+    assert "pstate-impl-20261122" in readme, "RFC 1's state-layer implementation"
+    for number in ("67583", "65546", "67294", "65549", "9849"):
         assert number in readme, f"PR {number} missing"
-    assert find(readme, "RFC", "under review", "merged"), (
-        "no passage says the RFCs are under review and nothing is merged"
+    assert find(
+        readme, "RFCs", "under review", "65546", "merged upstream", "33d6db79bc"
+    ), "no passage says the RFCs are under review and #65546 is merged upstream"
+    assert find(readme, "every other pull request", "not merged"), (
+        "no passage says the other listed pull requests are not merged"
     )
+    assert not find(readme, "none is merged"), "a blanket 'none is merged' remains"
 
 
 # @spec REG-DOC-005
@@ -178,61 +312,6 @@ def test_manual_states_the_unguarded_core_risks_of_vllm_67151(manual):
     )
 
 
-FIGURE = re.compile(r"\d[\d,.]*\s*(%|ms\b|s\b|MiB\b|GiB\b)")
-
-
-# @spec REG-DOC-004
-def test_readme_states_expected_performance_and_links_the_evidence(readme):
-    body = section(readme, "Expected performance")
-    assert "docs/evidence.md" in body, "the section does not link docs/evidence.md"
-    assert FIGURE.search(body), "the section states no measured figure"
-
-
-# @spec REG-DOC-004
-def test_every_readme_performance_figure_names_its_condition(readme):
-    """Each passage with a measured figure names its tier, build and GPU, or
-    links the docs/evidence.md entry that does."""
-    bad = []
-    for passage in passages(section(readme, "Expected performance")):
-        if not FIGURE.search(passage):
-            continue
-        linked = re.search(r"docs/evidence\.md#[a-z0-9-]+", passage) is not None
-        named = all(
-            re.search(q, passage, re.I) for q in (r"\btier \d", r"stage [12]\b", r"A40")
-        )
-        if not (linked or named):
-            bad.append(passage)
-    assert not bad, "figures without their condition:\n" + "\n".join(bad)
-
-
-# @spec REG-DOC-005
-def test_readme_names_the_complete_audio_work_and_how_this_plugin_differs(readme):
-    assert find(readme, "59827", "Sohaib-Ahmed21/vllm-nemotron-asr-plugin"), (
-        "no passage names vllm#59827 and the offline plugin's repository"
-    )
-    assert find(readme, "59827", "complete", "stream"), (
-        "no passage says #59827 serves complete audio and this plugin adds streaming"
-    )
-
-
-# @spec REG-DOC-005
-def test_readme_lists_the_rfcs_and_their_prs_as_unmerged(readme):
-    for number in ("65543", "65545", "9848"):
-        assert number in readme, f"RFC issue {number} missing"
-    for number in ("67374", "67375", "67583", "65546", "67294", "65549", "9849"):
-        assert number in readme, f"PR {number} missing"
-    assert find(readme, "RFC", "under review", "merged"), (
-        "no passage says the RFCs are under review and nothing is merged"
-    )
-
-
-# @spec REG-DOC-005
-def test_readme_says_what_the_frontend_serves(readme):
-    assert find(
-        readme, "vllm-riva-frontend", "StreamingRecognize", "Recognize", "file"
-    ), "no passage says the frontend serves streams and files"
-
-
 # @spec REG-DOC-003
 def test_manual_states_the_partial_text_endings_without_67144_and_67151(manual):
     assert find(manual, "67144", "error", "abort", "partial text", "200"), (
@@ -243,6 +322,126 @@ def test_manual_states_the_partial_text_endings_without_67144_and_67151(manual):
         "no passage states that without vllm#67151 a file ending in a "
         "server-caused length returns partial text with HTTP 200"
     )
+
+
+# @spec REG-DOC-003
+def test_manual_limits_state_how_stage_1_realtime_refuses_a_stream(manual):
+    """On stage 1, core's ``/v1/realtime`` sends ``session.created`` when it
+    accepts the connection, so a stream core cannot admit (``active_limit``
+    or ``engine_paused``) is refused only at the first commit, as an
+    ``error`` event with ``code`` ``processing_error`` naming the reason."""
+    limits = section(manual, "Limits and the support boundary")
+    assert find(
+        limits,
+        "session.created",
+        "first commit",
+        "error",
+        "processing_error",
+        "active_limit",
+        "engine_paused",
+    ), (
+        "the Limits section has no passage stating that stage 1's /v1/realtime "
+        "refuses a stream it cannot admit (active_limit or engine_paused) only at "
+        "the first commit, as an error event with code processing_error naming "
+        "the reason"
+    )
+
+
+# @spec REG-DOC-006
+def test_manual_builds_section_gives_each_build_with_its_commit(manual):
+    builds = section(manual, "Builds and compatibility")
+    stage_1 = [p for p in passages(builds) if re.search(r"stage 1", p, re.I)]
+    assert any("9503e3b878" in p and "state_group_layouts" in p for p in stage_1), (
+        "the stage 1 build is not given with its commit"
+    )
+    rows = [line for line in builds.splitlines() if line.startswith("| Stage 2")]
+    assert rows, "the stage 2 build is not given"
+    assert "bd06e77e058fc7baf019087e119d9a5b37551423" in rows[0], rows[0]
+    assert "33d6db79bc" in rows[0] and "merged upstream" in rows[0], rows[0]
+    assert "/health_generate" in rows[0] and "without" in rows[0], rows[0]
+    assert find(builds, "stage 2", "stage 1", "65546", "67294", "frontend"), (
+        "the stage 2 build is not defined as stage 1 plus RFC 2 and a frontend"
+    )
+
+
+# @spec REG-DOC-006
+def test_manual_builds_section_separates_pin_historical_record_and_qualification(
+    manual,
+):
+    builds = section(manual, "Builds and compatibility")
+    assert find(
+        builds,
+        "factory",
+        "v0.5.0rc1",
+        "6cd0a5c",
+        "current compatibility pin",
+        "qualified for the pair",
+        "tier 1 on CPU",
+        "no GPU round",
+        "historical qualification record",
+        "v0.4.0b4",
+        "5f1ca15",
+        "2026-12-08",
+    ), (
+        "the builds section does not separate the current pin, the current "
+        "pair's tier 1 qualification and the historical 2026-12-08 record"
+    )
+
+
+# @spec REG-DOC-006
+def test_manual_install_offers_no_historical_core_with_the_release_plugin(manual):
+    install = section(manual, "Installation")
+    assert "to reproduce the recorded measurements" not in install
+    assert install.count("git checkout ") == 1, "one core checkout only"
+
+
+# @spec SESS-FAC-008
+def test_evidence_records_tier_1_for_the_current_pair(evidence):
+    record = section(evidence, "Tier 1 on plugin `v0.2.0rc1` with frontend `v0.5.0rc1`")
+    assert "6cd0a5c9e22971b560363959ed207922e72bcd7b" in record
+    assert find(record, "Achieved", "tier 1", "SESS-FAC-007", "none skipped")
+    assert find(record, "GPU rounds", "historical")
+
+
+# @spec REG-DOC-006
+def test_manual_installs_the_plugin_at_the_release_tag(manual):
+    tag = "v0.2.0rc1"
+    install = section(manual, "Installation")
+    assert f"vllm-nemotron-asr-streaming-plugin.git@{tag}" in install, (
+        "the installation does not pin the plugin at the release tag"
+    )
+    assert "plugin.git@main" not in manual, "the manual installs the plugin from main"
+
+
+# @spec REG-DOC-006
+def test_quickstart_installs_the_plugin_at_the_release_tag(quickstart):
+    tag = "v0.2.0rc1"
+    assert f"vllm-nemotron-asr-streaming-plugin.git@{tag}" in quickstart, (
+        "the quick start's install command does not pin the plugin release tag"
+    )
+    assert "plugin.git@main" not in quickstart, "the quick start installs from main"
+    rows = [ln for ln in quickstart.splitlines() if ln.startswith("| This plugin")]
+    assert rows and tag in rows[0], "the revision table does not name the release tag"
+
+
+# @spec REG-DOC-006
+def test_manual_opening_names_the_release_and_its_core(manual):
+    opening = manual.split("\n## ", 1)[0]
+    assert "v0.2.0rc1" in opening
+    assert "19abffca4fda2491040886167d8d3e03f100d191" in opening
+    assert "at `main`" not in opening
+
+
+# @spec REG-DOC-006, REG-002
+def test_manual_startup_failure_entry_gives_the_core_checks_message(manual):
+    builds = section(manual, "Builds and compatibility")
+    message = (
+        "requires a vLLM build with RFC 1's state layer and vllm#67583's "
+        "model-state hooks"
+    )
+    assert any(
+        "register()" in line and message in line for line in builds.splitlines()
+    ), "no startup-failure entry gives register()'s refusal with its message"
 
 
 # --------------------------------------------------------------------------
@@ -275,20 +474,26 @@ def test_readme_serve_command_shows_every_required_flag(readme):
     ):
         assert flag in command, f"{flag} missing from: {command}"
     assert flag_value(command, "--max-model-len") == "77000", command
-    max_num_seqs = flag_value(command, "--max-num-seqs")
-    assert max_num_seqs is not None and max_num_seqs.isdigit(), command
+    assert flag_value(command, "--max-num-seqs") == "64", command
 
 
 # @spec REG-ENG-007
-def test_readme_serve_command_uses_exactly_one_runner_configuration(readme):
-    """``--enforce-eager``, or the hook configuration's flags; not both and not
-    neither. Until the hook configuration meets tier 2, the design keeps
-    ``--enforce-eager``."""
+def test_readme_serve_command_sets_no_runner_or_scheduling_flag(readme):
+    """The plain command: no runner flag and no scheduling flag, so core's
+    defaults apply (the hook configuration's segment graphs, REG-ENG-012, and
+    asynchronous scheduling). ``--enforce-eager`` is a reference configuration
+    the manual documents, never the default."""
     command = serve_command(readme)
-    eager = "--enforce-eager" in command
-    hook = "-cc.cudagraph_mode none" in command or "cudagraph_mode" in command
-    hook = hook and ("-cc.mode none" in command or "-O0" in command)
-    assert eager != hook, command
+    for flag in (
+        "--enforce-eager",
+        "--compilation-config",
+        "--no-async-scheduling",
+        "--async-scheduling",
+    ):
+        assert flag not in command, f"{flag} in: {command}"
+    # Any ``-cc`` form (``-cc.x``, ``-cc {}``, ``-cc=...``) or ``-O<n>`` level.
+    assert not re.search(r"(?<![\w-])-cc(?![\w-])|(?<![\w-])-cc\.", command), command
+    assert not re.search(r"(?<![\w-])-O\s*=?\s*\d", command), command
 
 
 # @spec REG-ENG-007
@@ -301,15 +506,41 @@ def test_readme_serve_command_serves_the_defaults(readme):
         "supported_num_lookahead_tokens",
         "encoder_execution_arm",
         "decode_dispatch_arm",
-        "chunk_bucket_graph_populations",
     ):
         assert key not in command, f"{key} in: {command}"
 
 
 # @spec REG-ENG-007
+def test_readme_serve_command_sets_no_multimodal_processor_cache_size(readme):
+    """The plugin sets the size itself (REG-ENG-037), so the command does not."""
+    command = serve_command(readme)
+    assert "--mm-processor-cache-gb" not in command, command
+    assert "mm_processor_cache_gb" not in command, command
+
+
+# @spec REG-ENG-039
+def test_readme_says_the_plugin_turns_the_multimodal_processor_cache_off(readme):
+    assert find(
+        section(readme, "Serve"),
+        "multimodal processor cache",
+        "off",
+        "--mm-processor-cache-gb",
+        "no effect",
+        "repeated multimodal item",
+        "streaming audio",
+        "IPC reuse",
+    ), (
+        "no passage beside the serve command states that the plugin turns the "
+        "multimodal processor cache off, that --mm-processor-cache-gb has no "
+        "effect, why, and that no processor or IPC reuse occurs"
+    )
+
+
+# @spec REG-ENG-007
 def test_readme_serve_command_turns_on_no_refused_setting(readme):
-    """``--no-async-scheduling`` and ``--no-enable-prefix-caching`` may be
-    omitted (core resolves both off for this model); nothing turns on a
+    """``--no-enable-prefix-caching`` may be omitted (core resolves it off for
+    this model); an unset ``--async-scheduling`` resolves to asynchronous
+    scheduling (on), which the plugin accepts; nothing turns on a
     setting REG-ENG-001 to REG-ENG-005 refuses."""
     command = serve_command(readme)
     for refused in (
@@ -330,17 +561,37 @@ def test_readme_serve_command_turns_on_no_refused_setting(readme):
 
 
 # @spec REG-ENG-007
-def test_readme_marks_an_unverified_max_num_seqs_as_interim(readme):
-    """The ``--max-num-seqs`` value is either one tier 2 verified (a passage
-    naming tier 2 and the value) or the interim value of the unpublished A40
-    measurement, marked so."""
+def test_readme_serve_command_leaves_chunked_prefill_and_the_budget_to_core(readme):
+    """The command sets neither chunked-prefill flag nor a token budget: core
+    resolves both (REG-ENG-034)."""
+    command = serve_command(readme)
+    for flag in (
+        "--enable-chunked-prefill",
+        "--no-enable-chunked-prefill",
+        "--max-num-batched-tokens",
+    ):
+        assert flag not in command, f"{flag} in: {command}"
+
+
+# @spec REG-ENG-007
+def test_readme_names_the_verified_max_num_seqs_and_no_interim_value(readme):
+    """The ``--max-num-seqs`` value is the one tier 2's serving checks verified
+    (a passage naming tier 2 and the value); the README marks nothing interim."""
     value = flag_value(serve_command(readme), "--max-num-seqs")
-    assert value is not None
-    verified = find(readme, "--max-num-seqs", "tier 2", value)
-    interim = find(readme, "--max-num-seqs", "interim", "unpublished", value)
-    assert verified or interim, (
-        f"no passage says whether --max-num-seqs {value} met tier 2 or is interim "
-        "and unpublished"
+    assert value == "64"
+    assert find(readme, "--max-num-seqs", "tier 2", value), (
+        f"no passage says tier 2 verified --max-num-seqs {value}"
+    )
+    assert not find(readme, "--max-num-seqs", "interim"), "interim value is retired"
+
+
+# @spec REG-ENG-007
+def test_readme_calls_enforce_eager_a_reference_and_states_no_latency_tier(readme):
+    assert find(readme, "--enforce-eager", "reference configuration"), (
+        "the README does not call --enforce-eager a reference configuration"
+    )
+    assert find(readme, "no latency tier", "asynchronous"), (
+        "the README does not say that no latency tier is met for asynchronous scheduling"
     )
 
 
@@ -395,12 +646,18 @@ def test_manual_says_how_max_model_len_scales_with_the_lookahead(manual):
 
 
 # @spec REG-ENG-010
-def test_manual_says_segment_graph_memory_grows_faster_than_linearly(manual):
+def test_manual_scopes_superlinear_segment_graph_memory_to_enforce_eager(manual):
     assert find_re(
-        manual, r"--max-num-seqs", r"faster than linear|super-?linear|more than linear"
+        manual,
+        r"--enforce-eager",
+        r"--max-num-seqs",
+        r"faster than linear|super-?linear|more than linear",
     ), (
-        "no passage says segment-graph memory grows faster than linearly with "
-        "--max-num-seqs"
+        "no passage says that, under --enforce-eager, segment-graph memory grows "
+        "faster than linearly with --max-num-seqs"
+    )
+    assert find_re(manual, r"about linearly", r"startup"), (
+        "no passage says the serve command's retained memory grows about linearly"
     )
 
 
@@ -417,8 +674,450 @@ def test_manual_names_the_eager_arm_overrides_and_their_runner(manual):
 
 
 # @spec REG-ENG-010
+def test_manual_names_the_compiled_encoder_override_under_the_serve_command(manual):
+    """The override that selects the compiled encoder, said to run under the
+    serve command (no ``--enforce-eager`` needed), and its startup compile of
+    a singleton frame and one batch-dynamic frame."""
+    found = find(manual, '{"encoder_execution_arm": "dense-graphed"}')
+    assert found, "the manual gives no override selecting the compiled encoder"
+    assert find_re(manual, r"compiled", r"serve command", r"--enforce-eager"), (
+        "no passage says the compiled encoder runs under the serve command"
+    )
+    assert find_re(manual, r"singleton frame", r"batch-dynamic frame", r"startup"), (
+        "no passage says the compiled encoder compiles two frames at startup"
+    )
+    assert not find_re(
+        manual, r"compiled[^.]*dense-graphed[^.]*(also )?needs?[^.]*--enforce-eager"
+    ), "the manual still says the compiled encoder needs --enforce-eager"
+
+
+# @spec REG-ENG-010
 def test_manual_says_a_fixed_kv_cache_budget_must_leave_room_for_graphs(manual):
     assert find_re(manual, r"--kv-cache-memory-bytes", r"segment.graph"), (
         "no passage says a fixed --kv-cache-memory-bytes must leave room for the "
         "segment graphs"
     )
+
+
+# --------------------------------------------------------------------------
+# Chunked prefill and the token budget (REG-DOC-007, REG-DOC-008)
+#
+# Each statement is judged by a matcher function; the wording fixtures after
+# the document tests run the same matchers on passages that must and must not
+# count as the statement.
+# --------------------------------------------------------------------------
+
+#: A passage naming chunked prefill, by name or by its flags.
+CHUNKED = r"chunked prefill|--(no-)?enable-chunked-prefill"
+#: Chunked prefill turned on, in a passage's words. ``--no-enable-...`` does
+#: not contain ``--enable-...``.
+CHUNKED_ON = r"chunked prefill (is |stays |left |turned )?on\b|--enable-chunked-prefill"
+#: Chunked prefill turned off, in a passage's words.
+CHUNKED_OFF = (
+    r"chunked prefill (is |was |stays |left |turned )?off\b|without chunked prefill"
+    r"|turn(s|ing|ed)? (chunked prefill off|off chunked prefill)"
+    r"|disabl\w+ chunked prefill|--no-enable-chunked-prefill"
+)
+#: ``max_num_seqs × max_model_len`` in code or flag spelling.
+SEQS_TIMES_LEN = r"max[_-]num[_-]seqs`?\s*(×|x|\*)\s*`?(--)?max[_-]model[_-]len"
+#: Words that deny or withdraw what follows them in a sentence.
+_DENIAL = r"\b(?:not|never|no|off|ignor\w*|regardless|\w+n't)\b"
+
+
+def _within(pattern: str) -> str:
+    """``pattern`` reached within one sentence with no denial on the way."""
+    return rf"(?:(?!{_DENIAL})[^.])*{pattern}"
+
+
+#: Chunked prefill on by default, with no denial between the two.
+ON_BY_DEFAULT = r"chunked prefill" + _within(r"\bon by default")
+#: Rising to ``--max-model-len``.
+RISE = r"\b(?:ris|rais)\w*\b[^.]*--max-model-len"
+#: The unset budget's rise to ``--max-model-len`` named as what does not
+#: happen.
+INSTEAD_OF_RISING = r"\b(instead of|rather than)\b[^.]*" + RISE
+#: The budget core's ``EngineArgs`` resolves for the entry point, device and
+#: performance mode, with none of the three denied.
+CORE_DEFAULT = (
+    r"EngineArgs"
+    + _within(r"entry point")
+    + _within(r"\bdevice")
+    + _within(r"performance mode")
+)
+
+
+def sentences(passage: str) -> list[str]:
+    """A passage's sentences (a period, then a space and a capital, a code
+    span or a bracket, ends one)."""
+    return re.split(r"(?<=[.!?])\s+(?=[A-Z`(\[])", passage)
+
+
+def serving(manual: str) -> str:
+    return section(manual, "Serving configurations")
+
+
+def unset_budget_statements(text: str) -> list[str]:
+    """Passages stating that with chunked prefill on an unset
+    ``--max-num-batched-tokens`` keeps core's ``EngineArgs`` budget for the
+    entry point, device and performance mode, capped at ``max_num_seqs ×
+    max_model_len``, instead of rising to ``--max-model-len``. A passage in
+    which a sentence says the budget rises to ``--max-model-len`` neither as
+    what does not happen nor with chunked prefill off does not count."""
+
+    def rises(sentence: str) -> bool:
+        return bool(
+            re.search(RISE, sentence, re.I)
+            and not re.search(INSTEAD_OF_RISING, sentence, re.I)
+            and not re.search(CHUNKED_OFF, sentence, re.I)
+        )
+
+    return [
+        p
+        for p in find_re(
+            text,
+            r"\bunset\b",
+            CHUNKED_ON,
+            r"--max-num-batched-tokens",
+            CORE_DEFAULT,
+            SEQS_TIMES_LEN,
+            INSTEAD_OF_RISING,
+        )
+        if not any(rises(s) for s in sentences(p))
+    ]
+
+
+MEMORY_FIGURE = re.compile(r"\d[\d,.]*\s*(GiB|MiB|GB|MB)\b")
+#: A measurement that did not record its chunked-prefill setting, said so.
+CHUNKED_UNRECORDED = (
+    r"chunked prefill (setting )?(was )?not recorded"
+    r"|did not record (its|the) chunked-prefill setting"
+)
+
+
+def memory_attribution_faults(text: str) -> list[str]:
+    """Sentences that report a memory figure without stating the
+    chunked-prefill setting it was measured with (on or off, in the sentence
+    itself, a leading condition such as "With chunked prefill off," included)
+    or that the measurement did not record it,
+    and sentences reporting the historical measurement (a 77,000-token budget
+    on core ``9503e3b878``, measured with chunked prefill off) that do not
+    attribute it to chunked prefill off. An explicit budget, 77,000 tokens
+    included, may be measured with chunked prefill on."""
+    faults = []
+    for p in passages(text):
+        for s in sentences(p):
+            if not MEMORY_FIGURE.search(s):
+                continue
+            on = re.search(CHUNKED_ON, s, re.I)
+            off = re.search(CHUNKED_OFF, s, re.I)
+            unrecorded = re.search(CHUNKED_UNRECORDED, s, re.I)
+            if not (on or off or unrecorded):
+                faults.append(s)
+            elif (
+                "9503e3b878" in s
+                and "77,000-token budget" in s
+                and (not off or re.search(r"9503e3b878[^.,;]*" + CHUNKED_ON, s, re.I))
+            ):
+                faults.append(s)
+    return faults
+
+
+#: Names of the token budget.
+_BUDGET = r"(token budget|--max-num-batched-tokens|max_num_batched_tokens)"
+#: A verb relating ``--max-model-len`` and the budget, in either order.
+_RELATION = re.compile(
+    r"\b(sets?|setting|raise[sd]?|raising|rises?|rising|rose|determine[sd]?"
+    r"|determining|equals?|equal to)\b",
+    re.I,
+)
+#: The budget *is* ``--max-model-len`` or a number (not denied).
+_COPULA = re.compile(
+    _BUDGET + r"`?\s+(is|are|becomes)\s+(?!not\b|never\b)"
+    r"(set to |raised to |at least )?(`?--max-model-len|\d)",
+    re.I,
+)
+#: A denial directly before a relation (``never raises``, ``does not set``).
+_NEGATED = re.compile(r"\b(not|never|no longer|\w+n't)\s+(\w+\s+)?$", re.I)
+#: ``It`` or ``this`` standing for ``--max-model-len`` in a passage that names
+#: it.
+_PRONOUN_CLAIM = re.compile(
+    r"\b(it|this) (also )?(sets?|raises?|determines?)\b[^.]*" + _BUDGET, re.I
+)
+#: Chunked prefill off as the claim's own condition: leading the sentence
+#: (``With chunked prefill off,``, ``With --no-enable-chunked-prefill``,
+#: ``Turning chunked prefill off``) or closing it (``... only when chunked
+#: prefill is off``). ``unless ... off`` and a mention of off elsewhere in the
+#: sentence are not conditions of the claim.
+_OFF = r"(chunked prefill (is |turned )?off|`?--no-enable-chunked-prefill`?)(?![\w-])"
+_OFF_CONDITION = re.compile(
+    rf"^(only\s+)?((with|when|if|once)\s+{_OFF}|turning chunked prefill off\b)"
+    rf"|\b(only\s+)?(with|when|if|once)\s+{_OFF}\W*$",
+    re.I,
+)
+
+
+def _relates_budget(sentence: str) -> bool:
+    """``sentence`` names ``--max-model-len`` and the token budget and
+    relates them by a relation that is not denied."""
+    if "--max-model-len" not in sentence or not re.search(_BUDGET, sentence, re.I):
+        return False
+    if _COPULA.search(sentence):
+        return True
+    return any(
+        not _NEGATED.search(sentence[: m.start()]) for m in _RELATION.finditer(sentence)
+    )
+
+
+def budget_claims(text: str) -> list[str]:
+    """Sentences that say ``--max-model-len`` sets, raises, determines or is
+    the token budget (in either order, or through ``it`` in a passage naming
+    it), not denied, other than under chunked prefill off as the claim's own
+    condition."""
+    return [
+        s
+        for p in passages(text)
+        if "--max-model-len" in p
+        for s in sentences(p)
+        if (_relates_budget(s) or _PRONOUN_CLAIM.search(s))
+        and not _OFF_CONDITION.search(s.strip())
+    ]
+
+
+# @spec REG-DOC-007
+def test_manual_says_chunked_prefill_is_on_by_default(manual):
+    assert find_re(serving(manual), ON_BY_DEFAULT), (
+        "the Serving configurations section does not say that chunked prefill "
+        "is on by default"
+    )
+
+
+# @spec REG-DOC-007
+def test_manual_says_an_unset_budget_keeps_cores_default(manual):
+    """With chunked prefill on, an unset ``--max-num-batched-tokens`` keeps
+    the budget core's ``EngineArgs`` resolves for the entry point, device and
+    performance mode, capped at ``max_num_seqs × max_model_len``, instead of
+    rising to ``--max-model-len``."""
+    assert unset_budget_statements(serving(manual)), (
+        "no passage says that with chunked prefill on an unset "
+        "--max-num-batched-tokens keeps core's EngineArgs budget for the entry "
+        "point, device and performance mode, capped at max_num_seqs × "
+        "max_model_len, instead of rising to --max-model-len"
+    )
+
+
+# @spec REG-DOC-007
+def test_manual_says_what_turning_chunked_prefill_off_does(manual):
+    """Off: an unset budget rises to at least ``--max-model-len``, an explicit
+    one below it is rejected, and core sizes its per-token buffers from it."""
+    assert find_re(
+        serving(manual),
+        CHUNKED_OFF,
+        r"at least `?--max-model-len",
+        r"reject",
+        r"per-token buffer",
+    ), (
+        "no passage says that turning chunked prefill off raises an unset budget "
+        "to at least --max-model-len, rejects an explicit budget below it and "
+        "sizes core's per-token buffers from it"
+    )
+
+
+# @spec REG-DOC-007
+def test_manual_says_cores_incorrect_output_warning_does_not_apply(manual):
+    assert find_re(
+        serving(manual),
+        r"warning",
+        r"incorrect output",
+        r"does not apply|do(es)? not affect|not apply",
+        CHUNKED,
+    ), (
+        "no passage says that core's warning that disabling chunked prefill may "
+        "give incorrect outputs does not apply to this model"
+    )
+
+
+# @spec REG-DOC-007
+def test_manual_says_a_larger_max_num_seqs_needs_an_explicit_budget(manual):
+    assert find_re(
+        serving(manual),
+        CHUNKED_ON,
+        r"--max-num-seqs",
+        r"--max-num-batched-tokens",
+        r"at least `?--max-num-seqs",
+    ), (
+        "no passage says that with chunked prefill on a --max-num-seqs above the "
+        "token budget needs an explicit --max-num-batched-tokens of at least "
+        "--max-num-seqs"
+    )
+
+
+# @spec REG-DOC-007
+def test_manual_names_the_chunked_prefill_setting_of_each_memory_cost(manual):
+    """Each passage of the section that reports a measured memory cost says
+    whether chunked prefill was on or off (or that the measurement did not
+    record it), and each measurement with a
+    77,000-token budget (chunked prefill off) says chunked prefill was off in
+    its own sentence. No particular measurement need be reported."""
+    faults = memory_attribution_faults(serving(manual))
+    assert not faults, (
+        "memory costs without their chunked-prefill setting:\n" + "\n".join(faults)
+    )
+
+
+# @spec REG-DOC-008
+def test_readme_does_not_say_max_model_len_raises_the_budget(readme):
+    """Only turning chunked prefill off makes ``--max-model-len`` raise the
+    token budget; a sentence that ties the two says chunked prefill is off."""
+    bad = budget_claims(readme)
+    assert not bad, (
+        "the README says --max-model-len sets or raises the token budget:\n"
+        + "\n".join(bad)
+    )
+
+
+# @spec REG-DOC-008
+def test_readme_links_the_manual_for_the_token_budget(readme):
+    assert find(readme, "token budget", "docs/manual.md#serving-configurations"), (
+        "no README passage links the manual's Serving configurations section "
+        "for the token budget"
+    )
+
+
+# --------------------------------------------------------------------------
+# Wording fixtures for the matchers above
+# --------------------------------------------------------------------------
+
+_ON_BY_DEFAULT_WORDING = {
+    "Chunked prefill is on by default for this model.": True,
+    "For this model, chunked prefill is on by default; turn it off with "
+    "`--no-enable-chunked-prefill`.": True,
+    "Chunked prefill is not on by default.": False,
+    "Chunked prefill is off by default, and prefix caching is on by default.": False,
+    "Core turns chunked prefill on for this model.": False,
+}
+
+
+@pytest.mark.parametrize("text", list(_ON_BY_DEFAULT_WORDING))
+# @spec REG-DOC-007
+def test_on_by_default_wording(text):
+    assert bool(find_re(text, ON_BY_DEFAULT)) is _ON_BY_DEFAULT_WORDING[text]
+
+
+_UNSET_BUDGET_WORDING = {
+    "With chunked prefill on, an unset `--max-num-batched-tokens` keeps the budget "
+    "core's `EngineArgs` resolves for the entry point, device and performance "
+    "mode, capped at `max_num_seqs × max_model_len`, instead of rising to "
+    "`--max-model-len`.": True,
+    "With chunked prefill on, an unset `--max-num-batched-tokens` keeps the budget "
+    "core's `EngineArgs` resolves for the entry point, device and performance "
+    "mode, capped at `max_num_seqs × max_model_len`, rather than raising it to "
+    "`--max-model-len`. Turning chunked prefill off raises an unset budget to at "
+    "least `--max-model-len`.": True,
+    # the budget rises, and the alternative is what does not happen
+    "With chunked prefill on, an unset `--max-num-batched-tokens` rises to "
+    "`--max-model-len` rather than keeping the budget core's `EngineArgs` "
+    "resolves for the entry point, device and performance mode, capped at "
+    "`max_num_seqs × max_model_len`.": False,
+    # the device and performance mode are ignored
+    "With chunked prefill on, an unset `--max-num-batched-tokens` keeps core's "
+    "`EngineArgs` budget for the entry point, ignoring the device and "
+    "performance mode, capped at `max_num_seqs × max_model_len`, instead of "
+    "rising to `--max-model-len`.": False,
+    # a second sentence says the budget rises anyway
+    "With chunked prefill on, an unset `--max-num-batched-tokens` keeps the budget "
+    "core's `EngineArgs` resolves for the entry point, device and performance "
+    "mode, capped at `max_num_seqs × max_model_len`, instead of rising to "
+    "`--max-model-len`. In practice it rises to `--max-model-len`.": False,
+    # not about an unset budget
+    "With chunked prefill on, `--max-num-batched-tokens` keeps the budget core's "
+    "`EngineArgs` resolves for the entry point, device and performance mode, "
+    "capped at `max_num_seqs × max_model_len`, instead of rising to "
+    "`--max-model-len`.": False,
+    # chunked prefill off
+    "With chunked prefill off, an unset `--max-num-batched-tokens` keeps the "
+    "budget core's `EngineArgs` resolves for the entry point, device and "
+    "performance mode, capped at `max_num_seqs × max_model_len`, instead of "
+    "rising to `--max-model-len`.": False,
+}
+
+
+@pytest.mark.parametrize("text", list(_UNSET_BUDGET_WORDING))
+# @spec REG-DOC-007
+def test_unset_budget_wording(text):
+    assert bool(unset_budget_statements(text)) is _UNSET_BUDGET_WORDING[text]
+
+
+_MEMORY_WORDING = {
+    "With chunked prefill off and a 77,000-token budget, the server reported "
+    "13.67 GiB less available KV cache memory than with chunked prefill on and a "
+    "2048-token budget.": True,
+    "With chunked prefill on, the server reported 31.2 GiB of available KV cache "
+    "memory.": True,
+    "The plugin keeps the carrier width whatever the chunk size.": True,
+    # an explicit 77,000-token budget measured with chunked prefill on
+    "With chunked prefill on and a 77,000-token budget, we measured 20 GiB of "
+    "memory.": True,
+    # the historical measurement, attributed off
+    "With chunked prefill off, core `9503e3b878` with a 77,000-token budget "
+    "reported 13.67 GiB less available KV cache memory.": True,
+    # a measurement that did not record its setting, said so
+    "Under `--enforce-eager` at 64 rows, 160 ms retained 1.8 GiB (unpublished "
+    "measurement; chunked prefill not recorded).": True,
+    # the historical measurement may not be called unrecorded
+    "Core `9503e3b878` with a 77,000-token budget reported 13.67 GiB less "
+    "available KV cache memory (chunked prefill not recorded).": False,
+    # neither setting named
+    "Core `9503e3b878` with a 77,000-token budget reported 13.67 GiB less "
+    "available KV cache memory than core `cbf13fed4a` with chunked prefill and a "
+    "2048-token budget.": False,
+    # a mention of chunked prefill in another sentence of the passage
+    "Without chunked prefill, which this model does not use, core raises the "
+    "budget. At 320 ms a server with a 77,000-token budget reported 13.67 GiB "
+    "less available KV cache memory.": False,
+    # the historical measurement attributed on
+    "With chunked prefill on, core `9503e3b878` with a 77,000-token budget left "
+    "13.67 GiB less available KV cache memory.": False,
+    # one attributed and one unattributed figure sentence in a passage
+    "With chunked prefill on, the server reported 31.2 GiB of available KV cache "
+    "memory. The eager arm adds 0.4 GiB.": False,
+}
+
+
+@pytest.mark.parametrize("text", list(_MEMORY_WORDING))
+# @spec REG-DOC-007
+def test_memory_attribution_wording(text):
+    assert (not memory_attribution_faults(text)) is _MEMORY_WORDING[text]
+
+
+_BUDGET_CLAIM_WORDING = {
+    "`--max-model-len` never raises the token budget with chunked prefill on.": True,
+    "`--max-model-len` does not set the token budget.": True,
+    "With `--no-enable-chunked-prefill`, `--max-model-len` raises an unset token "
+    "budget to at least its value.": True,
+    "Turning chunked prefill off makes `--max-model-len` raise the token budget.": True,
+    "At that lookahead, `--max-model-len 77000` holds a 600 s file. The token "
+    "budget is core's ([manual](docs/manual.md#serving-configurations)).": True,
+    "With chunked prefill off, an unset token budget rises to at least "
+    "`--max-model-len`.": True,
+    "`--max-model-len` raises the token budget with chunked prefill on.": False,
+    # the off flag elsewhere in the passage does not condition the claim
+    "`--max-model-len 77000` holds a 600 s file. It also raises core's token "
+    "budget to 77,000. Pass `--no-enable-chunked-prefill` to turn chunked "
+    "prefill off.": False,
+    "`--max-model-len` also sets `--max-num-batched-tokens`.": False,
+    # the off flag elsewhere in the sentence does not condition the claim
+    "With chunked prefill on, `--max-model-len` raises the token budget; "
+    "`--no-enable-chunked-prefill` is optional.": False,
+    "Core sets the token budget to `--max-model-len`.": False,
+    "The token budget is raised to `--max-model-len 77000`.": False,
+    "With `--max-model-len 77000` the token budget is 77,000.": False,
+    "`--max-model-len` determines the token budget.": False,
+    # an exception is not the claim's condition
+    "`--max-model-len` raises the token budget unless chunked prefill is off.": False,
+}
+
+
+@pytest.mark.parametrize("text", list(_BUDGET_CLAIM_WORDING))
+# @spec REG-DOC-008
+def test_budget_claim_wording(text):
+    assert (not budget_claims(text)) is _BUDGET_CLAIM_WORDING[text]

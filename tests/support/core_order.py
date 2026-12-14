@@ -11,12 +11,13 @@ model and shutting the worker down (``vllm/v1/worker/gpu_worker.py``,
    profiling forward (``profile_run``, which asks for the preparation again;
    the runner's guard makes that a no-op).
 2. ``profile_cudagraph_memory`` (the graph-memory estimate): a temporary
-   profiling state pool bound through ``initialize_state_slots`` (core's
-   ``initialize_kv_cache(..., is_profiling=True)``), then, when
+   profiling state pool bound to the state layer with its state-group layout
+   (core's ``initialize_kv_cache(..., is_profiling=True)``), then, when
    ``needs_capture()``, ``capture_cudagraphs(profile_only=True)`` into a
-   throwaway graph pool and ``clear_cudagraphs``.
-3. ``initialize_from_config``: the serving state pool through
-   ``initialize_state_slots``.
+   throwaway graph pool, ``clear_cudagraphs`` and core's teardown of the
+   profiling KV cache (``_teardown_profiling_state``: the state-group layouts
+   emptied, the layer's ``kv_cache`` cleared, a collection).
+3. ``initialize_from_config``: the serving state pool, bound the same way.
 4. ``compile_or_warm_up_model``: the kernel warm-up dummy step; when
    ``needs_capture()``, ``capture_cudagraphs(profile_only=False)`` into the
    global graph pool; the post-capture dummy step; ``post_warmup``.
@@ -25,9 +26,8 @@ model and shutting the worker down (``vllm/v1/worker/gpu_worker.py``,
 ``needs_capture()`` is core's ``model_state_needs_cudagraph_capture``: the
 runner is not eager and the model state asks for a capture.
 
-Every capture runs under ``torch.inference_mode`` and inside the bound pool's
-startup-access window (core passes ``nullcontext`` while no pool is bound);
-on CUDA also inside ``graph_capture``, on its stream. On CPU the stream is the
+Every capture runs under ``torch.inference_mode``; on CUDA also inside
+``graph_capture``, on its stream. On CPU the stream is the
 caller's capture stream (a ``support.fake_cuda.FakeStream``) and the graph
 pools are the tokens :data:`PROFILING_POOL` and :data:`SERVING_POOL`; on CUDA
 they are ``current_platform.graph_pool_handle()`` and
@@ -52,18 +52,6 @@ from support import model_harness as h
 #: graph-memory estimate and core's global pool.
 PROFILING_POOL = "profiling-pool"
 SERVING_POOL = "global-pool"
-
-
-def _core_object(bindings: Any) -> Any:
-    """The ``StateSlotBindings`` a test double wraps: core enters the window on
-    its own object, so a spy or trap does not record core's call."""
-    while True:
-        if isinstance(bindings, h.BindingsSpy):
-            bindings = h.core_bindings(bindings)
-        elif isinstance(bindings, h.Trap):
-            bindings = object.__getattribute__(bindings, "_target")
-        else:
-            return bindings
 
 
 class CoreOrder:
@@ -124,6 +112,21 @@ class CoreOrder:
         self.serving_bindings = self.runner.bind_pool(bindings or self.bindings())
         return self.serving_bindings
 
+    def rebind_views(self, bindings: Any = None) -> Any:
+        """Core binding the state layer's views again without initializing
+        the KV cache: ``bind_kv_cache`` alone, as core's extensible KV cache
+        rebinds every layer when it grows (``extensible_kv_cache.py``), with
+        no call of the model state's ``initialize_kv_cache`` and no new
+        state-group layout. ``bindings`` defaults to a fresh pool (other
+        addresses); the serving pool's own bindings give new view objects
+        over the same storage. Returns the bindings, now the serving ones."""
+        bindings = bindings or self.bindings()
+        h.state_layer_of(self.runner.model).bind_kv_cache(
+            h.core_bindings(bindings).tensor
+        )
+        self.runner.bindings = self.serving_bindings = bindings
+        return bindings
+
     # -- captures -------------------------------------------------------------
 
     def needs_capture(self) -> bool:
@@ -134,13 +137,7 @@ class CoreOrder:
 
     @contextlib.contextmanager
     def _capture_context(self) -> Iterator[Any]:
-        bindings = self.runner.bindings
-        window = (
-            contextlib.nullcontext()
-            if bindings is None
-            else _core_object(bindings)._startup_access_window()
-        )
-        with torch.inference_mode(), window:
+        with torch.inference_mode():
             if self.cuda:
                 from vllm.distributed.parallel_state import graph_capture
 
@@ -181,9 +178,10 @@ class CoreOrder:
         self.capture(profile_only=False, **kwargs)
 
     def clear(self) -> None:
-        """``clear_cudagraphs``, then a collection, as core's profiling
-        teardown flushes the allocator."""
+        """``clear_cudagraphs``, then core's teardown of the profiling KV
+        cache (see the module docstring)."""
         self.state.clear_cudagraphs()
+        h.release_profiling_kv_cache(self.state, self.runner.model)
         gc.collect()
 
     # -- 4. compile_or_warm_up_model ----------------------------------------

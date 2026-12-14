@@ -8,11 +8,15 @@ value is on and is validated before ``N``, its largest entry, is computed.
 
 ``transaction_graphs_on`` is the one implementation of that predicate, and
 ``transaction_graph_config_errors`` the one implementation of the option's
-own conditions (populations, geometry, native burst, segment arms and
-``--enforce-eager``). Startup validation (``streaming_config``, through
-``engine_flags``) and model-state construction both call it. The shared
-runner and platform conditions of the hook configuration are
-``engine_flags``'s, not repeated here.
+own conditions: populations, admission limit, block count, geometry, native
+burst, segment arms, ``--enforce-eager`` and the state-group layout accessor.
+Startup validation (``streaming_config``, through ``engine_flags``) and model
+and model-state construction call it. The option accepts every
+``async_scheduling`` value and every runner mode the hook configuration
+accepts: the hook configuration's runner and platform conditions are
+``engine_flags.runner_mode_refusals``', and the model state's
+``initialize_kv_cache`` refuses a resolved ``cudagraph_mode`` other than NONE
+(TXG-CFG-018); neither is repeated here.
 
 Importing this module imports no vLLM.
 """
@@ -103,6 +107,21 @@ def _resolved_limit(owner: Any, name: str) -> int | None:
     return value if _is_int(value) else None
 
 
+def _admission_limit(vllm_config: Any) -> tuple[int | None, str]:
+    """The number of requests core's scheduler admits into RUNNING and the
+    setting it comes from: ``max_num_active_seqs`` when set, otherwise
+    ``max_num_seqs`` (``None`` while neither is known)."""
+    scheduler = getattr(vllm_config, "scheduler_config", None)
+    active = _resolved_limit(scheduler, "max_num_active_seqs")
+    if active is not None:
+        return active, "max_num_active_seqs"
+    return _resolved_limit(scheduler, "max_num_seqs"), "max_num_seqs"
+
+
+def _int_entries(value: object) -> list[int]:
+    return [e for e in value if _is_int(e)] if isinstance(value, list) else []
+
+
 def _populations_condition(vllm_config: Any, value: object) -> str | None:
     scheduler = getattr(vllm_config, "scheduler_config", None)
     limits = [
@@ -117,42 +136,79 @@ def _populations_condition(vllm_config: Any, value: object) -> str | None:
     # model-state construction runs this again on the final configuration.
     bound = min(limits) if limits else None
     problems = _population_problems(value, bound)
+    if not problems:
+        return None
+    rule = "1 … " + (
+        "min(max_num_seqs, max_num_batched_tokens)" if bound is None else str(bound)
+    )
+    return (
+        f"{KEY} {value!r} is refused: " + ", ".join(problems) + " (give a list "
+        f"of distinct int populations, each in {rule})"
+    )
+
+
+def _admission_condition(vllm_config: Any, value: object) -> str | None:
+    limit, setting = _admission_limit(vllm_config)
+    if limit is None:
+        # TXG-CFG-020: before the limit is known this bounds nothing.
+        return None
+    over = [entry for entry in _int_entries(value) if entry > limit]
+    if not over:
+        return None
+    return (
+        f"{KEY} {value!r} is refused: entries {over} exceed the admission "
+        f"limit {limit} ({setting}), so no step can hold that many rows "
+        f"(give a largest population of at most {limit}, or a larger "
+        "--max-num-active-seqs, at most max_num_seqs, or none)"
+    )
+
+
+def _block_count_condition(vllm_config: Any, value: object) -> str | None:
     blocks = _resolved_limit(
         getattr(vllm_config, "cache_config", None), "num_gpu_blocks_override"
     )
-    if blocks is not None and isinstance(value, list):
-        pages = blocks - 1
-        over = [entry for entry in value if _is_int(entry) and entry > pages]
-        if over:
-            problems.append(
-                f"entries {over} exceed the {pages} non-null pages of "
-                f"num_gpu_blocks_override {blocks}"
-            )
-    if not problems:
+    if blocks is None:
         return None
-    rule = "a list of distinct int populations, each in 1 … " + (
-        "min(max_num_seqs, max_num_batched_tokens)" if bound is None else str(bound)
+    pages = blocks - 1
+    limit, setting = _admission_limit(vllm_config)
+    entries = _int_entries(value)
+    over = [entry for entry in entries if entry > pages]
+    if limit is not None and pages < limit:
+        found = (
+            f"its {pages} non-null pages are fewer than the admission limit "
+            f"{limit} ({setting})"
+        )
+        least = f"{limit + 1}, the admission limit plus one"
+    elif limit is None and over:
+        # TXG-CFG-005: before the admission limit is known, the override is
+        # compared with the entries only.
+        found = f"entries {over} exceed its {pages} non-null pages"
+        least = f"{max(entries) + 1} and at least the admission limit plus one"
+    else:
+        return None
+    return (
+        f"{KEY} {value!r} is refused under num_gpu_blocks_override {blocks}: "
+        f"{found}, and core's scheduler refuses fewer pages only after both "
+        f"captures (give a --num-gpu-blocks-override of at least {least}, or a "
+        "lower admission limit, --max-num-active-seqs or --max-num-seqs, with "
+        "the largest population at most it)"
     )
-    return f"{KEY} {value!r} is refused: " + "; ".join(problems) + f" (needs {rule})"
 
 
 def _geometry_condition(hf_config: Any) -> str | None:
-    remedy = (
-        "set num_lookahead_tokens 0 or 1 (80 or 160 ms) in --hf-overrides, "
-        f"or remove {KEY}"
-    )
+    remedy = "set num_lookahead_tokens 0 or 1 (80 or 160 ms) in --hf-overrides"
     try:
         lookahead = served_lookahead(hf_config)
     except ValueError as exc:
         return (
             f"{KEY} needs the server's lookahead to be 0 or 1, and it cannot "
-            f"be resolved: {exc}; {remedy}"
+            f"be resolved ({exc}): {remedy}"
         )
     if lookahead in TRANSACTION_GRAPH_LOOKAHEADS:
         return None
     return (
         f"{KEY} is refused at the server's lookahead {lookahead}: this release "
-        f"captures transaction graphs only at lookahead 0 or 1; {remedy}"
+        f"captures transaction graphs only at lookahead 0 or 1 ({remedy})"
     )
 
 
@@ -169,46 +225,58 @@ def _arm_condition(hf_config: Any) -> str | None:
     if not wrong:
         return None
     return (
-        f"{KEY} needs the default segment arms, encoder {REQUIRED_ENCODER_ARM} "
-        f"and decoder {REQUIRED_DECODER_ARM}; here " + " and ".join(wrong)
+        f"{KEY} needs the default segment arms, here " + " and ".join(wrong) + " "
+        f"(set encoder_execution_arm {REQUIRED_ENCODER_ARM} and "
+        f"decode_dispatch_arm {REQUIRED_DECODER_ARM}, or leave both to the card)"
     )
 
 
 # @spec TXG-CFG-003, TXG-CFG-004, TXG-CFG-005, TXG-CFG-006, TXG-CFG-007
 # @spec TXG-CFG-008, TXG-CFG-009, TXG-CFG-010, TXG-CFG-011, TXG-CFG-012
-# @spec TXG-CFG-013, TXG-CFG-015
-def transaction_graph_config_errors(vllm_config: Any) -> list[str]:
+# @spec TXG-CFG-013, TXG-CFG-015, TXG-CFG-016, TXG-CFG-018, TXG-CFG-020
+def transaction_graph_config_errors(
+    vllm_config: Any, *, has_state_group_layouts: bool
+) -> list[str]:
     """Return every violated transaction-graph condition of ``vllm_config``.
 
-    Empty while transaction graphs are off. Reads the configuration
-    duck-typed and changes nothing. The runner and platform conditions of
-    the hook configuration (``cudagraph_mode`` NONE, compilation off, a CUDA
-    platform) are ``engine_flags``'s and are not repeated here.
+    Empty while transaction graphs are off. ``has_state_group_layouts`` is
+    whether the running core's ``ModelState`` defines
+    ``state_group_layouts``, which this module (it imports no vLLM) cannot
+    determine; its callers do, through
+    ``engine_flags.model_state_has_state_group_layouts``. Reads the
+    configuration duck-typed and changes nothing. The hook configuration's
+    own conditions (graph mode, breakable piecewise, compilation mode,
+    platform, graph selection) are ``engine_flags.runner_mode_refusals``'s and
+    are not repeated here. Neither ``async_scheduling`` nor a runner mode is
+    a condition of this option (TXG-CFG-018).
     """
     model_config = getattr(vllm_config, "model_config", None)
     hf_config = getattr(model_config, "hf_config", None)
     if not transaction_graphs_on(hf_config):
         return []
+    value = getattr(hf_config, KEY)
     errors: list[str] = []
-    populations = _populations_condition(vllm_config, getattr(hf_config, KEY))
-    if populations is not None:
-        errors.append(populations)
-    geometry = _geometry_condition(hf_config)
-    if geometry is not None:
-        errors.append(geometry)
+    if not has_state_group_layouts:
+        errors.append(
+            f"{KEY} {value!r} needs core's state-group layout accessor "
+            "ModelState.state_group_layouts, through which the cells reach the "
+            f"state pages, and the running core's ModelState lacks it (remove {KEY})"
+        )
+    errors.append(_populations_condition(vllm_config, value))
+    errors.append(_admission_condition(vllm_config, value))
+    errors.append(_block_count_condition(vllm_config, value))
+    errors.append(_geometry_condition(hf_config))
     native_burst = getattr(hf_config, "experimental_native_burst", False)
     if native_burst:
         errors.append(
             f"{KEY} cannot be combined with experimental_native_burst "
-            f"{native_burst!r}: remove one of them"
+            f"{native_burst!r} (remove experimental_native_burst)"
         )
-    arms = _arm_condition(hf_config)
-    if arms is not None:
-        errors.append(arms)
+    errors.append(_arm_condition(hf_config))
     if getattr(model_config, "enforce_eager", False):
         errors.append(
             f"{KEY} is refused under --enforce-eager: core runs no capture hook "
-            "under --enforce-eager, so no cell would be captured; remove "
-            f"--enforce-eager (the hook configuration) or remove {KEY}"
+            "under --enforce-eager, so no cell would be captured (remove "
+            f"--enforce-eager to run the hook configuration, or remove {KEY})"
         )
-    return errors
+    return [error for error in errors if error is not None]

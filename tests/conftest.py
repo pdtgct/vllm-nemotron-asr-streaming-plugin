@@ -2,13 +2,17 @@
 """Test tiers.
 
 * unmarked: CPU tests needing only this package and its pure-Python modules.
-* ``engine``: CPU tests that import the stage 1 vLLM build (upstream ``main`` with
-  vllm#67374, #67375, #67144 and #67151 on ``PYTHONPATH``). Skipped when it does not
-  import.
+* ``engine``: CPU tests that import the stage 1 vLLM build, the target core
+  (``pdtgct/vllm`` at ``9503e3b878``: RFC 1's state layer with vllm#67583's
+  model-state hooks, on ``PYTHONPATH``). Skipped when no state-layer build
+  imports.
 * ``gpu``: installed-engine tests on a CUDA device (``vllm serve`` with the
   plugin installed). Skipped without CUDA.
 * ``card``: tests against a local copy of the published Hub card, named by
   ``NEMOTRON_CARD_DIR``. Skipped when unset. The card is never committed.
+
+``slow`` labels a case a tier record requires but a developer loop may
+deselect with ``-m "not slow"``; it skips nothing by itself.
 """
 
 from __future__ import annotations
@@ -22,16 +26,23 @@ import pytest
 
 
 def _engine_available() -> bool:
+    """A state-layer build: ``MambaManager.layer_config`` takes
+    ``recomputable`` and ``MambaAttentionBackendEnum`` has
+    ``PERSISTENT_STATE`` (RFC 1's state layer)."""
     try:
-        async_llm = importlib.import_module("vllm.v1.engine.async_llm")
+        managers = importlib.import_module("vllm.v1.core.single_type_kv_cache_manager")
+        backends = importlib.import_module("vllm.v1.attention.backends.registry")
     except Exception:
         return False
-    generate = getattr(async_llm.AsyncLLM, "generate", None)
-    return (
-        generate is not None
-        and "stream_admission" in inspect.signature(generate).parameters
-        and hasattr(async_llm.AsyncLLM, "wait_stream_retired")
-    )
+    layer_config = getattr(managers.MambaManager, "layer_config", None)
+    try:
+        return (
+            layer_config is not None
+            and "recomputable" in inspect.signature(layer_config).parameters
+            and "PERSISTENT_STATE" in backends.MambaAttentionBackendEnum.__members__
+        )
+    except (TypeError, ValueError):
+        return False
 
 
 def _cuda_available() -> bool:
@@ -66,6 +77,11 @@ def pytest_configure(config: pytest.Config) -> None:
     config.addinivalue_line("markers", "engine: needs the stage 1 vLLM build")
     config.addinivalue_line("markers", "gpu: needs an installed engine on CUDA")
     config.addinivalue_line("markers", "card: needs NEMOTRON_CARD_DIR")
+    config.addinivalue_line(
+        "markers",
+        "slow: an exhaustive case the tier record requires but a developer loop "
+        'may deselect (-m "not slow")',
+    )
     _bind_the_real_row_transaction()
 
 

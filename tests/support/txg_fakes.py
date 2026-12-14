@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Doubles for transaction-graph tests: engine configurations, row plans,
-cells and commit sinks. Imports no vLLM.
+"""Doubles for transaction-graph tests: engine configurations, row plans and
+cells. Imports no vLLM.
 
 * :func:`engine_config` builds a duck-typed engine configuration in the shape
   ``transaction_graph_config_errors`` reads (see ``support.txg_api``).
@@ -9,13 +9,12 @@ cells and commit sinks. Imports no vLLM.
   transaction.
 * :class:`FakeGraph` / :class:`FakeCell` / :func:`fake_inventory` stand for a
   captured cell inventory without CUDA (a fake-capture seam).
-* :class:`RecordingSink` is a ``CommitSink`` that records every reservation,
-  its plan, the staged status and cancellations.
 """
 
 from __future__ import annotations
 
 import dataclasses
+import enum
 from collections.abc import Iterable, Sequence
 from types import SimpleNamespace
 from typing import Any
@@ -64,19 +63,67 @@ def hf_config(
     return SimpleNamespace(**fields)
 
 
+class GraphMode(enum.IntEnum):
+    """Core's ``CUDAGraphMode`` members as a configuration double carries
+    them (name and value; this module imports no vLLM)."""
+
+    NONE = 0
+    PIECEWISE = 1
+    FULL = 2
+
+
+class CompilationMode(enum.IntEnum):
+    """Core's ``CompilationMode`` members (name and value)."""
+
+    NONE = 0
+    STOCK_TORCH_COMPILE = 1
+    DYNAMO_TRACE_ONCE = 2
+    VLLM_COMPILE = 3
+
+
+_DEFAULT = object()
+
+
+def admission_limit(max_num_seqs: Any, max_num_active_seqs: Any) -> Any:
+    """The number of requests core's scheduler admits into RUNNING:
+    ``max_num_active_seqs`` when set, otherwise ``max_num_seqs``."""
+    return max_num_seqs if max_num_active_seqs is None else max_num_active_seqs
+
+
 def engine_config(
     hf: Any = None,
     *,
     max_num_seqs: int | None = 64,
     max_num_batched_tokens: int | None = 8192,
-    num_gpu_blocks_override: int | None = None,
+    max_num_active_seqs: int | None = None,
+    num_gpu_blocks_override: Any = None,
+    kv_cache_memory_bytes: int | None = None,
+    enable_extensible_kv_cache: Any = _DEFAULT,
+    async_scheduling: Any = None,
     enforce_eager: bool = False,
-    cudagraph_mode: Any = 0,
-    compilation_mode: Any = 0,
+    cudagraph_mode: Any = None,
+    compilation_mode: Any = None,
     device_type: str = "cuda",
 ) -> SimpleNamespace:
-    """An engine configuration double in core's attribute shape."""
+    """An engine configuration double in core's attribute shape.
+
+    The defaults are the plain serve command's as the configuration hook
+    sees them (TXG-CFG-018): ``async_scheduling``, ``cudagraph_mode`` and
+    the compilation mode unset, under core's default KV-cache sizing:
+    neither ``num_gpu_blocks_override`` nor ``kv_cache_memory_bytes`` is
+    set, so the extensible KV cache is on.
+    ``enable_extensible_kv_cache`` resolves as core resolves it
+    (``VllmConfig._resolve_extensible_kv_cache``): on for a CUDA device when
+    neither fixed setting is set, otherwise off; an explicit value replaces
+    the resolution. A test sets a fixed setting only where its spec names
+    one."""
     hf = hf if hf is not None else hf_config([64])
+    if enable_extensible_kv_cache is _DEFAULT:
+        enable_extensible_kv_cache = (
+            device_type == "cuda"
+            and num_gpu_blocks_override is None
+            and kv_cache_memory_bytes is None
+        )
     return SimpleNamespace(
         model_config=SimpleNamespace(
             hf_config=hf,
@@ -86,10 +133,13 @@ def engine_config(
         scheduler_config=SimpleNamespace(
             max_num_seqs=max_num_seqs,
             max_num_batched_tokens=max_num_batched_tokens,
-            async_scheduling=False,
+            max_num_active_seqs=max_num_active_seqs,
+            async_scheduling=async_scheduling,
         ),
         cache_config=SimpleNamespace(
             num_gpu_blocks_override=num_gpu_blocks_override,
+            kv_cache_memory_bytes=kv_cache_memory_bytes,
+            enable_extensible_kv_cache=enable_extensible_kv_cache,
             enable_prefix_caching=False,
         ),
         compilation_config=SimpleNamespace(
@@ -110,13 +160,13 @@ def engine_config(
 class Row:
     """One row of a CPU row plan.
 
-    ``kind`` is ``"chunk"`` or ``"other"``. ``failed`` marks a planning-failed
-    row (bound non-CHUNK with its planned-rejection bit; TXG-COV-010).
+    ``kind`` is ``"chunk"`` or ``"other"`` (bound non-CHUNK). ``failed`` marks
+    a planning-failed row (bound non-CHUNK with its planned-rejection bit;
+    TXG-COV-010).
     """
 
     kind: str = "chunk"
     fresh: bool = False
-    file: bool = False
     geometry: int = 0
     failed: bool = False
     prompt: int = 0
@@ -197,10 +247,9 @@ def row_plan(
         request_ids=tuple(b.request_id for b in bindings),
         execution_tier=0,
         bindings=bindings,
-        endpoint_mode=torch.zeros(n, dtype=torch.int64),
-        endpoint_threshold_frames=torch.zeros(n, dtype=torch.int64),
-        endpoint_residue_frames=torch.zeros(n, dtype=torch.int64),
-        is_file=torch.tensor([r.file for r in plan_rows], dtype=torch.bool),
+        endpoint_window=torch.zeros(n, dtype=torch.int64),
+        endpoint_min_blank=torch.zeros(n, dtype=torch.int64),
+        endpoint_mask=torch.zeros(n, dtype=torch.int64),
     )
     wants = (
         any(r.failed for r in plan_rows)
@@ -270,61 +319,17 @@ def fake_inventory(
     missing: Iterable[tuple[int, str, int]] = (),
     events: list | None = None,
 ) -> dict[tuple[int, str, int], FakeCell]:
-    """``2N`` fake cells; the keys in ``missing`` hold no graph."""
+    """``N`` fake cells; the keys in ``missing`` hold no graph."""
     missing = set(missing)
     events = events if events is not None else []
     cells = {}
-    for kind in ("chunk", "echo"):
-        for count in range(1, n + 1):
-            key = (geometry_index, kind, count)
-            graph = None if key in missing else FakeGraph(key, events)
-            cells[key] = FakeCell(key, graph)
+    for count in range(1, n + 1):
+        key = (geometry_index, "chunk", count)
+        graph = None if key in missing else FakeGraph(key, events)
+        cells[key] = FakeCell(key, graph)
     return cells
 
 
 def has_graph_of(cells: dict) -> Any:
     """The ``has_graph`` callable ``classify`` takes, over a fake inventory."""
     return lambda key: key in cells and cells[key].graph is not None
-
-
-# ---------------------------------------------------------------------------
-# Commit sinks
-
-
-class RecordingReservation:
-    def __init__(self, sink: RecordingSink, plan: Any) -> None:
-        self.sink = sink
-        self.plan = plan
-        self.staged: Any = None
-        self.cancelled = 0
-
-    def stage(self, row_status: Any) -> None:
-        self.sink.events.append(("stage", self))
-        self.staged = row_status.detach().clone()
-        progress = getattr(self.plan, "progress", None)
-        self.progress = None if progress is None else progress.detach().clone()
-        counts = getattr(self.plan, "queue_counts", None)
-        self.queue_counts = None if counts is None else counts.detach().clone()
-
-    def cancel(self) -> None:
-        self.sink.events.append(("cancel", self))
-        self.cancelled += 1
-
-
-class RecordingSink:
-    """A ``CommitSink`` that records reservations in order."""
-
-    def __init__(self, events: list | None = None) -> None:
-        self.events = events if events is not None else []
-        self.reservations: list[RecordingReservation] = []
-
-    def reserve(self, plan: Any) -> RecordingReservation:
-        reservation = RecordingReservation(self, plan)
-        self.reservations.append(reservation)
-        self.events.append(("reserve", reservation))
-        return reservation
-
-    @property
-    def last(self) -> RecordingReservation:
-        assert self.reservations, "no reservation was made"
-        return self.reservations[-1]

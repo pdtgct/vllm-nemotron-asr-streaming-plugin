@@ -3,8 +3,9 @@
 
 Registered in ``MODELS_CONFIG_MAP`` under ``Nemotron3_5AsrStreamingForRNNT``
 only. ``verify_and_update_model_config`` runs at the end of model
-configuration, after core has applied every ``--hf-overrides`` key, and
-resolves the server's one geometry (``lookahead.served_lookahead``);
+configuration, after core has applied every ``--hf-overrides`` key, resolves
+the server's one geometry (``lookahead.served_lookahead``) and turns the
+multimodal processor cache off;
 ``verify_and_update_config`` runs once while the engine configuration is
 resolved and refuses the engine settings the model cannot run under, the
 transaction-graph conditions included.
@@ -17,15 +18,12 @@ from typing import Any
 
 from vllm.model_executor.models.config import VerifyAndUpdateConfig
 
+from .capture_sizes import capture_size_errors
 from .card_parser import SCHEMA_FIELDS, schema_errors
 from .engine_flags import check_engine_config
 from .identity import ARCHITECTURE
 from .locales import locale_language, unmapped_languages
-from .lookahead import (
-    NATIVE_BURST_LOOKAHEAD,
-    cadence_label,
-    served_lookahead,
-)
+from .lookahead import cadence_label, served_lookahead
 
 logger = logging.getLogger(__name__)
 
@@ -60,13 +58,9 @@ def _lookahead_errors(hf_config: Any) -> list[str]:
                 cadence_label(lookahead),
                 sorted(card),
             )
-    native_burst = getattr(hf_config, "experimental_native_burst", False)
-    if native_burst and lookahead != NATIVE_BURST_LOOKAHEAD:
-        shown = "not resolved" if lookahead is None else f"{lookahead}"
-        errors.append(
-            "experimental_native_burst requires the server's lookahead to be "
-            f"{NATIVE_BURST_LOOKAHEAD} (160ms); the server's lookahead is {shown}"
-        )
+    # Native burst's lookahead rule (REG-LA-007) holds only on a core that
+    # runs native burst; on the state layer native burst itself is refused
+    # once, in the engine hook (REG-ENG-019), so no lookahead advice is given.
     return errors
 
 
@@ -96,6 +90,30 @@ def _locale_errors(hf_config: Any) -> list[str]:
     return errors
 
 
+# @spec REG-ENG-037, REG-ENG-038
+def _turn_off_mm_processor_cache(model_config: Any) -> None:
+    """Set the multimodal processor cache's size to 0 and log it once.
+
+    Core reads no per-model setting for the size and records no source for it,
+    so an explicit ``--mm-processor-cache-gb`` is replaced like core's default,
+    as core's own override for encoder-decoder models replaces it.
+    """
+    mm_config = getattr(model_config, "multimodal_config", None)
+    if mm_config is None:
+        return
+    previous = mm_config.mm_processor_cache_gb
+    mm_config.mm_processor_cache_gb = 0
+    replaced = f"; replaced {previous:g}" if previous else ""
+    logger.info(
+        "Multimodal processor cache off for %s (mm_processor_cache_gb 0%s): the "
+        "cache avoids processing a repeated multimodal item again, a purpose "
+        "that does not apply to streaming audio, so --mm-processor-cache-gb "
+        "has no effect for this model.",
+        ARCHITECTURE,
+        replaced,
+    )
+
+
 def _generation_errors(model_config: Any, park: int | None) -> list[str]:
     errors: list[str] = []
     if park is not None:
@@ -123,9 +141,9 @@ class Nemotron3_5AsrStreamingConfig(VerifyAndUpdateConfig):
     """Refuse a served configuration or engine the streaming model cannot run."""
 
     @staticmethod
-    # @spec REG-LA-002, REG-LA-003, REG-LA-004, REG-LA-006, REG-LA-007
-    # @spec REG-LA-008, REG-VAL-001, REG-VAL-002, REG-VAL-003, REG-VAL-004
-    # @spec REG-VAL-005, REG-VAL-006, REG-VAL-007
+    # @spec REG-LA-002, REG-LA-003, REG-LA-004, REG-LA-006, REG-LA-008
+    # @spec REG-VAL-001, REG-VAL-002, REG-VAL-003, REG-VAL-004, REG-VAL-005
+    # @spec REG-VAL-006, REG-VAL-007, REG-VAL-009, REG-ENG-037, REG-ENG-038
     def verify_and_update_model_config(model_config: Any) -> None:
         from .nemotron_asr.manifests import REALTIME_MAX_TOKENS
 
@@ -134,15 +152,20 @@ class Nemotron3_5AsrStreamingConfig(VerifyAndUpdateConfig):
         errors = schema_errors(view, None)
         errors += _lookahead_errors(hf_config)
 
-        smallest = 1 + REALTIME_MAX_TOKENS
+        # A compacted stream holds core's frontier token and the unit's input
+        # token before the unit's emitted tokens.
+        smallest = 2 + REALTIME_MAX_TOKENS
         max_model_len = getattr(model_config, "max_model_len", None)
         if isinstance(max_model_len, int) and max_model_len < smallest:
             errors.append(
                 f"max_model_len {max_model_len} is below {smallest}, the smallest "
-                f"context that holds one stream unit (1 + {REALTIME_MAX_TOKENS} "
-                "emitted tokens)"
+                "context that holds one stream unit (the frontier token, the "
+                f"input token and {REALTIME_MAX_TOKENS} emitted tokens)"
             )
         errors += _locale_errors(hf_config)
+        # Encoder capture sizes and the retired bucketing key; validation
+        # reads the value and never writes it (REG-VAL-007).
+        errors += capture_size_errors(hf_config)
         blank = view.get("blank_token_id")
         park = (
             blank + 1
@@ -168,11 +191,17 @@ class Nemotron3_5AsrStreamingConfig(VerifyAndUpdateConfig):
             raise ValueError(
                 f"{ARCHITECTURE} configuration refused: " + "; ".join(errors)
             )
+        _turn_off_mm_processor_cache(model_config)
 
     @staticmethod
-    # @spec REG-VAL-008
+    # @spec REG-VAL-003, REG-VAL-008, REG-ENG-005, REG-ENG-027
     def verify_and_update_config(vllm_config: Any) -> None:
-        # The engine checks include the transaction-graph conditions
+        # One ValueError lists every failed engine check: the engine settings,
+        # the hook configuration's conditions at the hook stage
+        # (``engine_flags.runner_mode_refusals``), native burst on the state
+        # layer and the transaction-graph conditions
         # (``transaction_graph_config_errors``), evaluated on the geometry
-        # ``verify_and_update_model_config`` resolved.
+        # ``verify_and_update_model_config`` resolved. Settings core's own
+        # persistent-state check refuses first reach this hook only when it is
+        # called directly.
         check_engine_config(vllm_config, ARCHITECTURE)

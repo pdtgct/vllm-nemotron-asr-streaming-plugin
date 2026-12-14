@@ -13,10 +13,9 @@ Generic fixtures, usable by every transaction-graph test module:
   file=False)`` or ``plan_builder([Row(...), ...])`` builds a CPU
   ``RowPlan`` (``c`` CHUNK, ``o`` other, ``x`` planning failed).
 * ``cell_inventory``: ``cell_inventory(n, geometry_index, missing=())``
-  builds ``2N`` fake cells (``FakeCell`` with a ``FakeGraph`` whose
+  builds ``N`` fake cells (``FakeCell`` with a ``FakeGraph`` whose
   ``replay()`` logs to ``cell_events``); ``has_graph_of(cells)`` gives the
   callable ``classify`` takes.
-* ``recording_sink``: a ``RecordingSink`` commit sink.
 * ``txn_env``: ``txn_env(lookahead, device="cpu")`` -> a
   ``support.txg_transaction.TransactionEnv`` (``engine`` tests only): row
   fixtures from real steps of the runnable synthetic card, composed steps,
@@ -46,11 +45,6 @@ REPO = Path(__file__).resolve().parents[2]
 
 
 def pytest_configure(config: pytest.Config) -> None:
-    config.addinivalue_line(
-        "markers",
-        "slow: an exhaustive case the tier record requires but a developer loop "
-        'may deselect (-m "not slow")',
-    )
     config.addinivalue_line(
         "markers",
         "installed_engine(name, ...): the test reads the named engine runs of its "
@@ -125,13 +119,6 @@ def cell_inventory(cell_events):
         return fake_inventory(n, geometry_index, missing=missing, events=cell_events)
 
     return build
-
-
-@pytest.fixture
-def recording_sink():
-    from support.txg_fakes import RecordingSink
-
-    return RecordingSink()
 
 
 _ENVS: dict = {}

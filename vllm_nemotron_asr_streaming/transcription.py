@@ -19,6 +19,27 @@ import numpy as np
 from vllm_nemotron_asr_streaming.locales import resolve_file_locale
 from vllm_nemotron_asr_streaming.lookahead import geometry_index, served_lookahead
 
+#: The refusal of a complete-file request. The model serves a stream as an
+#: input-driven stream of one unit per input; a complete file needs core's
+#: transcription route to split it into units at exact sample positions,
+#: which this vLLM build's route does not do. The model's
+#: ``get_generation_prompt`` raises it for the transcription route, not the
+#: engine: a direct engine client's file-carrier prompt fails with
+#: :data:`FILE_CARRIER_UNSUPPORTED`.
+FILE_TRANSCRIPTION_UNSUPPORTED = (
+    "file transcription is not supported for this model on this vLLM build: "
+    "it requires the transcription route's exact-sample split"
+)
+
+#: The model state's refusal of a fresh request whose prompt is the file
+#: carrier. The model serves every request as an input-driven stream of
+#: units, so a client sends a file as a stream of units with a final tail
+#: (the session factory's ``transcribe_file`` does).
+FILE_CARRIER_UNSUPPORTED = (
+    "a file-carrier prompt is not supported for this model: send the file "
+    "as an input-driven stream of units"
+)
+
 
 # @spec FILE-IF-004, FILE-IF-005, FILE-LANG-001, FILE-LANG-002, FILE-LANG-003
 # @spec FILE-LANG-004, FILE-LANG-005, FILE-LANG-006, FILE-PROMPT-001

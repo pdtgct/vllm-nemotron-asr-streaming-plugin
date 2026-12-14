@@ -14,7 +14,7 @@ import os
 import subprocess
 import sys
 import textwrap
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -188,9 +188,25 @@ def make_vllm_config(registered) -> Callable[..., Any]:
     ``VllmConfig`` runs the plugin's engine hook while constructing, so only
     acceptable engine settings construct; tests mutate the result afterwards to
     reach the model-state re-check.
+
+    ``chunked_prefill`` is ``enable_chunked_prefill``: ``False`` (the default
+    here, a control the tests have always used) with the token budget at
+    ``max_model_len``, as core resolves an unset budget with chunked prefill
+    off; ``True`` with ``max_num_batched_tokens`` (2048 unless given); or
+    ``None``, leaving both to ``SchedulerConfig``'s own defaults (REG-ENG-033).
+    ``max_num_seqs``, when given, is passed as given; no argument is raised
+    to another's value.
     """
 
-    def make(model_config, *, async_scheduling=False, prefix_caching=False):
+    def make(
+        model_config,
+        *,
+        async_scheduling=False,
+        prefix_caching=False,
+        chunked_prefill: bool | None = False,
+        max_num_batched_tokens: int | None = None,
+        max_num_seqs: int | None = None,
+    ):
         from vllm.config import (
             CacheConfig,
             DeviceConfig,
@@ -203,25 +219,84 @@ def make_vllm_config(registered) -> Callable[..., Any]:
             device_config=DeviceConfig(device="cpu"),
             cache_config=CacheConfig(enable_prefix_caching=prefix_caching),
             scheduler_config=SchedulerConfig.default_factory(
-                async_scheduling=async_scheduling
+                **scheduler_arguments(
+                    model_config,
+                    async_scheduling=async_scheduling,
+                    chunked_prefill=chunked_prefill,
+                    max_num_batched_tokens=max_num_batched_tokens,
+                    max_num_seqs=max_num_seqs,
+                )
             ),
         )
 
     return make
 
 
+def scheduler_arguments(
+    model_config: Any,
+    *,
+    async_scheduling: Any = False,
+    chunked_prefill: bool | None = False,
+    max_num_batched_tokens: int | None = None,
+    max_num_seqs: int | None = None,
+) -> dict[str, Any]:
+    """``SchedulerConfig.default_factory`` arguments for ``make_vllm_config``."""
+    arguments: dict[str, Any] = {
+        "async_scheduling": async_scheduling,
+        "max_model_len": model_config.max_model_len,
+    }
+    if max_num_seqs is not None:
+        arguments["max_num_seqs"] = max_num_seqs
+    if chunked_prefill is False:
+        arguments["enable_chunked_prefill"] = False
+        arguments["max_num_batched_tokens"] = (
+            model_config.max_model_len
+            if max_num_batched_tokens is None
+            else max_num_batched_tokens
+        )
+    elif chunked_prefill is True:
+        arguments["enable_chunked_prefill"] = True
+        arguments["max_num_batched_tokens"] = max_num_batched_tokens or 2048
+    elif max_num_batched_tokens is not None:
+        arguments["max_num_batched_tokens"] = max_num_batched_tokens
+    return arguments
+
+
+@pytest.fixture
+def fresh_model_info(monkeypatch, tmp_path) -> Iterator[None]:
+    """Make core inspect the model class as it is now. Core caches what it
+    reads of a registered class (its interfaces and persistent-state
+    settings) on disk under ``VLLM_CACHE_ROOT``, keyed on the registered
+    reference and a hash of its module, and in-process
+    (``_try_inspect_model_cls``), so a test could otherwise read what an
+    earlier run or test cached. The cache root is a fresh directory for the
+    test, and the in-process cache is cleared before and after it."""
+    import vllm.envs as envs
+    from vllm.model_executor.models import registry
+
+    if envs._is_envs_cache_enabled():
+        monkeypatch.setattr(envs, "__getattr__", envs.__getattr__.__wrapped__)
+    monkeypatch.setenv("VLLM_CACHE_ROOT", str(tmp_path / "vllm-cache"))
+    registry._try_inspect_model_cls.cache_clear()
+    yield
+    registry._try_inspect_model_cls.cache_clear()
+
+
 @pytest.fixture
 def engine_config() -> Callable[..., SimpleNamespace]:
     """A ``VllmConfig``-shaped namespace for ``verify_and_update_config``.
 
-    Attribute paths are the ones core's own persistent-state validation reads
-    (``validate_state_config`` in ``vllm/v1/core/state_slot_manager.py``) plus
+    Attribute paths are the ones core's own persistent-state check reads
+    (``VllmConfig._verify_persistent_state_config`` in ``vllm/config/vllm.py``
+    of the target core) plus
     ``model_config.enforce_eager``, the compilation settings of the hook
     configuration (``compilation_config.mode`` / ``.cudagraph_mode``,
     ``optimization_level``), ``device_config`` and ``model_config.hf_config``.
     Defaults are the accepted ``--enforce-eager`` configuration with the card's
     default arms, no lookahead override (the attribute is absent) and no
-    transaction graphs. ``drop`` names
+    transaction graphs, no explicit block count or KV budget
+    (``num_gpu_blocks_override``, ``kv_cache_memory_bytes``) and no
+    ``max_num_active_seqs``. ``drop`` names
     ``parallel_config`` attributes to leave undefined; ``hf`` updates the
     served configuration's fields.
     """
@@ -251,6 +326,9 @@ def engine_config() -> Callable[..., SimpleNamespace]:
             "device": "cuda",
             "max_num_seqs": 64,
             "max_num_batched_tokens": 2048,
+            "max_num_active_seqs": None,
+            "num_gpu_blocks_override": None,
+            "kv_cache_memory_bytes": None,
         }
         unknown = set(settings) - set(values)
         assert not unknown, unknown
@@ -282,11 +360,12 @@ def engine_config() -> Callable[..., SimpleNamespace]:
                 async_scheduling=values["async_scheduling"],
                 max_num_seqs=values["max_num_seqs"],
                 max_num_batched_tokens=values["max_num_batched_tokens"],
+                max_num_active_seqs=values["max_num_active_seqs"],
             ),
             cache_config=SimpleNamespace(
                 enable_prefix_caching=values["enable_prefix_caching"],
-                num_gpu_blocks_override=None,
-                kv_cache_memory_bytes=None,
+                num_gpu_blocks_override=values["num_gpu_blocks_override"],
+                kv_cache_memory_bytes=values["kv_cache_memory_bytes"],
                 enable_extensible_kv_cache=False,
             ),
             parallel_config=SimpleNamespace(**parallel),

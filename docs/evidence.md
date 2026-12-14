@@ -20,27 +20,76 @@ The raw evidence is in the public harness repository `pdtgct/nemotron-omni-port`
 experiment directories named below. The [README](../README.md#expected-performance) summarizes the
 figures, and the [user manual](manual.md) explains the settings they depend on.
 
+Before 2026-11-29 the README's serve command carried `--enforce-eager --no-async-scheduling`. Records
+below that say "the README's serve command" or "the README's configuration" mean that command, as
+the record states; the README's current serve command sets neither flag.
+
 ## Contents
 
 - [Builds](#builds)
-- [Tier 2 on the stage 1 build](#tier-2-on-the-stage-1-build)
+- [Tier 2 on the state-pool build](#tier-2-on-the-state-pool-build)
 - [Unpublished measurement under `--enforce-eager`](#unpublished-measurement-under---enforce-eager)
+- [Served accuracy on the target core](#served-accuracy-on-the-target-core)
+- [Light round on the parent of the target core](#light-round-on-the-parent-of-the-target-core)
+- [Block-0 capture under every KV-cache sizing](#block-0-capture-under-every-kv-cache-sizing)
+- [Stream-only servers at `--max-model-len 144`](#stream-only-servers-at---max-model-len-144)
+- [Runner-mode matrix on the target core](#runner-mode-matrix-on-the-target-core)
+- [Tier 2 on the target core](#tier-2-on-the-target-core)
+- [Chunked prefill on and off on the target core](#chunked-prefill-on-and-off-on-the-target-core)
+- [Tier 4 at 320 ms on the target core](#tier-4-at-320-ms-on-the-target-core)
+- [Segment-graph memory and `--max-num-seqs` on the target core](#segment-graph-memory-and---max-num-seqs-on-the-target-core)
+- [Encoder capture sizes on the target core](#encoder-capture-sizes-on-the-target-core)
+- [Padded encoder in transaction-graph cells](#padded-encoder-in-transaction-graph-cells)
+- [The transaction-graph option under the plain serve command](#the-transaction-graph-option-under-the-plain-serve-command)
 - [Transaction graphs, tier 5](#transaction-graphs-tier-5)
+- [Tiers 1 to 4 on plugin `61ffe98`](#tiers-1-to-4-on-plugin-61ffe98)
+- [Tier 3 at 160, 560 and 1120 ms on plugin `7f77fab`](#tier-3-at-160-560-and-1120-ms-on-plugin-7f77fab)
+- [Tier 3 with the offline plugin on plugin `964867d`](#tier-3-with-the-offline-plugin-on-plugin-964867d)
+- [Tier 1 on plugin `v0.2.0rc1` with frontend `v0.5.0rc1`](#tier-1-on-plugin-v020rc1-with-frontend-v050rc1)
+- [Tier 1 and the stage 2 `Recognize` round on plugin `5f1ca15`](#tier-1-and-the-stage-2-recognize-round-on-plugin-5f1ca15)
 - [Owed](#owed)
 - [Historical entries](#historical-entries)
+- [Future roadmap](#future-roadmap)
 
 ## Builds
 
-- Stage 1 build: `pdtgct/vllm` `hook-build-20261114b` @ `9c40a6ffd66ce4019ebcc6a0efac126bdbb4f6ee`
+- Stage 2: `pdtgct/vllm` `stage2-build-20261208` @ `bd06e77e058fc7baf019087e119d9a5b37551423`
+  (`bd06e77e05`), stage 1 (`9503e3b878`) plus RFC 2 applied without moving the upstream base:
+  vllm#65546 as merged upstream (`33d6db79bc`) and vllm#67294's own changes (its head `59a263c92b`
+  against its main parent). It leaves out #67294's `/health_generate` changes, which need upstream
+  code newer than the base. It installs over the same precompiled wheel as stage 1 (`842f74fa8d`,
+  cu132) and carries neither vllm#67144 nor #67151. The session factory is qualified on it
+  ([Tier 1 and the stage 2 `Recognize` round](#tier-1-and-the-stage-2-recognize-round-on-plugin-5f1ca15)).
+- Stage 1 (target core): `pdtgct/vllm` `pstate-impl-20261122` @ `9503e3b878`, the persistent-state
+  layer with the #67583 model-state hooks. Tier 2 is met on it with chunked prefill off
+  ([Tier 2 on the target core](#tier-2-on-the-target-core)); with chunked prefill on, the README
+  command's default now, tier 2 is met at 320 ms for `--enforce-eager --no-async-scheduling` and
+  tier 3's core-route file and stream equivalence leg at 320 and 80 ms
+  ([Tiers 1 to 4 on plugin `61ffe98`](#tiers-1-to-4-on-plugin-61ffe98)) and at 160, 560 and
+  1120 ms ([Tier 3 at 160, 560 and 1120 ms](#tier-3-at-160-560-and-1120-ms-on-plugin-7f77fab)), and
+  again at all five with the offline comparison at lookahead 3
+  ([Tier 3 with the offline plugin](#tier-3-with-the-offline-plugin-on-plugin-964867d)). The served
+  accuracy round below ran on its ancestor `cbf13fed4a`; the light round below ran on `de0b0bccdb`,
+  the parent of `cbf13fed4a`, which differs only in core's persistent-state detokenizer. Plugin
+  revisions before `4dbbc2c` did not declare `persistent_state_chunked_prefill`, so this core kept
+  chunked prefill off for the model, raised the unset token budget to at least `--max-model-len`
+  and refused an explicit `enable_chunked_prefill`. From `4dbbc2c` on (REG-TASK-006), core turns
+  chunked prefill on by default; each record below states the configuration it measured.
+  Cores `cbf13fed4a` and `de0b0bccdb` predate that refusal and ran the model with chunked prefill
+  on.
+- State-pool build (historical; the baseline for retiring the state pool, with plugin `v0.1.0b2`):
+  `pdtgct/vllm` `hook-build-20261114b` @ `9c40a6ffd66ce4019ebcc6a0efac126bdbb4f6ee`
   (with #67583), precompiled wheel `191e5d5df2` (cu132), one NVIDIA A40 at FP32, card revision
   `ea30d66d`, frontend v0.4.0b3. Evidence: `pdtgct/nemotron-omni-port`
   `experiments/2026-11-15-plugin-tier2-hook-build/`, `experiments/2026-11-15-plugin-h1-txg-tier5-a/`
-  and `experiments/2026-11-15-plugin-h1-txg-tier5-b/`.
-- Stage 2 has not been measured with this release; frontend v0.4.0b3 passed CI on CPU only.
+  and `experiments/2026-11-15-plugin-h1-txg-tier5-b/`. Its core predates the chunked-prefill refusal
+  of `9503e3b878` and ran the model with chunked prefill on: the tier 5 calibration record
+  (`experiments/2026-11-15-plugin-h1-txg-tier5-a/RESULT.md`) reports `max_num_batched_tokens` 2048.
+- Stage 2 was not measured on the state-pool build; frontend v0.4.0b3 passed CI on CPU only.
 
-## Tier 2 on the stage 1 build
+## Tier 2 on the state-pool build
 
-- Partly achieved (stage 1 build `9c40a6ffd6`, plugin `8166d85`, hook configuration, default
+- Partly achieved (state-pool build `9c40a6ffd6`, plugin `8166d85`, hook configuration, default
   segment arms, transaction graphs off), tier 2 (installed-engine cycle) at 320 ms: with
   `--max-num-seqs 64` and `--max-model-len 77000`, 5,559 LibriSpeech `/v1/realtime` sessions at
   concurrency 32 all ended `stop`, with WER 3.57 % on test-clean and 7.99 % on test-other. One final,
@@ -52,7 +101,7 @@ figures, and the [user manual](manual.md) explains the settings they depend on.
 The serving run's command was the README's serve command with `--enforce-eager` replaced by
 `-cc.cudagraph_mode none -cc.mode none` (the hook configuration), at the checkpoint's default
 lookahead, 3 (320 ms), with the default segment arms. The client sent audio at real-time pace.
-Figures from the same run (stage 1 build `9c40a6ffd6`, plugin `8166d85`, one A40):
+Figures from the same run (state-pool build `9c40a6ffd6`, plugin `8166d85`, one A40):
 
 | Figure | Value |
 |---|---|
@@ -61,21 +110,22 @@ Figures from the same run (stage 1 build `9c40a6ffd6`, plugin `8166d85`, one A40
 | Segment graphs retained, serving capture | 716 MiB, captured in 41.4 s |
 | Core's graph pool | 0.70 GiB, against its 1.57 GiB estimate |
 | Device memory in use (`nvidia-smi`), peak | 16,445 MiB, on the memory-profiling step |
-| Available KV memory | 35.74 GiB; the KV budget admits 65 requests at 77,000 tokens |
+| Available KV memory | 35.74 GiB. The persistent state pool (vllm#67374) reserves `max_num_seqs + 1` state pages by default, so the 65 requests its KV budget admitted at 77,000 tokens are that fixed page count, not a measured stream capacity; not a current result |
 | Final latency, concurrency 32, p50 / p99 | 206 / 430 ms (test-clean), 198 / 417 ms (test-other) |
 | Final latency, concurrency 64, p50 / p99 | 234 / 499 ms (first 640 test-clean utterances) |
 
 Final latency runs from the client's final commit to `transcription.done`. With
 `--max-num-seqs 64`, the server started, both segment-graph captures fit, and 64 concurrent sessions
 completed. The largest sampled step held 38 rows. Paced arrivals spread the chunks, so no 64-row
-step was observed. Tier 2 figures under `--enforce-eager` and at lookaheads other than 320 ms are
-owed.
+step was observed. On the state-pool build, tier 2 figures under `--enforce-eager` and at
+lookaheads other than 320 ms remain unmeasured; the target core's are in
+[Tier 2 on the target core](#tier-2-on-the-target-core).
 
 ## Unpublished measurement under `--enforce-eager`
 
 These figures carry no acceptance tier. They come from an unpublished A40 measurement at 320 ms
-under `--enforce-eager`, the runner configuration of the README's serve command. They are the source
-of that command's interim `--max-num-seqs 64`.
+under `--enforce-eager`, the runner configuration of the README's serve command. They supplied that
+command's former interim `--max-num-seqs 64`, which the target core's tier 2 record now verifies.
 
 | `--max-num-seqs` | Segment graphs retained | Device memory in use during capture, weights included | Startup |
 |---|---|---|---|
@@ -86,14 +136,643 @@ of that command's interim `--max-num-seqs 64`.
 With the eager arms, startup took about 25 s. At 64 rows, 160 ms retained 1.8 GiB and 80 ms
 retained 1.6 GiB.
 
+The target core reproduces the 128-row growth; the evidence supports core's allocator split limit as its cause
+([Segment-graph memory and `--max-num-seqs` on the target core](#segment-graph-memory-and---max-num-seqs-on-the-target-core)).
+
+## Served accuracy on the target core
+
+No tier is met by this round. It records served word-error rate on stage 1.
+
+- Build: `pdtgct/vllm` `pstate-impl-20261122` @ `cbf13fed4a`, with precompiled wheel `842f74fa8d`
+  (cu132); plugin `feat/core-graphs-20261123` @ `0951319`; card revision `ea30d66d`; one NVIDIA
+  A40 at FP32; 2026-11-26. Evidence: `pdtgct/nemotron-omni-port`
+  `experiments/2026-11-26-plugin-wer-cbf13fed4a/`.
+- 200 paced LibriSpeech test-clean utterances at 32 sessions on `/v1/realtime`, 0 failed in every
+  run. Word-error rate under `--enforce-eager`:
+
+  | Chunk size (ms) | 80 | 160 | 320 | 560 | 1120 |
+  | --- | ---: | ---: | ---: | ---: | ---: |
+  | WER (%) | 3.15 | 2.63 | 2.55 | 2.70 | 2.44 |
+
+- At 320 ms with no runner flag, WER is 2.55% and all 200 transcripts equal those under
+  `--enforce-eager`.
+- One unprofiled run per setting with no repeats: no latency claim rests on this round.
+
+## Light round on the parent of the target core
+
+No tier is met by this round. It ran on `de0b0bccdb`, the parent of stage 1, which differs only in
+core's persistent-state detokenizer, and records measurements that the owed tiers build on.
+
+- Build: `pdtgct/vllm` `pstate-impl-20261122` @ `de0b0bccdb`, with precompiled wheel `842f74fa8d`
+  (cu132), torch 2.14.0+cu132; plugin `feat/core-graphs-20261123` @ `2a55139`; card revision
+  `ea30d66d`; one NVIDIA A40 at FP32; 2026-11-26. Evidence: `pdtgct/nemotron-omni-port`
+  `experiments/2026-11-25-plugin-core-graphs-a40/`.
+- Served transcripts, 200 paced LibriSpeech test-clean utterances at 32 sessions on `/v1/realtime`,
+  compared by utterance id, are equal in every comparison:
+  - the hook configuration (`-cc.cudagraph_mode none -cc.mode none`) and no runner flag, each
+    against `--enforce-eager`, at 80, 160, 320, 560 and 1120 ms;
+  - asynchronous scheduling, with and without `--enforce-eager`, against synchronous
+    `--enforce-eager` at 160 and 320 ms;
+  - under `VLLM_BATCH_INVARIANT=1`, 8 sessions and 1 session (20 utterances) against 32 sessions at
+    320 ms;
+  - transaction graphs on (`transaction_graph_populations=[63]`) against off at 80 and 160 ms under
+    the restricted startup (`--num-gpu-blocks-override 65`, NONE/NONE, synchronous scheduling).
+- The state-layer memory check (REG-STATE-019) passed in both arms.
+- Served accuracy is not valid on this build. Word-error rate is 47 to 100%, rising as the chunk
+  size falls, in every arm alike: finals lose the space before a word that starts a turn. The cause
+  is in core's detokenizer for persistent-state streams, which starts each turn's decoding from the
+  turn's prompt; the fix belongs to core. No accuracy, latency or block-count figure is claimed.
+- Plugin GPU tests: registration 8 of 8 after one test correction; transcription 26 passed, 10
+  failed; transaction graphs 113 passed, 3 failed (the exhaustive and random-plan equivalence cases
+  were not run). Every failure is in the tests' own setup: the ten transcription tests build their
+  stream reference through the session factory, which is not available on stage 1; the three
+  transaction-graph tests start an engine without the restricted startup, or pass a Python function
+  to a multiprocess engine.
+
+## Block-0 capture under every KV-cache sizing
+
+No tier is met by this round. It records the GPU checks of transaction graphs whose capture rows
+sit on block 0, with the encoder captured at every CHUNK count, the behaviour of
+`encoder_capture_sizes` `"exact"`, under each KV-cache sizing core offers, on stage 1.
+
+- Build: `pdtgct/vllm` `pstate-impl-20261122` @ `9503e3b878`, with precompiled wheel `842f74fa8d`
+  (cu132); plugin `feat/core-graphs-20261123` @ `21b5981`, with the test-support fixes and the
+  capture record's plain torch version that `37115a1` and `3a0a046` carry; one NVIDIA A40 at FP32;
+  2026-11-27. Evidence: `pdtgct/nemotron-omni-port` `experiments/2026-11-27-plugin-followup-b-a40/`
+  and `experiments/2026-11-27-plugin-hlc-a40/`.
+- TXG-QUAL-028 at 80 and 160 ms, under the extensible KV cache, a profiled budget with
+  `--no-enable-extensible-kv-cache` and a fixed `--num-gpu-blocks-override`: one stream served alone
+  and each of TXG-QUAL-004's files transcribed alone replayed cells with no fallback of reason
+  `signature` and produced transcripts equal to `B_hook`'s under the same sizing.
+- TXG-QUAL-029: the exactness runs under the extensible KV cache, `Q` and `M` and the fallback steps,
+  compared equal, with every committed page outside the detached copy unchanged, inside the
+  preregistered headroom.
+- TXG-QUAL-022 (the uncharged-memory WARNING under a fixed `--kv-cache-memory-bytes`), TXG-CAP-018
+  and TXG-EQ-003 on CUDA, the other transaction-graph GPU tests except TXG-EQ-002's exhaustive and
+  random-plan cases, which the round did not run (two of these tests passed only on rerun, after
+  plugin fixes `37115a1` and `3a0a046`), REG-ENG-032's and REG-STATE-019's arms with transaction
+  graphs on, and the transcription GPU tests (36 passed, 2 skipped) passed.
+- Served transcripts at 32 sessions with transaction graphs on under the default sizing were not
+  measured in this round; no served throughput, latency or tier 5 claim rests on it.
+
+## Stream-only servers at `--max-model-len 144`
+
+No tier is met by this round. A server that serves only streams runs at `--max-model-len 144`, the
+smallest context that holds one stream unit, and so keeps core's default token budget of 2048. Every
+server of this round ran on `9503e3b878` with chunked prefill off (Builds).
+
+- Build: as [Block-0 capture under every KV-cache sizing](#block-0-capture-under-every-kv-cache-sizing),
+  at plugin `21b5981`. Evidence: `experiments/2026-11-27-plugin-followup-b-a40/`.
+- Baseline: the servers of [Served accuracy on the target core](#served-accuracy-on-the-target-core)
+  (core `cbf13fed4a`, plugin `0951319`, chunked prefill on, a token budget of 2048, the manual's
+  `--max-model-len`).
+- 200 paced LibriSpeech test-clean utterances at 32 sessions on `/v1/realtime` under
+  `--enforce-eager`: word-error rate 3.15% at 80 ms, 2.55% at 320 ms and 2.44% at 1120 ms, every
+  transcript equal to the baseline server's, and every request finished
+  with `stop`, none length-capped. At 320 ms with no runner flag, all 200 transcripts equal those
+  under `--enforce-eager`.
+- The startup memory figures match the baseline's: the same available KV cache memory, block count,
+  encoder cache and graph memory. Initialization times differ. With chunked prefill off, at
+  `--max-model-len 77000` core raises the token budget to the context length, which takes about
+  14 GiB of available KV cache memory on the A40 (`experiments/2026-11-26-plugin-budget-9503e3b878/`).
+  With chunked prefill on, the default now that the plugin declares it, the budget does not follow
+  `--max-model-len`
+  ([Chunked prefill on and off on the target core](#chunked-prefill-on-and-off-on-the-target-core)).
+- One unprofiled run per setting with no repeats: no latency claim rests on this round.
+
+## Runner-mode matrix on the target core
+
+This round meets tier 2 on stage 1 for the batch-invariant configuration below
+(`VLLM_BATCH_INVARIANT=1`, `--async-scheduling`, no runner flag, transaction graphs off), at all
+five chunk sizes, with chunked prefill off (Builds). It also measures REG-ENG-013, REG-ENG-014 and
+REG-ENG-015 at every chunk size, and transaction graphs on against off at core's default KV-cache
+sizing.
+
+- Build: `pdtgct/vllm` `pstate-impl-20261122` @ `9503e3b878`, with precompiled wheel `842f74fa8d`
+  (cu132); plugin `feat/core-graphs-20261123` @ `f64c83a`; card revision `ea30d66d`; one NVIDIA
+  A40 at FP32; 2026-11-27. Evidence: `pdtgct/nemotron-omni-port`
+  `experiments/2026-11-27-plugin-matrix-9503e3b878/`.
+- Every server: the manual's `--max-model-len`, `--max-num-seqs 64`, the default segment arms, and
+  200 paced LibriSpeech test-clean utterances at 32 sessions on `/v1/realtime`, compared by utterance
+  id.
+- REG-ENG-013 and REG-ENG-014: at 80, 160, 320, 560 and 1120 ms, the hook configuration
+  (`-cc.cudagraph_mode none -cc.mode none`) and no runner flag, each with `--no-async-scheduling`,
+  and `--async-scheduling` with no runner flag and with `--enforce-eager`, each give 200 of 200
+  final transcripts equal to `--enforce-eager --no-async-scheduling`.
+- REG-ENG-015: under `VLLM_BATCH_INVARIANT=1` with `--async-scheduling` and no runner flag, at each
+  chunk size, 8 sessions give the same 200 transcripts as 32 sessions, and 1 session the same first
+  20. These servers' segment graphs retain 15,986 to 17,692 MiB, against 1,358 to 2,344 MiB
+  without the variable, and their KV cache holds 210 to 439 blocks.
+- Transaction graphs (`transaction_graph_populations=[63]`), with the encoder captured at every
+  CHUNK count, the behaviour of `encoder_capture_sizes` `"exact"`, under the restricted startup and
+  core's default KV-cache sizing, against the same flags without them (`B_hook`): 200 of 200
+  transcripts equal at 80 and at 160 ms. Each serving capture took 126 cells and passed its
+  post-warm-up check. The fallback counts were not logged. `B_hook` equals `--enforce-eager` at both chunk sizes.
+- Word-error rate: 3.15 % at 80 ms, 2.63 % at 160 ms, 2.55 % at 320 ms, 2.70 % at 560 ms and 2.44 %
+  at 1120 ms in every server without `VLLM_BATCH_INVARIANT=1`.
+- Tier 2's checks pass at 32 sessions in every server: each request finished with `stop`, none
+  length-capped, and `vllm:kv_cache_usage_perc` read 0 before the first pass and after every pass.
+  Only the batch-invariant servers ran a one-session pass, which also read 0; their startup logs
+  report the segment graphs' retained memory and capture time. This meets tier 2 for the
+  batch-invariant configuration. This round ran no one-session pass in the serve command's
+  configuration; [Tier 2 on the target core](#tier-2-on-the-target-core) supplies it.
+- TXG-EQ-002's exhaustive and random-plan CUDA cases passed (20 tests), first run on this core.
+- One unprofiled run per server, with no repeats: no latency claim rests on this round.
+
+## Tier 2 on the target core
+
+Achieved, tier 2 (installed-engine cycle), on stage 1 (core `9503e3b878`, plugin `f64c83a`) at 80,
+160, 320, 560 and 1120 ms, in the
+README's configuration (`--enforce-eager --no-async-scheduling`) and in the hook configuration
+(`-cc.cudagraph_mode none -cc.mode none --no-async-scheduling`), with transaction graphs off and
+chunked prefill off: plugin `f64c83a` did not declare `persistent_state_chunked_prefill`, so core
+kept chunked prefill off and raised the token budget to the manual's `--max-model-len` (Builds).
+The README's serve command, then `--enforce-eager --no-async-scheduling` (the command until
+2026-11-29), is unchanged since, but core now resolves chunked prefill on for it; at 320 ms
+that configuration gave the same transcripts as chunked prefill off
+([Chunked prefill on and off on the target core](#chunked-prefill-on-and-off-on-the-target-core)),
+and tier 2 was not rerun with it.
+
+- Build: `pdtgct/vllm` `pstate-impl-20261122` @ `9503e3b878`, with precompiled wheel `842f74fa8d`
+  (cu132); plugin `feat/core-graphs-20261123` @ `f64c83a`; card revision `ea30d66d`; one NVIDIA
+  A40 at FP32; 2026-11-27. Evidence: `pdtgct/nemotron-omni-port`
+  `experiments/2026-11-27-plugin-tier2-9503e3b878/`.
+- Every server: `--max-num-seqs 64`, the manual's `--max-model-len`, the default segment arms, and
+  two passes on `/v1/realtime`: 32 sessions over 200 paced LibriSpeech test-clean utterances, then
+  1 session over the first 20.
+- In every server and pass, each utterance finalized with a non-empty transcript and each request
+  finished with `stop`, none length-capped; `vllm:kv_cache_usage_perc` read 0 before the first pass
+  and after each pass.
+- The startup log reports the segment graphs' retained memory and capture time. Under
+  `--enforce-eager`, where the model captures them on the profiling step: 1,636 MiB at 80 ms,
+  1,804 MiB at 160 ms, 2,404 MiB at 320 ms, 3,034 MiB at 560 ms and 5,882 MiB at 1120 ms. In the
+  hook configuration, the serving capture: 1,358, 1,408, 1,544, 1,820 and 2,344 MiB. Capture times
+  were 34 to 56 s.
+- Not claimed by this record: tier 2 with asynchronous scheduling or with no runner flag (not run in
+  this round; the matrix round meets tier 2 for the batch-invariant configuration, which uses
+  asynchronous scheduling); 64 concurrent sessions (the runs held 32); `--max-num-seqs` values other
+  than 64; GPUs other than the A40.
+- Information: each server's one-session transcripts equal its 32-session transcripts of the same
+  20 utterances, the hook configuration's transcripts equal the README configuration's, and the
+  word-error rate at 32 sessions is the matrix round's (3.15 % at 80 ms to 2.44 % at 1120 ms).
+- One unprofiled run per server, with no repeats: no latency claim rests on this round.
+
+## Chunked prefill on and off on the target core
+
+No tier is met by this round. It meets REG-ENG-035 and REG-ENG-034 on stage 1 (core `9503e3b878`,
+plugin `4dbbc2c`) at 320 ms in the README's configuration (`--enforce-eager --no-async-scheduling`),
+with transaction graphs off. The serve command with chunked prefill unset (on, because the plugin declares
+`persistent_state_chunked_prefill`) and the same command with `--no-enable-chunked-prefill` gave
+equal final transcripts and finish reasons for 200 streams and for two whole files.
+
+- Build: `pdtgct/vllm` `pstate-impl-20261122` @ `9503e3b878`, with precompiled wheel `842f74fa8d`
+  (cu132); plugin `feat/core-graphs-20261123` @ `4dbbc2c`; card revision `ea30d66d`; one NVIDIA
+  A40 at FP32; 2026-11-29. Evidence: `pdtgct/nemotron-omni-port`
+  `experiments/2026-11-29-plugin-chunked-prefill-9503e3b878/`.
+- Servers: `320-ES-cpu` (chunked prefill unset) and `320-ES-cpoff` (`--no-enable-chunked-prefill`),
+  each at `--max-model-len 77000` and `--max-num-seqs 64`. Each served one paced pass of 32
+  `/v1/realtime` sessions over the first 200 LibriSpeech test-clean utterances, then, with no
+  stream running, two files sent one at a time to `/v1/audio/transcriptions`: 41 test-other
+  utterances concatenated to 304.5 s, and 96 test-other utterances concatenated to 589.6 s (the
+  most that fit within core's 600 s `VLLM_MAX_AUDIO_DECODE_DURATION_S`).
+
+| Server | Chunked prefill (core's log) | Token budget | Encoder cache budget | Available KV cache memory | KV blocks |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `320-ES-cpu` | on | 2048 | 2048 tokens | 37.86 GiB | 6,170 (36.29 GiB) |
+| `320-ES-cpoff` | off | 77,000 | 77,000 tokens | 24.19 GiB | 2,742 (16.13 GiB) |
+
+- The 200 stream transcripts are equal across the two servers; every utterance finalized `ok`, and
+  core's finish counts were 200 `stop` on each server. Finish reasons were compared as these
+  per-server counts, not per request. WER was 2.55 % on both, equal to the PR 6 build's 320 ms
+  figure on the same utterances.
+- Both files returned HTTP 200 with finish reason `stop` on both servers, with equal transcripts
+  (748 and 1,474 words); each took 39.9 to 40.0 s (304.5 s file) and 77.1 to 77.3 s (589.6 s file).
+- The KV cache usage gauge read 0 before and after the stream pass; no request was length-capped,
+  and neither server log holds an `ERROR` line or a traceback.
+- With chunked prefill off, core logged its warning that disabling chunked prefill may give
+  incorrect outputs; the transcripts above are equal regardless.
+- REG-ENG-034: the plugin's CUDA test that core resolves the README's serve command passed
+  (3 passed).
+- Not claimed by this record: tier 2 with chunked prefill on (one 32-session pass, no one-session
+  pass), other chunk sizes, the hook configuration, and latency (one unprofiled pass per server).
+
+## Tier 4 at 320 ms on the target core
+
+Not met, tier 4 (mixed load), on stage 1 (core `9503e3b878`, plugin `f64c83a`) at 320 ms, in the
+README's configuration (`--enforce-eager --no-async-scheduling`) and in the hook configuration
+(`-cc.cudagraph_mode none -cc.mode none --no-async-scheduling`), with transaction graphs off and
+chunked prefill off. With one whole-file request in flight beside 32 paced streams, the streams'
+p95 final latency stayed within 10 % of the same server's run without the file in every block in
+the README's configuration, but that server's three baselines spread by more than 10 %, so its
+result is inconclusive; the hook configuration exceeded the bound in one block.
+
+- Build: `pdtgct/vllm` `pstate-impl-20261122` @ `9503e3b878`, with precompiled wheel `842f74fa8d`
+  (cu132); plugin `feat/core-graphs-20261123` @ `f64c83a` (chunked prefill off, Builds); card
+  revision `ea30d66d`; one NVIDIA A40 at FP32; 2026-11-29. Evidence: `pdtgct/nemotron-omni-port`
+  `experiments/2026-11-28-plugin-tier4-9503e3b878/` (prepared at `312af37`, inputs frozen at
+  `cf381d7`, results recorded at `e7edb30`).
+- Servers: `320-ES` (`--enforce-eager --no-async-scheduling`) and `320-HS` (the hook configuration,
+  `--no-async-scheduling`), each at `--max-model-len 77000` and `--max-num-seqs 64`, unprofiled.
+- Procedure per server: one warm-up pass, then three blocks of a pass without the file (A) and a
+  pass with it (B). Every pass is 32 paced `/v1/realtime` sessions over the first 200 LibriSpeech
+  test-clean utterances. In a B pass the client keeps one request to `/v1/audio/transcriptions` in
+  flight from 10 s after the first session opens. The file is 41 LibriSpeech test-other utterances
+  concatenated to 304.5 s.
+- Pass rule: p95(B) ≤ 1.10 × p95(A) in each block; the result is inconclusive when the three A
+  passes' p95 spread (max / min) exceeds 1.10.
+
+| Server | p95 A per block (ms) | p95 B / p95 A per block | Verdict |
+| --- | --- | --- | --- |
+| `320-ES` | 229.1, 221.0, 258.3 | 1.048, 1.074, 1.058 | inconclusive: A spread 1.169 |
+| `320-HS` | 267.0, 269.6, 276.6 | 1.058, 1.110, 1.023 | not met in block 2 |
+
+- In every block of both servers, the B pass's 200 final transcripts equal the A pass's.
+- Every pass finished 200 of 200 sessions with finish reason `stop`, with no preemption, `error` or
+  `length`. p95 TTFS was 1,337 to 1,359 ms in every pass, with and without the file.
+- Each B pass held one file request, which finished after the last session ended: 69.3 to 76.7 s,
+  HTTP 200, word-error rate 4.41 % against the concatenated references.
+- Startup, with chunked prefill off: both servers logged a 77,000-token encoder cache (5.14 GiB),
+  and available KV cache memory was 24.19 GiB (`320-ES`) and 26.54 GiB (`320-HS`).
+- The one earlier tier 4 measurement, on integration build `c7cf80ac45` with eight gRPC streams,
+  moved p95 final latency from 0.548 s to 3.638 s with one 293 s file in flight
+  ([Historical entries](#historical-entries)).
+- One round per server. The A spread shows run-to-run variation of the same size as the bound, so
+  a tier 4 claim needs more repeats per server or a lower-variance baseline.
+
+## Segment-graph memory and `--max-num-seqs` on the target core
+
+The second round's tier 2 serving checks pass for the plain default serve command at every chunk
+size; this section claims no other tier. The first round measures how the segment graphs' retained memory grows with
+`--max-num-seqs` under `--enforce-eager`. The second round changed the cause of that growth alone,
+which confirms it, and it measured the plain default (no runner flag, `--async-scheduling`) at
+64 to 512 rows.
+
+- Build: `pdtgct/vllm` `pstate-impl-20261122` @ `9503e3b878`, with precompiled wheel `842f74fa8d`
+  (cu132); plugin `feat/core-graphs-20261123` @ `4dbbc2c` (chunked prefill on); card revision
+  `ea30d66d`; one NVIDIA A40 at FP32; 2026-11-29. Evidence: `pdtgct/nemotron-omni-port`
+  `experiments/2026-11-29-plugin-graph-memory-9503e3b878/` (prepared at `39c33da`, inputs frozen at
+  `60ad710`, results recorded at `39f851a`).
+- Servers: the README's serve command at 320 ms (`--enforce-eager --no-async-scheduling`,
+  `--max-model-len 77000`) with `--max-num-seqs` 32, 64, 128 and 256, and the hook configuration
+  (`-cc.cudagraph_mode none -cc.mode none --no-async-scheduling`) at 128. A harness probe logged the
+  CUDA caching allocator's state per memory pool at each capture stage. A server at 64 rows without
+  the probe retained the same memory and reported the same available KV cache and block count.
+
+| Runner | `--max-num-seqs` | Ready (s) | Segment graphs retained (MiB) | Capture (s) | Available KV cache (GiB) | KV blocks |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `--enforce-eager` | 32 | 60.4 | 1,102 | 15.4 | 39.91 | 6,559 |
+| `--enforce-eager` | 64 | 73.7 | 2,404 | 37.2 | 37.86 | 6,170 |
+| `--enforce-eager` | 128 | 178.1 | 17,704 | 121.0 | 21.32 | 3,156 |
+| `--enforce-eager` | 256 | not ready: out of memory capturing the encoder graph at 84 rows | - | - | - | - |
+| hook configuration | 128 | 171.9 | 2,924 | 114.4 | 39.74 | 5,946 |
+
+- Transcripts: each served pass (32 paced `/v1/realtime` sessions over the first 200 LibriSpeech
+  test-clean utterances) gave 200 of 200 finals equal to the 64-row server's, at 32 and 128 rows and
+  in the hook configuration; WER 2.55 % each; every request finished with `stop`.
+- Staging allocated 194, 389, 778 and 1,553 MiB at 32, 64, 128 and 256 rows, close to the encoder's
+  shared staging bank of 6,361,720 B per row at 320 ms (194.1, 388.3, 776.6 and 1,553.2 MiB).
+- The graph pool is shared across captures, and most captures add nothing to it. Under
+  `--enforce-eager` at 128 rows, the captures at 86, 85, 84 and 83 rows each add 3.09 to 3.31 GiB to
+  the graph pool, predominantly as new 22 MiB segments (591 of the pool's 628 segments at the end, all free); the
+  capture at 95 rows adds 3.69 GiB to the default pool only. At 256 rows, the captures at 214 to 223
+  rows add 2.06 to 2.40 GiB each to the graph pool. The hook configuration's graph pool holds
+  0.57 GiB at 128 rows. The decoder graphs add 24 to 30 MiB to the graph pool under
+  `--enforce-eager` and nothing in the hook configuration.
+- Cause, confirmed by intervention in the second round below: under `--enforce-eager` the plugin stages and
+  captures its segment graphs in core's first profiling step (REG-MEM-018 keeps capture out of
+  `prepare_execution_memory`). Core runs that step with the caching allocator's `max_split_size_mb`
+  at 21 (`vllm/v1/worker/gpu_worker.py:230`, `:458-484` and `:792` at `9503e3b878`), and the run's
+  history snapshot records that setting. Under it, the allocator gives a request below 21 MiB no
+  cached block of 21 MiB or more, and it rounds a new request between 20 and 21 MiB up to a 22 MiB
+  segment. Once no smaller cached block fits, each such request therefore takes a new segment. At
+  320 ms an attention window of (56 + 6) × 1024 FP32 values per row, 253,952 B, falls between 20 and
+  21 MiB at 83 to 86 rows, the captures that add the 22 MiB segments. Core's capture hook runs after
+  that scope, so the hook configuration's staging and capture do not run under the limit. Under
+  `--enforce-eager`, staging at 128 rows raised the default pool's reserved memory by 41.3 GiB
+  (staging allocated 0.76 GiB); the first capture released most of it.
+- Capture time grew with the number of captures under `--enforce-eager`: 15.4, 37.2 and 121.0 s for
+  32, 64 and 128 captures. At 128 rows a capture took 0.95 s on average under `--enforce-eager` and
+  0.89 s in the hook configuration.
+
+### Second round: split limit and plain default
+
+- Build: as above, `pdtgct/vllm` @ `9503e3b878`, wheel `842f74fa8d` (cu132), plugin @ `4dbbc2c`, card
+  revision `ea30d66d`, one NVIDIA A40 at FP32, 2026-11-29. Evidence: `pdtgct/nemotron-omni-port`
+  `experiments/2026-11-29-plugin-split-default-9503e3b878/` on branch `exp/plugin-core-graphs-a40-20261125`
+  (prepared `784becf`, inputs frozen `348a6a2`, results `84227ae`).
+- The cause is confirmed by intervention. Two `--enforce-eager --no-async-scheduling` servers at 320 ms
+  and 128 rows changed core's split limit inside the profiling step only (weight loading kept 21 MiB):
+
+| Split limit in the profiling step | Segment graphs retained (MiB) | Available KV cache (GiB) | KV blocks |
+| --- | ---: | ---: | ---: |
+| 21 MiB (core's, first round) | 17,704 | 21.32 | 3,156 |
+| none | 3,000 | 35.77 | 5,623 |
+| 23 MiB | 18,890 | 20.17 | 2,959 |
+
+  With the limit off, no capture adds the repeated 22 MiB graph-pool bands, and the retained memory is within 76 MiB of the
+  hook configuration's 2,924 MiB. At 23 MiB, the bands at 83 to 86 rows disappear and move to 91 to 94
+  rows, where each capture adds 144 segments of 24 MiB (3,456 MiB), as the rounding rule predicts
+  (253,952 B per row falls between 22 and 23 MiB at those rows). The available KV cache without the limit,
+  35.77 GiB, is 3.97 GiB below the hook configuration's 39.74 GiB; this gap is unexplained. Inferred, not
+  tested: without the limit the default pool fragments more during the profiling step, which raises the
+  peak that core sizes the KV cache from.
+- The plain default at 320 ms (no runner flag, `--async-scheduling`, chunked prefill on), by
+  `--max-num-seqs`:
+
+| `--max-num-seqs` | Ready (s) | Segment graphs retained (MiB) | Capture (s) | Available KV cache (GiB) | KV blocks |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 | 76.0 | 1,544 | 36.9 | 40.73 | 6,441 |
+| 128 | 172.2 | 2,924 | 114.1 | 39.74 | 5,946 |
+| 256 | 534.7 | 5,690 | 402.2 | 37.82 | 4,911 |
+| 512 | 1,938.4 | 11,170 | 1,507.6 | 33.90 | 2,837 |
+
+  Retained memory is approximately linear in rows over these measurements, about 22 MiB per row. Capture time
+  is consistent with quadratic growth: it rises 3.09, 3.52 and 3.75 times per doubling, and so is the eager
+  staging before the captures: staging and
+  capture took 12.6 and 23.8 s at 64 rows, 39.4 and 74.1 s at 128, 139.7 and 261.8 s at 256, and 534.8
+  and 971.8 s at 512 (about 35 % staging). The 512-row server needed no `--max-num-batched-tokens`
+  (default budget 2048 with chunked prefill on). The 512-row figure is one measurement, and its
+  startup took 32.3 min on an extended ready timeout of 2,400 s.
+- Tier 2 at every chunk size, plain default at 64 rows (passes 32:200 and 1:20):
+
+| Chunk (ms) | Ready (s) | Segment graphs retained (MiB) | Capture (s) | Available KV cache (GiB) | WER, 32:200 (%) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 80 | 67.9 | 1,358 | 32.0 | 40.84 | 3.15 |
+| 160 | 65.8 | 1,408 | 31.5 | 40.81 | 2.63 |
+| 320 | 76.0 | 1,544 | 36.9 | 40.73 | 2.55 |
+| 560 | 81.0 | 1,820 | 41.8 | 40.60 | 2.70 |
+| 1120 | 96.3 | 2,344 | 54.4 | 40.36 | 2.44 |
+
+  Every server's 32:200 finals equal the matrix round's `--enforce-eager --no-async-scheduling` server of
+  the same chunk size (200 of 200), and every 1:20 equals its own 32:200 on the same 20 utterances (20 of
+  20); WER matches the matrix round at every chunk size (+0.00 pp). The 320 ms servers at 128, 256 and
+  512 rows equal the 64-row server (200 of 200). No request finished `abort`, `error` or `length`, and
+  `vllm:kv_cache_usage_perc` read 0 before the first pass and after every pass.
+- Limits: one A40, one execution of each planned pass, no latency comparison, and chunk sizes other than 320 ms only at
+  64 rows. A JSONDecodeError traceback in several server logs comes from vLLM's usage-report thread
+  (`usage_lib.py`, `cpuinfo`), not from the model.
+
+## Encoder capture sizes on the target core
+
+With `encoder_capture_sizes` absent (`"vllm"`), the README's serve command gave the same final
+transcripts as the encoder captured at every count at all five chunk sizes with 64 rows, and at
+320 ms with 128, 256 and 512 rows. Across those comparisons the every-count server took 1.75 to
+10.57 times as long to become ready. A second round ran both servers of the seven remaining
+pairs on one pod with this build and met REG-ENG-036
+([One-build comparison](#one-build-comparison)). This section claims no tier.
+
+- Build: `pdtgct/vllm` `pstate-impl-20261122` @ `9503e3b878`, precompiled wheel `842f74fa8d`
+  (cu132); plugin `feat/core-graphs-20261123` @ `3998510`; card revision `ea30d66d`; one NVIDIA A40
+  at FP32; 2026-11-30. Evidence: `pdtgct/nemotron-omni-port`
+  `experiments/2026-11-30-plugin-capture-sizes-txg-9503e3b878/` on branch
+  `exp/plugin-core-graphs-a40-20261125` (prepared and inputs frozen `0988eac`, results `388cc72`).
+- Servers: the README's serve command (no runner flag, `--async-scheduling`, chunked prefill on).
+  Unless stated otherwise, each streaming pass is 32 paced `/v1/realtime` sessions over the first
+  200 LibriSpeech test-clean utterances. The `"exact"` side of each comparison is the
+  [second round](#second-round-split-limit-and-plain-default)'s server of the same chunk size and
+  row count (plugin `4dbbc2c`, one encoder graph per count, the behaviour of `"exact"`), except
+  `320-X-n64`, which sets `"exact"` on this build.
+
+| `--max-num-seqs` | Capture sizes | Ready (s) | Segment capture (s) | Segment graphs retained (MiB) | Available KV cache (GiB) | KV blocks | Every count: ready (s), retained (MiB), KV blocks |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 64 | 11 | 35.5 | 6.2 | 962 | 40.70 | 6,533 | 76.0, 1,544, 6,441; this build 73.0, 1,544, 6,441 |
+| 128 | 19 | 45.6 | 15.9 | 1,756 | 39.75 | 6,141 | 172.2, 2,924, 5,946 |
+| 256 | 35 | 92.2 | 51.9 | 3,346 | 37.81 | 5,297 | 534.7, 5,690, 4,911 |
+| 512 | 51 | 183.4 | 119.6 | 6,232 | 33.91 | 3,659 | 1,938.4, 11,170, 2,837 |
+
+  At 320 ms. Retained memory grows about 12 MiB per added row, against about 22 MiB with every count.
+
+| Chunk (ms), 64 rows | Ready (s) | Segment capture (s) | Segment graphs retained (MiB) | Available KV cache (GiB) | Every count: ready (s), retained (MiB) |
+| ---: | ---: | ---: | ---: | ---: | --- |
+| 80 | 33.4 | 4.9 | 738 | 40.82 | 67.9, 1,358 |
+| 160 | 37.6 | 5.5 | 810 | 40.80 | 65.8, 1,408 |
+| 320 | 35.5 | 6.2 | 962 | 40.70 | 76.0, 1,544 |
+| 560 | 38.5 | 7.7 | 1,248 | 40.61 | 81.0, 1,820 |
+| 1120 | 40.5 | 9.8 | 1,780 | 40.36 | 96.3, 2,344 |
+
+- Transcripts: every default-size server's finals equal its `"exact"` counterpart's, 200 of 200, at
+  each chunk size and at 128, 256 and 512 rows; `320-X-n64` equals the second round's 64-row server,
+  200 of 200. WER is unchanged at every chunk size. No request finished `abort`, `error` or `length`,
+  and `vllm:kv_cache_usage_perc` read 0 before the first pass and after every pass.
+- Memory after ready at 512 rows, 31,315 MiB, is below the startup peak, 44,631 MiB. The peak is
+  transient: the sampled peak falls roughly 47 s into startup (estimated from the 200 ms sampling
+  interval), during the persistent-state profile execution at 1 to 512 rows, and device memory in use falls to about 3 GiB before core reports 33.91 GiB available.
+  After the captures, the extensible KV cache keeps the warmup peak (7.91 GiB) free for transient
+  activations, plus a margin of max(1 GiB, 0.75 × peak) = 5.93 GiB
+  (`vllm/v1/worker/extensible_kv_cache.py:64-65` and `:620-625` at `9503e3b878`), and fills the
+  rest of the 35.36 GiB free: 21.52 GiB, 3,659 blocks. The same rule gives the block counts at 64,
+  128 and 256 rows, where the warmup peak is 1.15, 2.10 and 4.04 GiB. Which allocation sets the
+  warmup peak is not measured.
+- REG-ENG-035's workload repeated for the README's command as written (REG-ENG-035 itself names
+  `--enforce-eager --no-async-scheduling`): chunked prefill unset (token budget 2048) and
+  `--no-enable-chunked-prefill` (77000) gave equal transcripts for the 200 streams and for the
+  300 s and 600 s files, each request finishing `stop`; chunked prefill on left 40.70 GiB of
+  available KV cache against 26.55 GiB.
+- Batch invariance under `VLLM_BATCH_INVARIANT=1` at 80 and 320 ms (REG-ENG-015 at two of five
+  chunk sizes): 8 sessions give the same 200 transcripts as 32, and 1 session the same first 20; each
+  pass equals the [runner-mode matrix](#runner-mode-matrix-on-the-target-core)'s batch-invariant
+  server of the same chunk size. At 80 and 320 ms the segment graphs retain 1,174 and 1,496 MiB,
+  436 and 534 MiB more than without the variable, against 15,986 and 16,314 MiB on 2026-11-27; the
+  KV cache holds 6,513 and 6,427 blocks, against 210 and 439. Besides the shared encoder bank under
+  the variable (REG-MEM-030) and the default capture sizes, resolved chunked prefill changed from off
+  to on between the rounds; this round does not isolate their contributions.
+- Limits: one A40, one execution of each pass, no latency comparison. In this first round, with
+  transaction graphs off, this build ran `"exact"` only at 320 ms and 64 rows, and the other
+  `"exact"` servers ran plugin `4dbbc2c` on the same core; the second round below closes that gap.
+
+### One-build comparison
+
+REG-ENG-036 is met: on one A40 and one build, every `"exact"` server gave the same final
+transcripts as the default-size server of the same chunk size and row count, 200 of 200, at 80,
+160, 560 and 1120 ms with 64 rows and at 320 ms with 128, 256 and 512 rows. The 320 ms pair at
+64 rows is in the first round above, on one pod with this build. For that first-round pair,
+default / exact: startup 35.5 / 73.0 s; segment capture 6.2 / 36.0 s; retained segment graphs
+962 / 1,544 MiB; available KV cache 40.70 / 40.73 GiB.
+
+- Build: as above (plugin `3998510`, core `9503e3b878`), one NVIDIA A40 at FP32, 2026-11-30.
+  Evidence: `pdtgct/nemotron-omni-port` `experiments/2026-11-30-plugin-exact-one-build-9503e3b878/`
+  (prepared and inputs frozen `6552105`, results `cfe968a`).
+- Servers: the README's serve command, one pass of 32 paced `/v1/realtime` sessions over the first
+  200 LibriSpeech test-clean utterances, both servers of each pair on one pod.
+
+| Chunk (ms), rows | Ready (s), default / exact | Segment capture (s) | Segment graphs retained (MiB) | Available KV cache (GiB) | KV blocks |
+| --- | --- | --- | --- | --- | --- |
+| 80, 64 | 52.7 / 66.9 | 5.4 / 31.3 | 738 / 1,358 | 40.82 / 40.84 | 6,590 / 6,491 |
+| 160, 64 | 32.4 / 68.9 | 5.3 / 32.0 | 810 / 1,408 | 40.80 / 40.81 | 6,574 / 6,477 |
+| 560, 64 | 36.5 / 79.1 | 7.4 / 42.0 | 1,248 / 1,820 | 40.61 / 40.60 | 6,469 / 6,374 |
+| 1120, 64 | 37.5 / 95.2 | 10.1 / 54.0 | 1,780 / 2,344 | 40.36 / 40.36 | 6,320 / 6,225 |
+| 320, 128 | 50.7 / 172.2 | 17.1 / 116.0 | 1,756 / 2,924 | 39.75 / 39.74 | 6,141 / 5,946 |
+| 320, 256 | 93.2 / 546.8 | 52.5 / 407.5 | 3,346 / 5,690 | 37.81 / 37.82 | 5,297 / 4,911 |
+| 320, 512 | 189.4 / 1,998.7 | 122.4 / 1,536.4 | 6,232 / 11,170 | 33.91 / 33.90 | 3,659 / 2,837 |
+
+- Every server passed tier 2's serving checks: 200 of 200 finalized `ok`,
+  `vllm:kv_cache_usage_perc` 0 before and after the pass, every request finishing `stop`. WER equals
+  the matrix round's at every chunk size.
+- Each default-size server equals the first round's server of the same chunk size and rows, and
+  each `"exact"` server equals the [second round](#second-round-split-limit-and-plain-default)'s
+  server of the same chunk size and rows (200 of 200 each).
+- The 80 ms default-size server, the round's first, became ready in 52.7 s against 33.4 s in the
+  first round; the round does not attribute the difference.
+
+## Padded encoder in transaction-graph cells
+
+With the encoder at the default capture sizes, transaction graphs at 80 and 160 ms gave the same
+final transcripts as `B_hook` and fell back on no step. This section claims no tier; tier 5 is
+not rerun.
+
+- Build and evidence: as in [Encoder capture sizes on the target core](#encoder-capture-sizes-on-the-target-core).
+- GPU tests on the pod: the encoder-padding, startup and geometry tests (3, 6 and 20 passed); the
+  transaction-graph tests at the default sizes (54 passed), at `N` = 25 (3 passed) and at
+  `"exact"` (3 passed); TXG-EQ-002's CUDA pass at the default sizes, 25 passed. These cover
+  TXG-CELL-007: each chunk cell at count `K` runs the encoder entry of size `S(K)`, the entry the
+  option-off transaction replays.
+- Served (TXG-QUAL-028's command, transaction graphs on against `B_hook`, `N` = 63, 64 rows, 32
+  sessions over the first 200 utterances); the counters were read through core's
+  `/collective_rpc` before shutdown:
+
+| | 80 ms | 160 ms |
+| --- | --- | --- |
+| Finals equal to `B_hook`'s | 200 of 200 | 200 of 200 |
+| Captured cells; fallbacks | 126; none | 126; none |
+| Chunk replays / echo replays / steps | 2,058 / 1,949 / 2,213 | 2,267 / 2,518 / 2,892 |
+| Largest chunk count replayed | 31 | 32 |
+| Ready, on (`B_hook`) | 60.8 s (32.6 s) | 64.8 s (34.5 s) |
+| Transaction-graph capture; memory | 31.3 s; 2,454 MiB | 34.7 s; 2,714 MiB |
+| KV blocks, on (`B_hook`) | 6,182 (6,590) | 6,124 (6,574) |
+
+- With `encoder_capture_sizes` `"exact"` at 80 ms the option captured the same 126 cells, fell back
+  on no step and was ready in 89.2 s (transaction-graph capture 54.8 s, 2,410 MiB).
+- On 2026-11-27 ([Runner-mode matrix on the target core](#runner-mode-matrix-on-the-target-core),
+  plugin `f64c83a`, every count captured), the same commands were ready in 92.2 s (80 ms) and
+  96.3 s (160 ms), the transaction-graph capture at 160 ms took 60.9 s, and the KV cache held 2,233
+  and 2,372 blocks; those servers kept 11.04 and 10.54 GiB free for transient activations, against
+  1.04 and 1.06 GiB here (figures from that round's server logs). This round does not attribute the differences.
+
+## The transaction-graph option under the plain serve command
+
+No tier is met by this round; tier 5 for transaction graphs remains unmet
+([Transaction graphs, tier 5](#transaction-graphs-tier-5), [Owed](#owed)). Under the plain serve
+command, which sets no runner flag and no scheduling flag, core resolved asynchronous scheduling
+and reduced its default runner mode to NONE (TXG-CFG-018). With transaction graphs on, the served
+transcripts equalled `B_hook`'s at 80 and 160 ms, no step fell back, and the call-order check
+(REG-MS-007) never fired.
+
+- Build: `pdtgct/vllm` `pstate-impl-20261122` @ `9503e3b878`, precompiled wheel `842f74fa8d`
+  (cu132); plugin `feat/core-graphs-20261123` @ `695a7ce`; one NVIDIA A40 at FP32; 2026-12-01.
+  Evidence: `pdtgct/nemotron-omni-port` `experiments/2026-12-01-plugin-txg-plain-695a7ce/` on
+  branch `exp/plugin-core-graphs-a40-20261125` (results `574e8bf`).
+- Servers: the manual's transaction-graph serve command without `--num-gpu-blocks-override`, so
+  under core's default KV-cache sizing (the extensible KV cache), with `--max-num-seqs 64`,
+  `transaction_graph_populations` `[63]`, the default segment arms at the default encoder capture
+  sizes and `--max-model-len` 82,513 at 80 ms and 78,773 at 160 ms. `B_hook` is the same command
+  without the option. Both servers of each pair carried the same read-only worker extension, which
+  read the served counters and the capture record, so the option was the only difference. Each pair
+  served three paced `/v1/realtime` passes over the first 200 LibriSpeech test-clean utterances, at
+  32, 32 and 64 sessions. A profiled pair at 80 ms (`--no-enable-extensible-kv-cache`) served one
+  pass at 32 sessions.
+- Transcripts: the option-on server equalled `B_hook` in all 7 comparisons, 200 of 200 each: each
+  of the three passes at 80 and at 160 ms, and the profiled pair. The word-error rate was 3.15 % at
+  80 ms and 2.63 % at 160 ms on both arms, equal to the
+  [runner-mode matrix](#runner-mode-matrix-on-the-target-core)'s. Every request finished `stop`, no
+  request was preempted, and `vllm:kv_cache_usage_perc` read 0 at every idle reading. This is a
+  served stream comparison, not TXG-QUAL-008: that spec's `Q` and `M` workloads and its two
+  preregistered `B_hook` startups did not run.
+- Counters: each option-on server captured 126 cells and logged no fallback of any reason,
+  `signature` and `multi-token` included. Chunk replays, cumulative over the three passes: 7,060 at
+  80 ms and 6,032 at 160 ms; the largest chunk count replayed: 51 and 56. The profiled option-on
+  server, one pass: 2,683 chunk replays, largest chunk count 31.
+- Scheduling and process constants: the capture record of every option-on server reads
+  `async_scheduling` resolved `True`. The process constants read after the last pass equal those
+  recorded at the capture, so TXG-CAP-016's check found no change. The serve logs hold no REG-MS-007
+  call-order error, no changed process constant, no failed post-warmup verification, no latch, no
+  `EngineDeadError` and no traceback.
+- GPU tests on the pod passed with no skip, in three tiers:
+  - `tests/transaction_graph/test_qualification_engine.py` without the tests of TXG-QUAL-028 and
+    TXG-QUAL-029 (8 deselected, by plan): 41 passed. They cover TXG-QUAL-023's refusals; configuration
+    acceptance (core's `create_engine_config`, no engine started) under every scheduling setting and
+    every runner mode the hook configuration accepts, with PIECEWISE under breakable graphs refused
+    (TXG-CFG-018); engine startup under every KV-cache sizing;
+    TXG-QUAL-021 and TXG-QUAL-022; the qualification adapter's checks of TXG-QUAL-007 (fallback
+    steps) and TXG-QUAL-024 (the latch, and recovery in a fresh harness environment within the same pytest process;
+    recovery of a served engine in a fresh process stays owed); and one `U_api` leg per
+    arm (TXG-QUAL-016's per-leg checks).
+  - `tests/registration/test_startup_gpu.py`, `tests/session/test_geometry_check_gpu.py` and
+    `tests/transaction_graph/test_observability_gpu.py`, run as one tier: 37 passed. They cover
+    REG-ENG-032's and REG-STATE-019's arms, the geometry check and the multiprocess counter reader
+    (TXG-OBS-008). Their transaction-graph arms use the plain startup; the registration tests'
+    option-off hook and profiled arms keep the explicit NONE modes and synchronous scheduling, and the
+    geometry check's option-off arm runs eagerly with synchronous scheduling.
+  - TXG-QUAL-028's test in `tests/transaction_graph/test_qualification_engine.py`: 6 passed.
+    Block-0 capture under the extensible KV cache, a profiled budget (a profiling KV cache of 8
+    blocks at `max_num_seqs` 8) and a fixed block count, at 80 and 160 ms, each equal to `B_hook`.
+
+Startup and memory, one server per arm:
+
+| Server | Ready (s) | Available KV (GiB) | KV blocks | Transaction-graph capture (s) | Transaction-graph MiB (total / transient) |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 80-TON | 66.9 | 40.82 | 6,182 | 34.8 | 2,454 / 2,104 |
+| 80-TOFF | 35.5 | 40.82 | 6,590 | - | - |
+| 160-TON | 66.9 | 40.80 | 6,124 | 36.2 | 2,714 / 2,144 |
+| 160-TOFF | 38.5 | 40.80 | 6,574 | - | - |
+| 80-TON-P | 112.6 | 34.08 | - | 40.2 (profiling) + 34.0 | 2,454 then 426 / 2,104 |
+| 80-TOFF-P | 44.6 | 36.48 | - | - | - |
+
+- Under the extensible KV cache no profiling capture runs. Under the profiled budget the profiling
+  capture ran over 64 pages, core's `min(max_num_seqs, max_cudagraph_capture_size)` (TXG-LIFE-004).
+- Under the extensible KV cache the option adds 31.4 s (80 ms) and 28.4 s (160 ms) of startup and
+  costs 408 and 450 KV blocks (6 to 7 %) at 64 rows; under the profiled budget it adds 68.0 s. The
+  KV block counts equal those of the restricted startup on 2026-11-30
+  ([Padded encoder in transaction-graph cells](#padded-encoder-in-transaction-graph-cells)).
+- Latency, exploratory: one server per arm gives no same-configuration spread, so no difference
+  here counts as an effect. Final latency p50 (nearest rank) at 32 sessions, second pass: at 80 ms,
+  2,017 ms on against 5,050 ms off; at 160 ms, 111 ms on against 1,164 ms off. At 64 sessions:
+  5,458 against 8,337 ms at 80 ms, and 1,220 against 2,889 ms at 160 ms. TTFS p50 was 43 to 220 ms
+  lower with the option on.
+- Not covered by this round: TXG-QUAL-024's served half (a fault after a cell launch in a served
+  split step under asynchronous scheduling with a second step queued, and `EngineDeadError` at the
+  client); the `U_api` gain (TXG-QUAL-016's five brackets and TXG-QUAL-017); TXG-QUAL-029's
+  exactness runs; TXG-QUAL-008 in full; TXG-QUAL-019's and TXG-QUAL-020's figures; the manual's
+  fixed block count (`--num-gpu-blocks-override 65`); and 320 ms, which the option refuses (the
+  [user manual's Limits](manual.md#limits)).
+
+Scheduling and final latency, outside the round's question: asynchronous scheduling coincided with
+much higher final latency at 80 and 160 ms. That final latencies of seconds mean the server falls
+behind the paced audio is an inference. The 2026-11-30 round
+([Encoder capture sizes on the target core](#encoder-capture-sizes-on-the-target-core), plugin
+`3998510`, one pod, 32 sessions, first pass, one server each) ran the same model, `--max-num-seqs`,
+`--max-model-len` and lookahead under synchronous and asynchronous scheduling. Its option-off
+pairs differ in scheduling, in the explicit NONE runner and compilation modes of the synchronous
+servers (the asynchronous servers set no runner flag; with no runner flag the logs show the runner
+mode resolving to NONE and a construction-time compilation mode of `VLLM_COMPILE`, and do not log
+the final compilation mode separately) and in a read-only worker
+extension. The option-on asynchronous rows come from this round: another pod, plugin `695a7ce` and
+another reader. Medians average observations 100 and 101; p90 is nearest rank, observation 180 of
+200.
+
+| Chunk | Option | Synchronous, final median / p90 (ms) | Asynchronous, final median / p90 (ms) |
+| --- | --- | --- | --- |
+| 80 ms | off | 282.25 / 719.4 (`80-TOFF-V`, 11-30) | 4,673.90 / 10,586.8 (`80-V`, 11-30) |
+| 80 ms | on | 82.55 / 128.6 (`80-TON-V`, 11-30) | 2,250.85 / 5,398.3 (`80-TON` p1, this round) |
+| 160 ms | off | 104.85 / 213.1 (`160-TOFF-V`, 11-30) | 891.45 / 2,208.7 (`160-V`, 11-30) |
+| 160 ms | on | 86.35 / 163.1 (`160-TON-V`, 11-30) | 124.75 / 278.6 (`160-TON` p1, this round) |
+
+- In the same-pod option-off pairs, the asynchronous final median is 16.6 times the synchronous at
+  80 ms (4,391.65 ms more) and 8.5 times at 160 ms (786.60 ms more). For scale, the largest
+  same-configuration final p50 spread the harness records is 366.2 ms (320 ms, 64 sessions,
+  `experiments/2026-12-01-plugin-compiled-default-a084e54/`; its p90 spread was 1,111.2 ms), at
+  another chunk size and session count, so it bounds nothing here.
+- The cause is not measured. That scheduling causes the difference is an inference; the
+  [`registration` design's Future roadmap item 9](intent/registration/registration-design.md#future-roadmap)
+  states the candidate mechanism as a hypothesis and the round that would test it.
+
 ## Transaction graphs, tier 5
 
-- Not met (stage 1 build `9c40a6ffd6`; transaction level, body check and the revised TXG-QUAL-008 at
+- Not met (state-pool build `9c40a6ffd6`; transaction level, body check and the revised TXG-QUAL-008 at
   plugin `adfb24b`, forced fallbacks and step rule at plugin `a19621e`, the first served runs,
   inventory and `U_api` at plugin `8166d85`), tier 5 for transaction graphs at 80 ms and at 160 ms:
   the step rule and `U_api` fail at both lookaheads, and the body check fails at population 1.
 
-The tier 5 run used one NVIDIA A40 at FP32, the stage 1 build `hook-build-20261114b`
+The tier 5 run used one NVIDIA A40 at FP32, the state-pool build `hook-build-20261114b`
 (`pdtgct/vllm` @ `9c40a6ffd66ce4019ebcc6a0efac126bdbb4f6ee`), card revision `ea30d66d`, `N = 63`
 and `--max-num-seqs 64`, at 80 ms and at 160 ms. Three plugin revisions ran its parts:
 
@@ -110,14 +789,15 @@ Tier 5 is not met at either lookahead.
   fallbacks (TXG-QUAL-007); the revised served comparison (TXG-QUAL-008) at both lookaheads; the
   capture figures (TXG-QUAL-019).
 - Failed: the step rule (TXG-QUAL-010 to -014), both groups at both lookaheads; `U_api`
-  (TXG-QUAL-016, -017) at both lookaheads; the body check (TXG-QUAL-015) at population 1, one block
-  per lookahead. The first served `M` run at 80 ms (plugin `8166d85`) failed its original file
-  criterion, equality with one `B_hook` run (123 of 124 files); TXG-QUAL-008 as revised replaced that
-  criterion (see the note after the served-run table).
+  (TXG-QUAL-016, -017) at both lookaheads; the retired option-off step-time check (historical; Body check below)
+  at population 1, one block per lookahead. The first served `M` run at 80 ms (plugin `8166d85`)
+  failed its original file criterion, equality with one `B_hook` run (123 of 124 files);
+  TXG-QUAL-008 as revised replaced that criterion (see the note after the served-run table).
 - Not run: tier 4 with the option on, on any build.
 
 `N` = 63 and `--max-num-seqs 64` are the values the tier 5 run verified to fit at 80 ms and at
-160 ms: the `N = 63` engines captured 126 cells per capture, the KV budget admitted 65 requests, and
+160 ms: the `N = 63` engines captured 126 cells per capture, the persistent state pool reserved its fixed
+`max_num_seqs + 1` = 65 state pages (not a current result), and
 the engines served the tier 5 `Q` and `M` workloads with no fallback. The inventory runs, at `N` =
 64, served 512 streams at concurrency 64 in steps of up to 64 rows.
 
@@ -143,10 +823,12 @@ block 1 median (TXG-CAL-001): 15.06 ms on and 21.97 ms off at 80 ms, 17.46 ms on
 
 #### Body check
 
-Body check (TXG-QUAL-015): the option-off step time of this release (`adfb24b`) against plugin
-`4cc1381`, both under `--enforce-eager` with transaction graphs off, in two blocks of legs OLD1, NEW,
-OLD2 per population. Medians of 21 counted steps (ms); a block passes when NEW − min(OLD1, OLD2) ≤
-max(1 ms, |OLD1 − OLD2|). These are engine step times, not served latencies.
+Body check (the retired option-off step-time check, whose spec was deleted; this record is
+historical): the option-off step time of
+this release (`adfb24b`) against plugin `4cc1381`, both under `--enforce-eager` with transaction
+graphs off, in two blocks of legs OLD1, NEW, OLD2 per population. Medians of 21 counted steps (ms);
+a block passes when NEW − min(OLD1, OLD2) ≤ max(1 ms, |OLD1 − OLD2|). These are engine step times,
+not served latencies.
 
 | ms | P | Block 1: OLD1 / NEW / OLD2 | Block 2: OLD1 / NEW / OLD2 | NEW − mean(OLD), block 1 / 2 |
 |---|---|---|---|---|
@@ -195,7 +877,7 @@ the option-on run kept the comma and both `B_hook` runs dropped it; alone, all t
 
 The table gives graph memory on the A40 at `N = 63`, per capture, in MiB unless stated. The call
 total covers the whole capture call: segment graphs, cells and, in the profiling capture, a 64 MiB
-margin. The captures ran at plugin `adfb24b` on the stage 1 build `9c40a6ffd6`. Available KV memory
+margin. The captures ran at plugin `adfb24b` on the state-pool build `9c40a6ffd6`. Available KV memory
 and ready time come from the served runs at plugin `8166d85`, whose profiling transaction totals
 were 2,462 MiB (80 ms) and 2,702 MiB (160 ms).
 
@@ -226,29 +908,246 @@ and `E ≤ N` make up at least 99 % of served steps. At `N` = 63 they make up 10
 (99.10 %; serving capture 832 MiB call total, 268 MiB transaction total) and of 36 at 160 ms
 (99.07 %; 794 and 180 MiB).
 
+## Tiers 1 to 4 on plugin `61ffe98`
+
+Recorded 2026-12-06 on stage 1 (core `9503e3b878`, plugin `61ffe98`). The GPU tiers ran with chunked
+prefill on (core resolves it on for this model; the servers set no chunked-prefill flag) and
+transaction graphs off.
+
+- **Achieved, tier 1 (CPU conformance), on macOS without a GPU**, with core `9503e3b878` from its
+  source tree on `PYTHONPATH`: the full suite reported 3,349 passed, 265 skipped, 2 xfailed and none
+  failed. The frontend's seam conformance suite and its pin checks, rerun with
+  `NEMOTRON_CONFORMANCE_ACCEPTANCE=1` (the only flag that changes them), reported 62 passed: both
+  installed distributions record a VCS install at the pinned frontend commit `125ac19`. Plugin
+  `61ffe98` changes only a test from `b5dfe7e`: it gives the chunked-prefill construction test a CPU
+  device when core resolves no platform. Evidence: `pdtgct/nemotron-omni-port`
+  `experiments/2026-12-06-plugin-tiers-61ffe98/cpu-tier1/` (the suite's summary line, and the
+  acceptance-lane run's invocation, per-test results and the installed `direct_url.json` records).
+- **Partly achieved, tier 3 (equivalence): the core-route file and stream equivalence leg, at 320 ms
+  and at 80 ms**, under the
+  README's serve command (no runner flag, no scheduling flag, so core resolves asynchronous
+  scheduling on). For each of eight public AMI clips of 20.16 to 427.84 s, the whole-file
+  transcript from core's transcription route equals the final transcript of a `/v1/realtime`
+  session streaming the same audio on the same server, by exact string equality. Every file
+  request returned HTTP 200 with finish reason `stop`, and every session finished. Not met by
+  this record: the comparison with the offline plugin at a matched lookahead, and the `Recognize`
+  leg (stage 2). Chunk sizes 160, 560 and 1120 ms ran in a later round
+  ([Tier 3 at 160, 560 and 1120 ms](#tier-3-at-160-560-and-1120-ms-on-plugin-7f77fab)).
+- **Achieved, tier 2 (installed-engine cycle), at 320 ms, for `--enforce-eager
+  --no-async-scheduling` with chunked prefill on**: the procedure of
+  [Tier 2 on the target core](#tier-2-on-the-target-core) (32 sessions over 200 paced utterances,
+  then one session over the first 20). Every utterance finalized with a non-empty transcript,
+  no request finished with `length`, and `vllm:kv_cache_usage_perc` read 0 before the first pass
+  and after each pass. Both passes' transcripts equal the README command's server on the same
+  utterances. The README command's servers at 320 ms (12 passes) and 80 ms (one pass) met the same
+  serving checks.
+- **Not met, tier 4 (mixed load), at 320 ms under the README's serve command: inconclusive.** The
+  procedure of [Tier 4 at 320 ms on the target core](#tier-4-at-320-ms-on-the-target-core) with
+  five blocks instead of three. The five passes without the file gave p95 final latency of 366.7
+  to 457.9 ms, a spread (max / min) of 1.249, above the rule's 1.10; p95 with the file over p95
+  without it was 0.991, 1.133, 1.156, 0.941 and 1.002 per block. In every block the pass with the
+  file gave the same 200 transcripts as the pass without it, no request was preempted, and the
+  file request finished after the streams ended (86.7 to 89.3 s, HTTP 200, word-error rate
+  4.41 %). Information, computed after the round and not the round's rule: pooled over the five
+  blocks (1,000 sessions each way), p95 with the file over p95 without it is 1.017, and a
+  bootstrap over the five blocks gives a 95 % interval of 0.963 to 1.107.
+- **Served latency with repeats, 320 ms, README's serve command, 32 paced sessions:** across the
+  five passes without the file, final latency p50 244.0 to 299.6 ms and p95 366.7 to 457.9 ms;
+  TTFS p50 769.8 to 787.0 ms and p95 1,368.8 to 1,394.7 ms. One server on one pod.
+- Build: `pdtgct/vllm` `pstate-impl-20261122` @ `9503e3b878`, with precompiled wheel `842f74fa8d`
+  (cu132); plugin `feat/core-graphs-20261123` @ `61ffe98`; one NVIDIA A40 at FP32; 2026-12-06.
+  Evidence: `pdtgct/nemotron-omni-port` `experiments/2026-12-06-plugin-tiers-61ffe98/` (prepared
+  at `4577b01`, inputs frozen at `b095c52`, results recorded at `a400180`).
+- Servers: `--max-num-seqs 64` and the manual's `--max-model-len` (77,000 at 320 ms, 82,513 at
+  80 ms), unprofiled. The clips are the AMI excerpts of the harness's committed recipe, cut and
+  concatenated as the README of the evidence directory lists, each checked against a pinned
+  SHA-256.
+
+## Tier 3 at 160, 560 and 1120 ms on plugin `7f77fab`
+
+- **Partly achieved, tier 3 (equivalence): the core-route file and stream equivalence leg, at 160,
+  560 and 1120 ms**, under the README's serve command, by the procedure and rule of
+  [Tiers 1 to 4 on plugin `61ffe98`](#tiers-1-to-4-on-plugin-61ffe98) on the same eight AMI clips
+  (20.16 to 427.84 s). On each of the three servers, every clip's whole-file transcript equals the
+  final transcript of a `/v1/realtime` session streaming the same audio, by exact string equality;
+  every file request returned HTTP 200 with finish reason `stop`, every session finished, and
+  `vllm:kv_cache_usage_perc` read 0 before and after the pass. With the 2026-12-06 record, the leg
+  is met at all five chunk sizes. Not met by this record: the comparison with the offline plugin
+  at a matched lookahead, and the `Recognize` leg (stage 2).
+- Build: `pdtgct/vllm` `pstate-impl-20261122` @ `9503e3b878`, with precompiled wheel `842f74fa8d`
+  (cu132); plugin `feat/core-graphs-20261123` @ `7f77fab`, whose code equals `61ffe98` (it changes
+  only this file); one NVIDIA A40 at FP32; 2026-12-07 UTC. Evidence: `pdtgct/nemotron-omni-port`
+  `experiments/2026-12-06-plugin-tier3-7f77fab/` (prepared at `d3582b8`, inputs frozen at
+  `f19e907`, results recorded at `4cb8b16`).
+- Servers: `--max-num-seqs 64` and the manual's `--max-model-len` (78,773 at 160 ms, 77,000 at 560
+  and 1120 ms), unprofiled; no runner or scheduling flag, and each engine configuration line shows
+  chunked prefill on and `enforce_eager=False`. The
+  160 ms server logged the WARNING that lookahead 1 is a geometry the checkpoint does not declare.
+
+## Tier 3 with the offline plugin on plugin `964867d`
+
+- **Partly achieved, tier 3 (equivalence): the core-route file and stream equivalence leg at all
+  five chunk sizes, and the comparison with the offline plugin at lookahead 3 (320 ms)**, under the
+  README's serve command, on the eight AMI clips of the records above (20.16 to 427.84 s). At 80,
+  160, 320, 560 and 1120 ms, every clip's whole-file transcript equals the final transcript of a
+  `/v1/realtime` session streaming the same audio, by exact string equality; every file request
+  returned HTTP 200 with finish reason `stop`, every session finished, and
+  `vllm:kv_cache_usage_perc` read 0 before and after each pass. The offline plugin
+  (`nemotron-asr-plugin` 0.1.0 at `6773370847`, vLLM 0.33.0, Transformers 5.20.2), serving the
+  checkpoint at its printed effective lookahead 3, returns the same transcript as our 320 ms server
+  for all seven clips within its 399.93 s limit; it rejects the 427.84 s clip with HTTP 400. Not met
+  by this record: the `Recognize` leg (stage 2).
+- Change since `7f77fab`: a stream or file whose length in 160-sample frames is a multiple of the
+  cadence now keeps its last encoder frame, as NeMo's cache-aware buffer walk does. On `7f77fab`
+  three of the seven clips differed from the offline plugin at lookahead 3, each at its end (a final
+  period, or three words).
+- Other lookaheads (information, not a claim): at lookahead 6 (560 ms) and 13 (1120 ms) all seven
+  clips equal the offline plugin's. At lookahead 0 (80 ms) five of seven are equal; the 49.28 s
+  clip differs mid-file (`be. This thing` against `be this thing`) and the 293.44 s clip at its
+  start, as on `7f77fab`.
+- Build: `pdtgct/vllm` `pstate-impl-20261122` @ `9503e3b878`, with precompiled wheel `842f74fa8d`
+  (cu132); plugin `feat/core-graphs-20261123` @ `964867d`; one NVIDIA A40 at FP32; 2026-12-07 UTC.
+  One server at a time on one pod, one pass each. Evidence: `pdtgct/nemotron-omni-port`
+  `experiments/2026-12-07-plugin-final-tail/` (prepared at `9056013`, inputs frozen at `f149669`,
+  results recorded at `7a91662`).
+- Servers: `--max-num-seqs 64` and the manual's `--max-model-len` per chunk size, unprofiled; each
+  engine configuration line shows chunked prefill on and `enforce_eager=False`. The offline server
+  runs eager at FP32 with `--max-num-seqs 4`; its wall times carry no latency claim.
+
+## Tier 1 on plugin `v0.2.0rc1` with frontend `v0.5.0rc1`
+
+Recorded 2026-12-14, before the `v0.2.0rc1` tag. The test dependency group pins
+`vllm-riva-frontend` and `vllm-riva-frontend-dev` at `6cd0a5c9e22971b560363959ed207922e72bcd7b`, the
+commit of frontend release tag `v0.5.0rc1`, whose seam conformance suite states the utterance finals
+protocol.
+
+- **Achieved, tier 1 (CPU conformance, SESS-FAC-007), on plugin `v0.2.0rc1`** (tree `3bd2372` plus
+  the documentation and test fixes of the release review that followed it, which change no plugin
+  code), with the release core (stage 2 plus D4 and `token_values`), `pdtgct/vllm`
+  `19abffca4fda2491040886167d8d3e03f100d191`, from its source tree on `PYTHONPATH`, on macOS arm64
+  with Python 3.12.10, against non-editable VCS installs of both frontend distributions at the pinned
+  commit (`uv pip install --no-deps --target`, from the GitHub URLs of the pin; both report version
+  `0.5.0rc1`). The acceptance command (`NEMOTRON_CONFORMANCE_ACCEPTANCE=1`,
+  `NEMOTRON_SEAM_SUITE_SRC` at the installed distributions,
+  `tests/session/test_frontend_conformance.py` and `tests/session/test_conformance_pin.py`) reported
+  94 passed (86 in `test_frontend_conformance.py`, 8 in `test_conformance_pin.py`), with none skipped,
+  failed or expected to fail. `tests/session` alone reported 1,866 passed, 32 skipped under the same
+  environment. The full suite was not rerun for this record. The GPU rounds of the earlier sections
+  stay historical for this release.
+- This record covers no GPU round (tier 2 to tier 5) of `v0.2.0rc1` on the release core. No
+  stage 2 round of the pair `v0.2.0rc1` with `v0.5.0rc1` is recorded.
+
+## Tier 1 and the stage 2 `Recognize` round on plugin `5f1ca15`
+
+Recorded 2026-12-08, historical for v0.2.0rc1 (the pair qualified here is plugin `5f1ca15` with `v0.4.0b4`): it ran plugin `5f1ca15` with frontend `v0.4.0b4` on the
+stage 2 build `bd06e77e05`, and this document records no GPU or stage 2 round of v0.2.0rc1 with
+frontend `v0.5.0rc1` on the release core (`19abffca4fda2491040886167d8d3e03f100d191`); tier 1 for that pair
+is the CPU record above. The test
+dependency group then pinned `vllm-riva-frontend` and
+`vllm-riva-frontend-dev` at `b62588698939afbcc2d237083aabf9047d78a0c6`, the commit of frontend
+release tag `v0.4.0b4`; v0.2.0rc1 pins `v0.5.0rc1` (`6cd0a5c9e22971b560363959ed207922e72bcd7b`). The `v0.4.0b4` seam conformance suite follows the session design: the factory determines retirement from how the generation task ends; an end that does not establish retirement records a cleanup fault and closes admission. The plugin's conftest does not skip the
+suite.
+
+- **Achieved, tier 1 (CPU conformance, SESS-FAC-007), on plugin `5f1ca15`**, with core
+  `9503e3b878` from its source tree on `PYTHONPATH`, on macOS arm64 with Python 3.11.5, against
+  non-editable VCS installs of both frontend distributions at the pinned commit. The acceptance
+  command (`NEMOTRON_CONFORMANCE_ACCEPTANCE=1`, `tests/session/test_frontend_conformance.py` and
+  `tests/session/test_conformance_pin.py`) reported 76 passed (68 in
+  `test_frontend_conformance.py`, 8 in `test_conformance_pin.py`), with none skipped, failed or
+  expected to fail. `tests/session` and `tests/registration` reported 2,450 passed, 45 skipped. The
+  full suite was not rerun. Evidence: `pdtgct/nemotron-omni-port`
+  `experiments/2026-12-08-plugin-tier1-5f1ca15/cpu-tier1/` (harness commit `c032c99`).
+- **Achieved, tier 3 (equivalence): the `Recognize` leg, on stage 2**, at 320 ms with the
+  README's plain serve command plus the frontend's settings: `VLLM_PLUGINS=riva_frontend,nemotron_asr_streaming`,
+  `--shutdown-timeout 60 --endpoint-plugin-drain-timeout 50` and `--additional-config` with
+  `riva_frontend` and `grpc_bind` `0.0.0.0:50051` (fp32, `--max-num-seqs 64`,
+  `--max-model-len 77000`, no `--enforce-eager`, no `--no-async-scheduling`). On the eight public
+  AMI clips of the records above (20.16 to 427.84 s), gRPC `Recognize` (one request per clip) and
+  eight paced gRPC `StreamingRecognize` sessions returned transcripts equal to core's whole-file
+  transcription route sent with `language=en` and `vllm_xargs={"locale": "en-US"}`, the locale
+  that the Riva clients' `en-US` selects. Eight paced `/v1/realtime` sessions equaled the
+  no-language whole-file transcripts. The plugin's retirement and cleanup fault log lines counted
+  0, an open after all passes succeeded, every finish reason was `stop` and no request was
+  preempted. The locale changes transcripts. This round establishes equivalence at matched `en-US`
+  settings. The `en-US` and no-language whole-file transcripts matched on 1 of 8 clips. An earlier
+  run of the same round that compared different locales is not valid.
+- With the tier 1 run, this round completes the session factory's qualification as the plugin's
+  docs define it: a tier 1 run against the frontend release after `v0.4.0b3` and an A40 stage 2
+  round. gRPC `StreamingRecognize` uses the factory; gRPC `Recognize` runs through the frontend's
+  file path to core's transcription service. The round exercised gRPC `Recognize` and `StreamingRecognize` only; the Riva Realtime WebSocket, the frontend's file route, mixed concurrent traffic and shutdown with open streams have no stage 2 record.
+- Not met by this record: tier 4 on stage 2 (`bd06e77e05`), which stays deferred until input-driven streams land.
+  The record claims no stage 2 latency figure.
+- Build: `pdtgct/vllm` `stage2-build-20261208` @ `bd06e77e05`, precompiled wheel `842f74fa8d`
+  (cu132); plugin `feat/core-graphs-20261123` @ `5f1ca15`; frontend `v0.4.0b4` (runtime
+  distribution only); one NVIDIA A40 at FP32; round `20261208T120630Z`. Evidence:
+  `pdtgct/nemotron-omni-port` `experiments/2026-12-08-plugin-stage2-recognize/` (harness commit
+  `7369821`).
+- Frontend documentation: the frontend's `docs/deployment.md` at `v0.4.0b4` shows
+  `--enforce-eager --no-async-scheduling --no-enable-prefix-caching`. The plugin's serve command
+  is the README's plain serve command, with no runner or scheduling flags, and the frontend repository owns that guide.
+
 ## Owed
 
-- Tier 1 on the stage 1 build at the current plugin.
-- Tier 2 under `--enforce-eager`, and at lookaheads other than 320 ms.
-- Tiers 3 and 4 on the stage 1 build; tier 4 also with transaction graphs on.
+- Tier 4 at 320 ms is not met with
+  chunked prefill off ([Tier 4 at 320 ms on the target core](#tier-4-at-320-ms-on-the-target-core)).
+  Tier 2 is met for `--enforce-eager --no-async-scheduling` and the hook configuration with chunked
+  prefill off ([Tier 2 on the target core](#tier-2-on-the-target-core)). For the README's serve
+  command since 2026-11-29 (no runner flag, asynchronous scheduling, chunked prefill on, outside the
+  batch-invariant configuration), tier 2's serving checks pass at every chunk size
+  ([Second round: split limit and plain default](#second-round-split-limit-and-plain-default)).
+  `--enforce-eager --no-async-scheduling` with chunked prefill on meets tier 2 at 320 ms only; the
+  other chunk sizes are not rerun
+  ([Tiers 1 to 4 on plugin `61ffe98`](#tiers-1-to-4-on-plugin-61ffe98)). Tier 3's core-route
+  file and stream equivalence leg is met at all five chunk sizes and the comparison with the
+  offline plugin at lookahead 3
+  ([Tier 3 with the offline plugin](#tier-3-with-the-offline-plugin-on-plugin-964867d)), and the
+  `Recognize` leg on stage 2 at 320 ms. Tier 4 at 320 ms with chunked prefill on stayed
+  inconclusive with five blocks: per-block p95 of 200 sessions varies more between repeats than
+  the rule's 10 % bound, so a claim needs a rule with lower variance, fixed before the round.
+  Tier 4 is deferred, as of 2026-12-06, until input-driven streams land (Future roadmap).
+  The same comparison (chunked prefill unset against `--no-enable-chunked-prefill`, streams and two
+  files) for the plain command as written passed on 2026-11-30
+  ([Encoder capture sizes on the target core](#encoder-capture-sizes-on-the-target-core)). Served transcript
+  equality across runner modes, scheduling and batch invariance is measured
+  ([Runner-mode matrix on the target core](#runner-mode-matrix-on-the-target-core)).
+- Served latency on the target core, with repeats, at chunk sizes other than 320 ms (Served
+  accuracy on the target core gives one unprofiled run per chunk size; 320 ms has five repeats on
+  one server in [Tiers 1 to 4 on plugin `61ffe98`](#tiers-1-to-4-on-plugin-61ffe98)).
+- Tier 5 for transaction graphs at 80 and 160 ms on the target core, under the plain serve
+  command's scheduling and runner settings, which the plugin accepts with transaction graphs on
+  since 2026-12-01 (TXG-CFG-018, REG-MS-007). Under the plain command, the round of 2026-12-01
+  ([The transaction-graph option under the plain serve command](#the-transaction-graph-option-under-the-plain-serve-command))
+  passed the served stream comparison at 32 and 64 sessions with no fallback, TXG-QUAL-028, the
+  refusals (TXG-QUAL-023), TXG-QUAL-021 and TXG-QUAL-022, the qualification adapter's checks of
+  TXG-QUAL-007 and TXG-QUAL-024, one `U_api` leg per arm, and the transaction-graph arms of REG-ENG-032 and
+  REG-STATE-019 (their option-off arms keep the explicit NONE modes and synchronous scheduling). Still owed under the plain command: TXG-QUAL-008 in full, TXG-QUAL-024's served half (a
+  fault with a second step queued), the `U_api` gain (TXG-QUAL-016's five brackets and
+  TXG-QUAL-017), TXG-QUAL-019's and TXG-QUAL-020's figures and TXG-QUAL-029. Every other
+  transaction-graph record ran with `-cc.cudagraph_mode none -cc.mode none
+  --no-async-scheduling`. The revised served comparison (TXG-QUAL-008) passed only on the
+  state-pool build `9c40a6ffd6` at `N` = 63
+  ([Transaction graphs, tier 5](#transaction-graphs-tier-5)), where the step rule (TXG-QUAL-010 to
+  TXG-QUAL-014) and `U_api` failed. On the target core, one stream or one file at a time was served
+  at `N` = 8
+  ([Block-0 capture under every KV-cache sizing](#block-0-capture-under-every-kv-cache-sizing)).
 
 ## Historical entries
 
-Every entry below is historical. The stage 1 entries ran on a stage 1 build without #67583, at
+Every entry below is historical. The state-pool entries ran on a state-pool build without #67583, at
 plugin revisions before the default graphed arms and the one-lookahead server. The other entries ran
 on the earlier integration build of RFC 1 (the superseded #65544 API) and RFC 2. None is a claim
-about the current plugin on stage 1 or stage 2.
+about the current plugin on the target core or on stage 2.
 
-- Historical stage 1 build (without #67583): `pdtgct/vllm` `stage1-build-20261113` @ `b7e7a20c26`
+- Historical state-pool build (without #67583): `pdtgct/vllm` `stage1-build-20261113` @ `b7e7a20c26`
   (upstream `main` `cf8fce503c` + vllm#67375 + vllm#67151), precompiled wheel `191e5d5df2` (cu132),
   one NVIDIA A40. Evidence: `pdtgct/nemotron-omni-port`
   `experiments/2026-11-13-two-stage-stage1-a40/`.
-- Achieved (historical, stage 1 build without #67583, plugin `5acd9d2`), tier 1 (CPU conformance):
+- Achieved (historical, state-pool build without #67583, plugin `5acd9d2`), tier 1 (CPU conformance):
   1203 passed, 43 skipped.
-- Achieved (historical, stage 1 build without #67583; serving at plugin `a850916`, GPU tier at
+- Achieved (historical, state-pool build without #67583; serving at plugin `a850916`, GPU tier at
   `5acd9d2`, which changes only tests since), tier 2 (installed-engine cycle): the GPU tier passed
   (35 passed, 1 skipped), and 5559 LibriSpeech `/v1/realtime` sessions at concurrency 32 each
-  reached a final transcript with none failed. Tiers 3 and 4 have not been run on stage 1.
+  reached a final transcript with none failed. Tiers 3 and 4 were not run on that build.
 
 - Historical build: the merge of RFC 1 `persistent-state-primitive-v2` @ `c384f178cd` and RFC 2
   `endpoint-plugin-lifecycle` @ `6b1ce05706` on `pdtgct/vllm` (branch `rfc12-integration-v2` @
@@ -272,3 +1171,40 @@ about the current plugin on stage 1 or stage 2.
   from 0.55 s to 3.64 s, with no preemptions. Run file traffic on a separate server, or keep files
   short, until this is fixed.
 - These are exploratory measurements on one GPU, not a qualification run.
+
+## Future roadmap
+
+Owed lists the records due on the target core now. These records wait on a trigger:
+
+- **Tier 4 (mixed load).** Deferred on 2026-12-06. Input-driven streams, a planned mode of
+  core's persistent state layer, change how each step is scheduled, so a tier 4 result now would
+  describe scheduling that the mode replaces and would be rerun. Besides a tier 4 claim itself,
+  only latency parity with NVIDIA's NIM below waits on tier 4. Trigger: input-driven streams
+  land in the plugin. Shape: one tier 4 round at 320 ms under a lower-variance rule fixed before
+  the round, for example the upper bound of a block-bootstrap interval for the pooled p95 ratio
+  at most 1.10, with more blocks than the five of
+  [Tiers 1 to 4 on plugin `61ffe98`](#tiers-1-to-4-on-plugin-61ffe98).
+- **Stage 2 routes without a record.** The Riva Realtime WebSocket, the frontend's file route,
+  mixed concurrent traffic and shutdown with open streams have no stage 2 record. Trigger: a stage
+  2 round that covers them. Shape: an entry for that round on a recorded stage 2 commit.
+- **Stage 2 records beyond 320 ms.** The stage 2 round ran at 320 ms. Trigger: a deployment serves
+  a frontend at another chunk size, or tier 4 runs on stage 2. Shape: tier 2 and tier 3 entries for
+  the frontend's routes at that chunk size, and a tier 4 entry, on a recorded stage 2 commit.
+- **Latency parity with NVIDIA's NIM.** Trigger: tier 4 met on stage 1 with transaction graphs off
+  and on, and a NIM that serves this checkpoint available. Shape: an entry comparing final latency
+  and time to the first transcript on one GPU, naming both builds.
+- **Transaction graphs at 320, 560 and 1120 ms.** Trigger: their cells are specified (the
+  `transaction-graph` design, Deferred 5). Shape: a tier 5 entry per geometry.
+- **The state-pool comparison.** Trigger: tier 2 and tier 5 met on the target core. Shape: an
+  entry that compares them with the state-pool build's records above, by which RFC 1 retires the
+  state pool.
+- **Segment-graph memory under batch invariance.** At 80 and 320 ms with chunked prefill on, since
+  the shared encoder bank and the default capture sizes, the batch-invariant servers retain 436 to 534 MiB more than the others and hold
+  6,427 to 6,513 KV blocks ([Encoder capture sizes on the target core](#encoder-capture-sizes-on-the-target-core)).
+  Trigger: a batch-invariant deployment needs that memory. Shape: an entry that measures which
+  segment graphs grow under `VLLM_BATCH_INVARIANT=1` and by how much.
+- **Warmup peak at 512 rows.** Trigger: a deployment at 512 rows needs more than 3,659 KV blocks.
+  Shape: an entry that attributes the 7.91 GiB transient peak the extensible KV cache keeps free.
+- **Fallback counts of served transaction-graph runs.** Trigger: a served transaction-graph run whose
+  claim needs its fallback count. Shape: the count, read from the server log or the plugin's
+  counters, in that run's entry.

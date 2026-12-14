@@ -1,22 +1,39 @@
 # Quick start
 
-This page installs release `v0.1.0b2` of `vllm-nemotron-asr-streaming`, serves
+This page installs `vllm-nemotron-asr-streaming` v0.2.0rc1 on the release core (the versions table below), serves
 [`nvidia/nemotron-3.5-asr-streaming-0.6b`](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b)
-from one `vllm serve` process, and checks that the server answers. Choose one of two builds:
+from one `vllm serve` process, and checks that the server answers. Without a frontend, the plugin
+runs alone: core's `/v1/realtime` and `POST /v1/audio/transcriptions` serve requests directly.
 
-- Stage 1 runs the plugin alone. Core's `/v1/realtime` and `POST /v1/audio/transcriptions` serve
-  requests directly.
-- Stage 2 adds the Riva frontend `v0.4.0b3`. The same process also serves Riva gRPC, the Riva
-  Realtime WebSocket and the frontend's file route.
+The release pairs with the Riva frontend v0.5.0rc1, whose streaming routes use this plugin's
+session factory. The factory is qualified for that pair by tier 1 (CPU)
+([evidence](evidence.md#tier-1-on-plugin-v020rc1-with-frontend-v050rc1)). The only GPU round on record is the earlier, historical one, of plugin `5f1ca15` with v0.4.0b4 on stage 2 build `bd06e77e05` through gRPC
+`StreamingRecognize`. That round also exercised gRPC `Recognize`, which uses the frontend's file
+path to core's transcription service
+([manual, Builds and compatibility](manual.md#builds-and-compatibility)). This page does not
+install the frontend.
 
 The [user manual](manual.md) covers every setting, the clients, operations and troubleshooting.
 
 ## What has been measured
 
-This release was measured only on the stage 1 build, on one NVIDIA A40 at FP32, at 320 ms in the
-hook configuration. That run partly met tier 2, the installed-engine acceptance tier
-([evidence](evidence.md#tier-2-on-the-stage-1-build)). Stage 2 is unmeasured with this release, and
-the frontend `v0.4.0b3` passed CI on CPU only.
+On the target core, tier 2's serving checks pass for this page's serve command at every chunk size
+with `--max-num-seqs 64` on one A40 at FP32
+([evidence](evidence.md#second-round-split-limit-and-plain-default)). Those runs, and every record in the evidence
+document that names the target core, were measured on the earlier stage 1 build `9503e3b878` with
+earlier development revisions of the plugin (the split-limit round, for example, ran `4dbbc2c`), not on the release build; each record in the
+[evidence document](evidence.md) names its own plugin revision, and none of these GPU measurements ran
+v0.2.0rc1. Tier 1 for v0.2.0rc1 with frontend `v0.5.0rc1` is a CPU record in the same document.
+The previous release, `v0.1.0b2`, ran on the
+earlier state-pool build, where it partly met tier 2, the installed-engine acceptance tier, on one
+NVIDIA A40 at FP32 at 320 ms in the hook configuration
+([evidence](evidence.md#tier-2-on-the-state-pool-build)). `v0.1.0b2` requires the earlier state-pool
+build and does not run on the release core. The current release, plugin `v0.2.0rc1`, requires the
+release core, `pdtgct/vllm` `19abffca4fda2491040886167d8d3e03f100d191` (branch
+`stage2-d4-token-values-20261214`: RFC 1 persistent state, input-driven streams (D4), `token_values`
+([vllm#74077](https://github.com/vllm-project/vllm/pull/74077)) and RFC 2), and no other RFC 1
+build
+([high-level design, Constraints](high-level-design.md#constraints)).
 
 The install and serve commands below have not been run as written. The
 [evidence document](evidence.md) records the runs that were.
@@ -25,79 +42,73 @@ The install and serve commands below have not been run as written. The
 
 | Component | Repository | Revision |
 | --- | --- | --- |
-| This plugin | `pdtgct/vllm-nemotron-asr-streaming-plugin` | tag `v0.1.0b2` (`d93dbb8399`) |
-| Riva frontend (stage 2 only) | `pdtgct/vllm-riva-frontend` | tag `v0.4.0b3` (`125ac19884`) |
-| vLLM, stage 1 | `pdtgct/vllm`, branch `hook-build-20261114b` | `9c40a6ffd66ce4019ebcc6a0efac126bdbb4f6ee` |
-| vLLM, stage 2 | `pdtgct/vllm`, branch `stage2-build-20261114b` | `54b457dd8f58e1011c5ec2a9d1e3a16c6c78b498` |
+| This plugin | `pdtgct/vllm-nemotron-asr-streaming-plugin` | tag `v0.2.0rc1` (release `v0.2.0rc1`) |
+| vLLM, the release core | `pdtgct/vllm`, branch `stage2-d4-token-values-20261214` | `19abffca4fda2491040886167d8d3e03f100d191` |
+| vLLM, stage 1 (the earlier target core, where the recorded measurements ran) | `pdtgct/vllm`, branch `pstate-impl-20261122` | `9503e3b878f3b0c8e2ce4a308721971bbd524a91` |
 
-No released vLLM provides the interfaces the plugin needs. The plugin and the frontend are released
-as a pair: plugin `v0.1.0b2` needs frontend `v0.4.0b3`. Plugin `main` at `d5c5197` and frontend
-`v0.4.0b2` do not work with this pair ([manual, Builds and compatibility](manual.md#builds-and-compatibility)).
+No released vLLM provides the interfaces the plugin needs. The release core and the earlier stage 1
+core are each upstream vLLM `main` at `842f74fa8dff2c6792bd68b021c92d8fbf2b93bc` with the RFC 1 and
+RFC 2 changes on top. Neither changes compiled code or requirements, so each installs over the
+precompiled wheel of that upstream commit.
 
 ## Requirements
 
-- One NVIDIA GPU with a driver that supports CUDA 13.2. The measured environment used vLLM's
-  precompiled wheel `191e5d5df2ec693d5536a635079d58864dfacebb`, variant `cu132`, with torch
-  `2.14.0+cu132`.
+- One NVIDIA GPU with a driver that supports CUDA 13.2. The target core pins torch `2.14.0`; the
+  commands below select vLLM's precompiled wheel variant `cu132`, which the A40 rounds ran with
+  this commit. No record executes this page's commands verbatim.
 - Python 3.11 or 3.12.
 - Network access to GitHub and Hugging Face.
 
 ## Install
 
-Use one virtual environment per build. Set `VLLM_BRANCH` to the stage 1 or the stage 2 branch.
+Use a fresh virtual environment.
 
 ```bash
 python -m venv .venv
 source .venv/bin/activate
 pip install --upgrade pip
 
-VLLM_BRANCH=hook-build-20261114b      # stage 1
-# VLLM_BRANCH=stage2-build-20261114b  # stage 2
-
-git clone --branch "$VLLM_BRANCH" --single-branch https://github.com/pdtgct/vllm.git
+git clone --branch stage2-d4-token-values-20261214 --single-branch https://github.com/pdtgct/vllm.git
 cd vllm
-git rev-parse HEAD   # 9c40a6ffd6... for stage 1, 54b457dd8f... for stage 2
+git checkout 19abffca4fda2491040886167d8d3e03f100d191
 VLLM_USE_PRECOMPILED=1 \
-VLLM_PRECOMPILED_WHEEL_COMMIT=191e5d5df2ec693d5536a635079d58864dfacebb \
+VLLM_PRECOMPILED_WHEEL_COMMIT=842f74fa8dff2c6792bd68b021c92d8fbf2b93bc \
 VLLM_PRECOMPILED_WHEEL_VARIANT=cu132 \
     pip install -e .
 cd ..
 
-pip install "git+https://github.com/pdtgct/vllm-nemotron-asr-streaming-plugin.git@v0.1.0b2"
-
-# Stage 2 only:
-pip install "git+https://github.com/pdtgct/vllm-riva-frontend.git@v0.4.0b3"
+pip install "git+https://github.com/pdtgct/vllm-nemotron-asr-streaming-plugin.git@v0.2.0rc1"
 ```
 
 `VLLM_PRECOMPILED_WHEEL_COMMIT` must be the full 40-character commit. Do not install
 `vllm-riva-frontend-dev` into a serving environment; it is the frontend's test suite.
 
-## Serve, stage 1
+## Serve
 
 ```bash
 vllm serve nvidia/nemotron-3.5-asr-streaming-0.6b \
     --dtype float32 \
     --config-format nemotron_asr_streaming \
     --tokenizer-mode nemotron_asr_streaming \
-    -cc.cudagraph_mode none \
-    -cc.mode none \
     --max-num-seqs 64 \
     --max-model-len 77000
 ```
 
-This command runs the hook configuration on CUDA: `-cc.cudagraph_mode none` and `-cc.mode none`,
-without `--enforce-eager`. Core captures the model's segment graphs through vllm#67583's capture
-hook and charges them in its graph-memory estimate. The tier 2 serving run used this configuration,
-and `--max-num-seqs 64` fit one A40 at 320 ms. The command serves the checkpoint's default
-lookahead: 3 (320 ms) on the published card.
+This is the README's serve command. It sets no runner flag and no scheduling flag. On the target
+core, an unset runner flag resolves to the hook configuration for this model, so core captures the
+model's segment graphs through vllm#67583's capture hook, and an unset `--async-scheduling` means
+asynchronous scheduling. Tier 2's serving checks pass for it with `--max-num-seqs 64` on one A40 at
+every chunk size ([evidence](evidence.md#second-round-split-limit-and-plain-default)); no latency
+tier has qualified. The command serves the checkpoint's default lookahead: 3 (320 ms) on the
+published card.
 
-The README's serve command uses `--enforce-eager` instead. There, `--max-num-seqs 64` is an interim
-value from an unpublished A40 measurement
+To run the reference configuration instead, add `--enforce-eager --no-async-scheduling`. The model
+then captures its own segment graphs on core's memory-profiling step
 ([manual, Runner configuration](manual.md#runner-configuration)).
 
 If `VLLM_PLUGINS` is set, it must include `nemotron_asr_streaming`.
 
-Check the server. Stage 1 core has no `/ready` route; use `/health` and `/v1/models`:
+Check the server. The target core has no `/ready` route; use `/health` and `/v1/models`:
 
 ```bash
 curl -sf localhost:8000/health && echo healthy
@@ -115,45 +126,19 @@ curl -s localhost:8000/v1/audio/transcriptions \
 
 The response is JSON with the transcript in `text`.
 
-## Serve, stage 2
-
-```bash
-export VLLM_PLUGINS=riva_frontend,nemotron_asr_streaming
-
-vllm serve nvidia/nemotron-3.5-asr-streaming-0.6b \
-    --dtype float32 \
-    --config-format nemotron_asr_streaming \
-    --tokenizer-mode nemotron_asr_streaming \
-    -cc.cudagraph_mode none \
-    -cc.mode none \
-    --max-num-seqs 64 \
-    --max-model-len 77000 \
-    --shutdown-timeout 60 \
-    --additional-config '{"riva_frontend": {"grpc_bind": "0.0.0.0:50051"}}'
-```
-
-`VLLM_PLUGINS` must name both plugins; when it is unset, core loads no endpoint plugin. The model
-flags match stage 1. `--shutdown-timeout 60` is the frontend's drain budget. `grpc_bind` sets the
-address of the Riva gRPC listener, which has no transport security of its own.
-
-Check the server:
-
-```bash
-curl -sf localhost:8000/ready && echo ready
-curl -sf localhost:8000/plugins/riva/v1/health/ready && echo riva-ready
-curl -s localhost:8000/plugins/riva/v1/version
-grpcurl -plaintext localhost:50051 grpc.health.v1.Health/Check
-```
-
-`/plugins/riva/v1/version` returns `{"release": "0.4.0b3", "api": "v1"}`, and the gRPC health
-check returns `"status": "SERVING"`.
-
-To stop the server, send `SIGINT` or `SIGTERM` to the API-server process only
-(`kill -INT <api-server-pid>`). Do not use Ctrl-C ([manual, Shutdown](manual.md#shutdown-stage-2)).
-
 ## Next
 
 - [Serving configurations](manual.md#serving-configurations): lookahead, `--max-model-len`,
-  `--max-num-seqs` and graph memory.
-- [Clients](manual.md#clients): realtime, file transcription and Riva gRPC examples.
+  `--max-num-seqs`, graph memory and transaction graphs.
+- [Clients](manual.md#clients): realtime and file transcription examples.
 - [Troubleshooting](manual.md#troubleshooting): what each startup refusal means.
+
+## Future roadmap
+
+- **A measured quick start.** Tier 2's serving checks ran this page's serve flags on the target core, but no record
+  runs the page's install commands as written. Trigger: an evidence record of this page's install
+  and serve commands. Shape: the evidence document records them, and this page links it.
+- **Stage 2.** This page installs no frontend. Trigger: a measured install of the stage 2 build
+  and the frontend, as the [manual's Stage 2 section](manual.md#stage-2-the-frontends-routes)
+  gives it. Shape: an optional step installs the stage 2 build and the frontend and checks a
+  streaming route.

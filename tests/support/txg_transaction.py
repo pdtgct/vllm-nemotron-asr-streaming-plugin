@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The streaming transaction at the transaction level, on CPU or CUDA.
+"""The input-driven transaction at the transaction level, on CPU or CUDA.
 
 ``build_env`` builds the real model and model state on the runnable synthetic
-card (``support.model_harness``), drives a stream and a whole-file request
-through real steps, and records every call of
+card (``support.model_harness``), drives streams through real steps, one
+input per stream per step as core delivers them, and records every call of
 ``advance.advance_model_rows`` with a snapshot of the resident pools taken
 before the call. From those calls it extracts **row fixtures**: one row's
 resident pages (every pool at its block), its scheduled token, its carrier
@@ -11,21 +11,19 @@ row of ``inputs_embeds`` and its binding fields, together with the status the
 row's real step reported.
 
 A test composes a **step** from fixtures (each row on its own block of a
-fresh pool set), and runs the option-off transaction over the whole row plan
-or over a sub-plan (:meth:`TransactionEnv.run`), on cloned pools, with a
-recording commit sink (``support.txg_fakes.RecordingSink``). The
-transaction's own arguments (core, adapter, decode resolver, encoder
-transition, token IDs, geometry order) are the model's, as recorded.
+fresh pool set), and runs the graphs-off transaction over the whole row plan
+or over a sub-plan (:meth:`TransactionEnv.run`), on cloned pools, writing a
+private output ring slot whose rows the outcome reports.
 
-Row configurations are ``(kind, fresh, file)`` with ``kind`` ``"chunk"`` or
-``"other"``. The production planner produces six of the eight; the two fresh
-non-CHUNK configurations are derived from the fresh CHUNK fixtures (the park
-token in a non-CHUNK binding), as TXG-EQ-002 enumerates every assignment.
+Row configurations are ``(kind, fresh)`` with ``kind`` ``"chunk"`` (a live
+CHUNK row) or ``"other"`` (a row that failed at planning: bound non-CHUNK
+with its planned-rejection bit set, TXG-COV-010). The ``"other"`` fixtures
+are derived from the CHUNK fixtures, as the planner binds a failed row.
 
-Rejection fixtures (:meth:`TransactionEnv.rejection_fixtures`) mutate an
-accepted fixture to produce one status class and are kept only when a
-one-row step of the fixture reports exactly that class; every combination
-not kept is recorded in :attr:`TransactionEnv.excluded` with its reason.
+Rejection fixtures (:func:`rejection_fixtures`) mutate an accepted fixture to
+produce one status class and are kept only when a one-row step of the fixture
+reports exactly that class; every combination not kept is recorded in
+:attr:`TransactionEnv.excluded` with its reason.
 """
 
 from __future__ import annotations
@@ -42,18 +40,16 @@ import pytest
 import torch
 
 from support import model_harness as h
-from support.core_order import CoreOrder
-from support.txg_fakes import RecordingSink
+from support.txgcap_harness import TxgCoreOrder
+from support.txgcap_qual import DIGEST_CHUNK_ELEMENTS
 
 POOL_TENSORS = (
     "h_pool",
     "c_pool",
-    "queue_pool",
     "book_pool",
     "frontend_raw_pool",
     "frontend_mel_pool",
     "frontend_counter_pool",
-    "endpoint_history_pool",
     "endpoint_book_pool",
 )
 POOL_LISTS = ("channel_pools", "time_pools", "len_pools")
@@ -62,29 +58,32 @@ STEP_OWNED = (
     set(POOL_TENSORS)
     | set(POOL_LISTS)
     | {
-        "commit_sink",
+        "output",
         "staging",
-        "capture",
-        "native_burst_handoff",
         "memory_profile",
     }
 )
 
-CONFIGS: tuple[tuple[str, bool, bool], ...] = tuple(
-    itertools.product(("chunk", "other"), (False, True), (False, True))
+CONFIGS: tuple[tuple[str, bool], ...] = tuple(
+    itertools.product(("chunk", "other"), (False, True))
 )
 
 #: The seed of the fixture model's weights (``build_env``).
 FIXTURE_SEED = 0
 
 HEADER_SLOTS = 7
-#: Envelope header slots (``advance.ENV_*``).
-H_VERSION, H_SAMPLES, H_GEOMETRY, H_FINAL, H_PROMPT, H_SEQUENCE = 0, 1, 2, 3, 4, 5
+#: Envelope header slots (``advance.ENV_*``); slot 5 is reserved (0).
+H_VERSION, H_SAMPLES, H_GEOMETRY, H_FINAL, H_PROMPT, H_RESERVED = 0, 1, 2, 3, 4, 5
+#: The envelope version producers write.
+ENVELOPE_VERSION = 3
+
+#: The output ring fields a step writes, in ``Outcome`` order.
+OUTPUTS = ("labels", "values", "num_sampled", "failed", "status")
 
 
-def config_name(config: tuple[str, bool, bool]) -> str:
-    kind, fresh, file = config
-    return f"{kind}-{'fresh' if fresh else 'cont'}-{'file' if file else 'stream'}"
+def config_name(config: tuple[str, bool]) -> str:
+    kind, fresh = config
+    return f"{kind}-{'fresh' if fresh else 'cont'}"
 
 
 # ---------------------------------------------------------------------------
@@ -94,6 +93,80 @@ def config_name(config: tuple[str, bool, bool]) -> str:
 #: The allocator alignment a layout-preserving copy keeps for each storage's
 #: base address, so every view keeps its address modulo this value.
 _BASE_ALIGNMENT = 512
+
+_SAME_SIZE_INTEGERS = {1: torch.uint8, 2: torch.int16, 4: torch.int32, 8: torch.int64}
+
+
+def _digest_chunks(
+    tensor: torch.Tensor, limit: int, offset: int = 0
+) -> Iterator[tuple[int, torch.Tensor]]:
+    """``(offset, chunk)`` views of ``tensor`` that together cover it, each
+    of at most ``limit`` elements, with the chunk's first element's index in
+    ``tensor``'s row-major order: slices along the first dimension,
+    descending into a slice's own first dimension when one slice is still
+    too large. Neither reads nor allocates; two tensors of one shape are cut
+    into the same chunks at the same offsets, whatever their strides."""
+    if tensor.numel() <= limit:
+        yield offset, tensor
+        return
+    if tensor.shape[0] == 1:
+        yield from _digest_chunks(tensor[0], limit, offset)
+        return
+    row = int(tensor[0].numel())
+    step = max(1, limit // max(1, row))
+    for start in range(0, int(tensor.shape[0]), step):
+        yield from _digest_chunks(
+            tensor[start : start + step], limit, offset + start * row
+        )
+
+
+def _bits(tensor: torch.Tensor) -> torch.Tensor:
+    """``tensor``'s elements reinterpreted, in place, as integers of the
+    same size (any strides; NaN payloads and signed zeros kept apart)."""
+    return tensor.detach().view(_SAME_SIZE_INTEGERS[tensor.element_size()])
+
+
+def digest(
+    tensor: torch.Tensor, *, name: str = "", chunk_elements: int | None = None
+) -> str:
+    """A SHA-256 digest of every bit of ``tensor``, read where it lives one
+    bounded chunk at a time (TXG-QUAL-003). The hash takes the view's
+    identity (``name``, shape and dtype) and then, for each chunk of at
+    most ``chunk_elements`` elements (:data:`DIGEST_CHUNK_ELEMENTS`), its
+    element offset in the view, its shape and its bytes, copied to one
+    host buffer of at most one chunk. Two views with different bytes at any
+    position therefore digest differently, except by a SHA-256 collision.
+    The tensor is never copied whole: on a device the only workspace is a
+    strided chunk's contiguous staging for its copy to the host, at most
+    ``txgcap_qual.digest_workspace_bytes`` of the chunk size."""
+    import hashlib
+
+    limit = int(chunk_elements or DIGEST_CHUNK_ELEMENTS)
+    t = tensor.detach()
+    h = hashlib.sha256(repr((name, tuple(t.shape), str(t.dtype))).encode())
+    host = None
+    for offset, chunk in _digest_chunks(t, limit):
+        n = chunk.numel()
+        if n == 0:
+            continue
+        bits = _bits(chunk)
+        if host is None:
+            host = torch.empty(min(limit, t.numel()), dtype=bits.dtype)
+        staged = host[:n]
+        staged.view(chunk.shape).copy_(bits)
+        h.update(repr((offset, tuple(chunk.shape))).encode())
+        h.update(staged.view(torch.uint8).numpy())
+    return h.hexdigest()
+
+
+def _view_end(tensor: torch.Tensor) -> int:
+    """The byte just past the last element ``tensor`` views, counted from
+    the start of its storage."""
+    size = tensor.element_size()
+    if tensor.numel() == 0:
+        return tensor.storage_offset() * size
+    last = sum((n - 1) * stride for n, stride in zip(tensor.shape, tensor.stride()))
+    return (tensor.storage_offset() + last) * size + size
 
 
 def layout_clone(tensors: Sequence[torch.Tensor], *, zero: bool = False) -> list:
@@ -105,14 +178,24 @@ def layout_clone(tensors: Sequence[torch.Tensor], *, zero: bool = False) -> list
     and pointer alignment of the original (a new address), so the masked
     scatter receives a specialization startup warmed (TXG-CAP-013); a plain
     ``Tensor.clone`` of a strided resident view is contiguous and does not.
-    ``zero`` zeroes the copies instead of copying the bytes."""
+    ``zero`` zeroes the copies instead of copying the bytes.
+
+    Each storage's copy holds only the bytes up to the end of the last view
+    over it, not the whole storage: under the extensible KV cache the bound
+    views hold the final committed block count while their storage may span
+    the reservation, so a copy of the views is limited to the pages below
+    the final committed count (TXG-QUAL-003, TXG-QUAL-029)."""
     copies: dict[tuple[Any, int], tuple[torch.Tensor, int]] = {}
+    spans: dict[tuple[Any, int], int] = {}
+    for tensor in tensors:
+        key = (tensor.device, tensor.untyped_storage().data_ptr())
+        spans[key] = max(spans.get(key, 0), _view_end(tensor))
     out = []
     for tensor in tensors:
         storage = tensor.untyped_storage()
         key = (tensor.device, storage.data_ptr())
         if key not in copies:
-            nbytes = storage.nbytes()
+            nbytes = spans[key]
             raw = torch.empty(
                 nbytes + _BASE_ALIGNMENT, dtype=torch.uint8, device=tensor.device
             )
@@ -167,6 +250,78 @@ class Pools:
         """Zeroed pools over new storage with the same resident layout."""
         return self._rebuilt(zero=True)
 
+    def storage_bytes(self) -> int:
+        """The bytes of the distinct storages the pools view (for a copy
+        :meth:`clone` made, the copy's own bytes, alignment slack
+        included)."""
+        seen: dict[tuple[Any, int], int] = {}
+        for _, t in self.flat():
+            storage = t.untyped_storage()
+            seen[(t.device, storage.data_ptr())] = storage.nbytes()
+        return sum(seen.values())
+
+    def storage_count(self) -> int:
+        """The distinct storages the pools view (for a copy :meth:`clone`
+        made, the allocations it made)."""
+        return len({(t.device, t.untyped_storage().data_ptr()) for _, t in self.flat()})
+
+    def narrowed(self, pages: int | None) -> Pools:
+        """The same views limited to their first ``pages`` pages (every page
+        when ``pages`` is ``None``): views over the same storage, at the same
+        addresses and strides, that cover no page at or above ``pages``.
+        Neither reads nor allocates."""
+        if pages is None:
+            return self
+        if pages < 1:
+            raise ValueError(f"a pool extent of {pages} pages holds no page")
+
+        def narrow(t: torch.Tensor) -> torch.Tensor:
+            return t[: min(pages, int(t.shape[0]))]
+
+        return Pools(
+            {
+                k: [narrow(t) for t in v] if isinstance(v, list) else narrow(v)
+                for k, v in self.tensors.items()
+            }
+        )
+
+    def pages(self, start: int, stop: int | None = None) -> Pools:
+        """The same views limited to pages ``start … stop - 1`` (to each
+        view's last page when ``stop`` is ``None`` or beyond it): views over
+        the same storage. Neither reads nor allocates."""
+
+        def cut(t: torch.Tensor) -> torch.Tensor:
+            end = int(t.shape[0]) if stop is None else min(stop, int(t.shape[0]))
+            return t[min(start, end) : end]
+
+        return Pools(
+            {
+                k: [cut(t) for t in v] if isinstance(v, list) else cut(v)
+                for k, v in self.tensors.items()
+            }
+        )
+
+    def digests(self, *, chunk_elements: int | None = None) -> dict[str, str]:
+        """Each view's :func:`digest`, by name, computed in place."""
+        return {
+            name: digest(t, name=name, chunk_elements=chunk_elements)
+            for name, t in self.flat()
+        }
+
+    def span_bytes(self) -> int:
+        """The bytes :func:`layout_clone` copies of these views: for each
+        distinct storage, from its start to the end of the last view over
+        it."""
+        spans: dict[tuple[Any, int], int] = {}
+        for _, t in self.flat():
+            key = (t.device, t.untyped_storage().data_ptr())
+            spans[key] = max(spans.get(key, 0), _view_end(t))
+        return sum(spans.values())
+
+    def first_dimensions(self) -> set[int]:
+        """The first dimension (the page count) of every pool view."""
+        return {int(t.shape[0]) for _, t in self.flat()}
+
     def flat(self) -> Iterator[tuple[str, torch.Tensor]]:
         for name, value in self.tensors.items():
             if isinstance(value, list):
@@ -208,31 +363,51 @@ class Pools:
     def differences(
         self, other: Pools, blocks: Sequence[int] | None = None
     ) -> list[str]:
+        """The views whose bits differ from ``other``'s (only at ``blocks``
+        when given), compared in place (:func:`same_bits`)."""
         out = []
         theirs = dict(other.flat())
         for name, t in self.flat():
             a, b = t, theirs[name]
-            if blocks is not None:
-                index = torch.tensor(list(blocks), dtype=torch.long, device=a.device)
-                a, b = a.index_select(0, index), b.index_select(0, index)
-            if not same_bits(a, b):
+            if blocks is None:
+                same = same_bits(a, b)
+            else:
+                same = all(same_bits(a[int(i)], b[int(i)]) for i in blocks)
+            if not same:
                 out.append(name)
         return out
 
 
-def same_bits(a: torch.Tensor | None, b: torch.Tensor | None) -> bool:
-    """Bit-for-bit equality (NaN payloads included)."""
+def same_bits(
+    a: torch.Tensor | None,
+    b: torch.Tensor | None,
+    *,
+    chunk_elements: int | None = None,
+) -> bool:
+    """Bit-for-bit equality (NaN payloads included), compared where the
+    tensors live one bounded chunk at a time: each pair of chunks of at most
+    ``chunk_elements`` elements (:data:`DIGEST_CHUNK_ELEMENTS`) is compared
+    as same-size integer views of the strided tensors, and the results are
+    folded into one flag read with one synchronization. Neither tensor is
+    copied whole: the workspace is one chunk's equality, or, for tensors on
+    different devices, a chunk's copy to the host
+    (``txgcap_qual.comparison_workspace_bytes``)."""
     if a is None or b is None:
         return a is None and b is None
     if a.shape != b.shape or a.dtype != b.dtype:
         return False
-    if a.device != b.device:
-        a, b = a.cpu(), b.cpu()
-    # Compared where they live: one comparison and one synchronization per
-    # tensor on CUDA, no device-to-host copy of every pool.
-    a = a.detach().contiguous().reshape(-1).view(torch.uint8)
-    b = b.detach().contiguous().reshape(-1).view(torch.uint8)
-    return bool(torch.equal(a, b))
+    limit = int(chunk_elements or DIGEST_CHUNK_ELEMENTS)
+    flag = None
+    for (_, x), (_, y) in zip(
+        _digest_chunks(_bits(a), limit), _digest_chunks(_bits(b), limit), strict=True
+    ):
+        if x.numel() == 0:
+            continue
+        if x.device != y.device:
+            x, y = x.cpu(), y.cpu()
+        same = torch.eq(x, y).all()
+        flag = same if flag is None else flag.logical_and_(same)
+    return True if flag is None else bool(flag)
 
 
 def pools_of(kwargs: dict[str, Any]) -> Pools:
@@ -287,7 +462,6 @@ class RowFixture:
     name: str
     kind: str
     fresh: bool
-    file: bool
     token: int
     embed: torch.Tensor
     page: dict[str, torch.Tensor]
@@ -302,8 +476,8 @@ class RowFixture:
     intended: int = 0
 
     @property
-    def config(self) -> tuple[str, bool, bool]:
-        return (self.kind, self.fresh, self.file)
+    def config(self) -> tuple[str, bool]:
+        return (self.kind, self.fresh)
 
     def but(self, **changes: Any) -> RowFixture:
         return dataclasses.replace(self, **changes)
@@ -317,7 +491,7 @@ class RowFixture:
                     "samples": H_SAMPLES,
                     "geometry": H_GEOMETRY,
                     "prompt": H_PROMPT,
-                    "sequence": H_SEQUENCE,
+                    "reserved": H_RESERVED,
                     "final": H_FINAL,
                 }[name]
             ] = value
@@ -337,9 +511,11 @@ def stream_envelope(
     oversize: bool = False,
 ) -> torch.Tensor:
     """One stream unit's carrier row, its header in ``advance.ENV_*`` slot
-    order (``final`` in ``ENV_FINAL_TAIL``). A regular unit carries a full
-    chunk; a valid final tail carries fewer samples than a full chunk
-    (``oversize=True`` builds the refused oversized tail on purpose)."""
+    order (``final`` in ``ENV_FINAL_TAIL``, the reserved slot 0).
+    ``sequence`` seeds the samples only: the stream's position is the page's
+    input counter. A regular unit carries a full chunk; a valid final tail
+    carries fewer samples than a full chunk (``oversize=True`` builds the
+    refused oversized tail on purpose)."""
     full = chunk_samples(lookahead)
     count = full if samples is None else samples
     if final and not oversize:
@@ -349,12 +525,11 @@ def stream_envelope(
     if not final:
         assert count == full, "a regular unit carries a full chunk"
     row = torch.zeros(HEADER_SLOTS + full, dtype=torch.float32)
-    row[H_VERSION] = 2
+    row[H_VERSION] = ENVELOPE_VERSION
     row[H_SAMPLES] = count
     row[H_GEOMETRY] = geometry
     row[H_FINAL] = int(final)
     row[H_PROMPT] = prompt
-    row[H_SEQUENCE] = sequence
     if count and not silence:
         rng = np.random.default_rng(seed * 1000 + sequence)
         row[HEADER_SLOTS : HEADER_SLOTS + count] = torch.from_numpy(
@@ -374,10 +549,6 @@ def final_tail(fixture: RowFixture, samples: int, lookahead: int) -> RowFixture:
     return fixture.but(embed=embed, name=f"{fixture.name}:final-{samples}")
 
 
-def sequence_of(fixture: RowFixture) -> int:
-    return int(fixture.embed[H_SEQUENCE])
-
-
 @dataclasses.dataclass
 class Step:
     plan: Any
@@ -393,13 +564,35 @@ class Step:
 
 @dataclasses.dataclass
 class Outcome:
-    rows: torch.Tensor | None
+    """A step's output ring rows ``0..P-1`` (:data:`OUTPUTS`) and the pools
+    after it; every output is ``None`` when the transaction raised."""
+
+    labels: torch.Tensor | None
+    values: torch.Tensor | None
+    num_sampled: torch.Tensor | None
+    failed: torch.Tensor | None
     status: torch.Tensor | None
-    progress: torch.Tensor | None
-    queue_counts: torch.Tensor | None
     pools: Pools
-    sink: RecordingSink
     error: BaseException | None = None
+
+    def outputs(self) -> dict[str, torch.Tensor | None]:
+        return {name: getattr(self, name) for name in OUTPUTS}
+
+
+def output_slot(rows: int, row_bound: int, device: Any) -> Any:
+    """A private output ring slot of ``rows`` rows (one slot, nothing else
+    allocated with it that a step reads)."""
+    from vllm_nemotron_asr_streaming.nemotron_asr.output_ring import OutputRing
+
+    ring = OutputRing(
+        slots=1,
+        max_rows=rows,
+        row_bound=row_bound,
+        max_tokens=rows,
+        vocab_size=1,
+        device=device,
+    )
+    return ring.take()
 
 
 class TransactionEnv:
@@ -426,7 +619,7 @@ class TransactionEnv:
         self.lookahead = lookahead
         self.config = config
         self.device = device
-        self.fixtures: dict[tuple[str, bool, bool], list[RowFixture]] = fixtures
+        self.fixtures: dict[tuple[str, bool], list[RowFixture]] = fixtures
         self.model = model
         self.state = state
         self.excluded: list[tuple[str, str, str]] = []
@@ -445,13 +638,18 @@ class TransactionEnv:
 
     @property
     def park(self) -> int:
+        """A token that is not the stream carrier (the EOS token)."""
         return int(self.config.eos_token_id)
 
     @property
     def capacity(self) -> int:
-        return int(self.template.tensors["queue_pool"].shape[0])
+        return int(self.template.tensors["book_pool"].shape[0])
 
-    def accepted(self, config: tuple[str, bool, bool]) -> RowFixture:
+    @property
+    def row_bound(self) -> int:
+        return int(self.kwargs["row_bound"])
+
+    def accepted(self, config: tuple[str, bool]) -> RowFixture:
         return self.fixtures[config][0]
 
     # -- composing ------------------------------------------------------------
@@ -464,6 +662,11 @@ class TransactionEnv:
         blocks: Sequence[int] | None = None,
         pools: Pools | None = None,
     ) -> Step:
+        """A step of ``fixtures``, row ``i`` on ``blocks[i]`` (default
+        ``1..n``). A ``"chunk"`` fixture is a live CHUNK row; an ``"other"``
+        fixture a row that failed at planning (bound non-CHUNK, its
+        planned-rejection bit set). ``endpoint`` gives every live row an
+        endpoint policy (window ``T = 2``)."""
         from vllm_nemotron_asr_streaming.nemotron_asr.advance import (
             PreparedRowBinding,
             RowPlan,
@@ -491,7 +694,8 @@ class TransactionEnv:
             )
             for i, f in enumerate(fixtures)
         )
-        endpoint_on = [endpoint and not f.file for f in fixtures]
+        endpoint_on = [endpoint and chunk for chunk in is_chunk]
+        planned = [not chunk for chunk in is_chunk]
         plan = RowPlan(
             state_indices_d=torch.zeros((0, 1), dtype=torch.int64),
             num_decodes=0,
@@ -515,14 +719,19 @@ class TransactionEnv:
             request_ids=tuple(b.request_id for b in bindings),
             execution_tier=0,
             bindings=bindings,
-            endpoint_mode=torch.tensor(
-                [int(e) for e in endpoint_on], dtype=torch.int64
-            ),
-            endpoint_threshold_frames=torch.tensor(
+            # An endpoint row's window policy, T = 2 (K = 2, mask 0b11).
+            endpoint_window=torch.tensor(
                 [2 if e else 0 for e in endpoint_on], dtype=torch.int64
             ),
-            endpoint_residue_frames=torch.zeros(n, dtype=torch.int64),
-            is_file=torch.tensor([f.file for f in fixtures], dtype=torch.bool),
+            endpoint_min_blank=torch.tensor(
+                [2 if e else 0 for e in endpoint_on], dtype=torch.int64
+            ),
+            endpoint_mask=torch.tensor(
+                [3 if e else 0 for e in endpoint_on], dtype=torch.int64
+            ),
+            planned_rejection=torch.tensor(
+                planned if any(planned) else [], dtype=torch.bool
+            ),
         )
         return Step(
             plan=plan,
@@ -546,8 +755,9 @@ class TransactionEnv:
         raises: bool = True,
         **overrides: Any,
     ) -> Outcome:
-        """The option-off transaction over ``step`` (or its sub-plan ``rows``)
-        on ``pools`` (default: a clone of the step's), in place."""
+        """The graphs-off transaction over ``step`` (or its sub-plan ``rows``)
+        on ``pools`` (default: a clone of the step's), in place, writing a
+        private output slot."""
         from vllm_nemotron_asr_streaming.nemotron_asr import advance
 
         pools = pools if pools is not None else step.pools.clone()
@@ -559,7 +769,10 @@ class TransactionEnv:
             index = torch.tensor(rows, dtype=torch.long, device=input_ids.device)
             input_ids = input_ids.index_select(0, index)
             embeds = embeds.index_select(0, index)
-        sink = overrides.pop("commit_sink", None) or RecordingSink()
+        population = int(plan.num_decodes) + int(plan.num_prefills)
+        slot = overrides.pop("output", None)
+        if slot is None:
+            slot = output_slot(population, self.row_bound, self.device)
         kwargs = dict(self.kwargs)
         kwargs.update(overrides)
         if kwargs.get("graph_covers_decode") and bool(plan.is_chunk.any()):
@@ -570,39 +783,34 @@ class TransactionEnv:
                 plan, execution_tier=graphs.execution_tier(int(plan.is_chunk.sum()))
             )
         error = None
-        out = None
         with torch.inference_mode():
             try:
-                out = advance.advance_model_rows(
+                advance.advance_model_rows(
                     self.core,
                     input_ids.clone(),
                     embeds.clone(),
                     plan,
                     **pools.kwargs(),
                     **kwargs,
-                    commit_sink=sink,
+                    output=slot,
                     staging=None,
                 )
             except Exception as exc:  # noqa: BLE001 - the caller decides
                 if raises:
                     raise
                 error = exc
-        last = sink.reservations[-1] if sink.reservations else None
-        staged = last is not None and last.staged is not None
-        return Outcome(
-            rows=None if out is None else out.detach().clone(),
-            status=last.staged if staged else None,
-            progress=last.progress if staged else None,
-            queue_counts=last.queue_counts if staged else None,
-            pools=pools,
-            sink=sink,
-            error=error,
-        )
+        outputs = {
+            name: None
+            if error is not None
+            else getattr(slot, name)[:population].detach().clone()
+            for name in OUTPUTS
+        }
+        return Outcome(**outputs, pools=pools, error=error)
 
     def status_of(self, fixture: RowFixture) -> int:
         """The status a one-row step of ``fixture`` reports."""
         outcome = self.run(self.compose([fixture]))
-        assert outcome.status is not None, "the one-row step staged no status"
+        assert outcome.status is not None, "the one-row step wrote no status"
         return int(outcome.status[0])
 
     # -- the split identity -----------------------------------------------------
@@ -622,11 +830,63 @@ class TransactionEnv:
         return compare_merge(whole, parts, merged_pools, step.population)
 
 
+#: The sentinel patterns TXG-EQ-003's fresh rows' recycled pages hold.
+SENTINELS = ("nan", "inf", "-inf", "random")
+
+
+def holds_live_state(pools: Pools, block: int) -> bool:
+    """Whether ``block`` holds nonzero state that differs from the null page
+    (block 0) in at least one pool."""
+    page, null = pools.page(block), pools.page(0)
+    differs = any(not same_bits(page[name], null[name]) for name in page)
+    nonzero = any(
+        bool(t.detach().contiguous().view(torch.uint8).any()) for t in page.values()
+    )
+    return differs and nonzero
+
+
+def replay_set(
+    env: TransactionEnv, count: int, *, seed: int = 0
+) -> list[tuple[str, Step]]:
+    """TXG-EQ-003's CHUNK sub-plans for the cell at ``count``: one of
+    ``count`` fresh rows whose recycled pages hold sentinel patterns
+    (:data:`SENTINELS`), one of ``count`` continuing rows whose pages hold
+    nonzero state that differs from the null page, and, at ``count`` of 2 or
+    more, one that mixes continuing and fresh rows. The rows take blocks in
+    descending order from the top of the pool, so their block indices, row
+    order and masks differ from the cell's capture rows (every one on block
+    0, alternating fresh bits). A continuing fixture whose page holds no such
+    state fails the call."""
+    blocks = list(range(env.capacity - 1, env.capacity - 1 - count, -1))
+    assert count >= 1 and min(blocks) > 0, "the pool set has too few blocks"
+    shapes = [("fresh", [True] * count), ("continuing", [False] * count)]
+    if count >= 2:
+        shapes.append(("mixed", [i % 2 == 1 for i in range(count)]))
+    out = []
+    for label, freshness in shapes:
+        fixtures = [
+            env.fixtures[("chunk", fresh)][i % len(env.fixtures[("chunk", fresh)])]
+            for i, fresh in enumerate(freshness)
+        ]
+        step = env.compose(fixtures, blocks=blocks)
+        for i, (fresh, block) in enumerate(zip(freshness, blocks, strict=True)):
+            if fresh:
+                pattern = SENTINELS[(seed + i) % len(SENTINELS)]
+                step.pools.fill_page(block, pattern, seed=seed + i)
+            elif not holds_live_state(step.pools, block):
+                raise AssertionError(
+                    f"the continuing {fixtures[i].name} fixture's page holds no "
+                    "nonzero state distinct from the null page"
+                )
+        out.append((f"chunk-{count}-{label}", step))
+    return out
+
+
 def compare_merge(
     whole: Outcome, parts, merged_pools: Pools, population: int
 ) -> list[str]:
     problems = []
-    for field in ("rows", "status", "progress", "queue_counts"):
+    for field in OUTPUTS:
         full = getattr(whole, field)
         for positions, part in parts:
             piece = getattr(part, field)
@@ -701,18 +961,6 @@ def _stream(
     )
 
 
-def _file(config, req_id: str, geometry: int, n_samples: int):
-    samples = (np.random.default_rng(7).standard_normal(n_samples) * 0.1).astype(
-        np.float32
-    )
-    return h.new_request(
-        req_id,
-        int(config.file_carrier_token_id),
-        samples=samples,
-        header=[geometry, 0, n_samples],
-    )
-
-
 def chunk_samples(lookahead: int) -> int:
     return 1280 * (lookahead + 1)
 
@@ -724,8 +972,6 @@ def build_env(
     count (block 0 is the null page)."""
     geometry = {0: 0, 1: 1, 3: 2, 6: 3, 13: 4}[lookahead]
     with pytest.MonkeyPatch.context() as mp:
-        h.spec_without_state_name(mp)
-        h.legacy_state_api(mp)
         with recording(mp) as recorder:
             card = h.write_runnable_card(tmp_path / f"txg-card-{lookahead}")
             vllm_config = h.build_vllm_config(
@@ -746,10 +992,10 @@ def build_env(
             state = h.build_model_state(vllm_config, model)
             runner = h.Runner(vllm_config, model, state)
             # The eager runner: no capture hook; real steps before post_warmup.
-            CoreOrder(runner, device=device, capacity=capacity, spy=False).startup(
+            TxgCoreOrder(runner, device=device, capacity=capacity, spy=False).startup(
                 verify=False
             )
-            calls = _drive(runner, model.config, geometry, lookahead)
+            calls = _drive(runner, model.config, geometry)
             del recorder
     return _env_from_calls(
         calls, model, state, model.config, geometry, lookahead, device, capacity
@@ -768,7 +1014,7 @@ def env_from_runner(
 ) -> TransactionEnv:
     """A :class:`TransactionEnv` over an already started ``runner`` (its
     serving pool bound, no request scheduled yet): the same drive and fixture
-    extraction as :func:`build_env`. Every driven step must run the option-off
+    extraction as :func:`build_env`. Every driven step must run the graphs-off
     transaction, so a caller whose model has transaction graphs on makes the
     binding decline while this runs. ``capacity`` is the serving pool's block
     count, which the composed pools then share. The returned environment's
@@ -776,7 +1022,7 @@ def env_from_runner(
     (not copies)."""
     geometry = {0: 0, 1: 1, 3: 2, 6: 3, 13: 4}[lookahead]
     with recording(monkeypatch):
-        calls = _drive(runner, model.config, geometry, lookahead)
+        calls = _drive(runner, model.config, geometry)
     env = _env_from_calls(
         calls, model, state, model.config, geometry, lookahead, device, capacity
     )
@@ -788,82 +1034,44 @@ def env_from_runner(
     return env
 
 
-def _drive(runner, config, geometry: int, lookahead: int) -> list[dict[str, Any]]:
-    """Real steps of one stream and one file until every configuration the
-    planner produces has been seen; returns the recorded calls with the
-    step's statuses."""
+#: The drive: per step, each stream's unit, as core delivers one input per
+#: stream per step (``(stream, sequence)``; sequence 0 is a fresh row).
+DRIVE = (
+    (("s1", 0), ("s2", 0)),
+    (("s1", 1), ("s3", 0)),
+    (("s1", 2), ("s2", 1)),
+)
+
+
+def _drive(runner, config, geometry: int) -> list[dict[str, Any]]:
+    """Real steps of :data:`DRIVE`; returns the recorded calls with each
+    step's statuses. Every row must be a live CHUNK row its step accepted."""
     from vllm_nemotron_asr_streaming.nemotron_asr import advance
 
     recorder = advance.advance_model_rows
-    park = int(config.eos_token_id)
-    handles = {"s1": 1, "f1": 2}
-    positions: dict[str, int] = {}
-    seen: set[tuple[str, bool, bool]] = set()
-    statuses: list[dict[str, int]] = []
-    sequence = 0
-
-    def step(output) -> None:
-        before = len(recorder.calls)
-        runner.real_step(output)
-        assert len(recorder.calls) == before + 1, "the step ran no transaction"
-        statuses.append(runner.commit_log[-1][0])
-        call = recorder.calls[-1]
-        call["statuses"] = runner.commit_log[-1][0]
-        plan = call["plan"]
-        for i in range(len(plan.request_ids)):
-            seen.add(_config_at(plan, i))
-
-    step(
-        h.scheduler_output(
-            new=(
-                _stream(config, "s1", geometry, 0, False),
-                _file(config, "f1", geometry, int(3.5 * chunk_samples(lookahead))),
-            ),
-            handles=handles,
+    handles = {"s1": 1, "s2": 2, "s3": 3}
+    for units in DRIVE:
+        new = tuple(
+            _stream(config, req_id, geometry, sequence, False)
+            for req_id, sequence in units
         )
-    )
-    positions = {"s1": 1, "f1": 1}
-    file_live = True
-    needed = {c for c in CONFIGS if c[0] == "chunk" or not c[1]}
-    for _ in range(400):
-        if needed <= seen:
-            break
-        cached, new = [], []
-        if runner._sampled.get("s1") == park:
-            sequence += 1
-            new.append(_stream(config, "s1", geometry, sequence, False))
-            positions["s1"] = 0
-        else:
-            cached.append("s1")
-        if file_live:
-            cached.append("f1")
-        step(
+        before = len(recorder.calls)
+        runner.real_step(
             h.scheduler_output(
-                new=tuple(new),
-                cached=tuple(cached),
-                handles=handles,
-                computed={r: positions[r] for r in cached},
+                new=new, handles={r.req_id: handles[r.req_id] for r in new}
             )
         )
-        for r in cached:
-            positions[r] += 1
-        for r in new:
-            positions[r.req_id] = 1
-        if (
-            runner._sampled.get("f1") == park
-            and file_live
-            and (("chunk", False, True) in seen and ("other", False, True) in seen)
-        ):
-            file_live = False
-    missing = needed - seen
-    assert not missing, f"the driver never produced {sorted(missing)}"
+        assert len(recorder.calls) == before + 1, "the step ran no transaction"
+        recorder.calls[-1]["statuses"] = runner.commit_log[-1][0]
     return list(recorder.calls)
 
 
-def _config_at(plan, i: int) -> tuple[str, bool, bool]:
-    is_file = bool(plan.is_file[i]) if plan.is_file.numel() else False
+def _config_at(plan, i: int) -> tuple[str, bool]:
+    planned = plan.planned_rejection
+    failed = bool(planned[i]) if planned.numel() else False
+    live = bool(plan.is_chunk[i]) and not failed
     fresh = not bool(plan.has_initial_states_p[i])
-    return ("chunk" if bool(plan.is_chunk[i]) else "other", fresh, is_file)
+    return ("chunk" if live else "other", fresh)
 
 
 def _env_from_calls(
@@ -873,13 +1081,13 @@ def _env_from_calls(
     first = calls[0]
     kwargs = {k: v for k, v in first["kwargs"].items() if k not in STEP_OWNED}
     # Zeroed pools with the live pools' resident layout (the composed pools'
-    # block count is the live pool's), so the option-off transaction over a
+    # block count is the live pool's), so the graphs-off transaction over a
     # composed step launches the masked scatter at a layout startup warmed.
     live = pools_of(first["kwargs"])
     for name, tensor in live.flat():
         assert tensor.shape[0] == capacity, (name, tuple(tensor.shape), capacity)
     template = live.zeros()
-    fixtures: dict[tuple[str, bool, bool], list[RowFixture]] = {c: [] for c in CONFIGS}
+    fixtures: dict[tuple[str, bool], list[RowFixture]] = {c: [] for c in CONFIGS}
     for call in calls:
         plan = call["plan"]
         for i, request_id in enumerate(plan.request_ids):
@@ -891,7 +1099,6 @@ def _env_from_calls(
                     name=f"{config_name(config_key)}@{request_id}",
                     kind=config_key[0],
                     fresh=config_key[1],
-                    file=config_key[2],
                     token=int(call["input_ids"][i]),
                     embed=call["inputs_embeds"][i].clone(),
                     page=call["pools"].page(binding.block_id),
@@ -903,18 +1110,18 @@ def _env_from_calls(
                     status=status,
                 )
             )
-    # Accepted fixtures first; then derive the fresh non-CHUNK rows.
+    # Accepted fixtures first; then derive the planning-failed rows from the
+    # CHUNK rows, as the planner binds a failed row (non-CHUNK, its
+    # planned-rejection bit set) whatever its inputs.
     for config_key, items in fixtures.items():
         items.sort(key=lambda f: f.status != 0)
-    park = int(config.eos_token_id)
-    for file in (False, True):
-        base = fixtures[("chunk", True, file)][0]
-        fixtures[("other", True, file)].insert(
+    for fresh in (False, True):
+        base = fixtures[("chunk", fresh)][0]
+        fixtures[("other", fresh)].insert(
             0,
             base.but(
-                name=f"other-fresh-{'file' if file else 'stream'}@park",
+                name=f"other-{'fresh' if fresh else 'cont'}@planned",
                 kind="other",
-                token=park,
                 deadline=0,
                 status=None,
             ),
@@ -938,11 +1145,11 @@ def _env_from_calls(
         if head.status is None:
             fixtures[config_key][0] = head.but(status=env.status_of(head))
     for fresh in (False, True):
-        # Regular stream units: version 2, the server's geometry, a full chunk,
+        # Regular stream units: version 3, the server's geometry, a full chunk,
         # not a final tail; and accepted by their own step.
-        head = fixtures[("chunk", fresh, False)][0]
+        head = fixtures[("chunk", fresh)][0]
         header = head.embed[:HEADER_SLOTS]
-        assert int(header[H_VERSION]) == 2, head.name
+        assert int(header[H_VERSION]) == ENVELOPE_VERSION, head.name
         assert int(header[H_GEOMETRY]) == geometry, head.name
         assert int(header[H_FINAL]) == 0, head.name
         assert int(header[H_SAMPLES]) == chunk_samples(lookahead), head.name
@@ -961,62 +1168,60 @@ def status_classes() -> dict[str, int]:
     return {
         "ROW_STATUS_ROLE_MISMATCH": advance.ROW_STATUS_ROLE_MISMATCH,
         "ROW_STATUS_ENVELOPE": advance.ROW_STATUS_ENVELOPE,
-        "ROW_STATUS_SEQUENCE": frontend.ROW_STATUS_SEQUENCE,
-        "ROW_STATUS_ECHO_MISMATCH": advance.ROW_STATUS_ECHO_MISMATCH,
-        "ROW_STATUS_QUEUE_NOT_DRAINED": advance.ROW_STATUS_QUEUE_NOT_DRAINED,
+        "ROW_STATUS_STREAM_FAILED": advance.ROW_STATUS_STREAM_FAILED,
         "ROW_STATUS_FINAL_OVERSIZE": frontend.ROW_STATUS_FINAL_OVERSIZE,
         "ROW_STATUS_PROMPT_MISMATCH": advance.ROW_STATUS_PROMPT_MISMATCH,
+        "ROW_STATUS_PLANNED_REJECTION": advance.ROW_STATUS_PLANNED_REJECTION,
     }
 
 
 #: Combinations no fixture can produce, by construction (TXG-EQ-002).
 STRUCTURAL_EXCLUSIONS = (
     (
-        ("chunk", True, False),
-        "ROW_STATUS_QUEUE_NOT_DRAINED",
-        "a fresh row's initial book has an empty queue",
+        ("chunk", True),
+        "ROW_STATUS_STREAM_FAILED",
+        "a fresh row never reads its page's failure mark",
     ),
     (
-        ("chunk", True, True),
-        "ROW_STATUS_QUEUE_NOT_DRAINED",
-        "a fresh row's initial book has an empty queue",
+        ("chunk", True),
+        "ROW_STATUS_PLANNED_REJECTION",
+        "a live CHUNK row did not fail at planning",
     ),
     (
-        ("other", True, False),
-        "ROW_STATUS_ECHO_MISMATCH",
-        "a fresh row has no armed echo",
-    ),
-    (
-        ("other", True, True),
-        "ROW_STATUS_ECHO_MISMATCH",
-        "a fresh row has no armed echo",
+        ("chunk", False),
+        "ROW_STATUS_PLANNED_REJECTION",
+        "a live CHUNK row did not fail at planning",
     ),
 )
 
 
 def _candidates(env: TransactionEnv, config, name: str) -> list[RowFixture]:
-    """Mutations of ``config``'s accepted fixture meant to produce ``name``."""
-    kind, fresh, file = config
+    """Mutations of ``config``'s accepted fixture meant to produce ``name``.
+    A planning-failed row reports its planned-rejection bit alone, whatever
+    its inputs, so only that class has ``"other"`` candidates."""
+    from vllm_nemotron_asr_streaming.nemotron_asr.advance import BOOK_FAILURE_MARK
+
+    kind, fresh = config
     base = env.accepted(config)
     out: list[RowFixture] = []
+    if kind == "other":
+        if name == "ROW_STATUS_PLANNED_REJECTION":
+            out.append(base)
+            out.append(base.but(token=env.park))
+        return out
     if name == "ROW_STATUS_ROLE_MISMATCH":
-        out.append(
-            base.but(token=env.placeholder if (kind == "other" or file) else env.park)
-        )
-    elif name == "ROW_STATUS_ENVELOPE" and kind == "chunk":
-        out.append(base.with_header(version=float(base.embed[H_VERSION]) + 1))
+        out.append(base.but(token=env.park))
+    elif name == "ROW_STATUS_ENVELOPE":
+        out.append(base.with_header(version=float(base.embed[H_VERSION]) + 4))
         embed = base.embed.clone()
         embed[:HEADER_SLOTS] = 0
         out.append(base.but(embed=embed))
-    elif name == "ROW_STATUS_SEQUENCE" and kind == "chunk":
-        out.append(base.with_header(sequence=float(base.embed[H_SEQUENCE]) + 3))
-    elif name == "ROW_STATUS_ECHO_MISMATCH" and kind == "other" and not fresh:
-        for delta in (1, 2, 3):
-            out.append(base.but(token=(base.token + delta) % 40))
-    elif name == "ROW_STATUS_QUEUE_NOT_DRAINED" and kind == "chunk" and not fresh:
-        for drain in env.fixtures[("other", False, file)]:
-            out.append(base.but(page=drain.page))
-    elif name == "ROW_STATUS_FINAL_OVERSIZE" and kind == "chunk":
+    elif name == "ROW_STATUS_STREAM_FAILED" and not fresh:
+        page = {k: v.clone() for k, v in base.page.items()}
+        book = page["book_pool"]
+        book.view(-1)[BOOK_FAILURE_MARK] = 2048
+        out.append(base.but(page=page))
+    elif name == "ROW_STATUS_FINAL_OVERSIZE":
         full = chunk_samples(env.lookahead)
         embed = base.embed.clone()
         embed[H_FINAL] = 1
@@ -1024,7 +1229,7 @@ def _candidates(env: TransactionEnv, config, name: str) -> list[RowFixture]:
         if not bool(embed[HEADER_SLOTS : HEADER_SLOTS + full].any()):
             embed[HEADER_SLOTS : HEADER_SLOTS + full] = 0.05
         out.append(base.but(embed=embed))
-    elif name == "ROW_STATUS_PROMPT_MISMATCH" and kind == "chunk":
+    elif name == "ROW_STATUS_PROMPT_MISMATCH":
         out.append(base.with_header(prompt=float(base.prompt) + 1))
     return out
 

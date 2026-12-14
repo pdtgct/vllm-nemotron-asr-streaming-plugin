@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vllm-nemotron-asr-streaming"
-version = "0.1.0b2"
+version = "0.2.0rc1"
 description = "Out-of-tree plugin for cache-aware streaming Nemotron ASR on vLLM core (RFC 1 + RFC 2 build)."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -18,13 +18,13 @@ test = ["pytest>=8"]
 # The two direct references pin the counterpart frontend release (SESS-FAC-007):
 # vllm-riva-frontend and its seam conformance suite, vllm-riva-frontend-dev (the
 # repository's dev/ subdirectory), both at the commit of the frontend release
-# tag v0.4.0b3. The full commit, not the tag name, keeps the pin immutable.
+# tag v0.5.0rc1. The full commit, not the tag name, keeps the pin immutable.
 # A dependency group stays out of the built package metadata.
 [dependency-groups]
 test = [
     "pytest>=8",
-    "vllm-riva-frontend @ git+https://github.com/pdtgct/vllm-riva-frontend.git@125ac198846d27ca17a1aaa9f1e17c009b40c676",
-    "vllm-riva-frontend-dev @ git+https://github.com/pdtgct/vllm-riva-frontend.git@125ac198846d27ca17a1aaa9f1e17c009b40c676#subdirectory=dev",
+    "vllm-riva-frontend @ git+https://github.com/pdtgct/vllm-riva-frontend.git@6cd0a5c9e22971b560363959ed207922e72bcd7b",
+    "vllm-riva-frontend-dev @ git+https://github.com/pdtgct/vllm-riva-frontend.git@6cd0a5c9e22971b560363959ed207922e72bcd7b#subdirectory=dev",
 ]
 
 [project.entry-points."vllm.general_plugins"]

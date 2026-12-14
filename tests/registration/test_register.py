@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""``register()``, the entry point and import-time behaviour (REG-001 to REG-013).
+"""``register()``, the entry point and import-time behaviour (REG-001 to REG-013,
+REG-019 and REG-020; REG-011 is deferred).
 
 Tests that need an unregistered process or a clean ``sys.modules`` run a fresh
 interpreter (``run_fresh``).
@@ -15,7 +16,9 @@ import pytest
 
 ARCH = "Nemotron3_5AsrStreamingForRNNT"
 OFFLINE = "Nemotron3_5AsrForRNNT"
-LAZY = "vllm_nemotron_asr_streaming.model:Nemotron3_5AsrStreamingForRNNT"
+LAZY = "vllm_nemotron_asr_streaming:Nemotron3_5AsrStreamingForRNNT"
+#: The reference earlier versions registered: the re-exporting ``model.py``.
+EARLIER = ("vllm_nemotron_asr_streaming.model", ARCH)
 
 #: Registry snapshot used by the fresh-process snippets.
 _SNAPSHOT = """
@@ -46,57 +49,169 @@ def test_single_general_plugin_entry_point(repo_root):
     assert target.__name__ == "register"
 
 
-@pytest.mark.engine
-@pytest.mark.parametrize(
-    "missing",
-    [
-        ["stream_admission"],
-        ["wait_stream_retired"],
-        ["stream_admission", "wait_stream_retired"],
-    ],
-    ids=["no-stream_admission", "no-wait_stream_retired", "neither"],
-)
-# @spec REG-002
-def test_missing_client_calls_raise_and_change_no_registry(run_fresh, missing):
-    # Core surface: AsyncLLM.generate(..., stream_admission=...) and
-    # AsyncLLM.wait_stream_retired (vllm/v1/engine/async_llm.py).
-    code = (
-        _SNAPSHOT
-        + """
+#: The core check of REG-002: each item, the snippet that removes it in a
+#: fresh interpreter, and the name the refusal must carry.
+_CORE_ITEMS = {
+    "prepare_execution_memory": (
+        "from vllm.v1.worker.gpu.model_states.interface import ModelState\n"
+        "del ModelState.prepare_execution_memory",
+        "prepare_execution_memory",
+    ),
+    "needs_cudagraph_capture": (
+        "from vllm.v1.worker.gpu.model_states.interface import ModelState\n"
+        "del ModelState.needs_cudagraph_capture",
+        "needs_cudagraph_capture",
+    ),
+    "capture_cudagraphs": (
+        "from vllm.v1.worker.gpu.model_states.interface import ModelState\n"
+        "del ModelState.capture_cudagraphs",
+        "capture_cudagraphs",
+    ),
+    "clear_cudagraphs": (
+        "from vllm.v1.worker.gpu.model_states.interface import ModelState\n"
+        "del ModelState.clear_cudagraphs",
+        "clear_cudagraphs",
+    ),
+    "post_warmup": (
+        "from vllm.v1.worker.gpu.model_states.interface import ModelState\n"
+        "del ModelState.post_warmup",
+        "post_warmup",
+    ),
+    "shutdown": (
+        "from vllm.v1.worker.gpu.model_states.interface import ModelState\n"
+        "del ModelState.shutdown",
+        "shutdown",
+    ),
+    "take_failed_requests": (
+        "from vllm.v1.worker.gpu.model_states.interface import ModelState\n"
+        "del ModelState.take_failed_requests",
+        "take_failed_requests",
+    ),
+    "recomputable": (
+        "from vllm.v1.core.single_type_kv_cache_manager import MambaManager\n"
+        "_lc = MambaManager.layer_config\n"
+        "MambaManager.layer_config = classmethod(lambda cls, spec: None)",
+        "recomputable",
+    ),
+    "PERSISTENT_STATE": (
+        "import enum\n"
+        "import vllm.v1.attention.backends.registry as reg\n"
+        "reg.MambaAttentionBackendEnum = enum.Enum(\n"
+        "    'MambaAttentionBackendEnum',\n"
+        "    {m.name: m.value for m in reg.MambaAttentionBackendEnum\n"
+        "     if m.name != 'PERSISTENT_STATE'})",
+        "PERSISTENT_STATE",
+    ),
+    "SupportsPersistentState": (
+        "import vllm.model_executor.models.interfaces as itf\n"
+        "del itf.SupportsPersistentState",
+        "SupportsPersistentState",
+    ),
+}
+
+_CORE_CHECK = (
+    _SNAPSHOT
+    + """
 import vllm_nemotron_asr_streaming as plugin
-from vllm.v1.engine.async_llm import AsyncLLM
-MISSING = json.loads('__MISSING__')
-if "stream_admission" in MISSING:
-    async def generate(self, prompt, sampling_params, request_id):
-        yield None
-    AsyncLLM.generate = generate
-if "wait_stream_retired" in MISSING:
-    del AsyncLLM.wait_stream_retired
+__REMOVE__
 before = snap()
 raised = message = None
 try:
     plugin.register()
 except Exception as exc:
     raised, message = type(exc).__name__, str(exc)
-emit(raised=raised, message=message, unchanged=before == snap(), after=snap())
-""".replace("__MISSING__", json.dumps(missing))
-    )
-    out = run_fresh(code)
-    assert out["raised"], "register() did not raise on an engine without the calls"
-    for name in missing:
-        assert name in out["message"]
-    # The plugin needs RFC 1's stream admission (vllm#67375 on #67374); the
-    # message names that build, not RFC 2, which the plugin does not need.
+names = (
+    "vllm_nemotron_asr_streaming.model",
+    "vllm_nemotron_asr_streaming.nemotron_asr.nemotron_asr",
+)
+emit(
+    raised=raised,
+    message=message,
+    unchanged=before == snap(),
+    after=snap(),
+    model_modules=[n for n in names if n in sys.modules],
+)
+"""
+)
+
+
+def _assert_refused_and_unchanged(out: dict, names: list[str]) -> None:
+    assert out["raised"], "register() accepted a build without the state layer"
     message = out["message"]
-    assert "RFC 1" in message and "stream admission" in message, message
-    assert "vllm#67375" in message and "#67374" in message, message
-    assert "RFC 2" not in message, message
+    for name in names:
+        assert name in message, f"{name!r} not named: {message}"
+    assert "RFC 1's state layer" in message, message
+    assert "vllm#67583's model-state hooks" in message, message
+    assert out["model_modules"] == [], "the core check imported a model module"
     assert out["unchanged"]
     after = out["after"]
     assert ARCH not in after["models"]
     assert ARCH not in after["cfg"]
     assert "nemotron_asr_streaming" not in after["parsers"]
     assert "nemotron_asr_streaming" not in after["tokenizers"]
+
+
+@pytest.mark.engine
+@pytest.mark.parametrize("item", list(_CORE_ITEMS))
+# @spec REG-002
+def test_a_build_without_a_core_item_is_refused_and_changes_no_registry(
+    run_fresh, item
+):
+    """Each item of the core check alone: ``register()`` raises naming it and
+    the build it needs, imports neither model class module and changes no
+    registry, config parser or tokenizer mode."""
+    remove, name = _CORE_ITEMS[item]
+    out = run_fresh(_CORE_CHECK.replace("__REMOVE__", remove))
+    _assert_refused_and_unchanged(out, [name])
+
+
+@pytest.mark.engine
+# @spec REG-002
+def test_every_missing_core_item_is_named_in_one_refusal(run_fresh):
+    remove = "\n".join(code for code, _ in _CORE_ITEMS.values())
+    out = run_fresh(_CORE_CHECK.replace("__REMOVE__", remove))
+    _assert_refused_and_unchanged(out, [name for _, name in _CORE_ITEMS.values()])
+
+
+@pytest.mark.engine
+@pytest.mark.parametrize(
+    "missing",
+    [["generate"], ["abort"], ["generate", "abort"]],
+    ids=["no-generate", "no-abort", "neither"],
+)
+# @spec REG-002
+def test_register_checks_no_client_call(run_fresh, missing):
+    """``register()`` checks no ``AsyncLLM`` call: the core check names only
+    the model-state hooks, the state layer's members and
+    ``SupportsPersistentState``, so an engine client without a call the target
+    core has registers all the same (``create_session_factory`` checks the
+    client it is given)."""
+    code = (
+        _SNAPSHOT
+        + """
+import vllm_nemotron_asr_streaming as plugin
+from vllm.v1.engine.async_llm import AsyncLLM
+MISSING = json.loads('__MISSING__')
+for name in MISSING:
+    assert hasattr(AsyncLLM, name), name
+    # ``generate`` and ``abort`` are also defined by ``EngineClient``: remove
+    # each from every class of the MRO that defines it, or the inherited one
+    # stays callable and the check could not be told from a wrong one.
+    for klass in AsyncLLM.__mro__:
+        if name in vars(klass):
+            delattr(klass, name)
+    assert not hasattr(AsyncLLM, name), name
+raised = None
+try:
+    plugin.register()
+except Exception as exc:
+    raised = f"{type(exc).__name__}: {exc}"
+emit(raised=raised, after=snap())
+""".replace("__MISSING__", json.dumps(missing))
+    )
+    out = run_fresh(code)
+    assert out["raised"] is None, out["raised"]
+    assert ARCH in out["after"]["models"]
 
 
 @pytest.mark.engine
@@ -126,6 +241,175 @@ emit(imported=[n for n in names if n in sys.modules])
 """
     )
     assert out["imported"] == []
+
+
+@pytest.mark.engine
+# @spec REG-019
+def test_the_package_resolves_the_model_class_on_first_access(run_fresh):
+    """Importing the package imports neither model class module; reading
+    its ``Nemotron3_5AsrStreamingForRNNT`` imports
+    ``vllm_nemotron_asr_streaming.model`` and returns that module's class;
+    reading any other missing attribute raises ``AttributeError``."""
+    out = run_fresh(
+        """
+import vllm_nemotron_asr_streaming as package
+names = (
+    "vllm_nemotron_asr_streaming.model",
+    "vllm_nemotron_asr_streaming.nemotron_asr.nemotron_asr",
+)
+on_import = [n for n in names if n in sys.modules]
+raised = same = None
+try:
+    cls = package.Nemotron3_5AsrStreamingForRNNT
+except Exception as exc:
+    raised = f"{type(exc).__name__}: {exc}"
+else:
+    model = sys.modules.get("vllm_nemotron_asr_streaming.model")
+    same = model is not None and cls is model.Nemotron3_5AsrStreamingForRNNT
+try:
+    package.NoSuchName
+except AttributeError:
+    other = "AttributeError"
+except Exception as exc:
+    other = f"{type(exc).__name__}: {exc}"
+else:
+    other = None
+emit(
+    on_import=on_import,
+    raised=raised,
+    same=same,
+    on_access=[n for n in names if n in sys.modules],
+    other=other,
+)
+"""
+    )
+    assert out["on_import"] == [], "importing the package imported a model module"
+    assert out["raised"] is None, out["raised"]
+    assert out["same"], "the attribute is not vllm_nemotron_asr_streaming.model's class"
+    assert "vllm_nemotron_asr_streaming.model" in out["on_access"]
+    assert out["other"] == "AttributeError", (
+        f"reading a missing attribute gave {out['other']!r}"
+    )
+
+
+# --------------------------------------------------------------------------
+# Core's model-info cache across plugin versions (REG-020)
+# --------------------------------------------------------------------------
+
+
+def _plain(info) -> dict:
+    """A ``_ModelInfo`` as its JSON cache entry holds it."""
+    import dataclasses
+
+    return json.loads(json.dumps(dataclasses.asdict(info)))
+
+
+def _installed_info():
+    """What core reads of the installed model class when it inspects it."""
+    from vllm.model_executor.models import ModelRegistry
+    from vllm.model_executor.models.registry import _ModelInfo
+
+    return _ModelInfo.from_model_cls(ModelRegistry.models[ARCH].load_model_cls())
+
+
+def _write_earlier_entry(reference, module_hash: str) -> dict:
+    """Write core's model-info cache entry for ``reference`` under
+    ``module_hash`` as an earlier version of the plugin left it, and return
+    its model information. The entry is the installed class's information
+    with two settings an earlier version declared differently: the turn
+    stream mode and no row bound. The second marks the entry, so a
+    configuration built from it is told apart from one built from the
+    installed class."""
+    earlier = _plain(_installed_info())
+    earlier["persistent_state_stream_mode"] = "turn"
+    earlier["persistent_state_max_row_output_tokens"] = None
+    path = reference._get_cache_dir() / reference._get_cache_filename()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"hash": module_hash, "modelinfo": earlier}))
+    # Control: core reads the entry back under that key, so a configuration
+    # that does not carry it was not built from it.
+    loaded = reference._load_modelinfo_from_cache(module_hash)
+    assert loaded is not None and _plain(loaded) == earlier
+    return earlier
+
+
+def _assert_configured_from_the_installed_class(config, earlier: dict) -> None:
+    served = _plain(config._model_info)
+    assert served != earlier, (
+        "core configured the model from an earlier version's model-info cache entry"
+    )
+    assert served == _plain(_installed_info())
+    # REG-INPUT-001, REG-INPUT-002: the installed class declares input-driven
+    # streams and their row bound.
+    assert config.persistent_state_stream_mode == "input_driven"
+    assert config.persistent_state_max_row_output_tokens == 141
+
+
+@pytest.mark.engine
+# @spec REG-020, REG-003
+def test_an_entry_under_the_earlier_reference_does_not_configure_the_model(
+    make_model_config, card_dir, fresh_model_info
+):
+    """Earlier versions registered ``vllm_nemotron_asr_streaming.model``, which
+    only re-exports the class, so core keyed its model-info cache entry on
+    that file alone: the entry's file name names that reference, and its hash
+    is ``model.py``'s, which a later version's change to the class's own
+    module leaves equal. Such an entry, written with core's own file name and
+    hash for that reference (``_get_cache_filename``, ``_get_module_hash``),
+    must not configure the model.
+
+    Fails today for two reasons. The registered reference is still the
+    earlier one, so core serves the entry: the configuration carries the
+    entry's marked resumable stops (the first assertion; REG-003, REG-020).
+    The class also does not yet declare ``persistent_state_chunked_prefill``
+    (REG-TASK-006), so once the entry is no longer served, the chunked-prefill
+    assertions fail until it does."""
+    from vllm.model_executor.models.registry import _LazyRegisteredModel
+
+    reference = _LazyRegisteredModel(*EARLIER)
+    module_hash = reference._get_module_hash()
+    assert module_hash is not None
+    earlier = _write_earlier_entry(reference, module_hash)
+    _assert_configured_from_the_installed_class(make_model_config(card_dir), earlier)
+
+
+@pytest.mark.engine
+# @spec REG-020
+def test_an_entry_from_an_earlier_package_does_not_configure_the_model(
+    make_model_config, card_dir, fresh_model_info, tmp_path
+):
+    """The upgrade case under the registered reference: an entry whose file
+    name is core's for the registered reference and whose hash is core's
+    hash (``_get_modelinfo_module_hash``) of the registered module in a copy
+    of the package with one submodule, the class's own module, changed: an
+    earlier version of the package. It must not configure the model. A copy
+    left unchanged hashes as core hashes the installed package, so the copy
+    stands for the package.
+
+    Fails today for two reasons. The registered reference is
+    ``vllm_nemotron_asr_streaming.model``, whose hash covers ``model.py``
+    alone, so the changed submodule leaves the hash equal and core serves the
+    entry: the configuration carries the entry's marked resumable stops (the
+    first assertion). The class also does not yet declare
+    ``persistent_state_chunked_prefill`` (REG-TASK-006), so once the entry is
+    no longer served, the chunked-prefill assertions fail until it does."""
+    import importlib.util
+    import shutil
+    from pathlib import Path
+
+    from vllm.model_executor.models import ModelRegistry
+
+    entry = ModelRegistry.models[ARCH]
+    root = Path(importlib.util.find_spec("vllm_nemotron_asr_streaming").origin).parent
+    registered = Path(importlib.util.find_spec(entry.module_name).origin)
+    copy = tmp_path / "earlier" / root.name
+    shutil.copytree(root, copy, ignore=shutil.ignore_patterns("__pycache__"))
+    in_copy = copy / registered.relative_to(root)
+    assert entry._get_modelinfo_module_hash(in_copy) == entry._get_module_hash()
+    changed = copy / "nemotron_asr" / "nemotron_asr.py"
+    changed.write_text(changed.read_text() + "\n# an earlier version\n")
+    earlier = _write_earlier_entry(entry, entry._get_modelinfo_module_hash(in_copy))
+    _assert_configured_from_the_installed_class(make_model_config(card_dir), earlier)
 
 
 @pytest.mark.engine
@@ -292,20 +576,39 @@ emit(cuda_initialized=torch.cuda.is_initialized())
 @pytest.mark.engine
 # @spec REG-010
 def test_missing_adapter_dependencies_named_on_model_import(run_fresh):
+    """Rows of the design's dependency table removed together (a name, a
+    whole module, a ``ModelState`` hook, ``take_failed_requests``, the
+    ``recomputable`` parameter, the ``PERSISTENT_STATE`` member and
+    ``SupportsPersistentState``): importing the model class module raises
+    naming every module and name."""
     out = run_fresh(
         """
-import importlib
+import enum, importlib
 for module in (
-    "vllm.v1.worker.gpu.state_slots",
     "vllm.v1.worker.utils",
     "vllm.v1.kv_cache_interface",
     "vllm.v1.worker.gpu.states",
+    "vllm.v1.worker.gpu.model_states.interface",
+    "vllm.v1.core.single_type_kv_cache_manager",
+    "vllm.v1.attention.backends.registry",
+    "vllm.model_executor.models.interfaces",
 ):
     importlib.import_module(module)
-delattr(sys.modules["vllm.v1.worker.gpu.state_slots"], "StateSlotRows")
 delattr(sys.modules["vllm.v1.worker.utils"], "AttentionGroup")
-delattr(sys.modules["vllm.v1.kv_cache_interface"], "StateSlotHandle")
+delattr(sys.modules["vllm.v1.kv_cache_interface"], "MambaSpec")
 sys.modules["vllm.v1.worker.gpu.states"] = None
+interface = sys.modules["vllm.v1.worker.gpu.model_states.interface"]
+del interface.ModelState.post_warmup
+del interface.ModelState.take_failed_requests
+managers = sys.modules["vllm.v1.core.single_type_kv_cache_manager"]
+managers.MambaManager.layer_config = classmethod(lambda cls, spec: None)
+reg = sys.modules["vllm.v1.attention.backends.registry"]
+reg.MambaAttentionBackendEnum = enum.Enum(
+    "MambaAttentionBackendEnum",
+    {m.name: m.value for m in reg.MambaAttentionBackendEnum
+     if m.name != "PERSISTENT_STATE"},
+)
+del sys.modules["vllm.model_executor.models.interfaces"].SupportsPersistentState
 raised = message = None
 try:
     importlib.import_module("vllm_nemotron_asr_streaming.model")
@@ -316,13 +619,16 @@ emit(raised=raised, message=message)
     )
     assert out["raised"], "model import accepted missing adapter dependencies"
     for needle in (
-        "StateSlotRows",
-        "vllm.v1.worker.gpu.state_slots",
         "AttentionGroup",
         "vllm.v1.worker.utils",
-        "StateSlotHandle",
+        "MambaSpec",
         "vllm.v1.kv_cache_interface",
         "vllm.v1.worker.gpu.states",
+        "post_warmup",
+        "take_failed_requests",
+        "recomputable",
+        "PERSISTENT_STATE",
+        "SupportsPersistentState",
     ):
         assert needle in out["message"], f"{needle!r} not named in the error"
 
@@ -352,3 +658,21 @@ emit(
     )
     assert out["has_class"]
     assert out["cuda_initialized"] is False
+
+
+@pytest.mark.skip(
+    reason="deferred (REG-011 [D]): no vLLM release includes RFC 1's state "
+    "layer yet, so there is no minimum version to check"
+)
+@pytest.mark.engine
+# @spec REG-011
+def test_register_checks_a_minimum_vllm_version(monkeypatch):
+    """Where vLLM releases include the state layer: a version below the
+    minimum is refused, naming it, besides the core check of REG-002."""
+    import vllm
+
+    from vllm_nemotron_asr_streaming import register
+
+    monkeypatch.setattr(vllm, "__version__", "0.0.1")
+    with pytest.raises(Exception, match=r"0\.0\.1"):
+        register()

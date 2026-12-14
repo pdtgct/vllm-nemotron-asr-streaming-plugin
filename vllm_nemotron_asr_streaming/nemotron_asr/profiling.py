@@ -36,7 +36,6 @@ PHASES: tuple[str, ...] = (
     "port.encode",
     "port.decode",
     "port.scatter",
-    "port.park",
 )
 
 

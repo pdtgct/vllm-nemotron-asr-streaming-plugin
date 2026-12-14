@@ -9,24 +9,34 @@ are star-imported below. ``tests/session/conftest.py`` registers the suite
 for assertion rewriting before this import. The ``seam`` fixture is the
 adapter the suite drives: ``PluginSeam`` over the factory that
 ``create_session_factory`` returns for ``Nemotron3_5AsrStreamingForRNNT`` on
-``support.fake_engine.SeamEngine``.
+``support.fake_engine.SeamEngine``, the repository's double of the target
+core's persistent-state stream.
+
+To run a revised suite before its release, set ``NEMOTRON_SEAM_SUITE_SRC``
+to the ``src`` directory of a ``vllm-riva-frontend`` checkout's ``dev``
+distribution: conftest puts it first on ``sys.path`` (a development run only,
+never tier 1).
 
 The adapter arranges each case at the engine boundary (a parked admission, a
-refusal, a parked unit outcome, a parked retirement wait, a cancellation
-handler that awaits the engine abort, a request that fails), never inside the
-factory. It observes the factory through the tasks the factory creates: a
-task factory on the running loop records every task whose coroutine is code
-of this plugin's package, the session each belongs to, and every
-cancellation of it. Two reads use the factory's own state: ``sessions`` (the
-session table, SESS-OWN-001) to name a new session's record, and the cleanup
-fault list for ``inject_fault``, which has no engine-boundary equivalent once
-the factory is closed (ING-CORE-034).
+refusal, a parked unit outcome, a cancellation handler that awaits, or fails,
+the engine abort, a request that fails), never inside the factory. There is
+no retirement wait: a session's retirement is held by keeping its generation
+task awaiting the engine's abort (``slow_engine_abort``) and failed by making
+that wait raise (``fail_engine_abort``); ``slow`` holds only ``feed`` and
+``flush``. It observes the factory through the tasks the
+factory creates: a task factory on the running loop records every task whose
+creator is code of this plugin's package, the session each belongs to, and
+every cancellation of it. Two reads use the factory's own state: ``sessions``
+(the session table, SESS-OWN-001) to name a new session's record, and the
+cleanup fault list for ``inject_fault``, which has no engine-boundary
+equivalent once the factory is closed (ING-CORE-034).
 
 The suite needs a vLLM tree to run, so its tests are ``engine`` tier. Tier 1
 is met only by an acceptance run of these tests together with
 ``test_conformance_pin.py``, against non-editable installs of the pinned
-frontend distributions (README "Install and test"), in which no test fails
-or is skipped; the record names the pinned reference and the command::
+frontend distributions (README "Install and test"), in which no test fails,
+is skipped or is an expected failure; the record names the pinned reference
+and the command::
 
     NEMOTRON_CONFORMANCE_ACCEPTANCE=1 PYTHONPATH=<stage 1 vLLM tree> \\
         python -m pytest -q -p no:cacheprovider \\
@@ -39,12 +49,14 @@ from __future__ import annotations
 import asyncio
 import sys
 import types
+from collections import deque
 from pathlib import Path
 from typing import Any
 
 import pytest
 import pytest_asyncio
-from support.fake_engine import SeamEngine, make_hf_config, make_model_config
+from support.fake_engine import Park, SeamEngine, make_hf_config, make_model_config
+from support.vocab import ID
 from vllm_riva_frontend_dev import Block, Raise, SeamError
 from vllm_riva_frontend_dev.seam_conformance import *  # noqa: F403
 
@@ -54,6 +66,12 @@ pytestmark = pytest.mark.engine
 
 #: Code of this directory is the factory's.
 PACKAGE_DIR = str(Path(vllm_nemotron_asr_streaming.__file__).resolve().parent)
+
+#: The seam's server lookahead: 80 ms units, so the suite's 1,600-sample
+#: pieces complete one unit. A unit then holds one frame, so a suite case that
+#: scripts a label on frame 1 or 2 of a unit, or leaves one frame of a unit
+#: over for a forced EOU, needs a longer unit (320 ms, lookahead 3).
+SEAM_LOOKAHEAD = 0
 
 #: Cancellations that are unconditional by contract (ING-CORE-027).
 UNCONDITIONAL = frozenset({"teardown_all", "teardown"})
@@ -122,9 +140,11 @@ class PluginSeam:
         self._factory_tasks: set[asyncio.Task] = set()
         self._late: list[str] = []
         self._foreign: list[str] = []
+        #: Cancellation requests per generation task, other than
+        #: ``teardown()``'s and ``teardown_all``'s.
+        self._requests: dict[asyncio.Task, int] = {}
         self._hold_next_generation: Block | None = None
         self._previous_task_factory: Any = None
-        engine.is_factory_task = lambda: asyncio.current_task() in self._factory_tasks
 
     # ------------------------------------------------------ task tracking
 
@@ -188,6 +208,8 @@ class PluginSeam:
 
     def _cancelled_by(self, task: asyncio.Task, frame: Any) -> None:
         code = frame.f_code
+        if task in self._generation.values() and code.co_name not in UNCONDITIONAL:
+            self._requests[task] = self._requests.get(task, 0) + 1
         origin = f"{code.co_name} ({Path(code.co_filename).name}:{frame.f_lineno})"
         if task in self.engine.in_handler and code.co_name not in UNCONDITIONAL:
             self._late.append(origin)
@@ -198,6 +220,30 @@ class PluginSeam:
         self._register_new_sessions()
         return self._caller.get(id(lease)) or lease.caller_id
 
+    # ---------------------------------------------------- segment reports
+
+    #: The served model's frame: 80 ms (1,280 samples).
+    frame_ms = 80
+
+    def unit_samples(self, lease: Any) -> int:
+        return lease._packer.unit_samples
+
+    def _script(self, lease: Any, outcome: Park) -> None:
+        caller = self._caller_of(lease)
+        self.engine.scripted.setdefault(caller, deque()).append(outcome)
+
+    def script_unit(
+        self, lease: Any, labels: list[tuple[str, int, float]], *, eou: bool = False
+    ) -> None:
+        label_ids = tuple(ID[piece] for piece, _, _ in labels)
+        values = tuple((float(c), float(f)) for _, f, c in labels)
+        if eou:
+            label_ids += (self.engine.blank + 3,)
+        self._script(lease, Park(label_ids, values=values))
+
+    def script_misaligned_unit(self, lease: Any) -> None:
+        self._script(lease, Park((ID["▁we"],), misaligned=True))
+
     # -------------------------------------------------------- arrangement
 
     def inject_fault(self, fault: BaseException) -> None:
@@ -206,15 +252,12 @@ class PluginSeam:
     def slow(self, lease: Any, name: str) -> Block:
         block = Block()
         caller_id = self._caller_of(lease)
-        if name in ("feed", "flush"):
-            # The unit the call sends waits for its outcome.
-            self.engine.outcome_gates[caller_id] = block
-        elif name == "release":
-            self.engine.release_gates[caller_id] = block
-        elif name == "abort":
-            self.engine.abort_gates[caller_id] = block
-        else:
+        if name not in ("feed", "flush"):
+            # Retirement is held only through the generation task
+            # (``slow_engine_abort``); no other call has a wait to hold.
             raise NotImplementedError(f"slow({name!r}) has no arrangement")
+        # The unit the call sends waits for its outcome.
+        self.engine.outcome_gates[caller_id] = block
         return block
 
     def slow_open(
@@ -242,11 +285,6 @@ class PluginSeam:
                 return lease
         return None
 
-    def slow_cleanup(self) -> Block:
-        block = Block()
-        self.engine.cleanup_gates.append(block)
-        return block
-
     def slow_engine_abort(self, lease: Any) -> Block:
         block = Block()
         self.engine.abort_gates[self._caller_of(lease)] = block
@@ -258,14 +296,33 @@ class PluginSeam:
         return block
 
     def fail_generation(self, lease: Any, exc: BaseException) -> None:
-        if isinstance(exc, SeamError) and (exc.session_error, exc.reason) == (
-            "failed",
-            "engine_dead",
-        ):
-            from vllm.v1.engine.exceptions import EngineDeadError
+        """An engine end that establishes retirement (SESS-OWN-012), which the
+        lease reports: for ``failed(reason)``, ``EngineDeadError`` when the
+        reason is ``engine_dead`` and a request error otherwise; any other
+        exception as the engine double ends a request with it (a request
+        error or ``EngineDeadError`` as core reports them; anything else
+        propagated by the output handler, so ``generate()`` raises
+        ``EngineGenerateError`` after its abort, past the first read)."""
+        from vllm.exceptions import GenerationError
+        from vllm.v1.engine.exceptions import EngineDeadError
 
-            exc = EngineDeadError()
+        if isinstance(exc, SeamError):
+            if exc.reason == "engine_dead":
+                exc = EngineDeadError()
+            else:
+                exc = GenerationError(str(exc))
         self.engine.fail_request(self._caller_of(lease), exc)
+
+    def fail_generation_unexpectedly(self, lease: Any, exc: BaseException) -> None:
+        """An end with no retirement evidence (SESS-OWN-012): the output
+        handler propagates ``exc`` and the abort ``generate()`` then sends
+        raises, so the task ends with the abort's exception; the lease takes
+        the end as ``abnormal_end``."""
+        caller_id = self._caller_of(lease)
+        self.engine.fail_abort(
+            RuntimeError(f"the engine abort failed after {exc!r}"), caller_id
+        )
+        self.engine.fail_request(caller_id, exc)
 
     # -------------------------------------------------------- observation
 
@@ -276,13 +333,20 @@ class PluginSeam:
         return list(self.engine.engine_calls.get(self._caller_of(lease), []))
 
     def handed_over(self, lease: Any) -> bool:
+        """A cleanup task was started for the session (the factory's only
+        tasks besides generation tasks are cleanup tasks)."""
         return bool(self._covers.get(id(lease)))
 
     def owns(self, lease: Any) -> bool:
+        """A cleanup task still owns the session."""
         return any(not task.done() for task in self._covers.get(id(lease), []))
 
     def running_tasks(self) -> set[asyncio.Task]:
         return {task for task in self._factory_tasks if not task.done()}
+
+    def cancellation_requests(self, lease: Any) -> int:
+        task = self._generation.get(id(lease))
+        return 0 if task is None else self._requests.get(task, 0)
 
     def late_cancellations(self) -> list[str]:
         return list(self._late)
@@ -302,7 +366,7 @@ async def seam():
 
     engine = SeamEngine()
     factory = create_session_factory(
-        engine, make_model_config(make_hf_config(lookahead=0))
+        engine, make_model_config(make_hf_config(lookahead=SEAM_LOOKAHEAD))
     )
     assert factory is not None
     adapter = PluginSeam(factory, engine, RealClock())

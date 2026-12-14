@@ -14,10 +14,12 @@ Frame geometry (hop 160, ``n_fft`` 512, center=True, constant pad):
 frame ``k`` of the whole-signal STFT covers preemphasized samples
 ``[k*160 - 256, k*160 + 256)``; a frame is STABLE once sample
 ``k*160 + 255`` exists, i.e. ``k < (N - 256)//160 + 1`` for ``N``
-received samples. The final tail instead commits all
-``output_lengths(N) = N // 160`` frames, with positions at or past
-``N`` contributing zeros — exactly the whole-signal mask + constant
-pad. Pre-emphasis continuity costs one extra retained sample
+received samples. The final tail instead commits frames up to
+``output_lengths(N) = N // 160`` under the reference walk's residual
+rule, with positions at or past ``N`` contributing zeros — exactly the
+whole-signal mask + constant pad. The centered STFT's masked column
+past ``N // 160`` is never committed; the zero padding past a row's
+count supplies it. Pre-emphasis continuity costs one extra retained sample
 (``y[t] = x[t] - p*x[t-1]``); an absent sample (index < 0) is zero,
 which also reproduces ``y[0] = x[0]``.
 
@@ -144,6 +146,7 @@ def cadence_boundary(chunk_index: int, *, lookahead: int) -> int:
     return (8 * lookahead + 1) + (chunk_index - 1) * cadence
 
 
+# @spec PORT-FEAT-004
 def advance_frontend(
     featurizer: Any,
     samples: torch.Tensor,
@@ -179,9 +182,10 @@ def advance_frontend(
     ``pad_frames`` (the production bucket bound is one cadence ``C``,
     design §Exact Bounded Frontend); columns at or past a row's count
     are exactly zero. Finalization reproduces the reference buffer
-    walk: at most one ``C``-frame cadence shift is committed, and the
-    remaining sub-eight boundary debt is dropped; a session-first final
-    is the walk's first chunk (one to ``C-7`` frames). Failure handling is
+    walk: a remainder of seven or more frames commits, at most one
+    ``C``-frame cadence shift, and a shorter remainder drops; a
+    session-first final is the walk's first chunk (zero to ``C-7``
+    frames; zero for a stream under one hop). Failure handling is
     the ``ROW_STATUS_*``
     bitmask: the caller's incoming protocol bits are AND-composed
     with the frontend-owned FINALIZED predicate and the
@@ -264,11 +268,16 @@ def advance_frontend(
     total0 = total_before + eff0
     stable = torch.clamp((total0 - half) // hop + 1, min=0)
     # Final residual rule (PORT-FEAT-004): reproduce the reference
-    # buffer walk. If a complete cadence shift is available, consume
-    # exactly C and drop the resulting sub-eight boundary debt. With
-    # less than C available, consume the actual remainder only when it
-    # has at least eight frames. Finalization still marks atomically
-    # when nothing is committed.
+    # buffer walk (NeMo's CacheAwareStreamingAudioBuffer). The walk
+    # steps over the centered STFT's physical columns, which add one
+    # masked zero column past the valid frames, and stops at a chunk of
+    # fewer than eight columns. The encoder still gets the valid length
+    # (PORT-FEAT-003), never a count that includes the masked column. In
+    # valid frames: commit min(remainder, C) when the remainder is at
+    # least seven, else nothing. Seven valid frames are the walk's
+    # eight-column chunk; the zero padding past the count is its masked
+    # column, and the encoder emits one frame from it. Finalization
+    # still marks atomically when nothing is committed.
     #
     # A session-first final (nothing committed yet) is the walk's FIRST
     # chunk instead: it needs only one frame and spans at most the first
@@ -288,13 +297,9 @@ def advance_frontend(
         committed == 0,
         first_final_count,
         torch.where(
-            final_remaining >= cadence_frames,
-            torch.full_like(final_remaining, cadence_frames),
-            torch.where(
-                final_remaining >= 8,
-                final_remaining,
-                torch.zeros_like(final_remaining),
-            ),
+            final_remaining >= 7,
+            torch.clamp(final_remaining, max=cadence_frames),
+            torch.zeros_like(final_remaining),
         ),
     )
     final_target = committed + final_count

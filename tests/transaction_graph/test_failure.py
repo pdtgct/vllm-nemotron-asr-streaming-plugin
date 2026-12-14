@@ -6,13 +6,23 @@ off (``build_off``, the ``--enforce-eager`` harness) and, where replay
 matters, on CUDA with it on. Latch and delivery behaviour with the option on
 runs on CPU through the fake-capture seam: a fake cell's replay computes
 nothing, so those tests read only whether the step raised, latched,
-cancelled, launched or fell back, never its outputs.
+launched or fell back, never its outputs.
 
-A transaction-validation rejection is made by a stream's first unit that
-carries a later chunk sequence (the device protocol check rejects it). A
-planning-failed row is a whole file whose header names another geometry
-(FILE-PROMPT-007) or disagrees with its samples (a malformed item), or a
-stream's first unit at another geometry (SESS-MODEL-002).
+A transaction-validation rejection is made by a stream's later unit whose
+scheduled token is not the stream carrier (the device carrier check rejects
+it with ``ROW_STATUS_ROLE_MISMATCH``). A planning-failed row is a whole-file
+request (it fails with the refusal), a stream's first unit at another
+geometry (SESS-MODEL-002), or a row that schedules more than one token
+(REG-STATE-014; ``support.txg_steps``).
+
+A failed request reaches core through the model state's
+``take_failed_requests`` (REG-MS-003, REG-MS-004), which ``t.FailSpy``
+records, and through its failure flag in the step's output ring slot; core
+then ends it with finish reason ``error`` once (REG-MS-005, the ``gpu`` tier;
+``tests/registration/test_input_driven.py``). A rejected row's pages are
+compared with the pages as the step's fresh-page initialization
+(REG-STATE-010) left them (``t.slots_at_step_start``): preservation starts
+after initialization.
 """
 
 from __future__ import annotations
@@ -26,9 +36,16 @@ from pathlib import Path
 import pytest
 import torch
 from support import model_harness as h
+from support import txg_api as api
+from support import txg_steps as steps
 from support import txgcap_harness as t
 
-from vllm_nemotron_asr_streaming.nemotron_asr.frontend import ROW_STATUS_SEQUENCE
+from vllm_nemotron_asr_streaming.nemotron_asr.advance import (
+    BOOK_FAILURE_MARK,
+    ROW_STATUS_PLANNED_REJECTION,
+    ROW_STATUS_ROLE_MISMATCH,
+    ROW_STATUS_STREAM_FAILED,
+)
 
 pytestmark = pytest.mark.engine
 
@@ -64,28 +81,110 @@ def planning_failed(env, kind, req_id):
 PLANNING_FAILURES = ["file-geometry", "file-malformed", "stream-geometry"]
 
 
+def non_carrier_unit(env, req_id, *, sequence):
+    """A later unit whose scheduled token is not the stream carrier (the EOS
+    token), with a well-formed envelope: it fails on the device with
+    ``ROW_STATUS_ROLE_MISMATCH`` (REG-STATE-015)."""
+    return h.new_request(
+        req_id,
+        int(env.config.eos_token_id),
+        audio=h.stream_envelope(geometry=env.geometry, sequence=sequence),
+        identifier=f"uuid-{req_id}-{sequence}",
+    )
+
+
+def slot_rows(env, rows):
+    """The first ``rows`` rows of the latest real step's output ring slot."""
+    slot = env.state._ring.sampled_slot()
+    return {
+        "labels": slot.labels[:rows].clone(),
+        "values": slot.values[:rows].clone(),
+        "num_sampled": slot.num_sampled[:rows].clone(),
+        "failed": slot.failed[:rows].clone(),
+        "status": slot.status[:rows].clone(),
+    }
+
+
+def assert_rejected_rows(env, rows):
+    """Each of the first ``rows`` rows of the latest step's output slot is the
+    rejected-row output: labels 0, values 0, count 0, failed, and exactly the
+    planned-rejection status (TXG-MASK-006)."""
+    out = slot_rows(env, rows)
+    assert not out["labels"].any() and not out["values"].any(), out
+    assert not out["num_sampled"].any(), out
+    assert bool(out["failed"].all()), out
+    assert out["status"].tolist() == [ROW_STATUS_PLANNED_REJECTION] * rows, out
+
+
+def pages(env, block):
+    """Every component pool's page of ``block``, copied."""
+    from vllm_nemotron_asr_streaming.nemotron_asr.state_profile import (
+        project_nemotron_state_pools,
+    )
+
+    pools = project_nemotron_state_pools(
+        env.model._persistent_state_layer.component_pools,
+        env.model._state_spec,
+        n_layers=int(env.config.n_layers),
+    )
+    out = {}
+    for name in pools.__dataclass_fields__:
+        value = getattr(pools, name)
+        if isinstance(value, torch.Tensor):
+            out[name] = value[block].clone()
+        elif isinstance(value, (list, tuple)):
+            for index, pool in enumerate(value):
+                out[f"{name}.{index}"] = pool[block].clone()
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Per-row rejections (on or off)
 
 
 # @spec TXG-FAIL-001
 def test_a_rejected_row_keeps_its_pages_while_the_others_commit(off_cpu):
+    """The rejected row's pages stay as they were at the step's start, except
+    the failure mark it writes, while the other row commits; its request
+    alone fails (through the failure flag its ring row carries), the step
+    neither raises nor latches, and the stream's later rows fail on the
+    mark."""
     env = off_cpu()
-    bindings = ready_off(env)
-    fails = t.FailSpy(bindings)
-    before = t.slots_at_step_start(bindings, (1, 2))
-    step(env, t.stream_unit(env, "good"), t.stream_unit(env, "bad", sequence=3))
+    ready_off(env)
+    step(env, t.stream_unit(env, "good"), t.stream_unit(env, "bad"))
+    before = {slot: pages(env, slot) for slot in (1, 2)}
+    step(
+        env,
+        t.stream_unit(env, "good", sequence=1),
+        non_carrier_unit(env, "bad", sequence=1),
+    )
     statuses, failed = env.runner.commit_log[-1]
-    # the intended outcome first: good accepted, bad rejected by the
-    # device protocol check for its chunk sequence
-    assert statuses.get("good", 0) == 0, statuses
-    assert statuses.get("bad", 0) & ROW_STATUS_SEQUENCE, statuses
-    assert torch.equal(h.slot_bytes(bindings, 2), before[2]), "the rejected row stored"
-    assert not torch.equal(h.slot_bytes(bindings, 1), before[1]), (
+    # the intended outcome first: good accepted, bad rejected by the carrier
+    # check
+    assert statuses["good"] == 0, statuses
+    assert statuses["bad"] & ROW_STATUS_ROLE_MISMATCH, statuses
+    assert failed == {"bad"}, failed
+    after = pages(env, 2)
+    for name, page in before[2].items():
+        if name == "replay_book":
+            continue
+        assert torch.equal(page, after[name]), f"the rejected row stored {name}"
+    mark = after["replay_book"].clone()
+    assert int(mark[BOOK_FAILURE_MARK]) & ROW_STATUS_ROLE_MISMATCH
+    mark[BOOK_FAILURE_MARK] = before[2]["replay_book"][BOOK_FAILURE_MARK]
+    assert torch.equal(mark, before[2]["replay_book"]), "more than the mark changed"
+    committed = pages(env, 1)
+    assert any(not torch.equal(before[1][k], v) for k, v in committed.items()), (
         "the good row did not commit"
     )
-    assert fails.failed == {"bad"}, fails.calls
-    step(env, t.stream_unit(env, "next"), handles={"next": 3})  # no latch
+    # no latch, and the failed stream fails on its mark from then on
+    step(
+        env,
+        t.stream_unit(env, "good", sequence=2),
+        t.stream_unit(env, "bad", sequence=2),
+    )
+    statuses, _ = env.runner.commit_log[-1]
+    assert statuses["good"] == 0 and statuses["bad"] & ROW_STATUS_STREAM_FAILED
 
 
 # @spec TXG-FAIL-007
@@ -93,11 +192,16 @@ def test_step_outputs_do_not_depend_on_scratch_left_by_an_earlier_step(off_cpu):
     first = off_cpu()
     ready_off(first)
     step(first, t.stream_unit(first, "a"), t.stream_unit(first, "b"))
-    hidden_after, _ = step(first, t.stream_unit(first, "y"), handles={"y": 3})
+    step(first, t.stream_unit(first, "y"), handles={"y": 3})
+    after = slot_rows(first, 1)
     fresh = off_cpu()
     ready_off(fresh)
-    hidden_alone, _ = step(fresh, t.stream_unit(fresh, "y"), handles={"y": 3})
-    assert torch.equal(hidden_after, hidden_alone), "an earlier step's scratch leaked"
+    step(fresh, t.stream_unit(fresh, "y"), handles={"y": 3})
+    alone = slot_rows(fresh, 1)
+    for field, value in after.items():
+        assert torch.equal(value, alone[field]), (
+            f"an earlier step's scratch leaked: {field}"
+        )
     assert torch.equal(
         h.slot_bytes(first.runner.bindings, 3), h.slot_bytes(fresh.runner.bindings, 3)
     )
@@ -108,15 +212,21 @@ def test_step_outputs_do_not_depend_on_scratch_left_by_an_earlier_step(off_cpu):
 
 
 @pytest.mark.parametrize("kind", PLANNING_FAILURES)
-# @spec TXG-FAIL-008
+# @spec TXG-FAIL-008, TXG-MASK-006
 def test_planning_failed_rows_fail_from_the_planning_failed_set(off_cpu, kind):
+    """A planning-failed row fails through ``take_failed_requests`` and its
+    ring failure flag, and its fresh page stays as the fresh-page
+    initialization left it."""
     env = off_cpu()
     bindings = ready_off(env)
-    fails = t.FailSpy(bindings)
-    t.silence_collection(env, {"bad"})  # no status reaches collection
-    before = t.slots_at_step_start(bindings, (2,))
+    fails = t.FailSpy(env.state)
+    before = t.slots_at_step_start(env, (2,))
     step(env, t.stream_unit(env, "good"), planning_failed(env, kind, "bad"))
     assert fails.failed == {"bad"}, fails.calls
+    assert env.runner.commit_log[-1][1] == {"bad"}
+    out = slot_rows(env, 2)
+    assert out["status"].tolist()[1] == ROW_STATUS_PLANNED_REJECTION, out
+    assert out["failed"].tolist() == [False, True], out
     assert torch.equal(h.slot_bytes(bindings, 2), before[2]), (
         "the failed row's pages changed"
     )
@@ -124,14 +234,13 @@ def test_planning_failed_rows_fail_from_the_planning_failed_set(off_cpu, kind):
 
 @pytest.mark.parametrize("kind", PLANNING_FAILURES)
 # @spec TXG-FAIL-008
-def test_planning_failed_rows_fail_once_when_collection_also_reports_them(
-    off_cpu, kind
-):
+def test_planning_failed_rows_fail_once_through_take_failed_requests(off_cpu, kind):
     env = off_cpu()
-    bindings = ready_off(env)
-    fails = t.FailSpy(bindings)
+    ready_off(env)
+    fails = t.FailSpy(env.state)
     step(env, t.stream_unit(env, "good"), planning_failed(env, kind, "bad"))
     assert fails.failed == {"bad"}, fails.calls
+    assert fails.take() is None, "take_failed_requests did not clear its record"
 
 
 @pytest.mark.parametrize("kind", PLANNING_FAILURES)
@@ -140,11 +249,8 @@ def test_an_all_failed_step_runs_no_transaction_and_returns_rejected_rows(
     off_cpu, kind
 ):
     env = off_cpu()
-    bindings = ready_off(env)
-    # the rejected-row output, from a mixed step that reaches the transaction
-    mixed, _ = step(env, t.stream_unit(env, "good"), planning_failed(env, kind, "bad"))
-    reference = mixed[1].clone()
-    fails = t.FailSpy(bindings)
+    ready_off(env)
+    fails = t.FailSpy(env.state)
     advances = len(env.advance.calls)
     hidden, _ = step(
         env,
@@ -154,9 +260,35 @@ def test_an_all_failed_step_runs_no_transaction_and_returns_rejected_rows(
     )
     assert len(env.advance.calls) == advances, "an all-failed step ran the transaction"
     assert hidden.shape[0] == 2
-    for row in hidden:
-        assert torch.equal(row, reference), "a row is not the rejected-row output"
+    assert_rejected_rows(env, 2)
     assert fails.failed == {"b1", "b2"}, fails.calls
+
+
+# @spec TXG-FAIL-009, TXG-TXN-010
+def test_an_all_failed_step_returns_the_rejected_row_output_at_every_row(off_cpu):
+    """An all-failed step whose rows schedule one, two and one tokens writes
+    the rejected-row output at each of its three step positions, in the
+    runner's order, and runs no transaction; every request fails alone."""
+    env = off_cpu(max_num_seqs=3)
+    ready_off(env)
+    fails = t.FailSpy(env.state)
+    fails.take()
+    advances = len(env.advance.calls)
+    wide = steps.with_tokens(
+        t.stream_unit(env, "b2"), int(env.config.audio_chunk_token_id)
+    )
+    hidden, _ = steps.token_step(
+        env.runner,
+        planning_failed(env, "file-malformed", "b1"),
+        wide,
+        planning_failed(env, "stream-geometry", "b3"),
+        counts={"b2": 2},
+        handles={"b1": 3, "b2": 4, "b3": 5},
+    )
+    assert len(env.advance.calls) == advances, "an all-failed step ran the transaction"
+    assert hidden.shape[0] == 4, "one forward-return element per scheduled token"
+    assert_rejected_rows(env, 3)
+    assert fails.failed == {"b1", "b2", "b3"}, fails.calls
 
 
 # @spec TXG-FAIL-009
@@ -166,69 +298,45 @@ def test_an_all_failed_step_launches_nothing_with_the_option_on(on_cpu, monkeypa
     core.startup()
     calls = []
     t.wrap_execute(monkeypatch, env.model, lambda call: calls.append(1) or call())
-    fails = t.FailSpy(core.serving_bindings)
+    fails = t.FailSpy(env.state)
+    histogram = dict(api.binding_of(env.model)._histogram)
     replays, advances = env.fake.replay_count, len(env.advance.calls)
     core.step(planning_failed(env, "file-malformed", "b1"))
     assert calls == [], "an all-failed step called execute"
     assert env.fake.replay_count == replays and len(env.advance.calls) == advances
     assert fails.failed == {"b1"}
+    assert_rejected_rows(env, 1)
+    after = api.binding_of(env.model)._histogram
+    assert after.get(0, 0) == histogram.get(0, 0) + 1, "the bypass is one K = 0 entry"
 
 
 # ---------------------------------------------------------------------------
 # Worker-fatal failures and the latch (option on)
 
 
-def latch_by_fault(env, core, where):
-    """Run a split step (a CHUNK row and a planning-failed echo row) whose
-    ``where`` fails; return the error."""
+def latch_by_fault(env, core):
+    """Run a covered step (a CHUNK row beside a planning-failed row) whose
+    one launch fails; return the error."""
     fake = env.fake
-    if where == "first-launch":
-        fake.fail["replay"] = fake.replay_count
-    elif where == "between-launches":
-        fake.fail["replay"] = fake.replay_count + 1
-    elif where == "commit-stage":
-        from vllm_nemotron_asr_streaming.nemotron_asr import commit_sink
-
-        original = commit_sink.CommitTicket.stage
-
-        def stage(self, *args, **kwargs):
-            commit_sink.CommitTicket.stage = original
-            raise RuntimeError("injected fault in the commit stage")
-
-        commit_sink.CommitTicket.stage = stage
+    fake.fail["replay"] = fake.replay_count
     return h.call_with(
         core.step,
         t.stream_unit(env, "s1"),
-        planning_failed(env, "file-malformed", "f1"),
+        planning_failed(env, "stream-geometry", "f1"),
     )
 
 
-@pytest.mark.parametrize("where", ["first-launch", "between-launches", "commit-stage"])
 # @spec TXG-FAIL-002
-def test_a_failure_from_the_first_launch_on_latches_and_cancels(
-    on_cpu, monkeypatch, where
-):
+def test_a_failure_from_the_first_launch_on_latches(on_cpu):
     run = on_cpu(n=2)
     env, core = run.env, run.core
     core.startup()
-    sink = t.SinkSpy().install(monkeypatch)
     replays, advances = env.fake.replay_count, len(env.advance.calls)
-    if where == "commit-stage":
-        from vllm_nemotron_asr_streaming.nemotron_asr import commit_sink
-
-        monkeypatch.setattr(
-            commit_sink.CommitTicket, "stage", commit_sink.CommitTicket.stage
-        )
-    error = latch_by_fault(env, core, where)
+    error = latch_by_fault(env, core)
     assert error is not None, "the failure did not propagate"
-    assert (
-        "reserve" in sink.log and "cancel" in sink.log[sink.log.index("reserve") :]
-    ), sink.log
     launched = env.fake.replay_count - replays
-    assert (
-        launched == {"first-launch": 1, "between-launches": 2, "commit-stage": 2}[where]
-    ), f"{launched} launches: a launch was retried or skipped"
-    assert len(env.advance.calls) == advances, "a half of the step fell back"
+    assert launched == 1, f"{launched} launches: a launch was retried or skipped"
+    assert len(env.advance.calls) == advances, "the step fell back"
     later = h.call_with(core.step, t.stream_unit(env, "s2"), handles={"s2": 3})
     assert later is not None and t.FRESH_ENGINE.search(t.text(later)), later
 
@@ -238,7 +346,7 @@ def test_a_latched_binding_refuses_every_later_step(on_cpu):
     run = on_cpu(n=2, max_num_seqs=3)
     env, core = run.env, run.core
     core.startup()
-    assert latch_by_fault(env, core, "first-launch") is not None
+    assert latch_by_fault(env, core) is not None
     replays, advances = env.fake.replay_count, len(env.advance.calls)
     shapes = [
         [t.stream_unit(env, "a")],  # would be covered
@@ -260,21 +368,20 @@ def test_a_latched_binding_refuses_every_later_step(on_cpu):
 
 
 # @spec TXG-FAIL-005
-def test_a_launched_step_completes_its_stage_and_collection(on_cpu, monkeypatch):
+def test_a_launched_step_completes_and_its_stream_can_finish(on_cpu):
     run = on_cpu(n=2)
     env, core = run.env, run.core
     core.startup()
-    sink = t.SinkSpy().install(monkeypatch)
+    fails = t.FailSpy(env.state)
+    replays = env.fake.replay_count
     core.step(t.stream_unit(env, "s1"))
-    assert (
-        sink.log.count("reserve") == 1 and "stage" in sink.log and "collect" in sink.log
-    )
-    assert "cancel" not in sink.log, "a launched step's reservation was cancelled"
+    assert env.fake.replay_count == replays + 1, "the covered step launched no cell"
+    assert fails.failed == set()
     # the request is aborted: core finishes it and fences its slot next step
     env.runner.real_step(
         h.scheduler_output(finished=("s1",), cleanup={"s1": 1}, handles={})
     )
-    assert "cancel" not in sink.log
+    assert fails.failed == set()
 
 
 # @spec TXG-FAIL-010
@@ -282,7 +389,7 @@ def test_the_latch_is_checked_before_the_all_failed_bypass(on_cpu):
     run = on_cpu(n=2)
     env, core = run.env, run.core
     core.startup()
-    assert latch_by_fault(env, core, "first-launch") is not None
+    assert latch_by_fault(env, core) is not None
     error = h.call_with(
         core.step, planning_failed(env, "file-malformed", "b1"), handles={"b1": 4}
     )
@@ -305,14 +412,23 @@ def off_engine(on_cuda):
 
 
 def schedule(env):
-    """Covered steps of both kinds and a split step, interleaved."""
+    """Covered steps interleaved: each later input of a stream is a new
+    request with its request ID (core delivers one input per stream per
+    step); the second stream joins at the second step."""
     return [
         dict(new=(t.stream_unit(env, "s1"),), handles={"s1": 1}),
-        dict(new=(), cached=("s1",), handles={"s1": 1}),
         dict(
-            new=(t.stream_unit(env, "s2"),), cached=("s1",), handles={"s1": 1, "s2": 2}
+            new=(t.stream_unit(env, "s1", sequence=1), t.stream_unit(env, "s2")),
+            handles={"s1": 1, "s2": 2},
         ),
-        dict(new=(), cached=("s1", "s2"), handles={"s1": 1, "s2": 2}),
+        dict(
+            new=(
+                t.stream_unit(env, "s1", sequence=2),
+                t.stream_unit(env, "s2", sequence=1),
+            ),
+            handles={"s1": 1, "s2": 2},
+        ),
+        dict(new=(t.stream_unit(env, "s2", sequence=2),), handles={"s2": 2}),
     ]
 
 
@@ -320,10 +436,8 @@ def run_schedule(env):
     env.core.startup()
     outputs = []
     for item in schedule(env):
-        hidden, _ = env.core.step(
-            *item["new"], cached=item.get("cached", ()), handles=item["handles"]
-        )
-        outputs.append(hidden.clone())
+        env.core.step(*item["new"], handles=item["handles"])
+        outputs.append(slot_rows(env, len(item["new"])))
     return (
         outputs,
         [dict(s) for s, _ in env.runner.commit_log],
@@ -337,7 +451,10 @@ def test_interleaved_replays_equal_the_option_off_engine_cuda(on_cuda):
     on_outputs, on_status, on_pool = run_schedule(on_cuda(n=2))
     off_outputs, off_status, off_pool = run_schedule(off_engine(on_cuda))
     for a, b in zip(on_outputs, off_outputs, strict=True):
-        assert torch.equal(a, b), "a replayed step read an intermediate across replays"
+        for field, value in a.items():
+            assert torch.equal(value, b[field]), (
+                f"a replayed step read an intermediate across replays: {field}"
+            )
     assert on_status == off_status
     assert torch.equal(on_pool, off_pool)
 
@@ -349,14 +466,20 @@ def test_a_rejected_row_under_replay_keeps_its_pages_cuda(on_cuda):
     core = env.core
     core.startup()
     bindings = core.serving_bindings
-    fails = t.FailSpy(bindings)
-    before = t.slots_at_step_start(bindings, (1, 2))
-    core.step(t.stream_unit(env, "good"), t.stream_unit(env, "bad", sequence=3))
+    fails = t.FailSpy(env.state)
+    core.step(t.stream_unit(env, "good"), t.stream_unit(env, "bad"))
+    before = {slot: h.slot_bytes(bindings, slot).clone() for slot in (1, 2)}
+    core.step(
+        t.stream_unit(env, "good", sequence=1),
+        non_carrier_unit(env, "bad", sequence=1),
+    )
     statuses, _ = env.runner.commit_log[-1]
     assert statuses.get("good", 0) == 0 and statuses.get("bad", 0) != 0
-    assert torch.equal(h.slot_bytes(bindings, 2), before[2])
+    # only the failure mark (a book slot) differs on the rejected row's page
+    changed = (h.slot_bytes(bindings, 2) != before[2]).nonzero().numel()
+    assert 0 < changed <= 8, "the rejected row stored more than its failure mark"
     assert not torch.equal(h.slot_bytes(bindings, 1), before[1])
-    assert fails.failed == {"bad"}
+    assert fails.failed == set(), "a device-rejected row fails through its ring flag"
     core.step(t.stream_unit(env, "next"), handles={"next": 3})
 
 

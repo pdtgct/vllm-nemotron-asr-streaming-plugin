@@ -12,7 +12,7 @@ close that gap without CUDA:
   uncaptured paths as they do inside a real capture. A covered step then
   computes exactly what a real replay records: the arena packing, the
   ``int64`` vectors, the gathers by position, the body, its predicated
-  scatters and the ``index_copy_`` of the outputs. What it does not test is
+  scatters and its writes of the output ring slot. What it does not test is
   the graph itself (capture, replay of recorded kernels, allocation in the
   graph pool); those are ``gpu`` tests.
 * :class:`SyncDetector` is a ``TorchDispatchMode`` that raises on every
@@ -45,12 +45,10 @@ POOL_ARGUMENTS = (
     "len_pools",
     "h_pool",
     "c_pool",
-    "queue_pool",
     "book_pool",
     "frontend_raw_pool",
     "frontend_mel_pool",
     "frontend_counter_pool",
-    "endpoint_history_pool",
     "endpoint_book_pool",
 )
 
@@ -67,7 +65,7 @@ class EagerCells:
         self.pools: dict[str, Any] | None = None
         self.runs: list[tuple[int, str, int]] = []
         self.inside: Any = None
-        self._programs: dict[tuple[str, int], Any] = {}
+        self._programs: dict[int, Any] = {}
 
     def install(self, monkeypatch: Any) -> EagerCells:
         """After the serving capture: record each step's pools at ``execute``
@@ -80,6 +78,8 @@ class EagerCells:
             self.pools = pools_of(transaction)
             return execute(core, input_ids, inputs_embeds, plan, **transaction)
 
+        recording_execute.__wrapped__ = execute
+
         monkeypatch.setattr(binding, "execute", recording_execute)
         for key, cell in binding.cells.items():
             real = cell.graph.replay
@@ -91,24 +91,22 @@ class EagerCells:
             monkeypatch.setattr(cell.graph, "replay", replay)
         return self
 
-    def program(self, kind: str, count: int, pools: dict[str, Any]) -> Any:
+    def program(self, count: int, pools: dict[str, Any]) -> Any:
         """The cell's program over ``pools`` (``_cell_program``), built once.
         Building it runs the prepare phase on the cell's capture row plan,
         which restages the module-level batch statistics; the step's own are
         put back."""
         advance = api.advance_module()
-        key = (kind, count)
-        if key not in self._programs:
+        if count not in self._programs:
             staged = advance._batch_stats_slot
-            self._programs[key] = self.binding._cell_program(
-                kind,
+            self._programs[count] = self.binding._cell_program(
                 count,
-                capacity=int(pools["queue_pool"].shape[0]),
+                capacity=int(pools["book_pool"].shape[0]),
                 resident=advance.resident_layout(**pools),
                 pools=(),
             )
             advance._batch_stats_slot = staged
-        return self._programs[key]
+        return self._programs[count]
 
     def run(self, key: tuple[int, str, int], pools: dict[str, Any] | None = None):
         """Run the body of the cell at ``key`` over ``pools`` (default: the
@@ -116,18 +114,18 @@ class EagerCells:
         advance = api.advance_module()
         pools = self.pools if pools is None else pools
         assert pools is not None, "no step recorded its pools"
-        _geometry, kind, count = key
-        program = self.program(kind, count, pools)
+        _geometry, _kind, count = key
+        program = self.program(count, pools)
         self.runs.append(key)
         with advance.flat_capture():
             if self.inside is None:
                 self.binding._run_cell(
-                    kind, count, program.prepared, pools, program.encoder_transition
+                    count, program.prepared, pools, program.encoder_transition
                 )
             else:
                 with self.inside(key):
                     self.binding._run_cell(
-                        kind, count, program.prepared, pools, program.encoder_transition
+                        count, program.prepared, pools, program.encoder_transition
                     )
 
 
@@ -147,13 +145,12 @@ class CoveredSteps:
         self.cells = cells
 
     def run(self, step: Any, *, plan: Any = None, **overrides: Any) -> Any:
-        """The covered step's outcome (``txg_transaction.Outcome``) with the
-        serving pools' content after it, or ``None`` when ``execute``
-        declined the step."""
+        """The covered step's outcome (``txg_transaction.Outcome``): its rows
+        of output ring slot 0, which the cell writes, with the serving pools'
+        content after it, or ``None`` when ``execute`` declined the step."""
         import dataclasses
 
         from support import txg_transaction as tx
-        from support.txg_fakes import RecordingSink
 
         env, binding = self.env, self.cells.binding
         plan = step.plan if plan is None else plan
@@ -164,42 +161,37 @@ class CoveredSteps:
             plan = dataclasses.replace(
                 plan, execution_tier=graphs.execution_tier(chunks)
             )
-        sink = RecordingSink()
         kwargs = dict(env.kwargs)
         kwargs.update(overrides)
+        slot = binding._ring._slot(0)
+        population = step.population
         with torch.inference_mode():
             for (name, live), (other, composed) in zip(
                 env.serving.flat(), step.pools.flat(), strict=True
             ):
                 assert name == other
                 live.copy_(composed)
-            out = binding.execute(
+            covered = binding.execute(
                 env.core,
                 step.input_ids.clone(),
                 step.inputs_embeds.clone(),
                 plan,
                 **env.serving.kwargs(),
                 **kwargs,
-                commit_sink=sink,
-                staging=None,
+                output=slot,
             )
-            if out is None:
+            if not covered:
                 return None
-            last = sink.last
-            return tx.Outcome(
-                rows=out.detach().clone(),
-                status=last.staged,
-                progress=last.progress,
-                queue_counts=last.queue_counts,
-                pools=env.serving.clone(),
-                sink=sink,
-            )
+            outputs = {
+                name: getattr(slot, name)[:population].detach().clone()
+                for name in tx.OUTPUTS
+            }
+            return tx.Outcome(**outputs, pools=env.serving.clone())
 
     def compare(self, step: Any) -> list[str]:
-        """Every difference between the covered step and the option-off
-        transaction of the same row plan on a copy of the same pools: the
-        escaped rows, the staged status, progress and remaining queue counts,
-        and every resident page of every pool."""
+        """Every difference between the covered step and the graphs-off
+        transaction of the same row plan on a copy of the same pools: every
+        output ring row of the step and every resident page of every pool."""
         from support import txg_transaction as tx
 
         off = self.env.run(step)
@@ -207,14 +199,12 @@ class CoveredSteps:
         if on is None:
             return ["execute declined the step"]
         problems = []
-        for field in ("rows", "status", "progress", "queue_counts"):
+        for field in tx.OUTPUTS:
             if not tx.same_bits(getattr(on, field), getattr(off, field)):
-                problems.append(f"{field} differs from the option-off transaction")
+                problems.append(f"{field} differs from the graphs-off transaction")
         differing = on.pools.differences(off.pools)
         if differing:
             problems.append(f"resident pages differ in {differing}")
-        if len(on.sink.reservations) != 1 or on.sink.last.cancelled:
-            problems.append("the covered step did not hold exactly one staged ticket")
         return problems
 
 
@@ -237,12 +227,166 @@ def build_covered(monkeypatch: Any, run: Any, *, lookahead: int = 0) -> CoveredS
             capacity=core.capacity,
             monkeypatch=patch,
         )
-    return CoveredSteps(tenv, EagerCells(env.model).install(monkeypatch))
+    covered = CoveredSteps(tenv, EagerCells(env.model).install(monkeypatch))
+    covered.run_env = env  # the option-on environment (its ``vllm_config``)
+    return covered
 
 
 def pools_of(transaction: dict[str, Any]) -> dict[str, Any]:
     """The pool arguments of a transaction's keyword arguments."""
     return {name: transaction[name] for name in POOL_ARGUMENTS}
+
+
+# ---------------------------------------------------------------------------
+# Staged encoder entries and decoder tiers
+
+
+class StagingSpy:
+    """Records each staging call of the encoder binding (``_stage_and_call``
+    for a bucket at its own capture size, ``_stage_padded_and_call`` for a
+    padded one) and each call of the dense decoder's entries, so a test reads
+    which entry each leg ran instead of a cell's label.
+
+    ``encoder`` lists one record per encoder staging call: ``mode`` (the
+    graph runtime's mode object), ``live`` (the bucket's rows), ``size`` (the
+    entry's capture size), ``entry`` (the entry object's identity, ``id``:
+    every entry of a geometry borrows one bank, so storage addresses do not
+    tell entries apart), ``key`` (the entry's ``(geometry, size)``),
+    ``masked`` (rows ``live`` onward of the entry's controls and caches when
+    the entry runs; ``None`` while a CUDA graph captures, when no kernel
+    executes) and ``width`` (the entry's mel width), with the
+    transaction-graph binding's ``phase`` and ``cell`` at the call (``None``
+    when no cell is capturing). ``decoder`` lists ``mode``, ``tier``,
+    ``phase`` and ``cell`` per decoder entry call, and ``decoder_requests``
+    the ``cell`` and ``tier`` of each ``uncaptured_decode_fn`` lookup. A
+    binding without ``_stage_padded_and_call`` is spied on
+    ``_stage_and_call`` alone."""
+
+    def __init__(self, model: Any) -> None:
+        self.model = model
+        self.execution = model._encoder_execution
+        self.binding = api.binding_of(model)
+        self.encoder: list[dict[str, Any]] = []
+        self.decoder: list[dict[str, Any]] = []
+        self.decoder_requests: list[tuple[Any, int]] = []
+        self._open: dict[str, Any] | None = None
+
+    @property
+    def eager_mode(self) -> Any:
+        return self.execution._graph_runtime.eager_mode
+
+    @property
+    def graph_mode(self) -> Any:
+        return self.execution._graph_runtime.graph_mode
+
+    def _where(self) -> dict[str, Any]:
+        binding = self.binding
+        return {
+            "phase": None if binding is None else binding._phase,
+            "cell": None if binding is None else binding._phase_cell,
+        }
+
+    def install(self, monkeypatch: Any) -> StagingSpy:
+        execution = self.execution
+        exact = execution._stage_and_call
+        padded = getattr(execution, "_stage_padded_and_call", None)
+        call = execution._call_graph_entry
+
+        def staging(entry: Any, live: int, mode: Any, run: Any) -> Any:
+            record = {
+                "mode": mode,
+                "live": int(live),
+                "size": int(entry.key[1]),
+                "entry": id(entry),
+                "key": tuple(int(part) for part in entry.key),
+                "width": int(entry.mel.shape[-1]),
+                "masked": None,
+                **self._where(),
+            }
+            self.encoder.append(record)
+            self._open = {"entry": entry, "record": record}
+            try:
+                return run()
+            finally:
+                self._open = None
+
+        def exact_spy(entry: Any, **kwargs: Any) -> Any:
+            return staging(
+                entry,
+                int(kwargs["mel"].shape[0]),
+                kwargs["mode"],
+                lambda: exact(entry, **kwargs),
+            )
+
+        def padded_spy(entry: Any, **kwargs: Any) -> Any:
+            return staging(
+                entry, kwargs["live"], kwargs["mode"], lambda: padded(entry, **kwargs)
+            )
+
+        def call_spy(entry: Any, *, mode: Any) -> Any:
+            opened = self._open
+            capturing = entry.mel.is_cuda and torch.cuda.is_current_stream_capturing()
+            if opened is not None and opened["entry"] is entry and not capturing:
+                live = opened["record"]["live"]
+                storage = entry.cache_storage()
+                opened["record"]["masked"] = {
+                    "mel": entry.mel[live:].clone(),
+                    "caches": [
+                        t[live:].clone() for t in (*storage.channel, *storage.time)
+                    ],
+                    "valid": [t[live:].clone() for t in storage.valid],
+                    "out_offsets": entry.out_offsets[live:].clone(),
+                    "out_lengths": entry.out_lengths[live:].clone(),
+                    "prompt_index": entry.prompt_index[live:].clone(),
+                    "mel_lengths": None
+                    if entry.mel_lengths is None
+                    else entry.mel_lengths[live:].clone(),
+                }
+            return call(entry, mode=mode)
+
+        monkeypatch.setattr(execution, "_stage_and_call", exact_spy)
+        if padded is not None:
+            monkeypatch.setattr(execution, "_stage_padded_and_call", padded_spy)
+        monkeypatch.setattr(execution, "_call_graph_entry", call_spy)
+        decode = self.model._decode_graph_binding
+        if decode is not None:
+            decode_call = decode._call
+            request = decode.uncaptured_decode_fn
+
+            def decode_spy(entry: Any, runtime: Any, mode: Any) -> Any:
+                self.decoder.append(
+                    {"mode": mode, "tier": int(entry.tier), **self._where()}
+                )
+                return decode_call(entry, runtime, mode)
+
+            def request_spy(*, geometry: int, tier: int) -> Any:
+                self.decoder_requests.append((self._where()["cell"], int(tier)))
+                return request(geometry=geometry, tier=tier)
+
+            monkeypatch.setattr(decode, "_call", decode_spy)
+            monkeypatch.setattr(decode, "uncaptured_decode_fn", request_spy)
+        return self
+
+    @staticmethod
+    def masked_rows_hold_the_mask(record: dict[str, Any]) -> bool:
+        """Whether rows ``live`` onward held the masked values when the entry
+        ran: zero mel, caches, valid counts, output offsets and lengths and
+        prompt index, and the full mel width as ``mel_lengths``."""
+        masked = record["masked"]
+        if masked is None:
+            return False
+        zero = [
+            masked["mel"],
+            *masked["caches"],
+            *masked["valid"],
+            masked["out_offsets"],
+            masked["out_lengths"],
+            masked["prompt_index"],
+        ]
+        if any(int(torch.count_nonzero(t)) for t in zero):
+            return False
+        lengths = masked["mel_lengths"]
+        return lengths is None or bool((lengths == record["width"]).all())
 
 
 # ---------------------------------------------------------------------------

@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -179,9 +179,9 @@ def build_profile_invocation(
         request_ids=request_ids,
         execution_tier=0,
         bindings=bindings,
-        endpoint_mode=torch.zeros(rows, dtype=torch.int64),
-        endpoint_threshold_frames=torch.zeros(rows, dtype=torch.int64),
-        endpoint_residue_frames=torch.zeros(rows, dtype=torch.int64),
+        endpoint_window=torch.zeros(rows, dtype=torch.int64),
+        endpoint_min_blank=torch.zeros(rows, dtype=torch.int64),
+        endpoint_mask=torch.zeros(rows, dtype=torch.int64),
     )
     input_ids = torch.full(
         (rows,),
@@ -253,7 +253,6 @@ def run_persistent_state_profile(
             **invocation_kwargs,
         )
         pools = invocation.pools
-        native_handoff = getattr(model, "_native_burst_handoff", None)
         if device.type == "cuda":
             warmup_advance_model_rows_scatter(
                 channel_pools=list(pools.channel),
@@ -261,74 +260,45 @@ def run_persistent_state_profile(
                 len_pools=list(pools.valid_length),
                 h_pool=pools.predictor_h,
                 c_pool=pools.predictor_c,
-                queue_pool=pools.replay_queue,
                 book_pool=pools.replay_book,
                 frontend_raw_pool=pools.frontend_raw,
                 frontend_mel_pool=pools.frontend_mel,
                 frontend_counter_pool=pools.frontend_counters,
-                endpoint_history_pool=pools.endpoint_history,
                 endpoint_book_pool=pools.endpoint_book,
             )
 
         def invoke() -> torch.Tensor:
-            native_profile_sink = None
-            if native_handoff is not None:
-                from vllm_nemotron_asr_streaming.nemotron_asr.native_burst import (
-                    NativeBurstProfileSink,
-                )
-
-                native_profile_sink = NativeBurstProfileSink(
-                    max_tokens=native_handoff.max_tokens
-                )
-            chunk_binding = (
-                getattr(model, "_chunk_bucket_binding", None) if ready_domain else None
-            )
-            profile_plan = invocation.plan
-            if chunk_binding is not None:
-                assert model._decode_graph_binding is not None
-                profile_plan = replace(
-                    profile_plan,
-                    execution_tier=model._decode_graph_binding.execution_tier(num_rows),
-                )
-            return advance_model_rows(
+            body = advance_model_rows(
                 model.core,
                 invocation.input_ids,
                 invocation.inputs_embeds,
-                profile_plan,
+                invocation.plan,
                 channel_pools=list(pools.channel),
                 time_pools=list(pools.convolution),
                 len_pools=list(pools.valid_length),
                 h_pool=pools.predictor_h,
                 c_pool=pools.predictor_c,
-                queue_pool=pools.replay_queue,
                 book_pool=pools.replay_book,
                 frontend_raw_pool=pools.frontend_raw,
                 frontend_mel_pool=pools.frontend_mel,
                 frontend_counter_pool=pools.frontend_counters,
-                endpoint_history_pool=pools.endpoint_history,
                 endpoint_book_pool=pools.endpoint_book,
                 eou_token_id=_required_control(model.config, "eou_token_id"),
-                adapter=model._emission_adapter,
-                decode_resolver=model._decode_resolver
-                if chunk_binding is not None
-                else _profile_decode_resolver(model),
+                decode_resolver=_profile_decode_resolver(model),
                 encoder_transition=model._encoder_execution.transition,
-                bucket_transition=chunk_binding,
                 placeholder_id=_required_control(
                     model.config,
                     "audio_chunk_token_id",
                 ),
-                park_id=_required_control(model.config, "eos_token_id"),
-                commit_sink=None,
-                capture=False,
-                # The final coexisting CHUNK inventory must execute its real
-                # decoder bindings. The pre-capture profile retains its original
+                row_bound=model.row_bound,
+                # The profile writes no output ring slot, keeps its
                 # dense-eager admission flag and never claims graph coverage.
-                memory_profile=chunk_binding is None,
-                graph_covers_decode=chunk_binding is not None,
-                native_burst_handoff=native_profile_sink,
+                output=None,
+                memory_profile=True,
+                graph_covers_decode=False,
                 staging=None,
             )
+            return body.status
 
         if (
             getattr(execution, "arm", None)

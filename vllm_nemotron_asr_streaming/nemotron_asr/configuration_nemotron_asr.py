@@ -27,7 +27,8 @@ MODEL_TYPE = "nemotron_asr"
 #: The raw chunk-envelope carrier width: header slots plus the largest
 #: admitted raw cadence (1120 ms at 16 kHz) — DERIVED from the
 #: manifests, never a copied constant (PORT-INT-004; the retired mel
-#: default 15,617 is superseded by this envelope value, 17,926).
+#: default 15,617 is superseded by this envelope value, 7 + 17,920 =
+#: 17,927).
 _CARRIER_WIDTH = len(ENVELOPE_HEADER_FIELDS) + max(RAW_SAMPLES_PER_CHUNK.values())
 
 
@@ -105,8 +106,8 @@ class NemotronASRConfig(PreTrainedConfig):
         file_carrier_token_id: int | None = None,
         continuation_token_id: int | None = None,
         card_num_lookahead_tokens: list[int] | None = None,
-        endpoint_history_capacity_frames: int = 12,
         encoder_execution_arm: str | None = None,
+        encoder_capture_sizes: str = "vllm",
         decode_dispatch_arm: str | None = None,
         decode_dispatch_table: str | None = None,
         performance_gated: bool = False,
@@ -149,7 +150,6 @@ class NemotronASRConfig(PreTrainedConfig):
             if card_num_lookahead_tokens is None
             else list(card_num_lookahead_tokens)
         )
-        self.endpoint_history_capacity_frames = endpoint_history_capacity_frames
         controls = (
             eos_token_id,
             audio_chunk_token_id,
@@ -174,12 +174,14 @@ class NemotronASRConfig(PreTrainedConfig):
                 )
             if vocab_size <= max(typed_controls):
                 raise ValueError("vocab_size must cover every control token id")
-        if endpoint_history_capacity_frames <= 0:
-            raise ValueError("endpoint history capacity must be positive")
         # The encoder execution gate is an analysis-only startup choice.
         # Absence retains the compatibility eager baseline; an experiment
         # stamps the resolved value into its evidence fingerprint.
         self.encoder_execution_arm = encoder_execution_arm
+        # The row counts a graphed encoder arm captures: "vllm" (core's
+        # default capture grid up to max_num_seqs) or "exact" (every count);
+        # validated by capture_sizes.capture_size_errors (REG-VAL-009).
+        self.encoder_capture_sizes = encoder_capture_sizes
         # Startup decode policy is part of the served artifact, not a
         # process-local default. Preserve all three fields through HF
         # serialization so build_decode_resolver sees the declaration

@@ -163,7 +163,6 @@ def publish(
         audio_chunk_token_id=cfg_dict["audio_chunk_token_id"],
         eou_token_id=cfg_dict["eou_token_id"],
         flush_token_id=cfg_dict["flush_token_id"],
-        endpoint_history_capacity_frames=12,
         n_layers=cfg_dict["n_layers"],
         num_prompts=num_prompts,
         prompt_dictionary=prompt_dictionary,

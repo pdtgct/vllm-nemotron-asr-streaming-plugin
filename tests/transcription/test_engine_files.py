@@ -34,14 +34,23 @@ import sys
 import time
 import uuid
 import wave
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pytest
+from support import served_clients as served
+from support.served_clients import FileResult, transcribe_file
 
-pytestmark = [pytest.mark.gpu, pytest.mark.card]
+pytestmark = [
+    pytest.mark.gpu,
+    pytest.mark.card,
+    pytest.mark.skip(
+        reason="file transcription is refused until core's transcription route "
+        "splits a file at exact sample positions "
+        "(transcription.FILE_TRANSCRIPTION_UNSUPPORTED)"
+    ),
+]
 
 RIGHT_CONTEXT = 6
 CHUNK = 1280 * (RIGHT_CONTEXT + 1)
@@ -160,105 +169,17 @@ def engine(run):
     llm.shutdown()
 
 
-@dataclass
-class FileResult:
-    text: str
-    token_ids: list[int]
-    finish_reason: str | None
-
-
 def blank_of(engine) -> int:
     return int(engine.model_config.hf_config.num_asr_labels)
 
 
-async def transcribe_file(
-    engine, samples: np.ndarray, *, extra_args: dict | None = None
-) -> FileResult:
-    """Submit a file the way core's transcription serving does."""
-    from fastapi import UploadFile
-    from vllm.config.speech_to_text import SpeechToTextConfig, SpeechToTextParams
-    from vllm.entrypoints.speech_to_text.transcription.protocol import (
-        TranscriptionRequest,
-    )
-
-    from vllm_nemotron_asr_streaming.model import Nemotron3_5AsrStreamingForRNNT
-
-    stt = SpeechToTextParams(
-        audio=samples,
-        stt_config=SpeechToTextConfig(
-            sample_rate=16000, max_audio_clip_s=None, min_energy_split_window_size=None
-        ),
-        model_config=engine.model_config,
-        extra_args=extra_args,
-    )
-    prompt = Nemotron3_5AsrStreamingForRNNT.get_generation_prompt(stt)
-    request = TranscriptionRequest(
-        file=UploadFile(io.BytesIO(b"x"), filename="a.wav"), model="m"
-    )
-    # core: max_tokens = max_model_len minus the prompt length
-    # (speech_to_text/base/serving.py:517, entrypoints/serve/utils/api_utils.py
-    # get_max_tokens); the prompt is the one carrier token
-    max_tokens = engine.model_config.max_model_len - len(prompt["prompt_token_ids"])
-    params = request.to_sampling_params(max_tokens)
-    final = None
-    async for out in engine.generate(prompt, params, f"file-{uuid.uuid4().hex}"):
-        final = out
-    assert final is not None
-    completion = final.outputs[0]
-    return FileResult(
-        completion.text, list(completion.token_ids), completion.finish_reason
-    )
-
-
-class RecordingEngine:
-    """Engine client that records every token ID the engine emits.
-
-    The session factory checks ``generate``'s signature (SESS-FAC-003), so the
-    wrapper carries the real signature.
-    """
-
-    def __init__(self, engine) -> None:
-        import functools
-        import inspect
-
-        self._engine = engine
-        self.token_ids: list[int] = []
-
-        @functools.wraps(engine.generate)
-        async def generate(*args, **kwargs):
-            async for out in engine.generate(*args, **kwargs):
-                for completion in out.outputs:
-                    self.token_ids.extend(completion.token_ids)  # delta output
-                yield out
-
-        generate.__signature__ = inspect.signature(engine.generate)  # type: ignore[attr-defined]
-        self.generate = generate
-
-    def __getattr__(self, name):
-        return getattr(self._engine, name)
-
-
-async def transcribe_stream(
-    engine,
-    samples: np.ndarray,
-    piece: int = 4000,
-    recorder: RecordingEngine | None = None,
-) -> str:
-    """Feed the same samples through a session at the server's geometry
-    (SESS-GEOM-001: ``open`` takes only a locale)."""
-    from vllm_nemotron_asr_streaming.session import create_session_factory
-
-    client = recorder if recorder is not None else engine
-    factory = create_session_factory(client, engine.model_config)
-    lease = await factory.open(locale=factory.default_locale)
-    try:
-        for start in range(0, len(samples), piece):
-            await lease.feed(samples[start : start + piece], on_accepted=lambda n: None)
-        text = await lease.flush()
-        await lease.finish()
-    finally:
-        await lease.release()
-    return text
+async def transcribe_stream(engine, samples, piece=4000, opened=None):
+    """``served_clients.transcribe_stream``, which must end with ``stop``
+    after its final tail, the normal close that a successful flush
+    requires."""
+    result = await served.transcribe_stream(engine, samples, piece=piece, opened=opened)
+    assert result.finish_reason == "stop", result.finish_reason
+    return result
 
 
 def expected_chunks(n: int) -> tuple[int, int]:
@@ -316,7 +237,7 @@ def test_file_of_whole_chunks_equals_stream(run, engine):
     assert len(audio) == CHUNK * 8  # T = 0
     result = run(transcribe_file(engine, audio))
     assert result.finish_reason == "stop"
-    assert result.text == run(transcribe_stream(engine, audio))
+    assert result.text == run(transcribe_stream(engine, audio)).text
 
 
 # @spec FILE-ROW-004
@@ -325,7 +246,7 @@ def test_final_tail_equals_stream_final_tail(run, engine, tail):
     audio = load_audio(10.0)[: CHUNK * 6 + tail]
     result = run(transcribe_file(engine, audio))
     assert result.finish_reason == "stop"
-    assert result.text == run(transcribe_stream(engine, audio))
+    assert result.text == run(transcribe_stream(engine, audio)).text
 
 
 # @spec FILE-ROW-006
@@ -354,10 +275,9 @@ def test_file_label_sequence_equals_session(run, engine, n_samples):
     assert len(audio) == n_samples
     result = run(transcribe_file(engine, audio))
     assert result.finish_reason == "stop"
-    recorder = RecordingEngine(engine)
-    run(transcribe_stream(engine, audio, recorder=recorder))
+    stream = run(transcribe_stream(engine, audio))
     file_labels = [t for t in result.token_ids if t < blank]
-    stream_labels = [t for t in recorder.token_ids if t < blank]
+    stream_labels = [t for t in stream.token_ids if t < blank]
     assert file_labels  # speech: a nonempty label sequence on both paths
     assert file_labels == stream_labels
 
@@ -394,14 +314,14 @@ def test_engine_stages_copies_and_encodes_at_most_one_chunk_per_file_step(
     from vllm.entrypoints.speech_to_text.transcription.protocol import (
         TranscriptionRequest,
     )
-
-    from vllm_nemotron_asr_streaming import register
-    from vllm_nemotron_asr_streaming.model import Nemotron3_5AsrStreamingForRNNT
-    from vllm_nemotron_asr_streaming.nemotron_asr import advance, file_rows
     from vllm_nemotron_asr_streaming.nemotron_asr.file_rows import (
         FileAction,
         FileHostBuffers,
     )
+
+    from vllm_nemotron_asr_streaming import register
+    from vllm_nemotron_asr_streaming.model import Nemotron3_5AsrStreamingForRNNT
+    from vllm_nemotron_asr_streaming.nemotron_asr import advance, file_rows
     from vllm_nemotron_asr_streaming.nemotron_asr.model_state_v2 import (
         NemotronASRModelState,
     )
@@ -414,7 +334,7 @@ def test_engine_stages_copies_and_encodes_at_most_one_chunk_per_file_step(
     encoded: list[tuple[int, int]] = []  # (step, chunk rows run by the encoder)
     plans: dict[int, Any] = {}  # step -> StepPlan
     real_stage = FileHostBuffers.stage
-    real_prepare = NemotronASRModelState.prepare_step
+    real_prepare = NemotronASRModelState.prepare_inputs
     real_plan = NemotronASRModelState.plan_step
     real_copy = file_rows.copy_chunk_to_device
     real_bucket = advance.advance_chunk_bucket
@@ -423,7 +343,7 @@ def test_engine_stages_copies_and_encodes_at_most_one_chunk_per_file_step(
         staged.append((request_id, step[0], int(start), int(length)))
         return real_stage(self, request_id, start, length)
 
-    def prepare_step(self, *args, **kwargs):
+    def prepare_inputs(self, *args, **kwargs):
         step[0] += 1
         return real_prepare(self, *args, **kwargs)
 
@@ -441,7 +361,7 @@ def test_engine_stages_copies_and_encodes_at_most_one_chunk_per_file_step(
         return real_bucket(core, env, state, **kwargs)
 
     monkeypatch.setattr(FileHostBuffers, "stage", stage)
-    monkeypatch.setattr(NemotronASRModelState, "prepare_step", prepare_step)
+    monkeypatch.setattr(NemotronASRModelState, "prepare_inputs", prepare_inputs)
     monkeypatch.setattr(NemotronASRModelState, "plan_step", plan_step)
     monkeypatch.setattr(file_rows, "copy_chunk_to_device", copy_chunk_to_device)
     monkeypatch.setattr(advance, "advance_chunk_bucket", advance_chunk_bucket)
@@ -576,16 +496,26 @@ def test_file_and_stream_share_steps_without_changing_transcripts(run, engine):
     alone_stream = run(transcribe_stream(engine, stream_audio))
 
     async def together():
+        # Core refuses a stream's admission while running requests take the
+        # active limit (MAX_NUM_SEQS), whereas a file waits for a slot, so the
+        # stream is admitted first and the files then share its steps.
+        opened = asyncio.Event()
+        stream = asyncio.ensure_future(
+            transcribe_stream(engine, stream_audio, opened=opened)
+        )
+        admitted = asyncio.ensure_future(opened.wait())
+        await asyncio.wait({stream, admitted}, return_when=asyncio.FIRST_COMPLETED)
+        admitted.cancel()
         return await asyncio.gather(
             transcribe_file(engine, file_audio),
-            transcribe_stream(engine, stream_audio),
+            stream,
             transcribe_file(engine, file_audio),
         )
 
-    first, stream_text, second = run(together())
+    first, stream_result, second = run(together())
     assert first.finish_reason == second.finish_reason == "stop"
     assert first.text == second.text == alone_file.text
-    assert stream_text == alone_stream
+    assert stream_result.text == alone_stream.text
 
 
 # @spec FILE-ENG-005
@@ -769,8 +699,7 @@ def _assert_completed(engine, result: FileResult) -> None:
             "watermarking",
             marks=pytest.mark.skip(
                 reason="unverified on GPU: the module's engine configures no "
-                "watermark, so enabled and disabled runs cannot differ; the CPU "
-                "check (test_sampling_invariance.py) covers an additive bias"
+                "watermark, so enabled and disabled runs cannot differ"
             ),
         ),
     ],

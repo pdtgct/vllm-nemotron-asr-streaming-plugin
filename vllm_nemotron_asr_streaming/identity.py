@@ -25,7 +25,9 @@ CONFIG_FORMAT = "nemotron_asr_streaming"
 TOKENIZER_MODE = "nemotron_asr_streaming"
 
 ARCHITECTURE = "Nemotron3_5AsrStreamingForRNNT"
-LAZY_MODEL = "vllm_nemotron_asr_streaming.model:Nemotron3_5AsrStreamingForRNNT"
+# The package resolves the class on first access; core then keys its
+# model-info cache on every module of the package (REG-003, REG-019).
+LAZY_MODEL = "vllm_nemotron_asr_streaming:Nemotron3_5AsrStreamingForRNNT"
 
 __all__ = [
     "ARCHITECTURE",

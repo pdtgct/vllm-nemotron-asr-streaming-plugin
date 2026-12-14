@@ -28,36 +28,38 @@ Authority boundaries, stated exactly:
   against the plan authority by the transaction's row-status bits, so
   host/device drift masks rows instead of corrupting sessions.
 
-Registry mutations are atomic per hook call. Prompt transitions remain
-provisional until the transaction's status is consumed at the normal
-scheduling boundary: a failed row clears the proposal and preserves
-the prior admitted prompt, while a clean row publishes it.
+Registry mutations are atomic per hook call. A prompt transition takes
+effect when its row is planned: a row that then fails on the device sets its
+stream's failure mark, so no later row of the stream runs on the prompt the
+registry recorded (Input-driven streams, Failure).
 
-Torch + stdlib only (CPU tensors): the whole module runs under the
-macOS loader chain and is differentially tested locally.
+Torch + stdlib only at import (CPU tensors): the whole module runs under
+the macOS loader chain and is differentially tested locally. The item rule
+(``encoder_item_fault``) reads core's batched field class from the
+processor's field configuration when it is first called.
 """
 
 from __future__ import annotations
 
+import functools
+import itertools
 import math
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field, fields
 
 import torch
 
 from vllm_nemotron_asr_streaming.nemotron_asr.advance import (
+    ACCEPTED_ENVELOPE_VERSIONS,
     ENV_ADMISSION_MS_MOD,
-    ENV_CHUNK_SEQUENCE,
     ENV_FINAL_TAIL,
     ENV_GEOMETRY_ID,
     ENV_PROMPT_INDEX,
     ENV_VALID_SAMPLES,
     ENV_VERSION,
     ENVELOPE_HEADER_SLOTS,
-    ENVELOPE_VERSION,
     PreparedRowBinding,
     RowPlan,
-    forced_eou_candidates,
 )
 from vllm_nemotron_asr_streaming.nemotron_asr.manifests import (
     ADMISSION_EPOCH_MODULUS_MS,
@@ -77,38 +79,7 @@ _DEADLINE_BUDGET_NS_BY_GEOMETRY: tuple[int, ...] = tuple(
 )
 
 
-#: Ready deadline of a FILE row's chunk: far beyond any stream deadline, so a
-#: FILE row never makes its geometry's bucket more urgent (FILE-ROW-001,
-#: FILE-ENG-004). An absolute nanosecond stamp, comparable with the stream
-#: deadlines it is ordered against.
-FILE_READY_DEADLINE_NS = 1 << 62
-
-
-def file_envelope_header(
-    *,
-    valid_samples: int,
-    geometry_id: int,
-    final_tail: bool,
-    prompt_index: int,
-    chunk_sequence: int,
-    now_ms: int,
-) -> tuple[float, ...]:
-    """The CHUNK header a FILE row's chunk carries: the same seven values a
-    stream unit carries, so the file runs the streaming transition."""
-    header = [0.0] * ENVELOPE_HEADER_SLOTS
-    header[ENV_VERSION] = float(ENVELOPE_VERSION)
-    header[ENV_VALID_SAMPLES] = float(valid_samples)
-    header[ENV_GEOMETRY_ID] = float(geometry_id)
-    header[ENV_FINAL_TAIL] = 1.0 if final_tail else 0.0
-    header[ENV_PROMPT_INDEX] = float(prompt_index)
-    header[ENV_CHUNK_SEQUENCE] = float(chunk_sequence)
-    header[ENV_ADMISSION_MS_MOD] = float(int(now_ms) % ADMISSION_EPOCH_MODULUS_MS)
-    return tuple(header)
-
-
-def stream_order_key(
-    header: Sequence[float], *, now_ns: int
-) -> tuple[int, int]:
+def stream_order_key(header: Sequence[float], *, now_ns: int) -> tuple[int, int]:
     """``(geometry index, ready deadline in ns)`` of a stream CHUNK header,
     for ordering the step's chunk groups."""
     geometry = int(header[ENV_GEOMETRY_ID])
@@ -117,6 +88,30 @@ def stream_order_key(
     )
 
 
+class RequestRowFault(ValueError):
+    """A planning fault that the row's request causes through its own prompt
+    or multimodal items, as a direct engine client can send them
+    (REG-STATE-015): the model state fails that row alone at planning and
+    never raises it out of a step. Any other planning ``ValueError`` is a
+    violation of core's model-state contract and is raised."""
+
+
+def envelope_width_fault(width: int, *, carrier_width: int) -> str | None:
+    """Why a flat stream envelope of ``width`` values does not fit the
+    carrier row of ``carrier_width`` values (the model's ``hidden_size``), or
+    ``None``: an envelope holds at least its header and at most the carrier.
+    The one width rule of screening (REG-STATE-015) and ``embed_multimodal``."""
+    if width < ENVELOPE_HEADER_SLOTS:
+        return "envelope is smaller than its header"
+    if width > carrier_width:
+        return (
+            f"envelope of {width} values is wider than the carrier row of "
+            f"{carrier_width}"
+        )
+    return None
+
+
+# @spec REG-STATE-015
 def resolve_row_envelope_header(
     *,
     scheduled_token_id: int,
@@ -124,6 +119,7 @@ def resolve_row_envelope_header(
     num_computed_tokens: int,
     mm_features: Sequence[object],
     scheduled_encoder_input_ids: Sequence[int],
+    carrier_width: int,
 ) -> tuple[float, ...] | None:
     """Resolve one row's host CHUNK header independently of cache state.
 
@@ -132,62 +128,436 @@ def resolve_row_envelope_header(
     token and the request feature overlapping that one-token window are the
     row authorities; a present encoder-input id only cross-checks them
     (PORT-ADV-003 / PORT-INT-003).
+
+    Its faults fall in two classes (REG-STATE-015). Those the request's
+    prompt and items cause raise :class:`RequestRowFault`: a feature not
+    placed as the processor places it (:func:`feature_placement_fault`); a
+    non-CHUNK row that a feature overlaps; a CHUNK row that no feature, or
+    more than one, overlaps; an overlapping feature that is not audio,
+    carries no kwargs payload or no envelope payload; an item not shaped as
+    the processor builds it (:func:`encoder_item_fault`); an envelope smaller
+    than its header or wider than the carrier row (``carrier_width``, the
+    model's ``hidden_size``). Those only core's scheduling or multimodal
+    delivery can produce raise a plain ``ValueError``: a feature without
+    position metadata; a non-CHUNK row with a scheduled encoder input; a
+    CHUNK row with more than one scheduled encoder input, or one naming a
+    feature other than the overlapping one; an envelope payload that is not
+    host-resident. A row with faults of both classes raises
+    :class:`RequestRowFault`: the request caused it. A feature without
+    position metadata raises at once, and a feature not placed as the
+    processor places it fails the row at once: no overlap can be judged
+    without either.
     """
     start = int(num_computed_tokens)
     end = start + 1
+    contract: list[str] = []
+    for index, feature in enumerate(mm_features):
+        if getattr(feature, "mm_position", None) is None:
+            raise ValueError(f"multimodal feature {index} has no position metadata")
+    placement = feature_placement_fault(mm_features)
+    if placement is not None:
+        raise RequestRowFault(placement)
     overlapping: list[tuple[int, object]] = []
     for index, feature in enumerate(mm_features):
-        position = getattr(feature, "mm_position", None)
-        if position is None:
-            raise ValueError(f"multimodal feature {index} has no position metadata")
-        offset = int(position.offset)
-        length = int(position.length)
-        if length <= 0:
-            raise ValueError(
-                f"multimodal feature {index} has non-positive length {length}"
-            )
-        if offset < end and offset + length > start:
+        offset = int(feature.mm_position.offset)
+        if offset < end and offset + int(feature.mm_position.length) > start:
             overlapping.append((index, feature))
 
     scheduled = tuple(int(index) for index in scheduled_encoder_input_ids)
     is_chunk = int(scheduled_token_id) == int(placeholder_id)
+    request: str | None = None
+    envelope: torch.Tensor | None = None
     if not is_chunk:
         if overlapping:
-            raise ValueError("non-CHUNK row has an overlapping multimodal feature")
-        if scheduled:
-            raise ValueError("non-CHUNK row has a scheduled encoder input")
-        return None
-
-    if len(overlapping) != 1:
-        raise ValueError(
+            request = "non-CHUNK row has an overlapping multimodal feature"
+        elif scheduled:
+            contract.append("non-CHUNK row has a scheduled encoder input")
+    elif len(overlapping) != 1:
+        request = (
             "CHUNK row requires exactly one overlapping multimodal feature, found "
             f"{len(overlapping)}"
         )
-    feature_index, feature = overlapping[0]
-    if len(scheduled) > 1:
-        raise ValueError("CHUNK row may have at most one encoder input scheduled")
-    if scheduled and scheduled[0] != feature_index:
-        raise ValueError(
-            "scheduled encoder input must name the same overlapping feature"
-        )
+    else:
+        feature_index, feature = overlapping[0]
+        if len(scheduled) > 1:
+            contract.append("CHUNK row may have at most one encoder input scheduled")
+        elif scheduled and scheduled[0] != feature_index:
+            contract.append(
+                "scheduled encoder input must name the same overlapping feature"
+            )
+        request, envelope = _envelope_payload(feature, carrier_width=carrier_width)
+        if request is None and envelope is not None and envelope.device.type != "cpu":
+            contract.append("envelope payload must be host-resident at the hook")
+    if request is not None:
+        raise RequestRowFault(request)
+    if contract:
+        raise ValueError("; ".join(contract))
+    if envelope is None:
+        return None
+    return tuple(float(value) for value in envelope[:ENVELOPE_HEADER_SLOTS].tolist())
+
+
+def _envelope_payload(
+    feature: object, *, carrier_width: int
+) -> tuple[str | None, torch.Tensor | None]:
+    """The overlapping feature's envelope, or the request-caused fault that
+    leaves it without one (REG-STATE-015): a CHUNK row's feature carries a
+    stream unit's item that the item rule (:func:`encoder_item_fault`)
+    takes."""
+    fault = encoder_item_fault(feature, carrier_width=carrier_width)
+    if fault is not None:
+        return f"CHUNK row {fault}", None
+    item = feature.data
+    if frozenset(item.keys()) != frozenset(STREAM_ITEM_FIELDS):
+        return "CHUNK row audio feature has no envelope payload", None
+    return None, item["audio"].data
+
+
+#: The number of prompt positions the model's processor places each unit's
+#: feature on: its one carrier token.
+FEATURE_POSITIONS = 1
+
+
+# @spec REG-STATE-015
+def feature_placement_fault(mm_features: Sequence[object]) -> str | None:
+    """Why a request's features are not placed as the model's processor and
+    core's session turns place them, or ``None``.
+
+    The processor places each unit's feature on its one carrier position
+    with no embedding mask (a placeholder range of length
+    :data:`FEATURE_POSITIONS` and ``is_embed`` ``None``), at its prompt's
+    first position, and core moves a later turn's features past the tokens
+    before them, so a request's features sit at non-negative, increasing
+    offsets. Core's msgpack decoder keeps a placeholder range's ``offset``,
+    ``length`` and ``is_embed`` as a direct engine client sends them, and
+    core's encoder-input scheduling and gather read all three: they search a
+    request's features by offset, assuming that order, slice the encoder
+    output by the mask's running count and merge the mask into the step's
+    Boolean placement mask with a logical OR. The checks read only the
+    placement, never the item. A placement is the request's, not its item's,
+    so a request whose feature shares the item's identifier keeps that item's
+    encoder output. Every feature must have position metadata (core's decoder
+    refuses a feature without it)."""
+    previous_end = 0
+    for index, feature in enumerate(mm_features):
+        position = feature.mm_position
+        offset, length = int(position.offset), int(position.length)
+        if length != FEATURE_POSITIONS:
+            return (
+                f"multimodal feature {index} spans {length} positions, not "
+                f"{FEATURE_POSITIONS}"
+            )
+        if position.is_embed is not None:
+            return f"multimodal feature {index} carries an embedding mask"
+        if offset < previous_end:
+            before = "the prompt" if index == 0 else "the end of the feature before it"
+            return f"multimodal feature {index} at position {offset} is before {before}"
+        previous_end = offset + length
+    return None
+
+
+#: The item of each kind of audio feature as the model's processor builds it
+#: (FILE-PROMPT-003; a stream unit's envelope row, SESS-PACK-001): each field
+#: name with its tensor's dtype. Each field is batched
+#: (``MultiModalFieldConfig.batched``) and holds a one-dimensional tensor; a
+#: complete file's fields are kept on the host.
+STREAM_ITEM_FIELDS = {"audio": torch.float32}
+FILE_ITEM_FIELDS = {"samples": torch.float32, "file_header": torch.int64}
+
+#: The values of a complete file's ``file_header``: geometry index, locale row
+#: and sample count.
+FILE_HEADER_VALUES = 3
+
+
+@functools.cache
+def _batched_field_class() -> type:
+    """The class of a field the processor declares batched: the only field
+    class of an item the item rule takes."""
+    from vllm.multimodal.inputs import MultiModalFieldConfig
+
+    return type(MultiModalFieldConfig.batched("audio").field)
+
+
+# @spec REG-STATE-015, FILE-PROMPT-003
+def encoder_item_fault(feature: object, *, carrier_width: int) -> str | None:
+    """Why core's encoder path or the model's encoder (``embed_multimodal``)
+    would refuse this feature's own item, or ``None`` when they take it.
+
+    They take only an audio item shaped as the model's processor builds it:
+    exactly the fields of :data:`STREAM_ITEM_FIELDS` or of
+    :data:`FILE_ITEM_FIELDS`, each a batched field holding a dense
+    one-dimensional tensor of that field's dtype, a file's fields kept on the
+    host, a file header of :data:`FILE_HEADER_VALUES` values and an envelope
+    whose width fits the carrier row. Core's msgpack decoder rebuilds each
+    field's class from the factory name the sender gives and each tensor
+    with the dtype it was sent with, so a direct engine client can send any
+    other shape; core batches consecutive items with the same fields and
+    field classes and stacks same-shape tensors into the first one's dtype,
+    so another shape raises for the whole step or changes a neighbour's
+    input. The checks read only the item's metadata, never its values.
+
+    The faults are the item's content, so every request whose feature has
+    the same encoder-cache identifier has them too; a fault of a row's
+    prompt structure or of a feature's placement
+    (:func:`feature_placement_fault`) is not one of them."""
     modality = getattr(feature, "modality", None)
     if modality != "audio":
-        raise ValueError(f"CHUNK row feature must be audio, got {modality!r}")
+        return f"feature must be audio, got {modality!r}"
     item = getattr(feature, "data", None)
     if item is None:
-        raise ValueError("CHUNK row envelope has no kwargs payload")
+        return "audio feature has no kwargs payload"
     try:
-        field = item["audio"]
-        payload = field.data
-    except (KeyError, TypeError, AttributeError) as exc:
-        raise ValueError("CHUNK row audio feature has no envelope payload") from exc
-    env = payload if isinstance(payload, torch.Tensor) else torch.as_tensor(payload)
-    if env.device.type != "cpu":
-        raise ValueError("envelope payload must be host-resident at the hook")
-    env = env.reshape(-1)
-    if int(env.shape[0]) < ENVELOPE_HEADER_SLOTS:
-        raise ValueError("CHUNK row envelope is smaller than its header")
-    return tuple(float(value) for value in env[:ENVELOPE_HEADER_SLOTS].tolist())
+        names = frozenset(item.keys())
+    except (AttributeError, TypeError):
+        return "audio feature has no kwargs payload"
+    if names == frozenset(STREAM_ITEM_FIELDS):
+        kind = STREAM_ITEM_FIELDS
+    elif names == frozenset(FILE_ITEM_FIELDS):
+        kind = FILE_ITEM_FIELDS
+    else:
+        return (
+            f"audio item has fields {sorted(map(str, names))}, neither a stream "
+            f"unit's {sorted(STREAM_ITEM_FIELDS)} nor a file's "
+            f"{sorted(FILE_ITEM_FIELDS)}"
+        )
+    for name, dtype in kind.items():
+        elem = item[name]
+        elem_field = getattr(elem, "field", None)
+        payload = getattr(elem, "data", None)
+        if type(elem_field) is not _batched_field_class():
+            return f"audio item field {name!r} is not a batched field"
+        if kind is FILE_ITEM_FIELDS and not elem_field.keep_on_cpu:
+            return f"file item field {name!r} is not kept on the host"
+        if not isinstance(payload, torch.Tensor) or payload.layout != torch.strided:
+            return f"audio item field {name!r} is not a dense tensor"
+        if payload.dtype != dtype:
+            return f"audio item field {name!r} is {payload.dtype}, not {dtype}"
+        if payload.dim() != 1:
+            return f"audio item field {name!r} has {payload.dim()} dimensions, not 1"
+    if kind is FILE_ITEM_FIELDS:
+        values = int(item["file_header"].data.shape[0])
+        if values != FILE_HEADER_VALUES:
+            return f"file header holds {values} values, not {FILE_HEADER_VALUES}"
+        return None
+    return envelope_width_fault(
+        int(item["audio"].data.shape[0]), carrier_width=carrier_width
+    )
+
+
+def _item_of_kind_fault(
+    feature: object, kind: dict[str, torch.dtype], *, carrier_width: int
+) -> str | None:
+    """Why ``feature``'s item is not an item of ``kind`` (a stream unit's,
+    :data:`STREAM_ITEM_FIELDS`, or a file's, :data:`FILE_ITEM_FIELDS`) that
+    passes :func:`encoder_item_fault`, or ``None``."""
+    fault = encoder_item_fault(feature, carrier_width=carrier_width)
+    if fault is not None:
+        return fault
+    names = frozenset(feature.data.keys())
+    if names != frozenset(kind):
+        return f"audio item has fields {sorted(names)}, not {sorted(kind)}"
+    return None
+
+
+# @spec REG-STATE-015, FILE-PROMPT-003
+def request_shape_fault(
+    prompt: Sequence[int],
+    mm_features: Sequence[object],
+    *,
+    num_computed_tokens: int,
+    chunk_token_id: int,
+    file_carrier_id: int,
+    carrier_width: int,
+) -> str | None:
+    """Why a request, as core delivers it to the model state (its prompt,
+    ``num_computed_tokens`` and features), is not shaped as the model's
+    processor and core's session turns build it, or ``None``: the one rule
+    for the requests the model serves (REG-STATE-015).
+
+    The processor builds a stream unit's request from the session packer's
+    prompt, the stream-carrier token alone, with the unit's feature on it
+    (SESS-PACK-001), and a complete file's request from the file prompt, the
+    file-carrier token alone, with the file's feature on it (FILE-PROMPT-001,
+    FILE-PROMPT-003). Core folds a stream's later input into the stream as
+    its frontier token followed by the input, with ``num_computed_tokens`` 1
+    and the input's features moved past the frontier (REG-STATE-008). So a
+    request in the rule has its features placed as the processor places them
+    (:func:`feature_placement_fault`), and:
+
+    - a fresh request (``num_computed_tokens`` 0) whose first token is the
+      file carrier is a file. The model serves only streams of units, so the
+      rule refuses it with
+      :data:`~vllm_nemotron_asr_streaming.transcription.FILE_CARRIER_UNSUPPORTED`;
+    - any other request is a stream. A fresh stream's first token is the
+      stream carrier, so its first row is a CHUNK, which registers the
+      stream with the session registry. From ``num_computed_tokens`` on, no
+      position holds the file carrier, every stream-carrier token carries
+      exactly one feature, every feature sits on one, and each carries a
+      stream unit's item.
+
+    Every item must pass :func:`encoder_item_fault`. Every stream request
+    holds exactly one token from its ``num_computed_tokens`` on (core refuses
+    an empty prompt, so the rule refuses more than one): a fresh request is
+    one token long. A request that breaks the rule fails on the first step
+    that schedules it (REG-STATE-023). It reads the prompt, the placements and
+    the items' metadata, never an item's values. A feature without position
+    metadata raises ``ValueError``: core's msgpack decoder refuses one, so
+    only core can deliver it. A later input reaches no model-state call; its
+    rows are judged by :func:`later_input_fault`."""
+    for index, feature in enumerate(mm_features):
+        if getattr(feature, "mm_position", None) is None:
+            raise ValueError(f"multimodal feature {index} has no position metadata")
+    placement = feature_placement_fault(mm_features)
+    if placement is not None:
+        return placement
+    start = int(num_computed_tokens)
+    chunk, file_carrier = int(chunk_token_id), int(file_carrier_id)
+    tokens = [int(token) for token in prompt]
+    if start == 0 and tokens[:1] == [file_carrier]:
+        from vllm_nemotron_asr_streaming.transcription import (
+            FILE_CARRIER_UNSUPPORTED,
+        )
+
+        return FILE_CARRIER_UNSUPPORTED
+    if start == 0 and tokens[:1] != [chunk]:
+        return "a fresh stream request's first token is not the stream carrier"
+    rest = tokens[start:]
+    if file_carrier in rest:
+        position = start + rest.index(file_carrier)
+        return f"stream prompt holds the file carrier at position {position}"
+    carriers = [start + i for i, token in enumerate(rest) if token == chunk]
+    offsets = [int(feature.mm_position.offset) for feature in mm_features]
+    # Offsets increase (the placement rule), so the features sit one on each
+    # carrier exactly when the two position lists are equal.
+    for carrier, offset in itertools.zip_longest(carriers, offsets):
+        if carrier == offset:
+            continue
+        if offset is None or (carrier is not None and carrier < offset):
+            return f"stream carrier at position {carrier} carries no feature"
+        return f"multimodal feature at position {offset} is not on a stream carrier"
+    for index, feature in enumerate(mm_features):
+        fault = _item_of_kind_fault(
+            feature, STREAM_ITEM_FIELDS, carrier_width=carrier_width
+        )
+        if fault is not None:
+            return f"multimodal feature {index}: {fault}"
+    # The one-token clause; a file prompt's length is judged above.
+    if len(rest) > 1:
+        return (
+            f"request holds {len(rest)} tokens to prefill from position "
+            f"{start}, not one"
+        )
+    return None
+
+
+# @spec REG-STATE-008, REG-STATE-015
+def later_input_fault(
+    mm_features: Sequence[object],
+    *,
+    num_computed_tokens: int,
+    layout_length: int,
+    carrier_width: int,
+) -> str | None:
+    """Why a later input of an input-driven stream, as core delivers it to
+    the row (the row's features, its ``num_computed_tokens`` and the length
+    of its compacted layout), is not one unit, or ``None``.
+
+    Core delivers a later input with no model-state call: it replaces the
+    row's tokens with the compacted layout, the frontier token followed by
+    the input's tokens, of which the first is computed, and replaces the
+    row's features with the input's, moved past the frontier. A unit is one
+    carrier token with its one feature, so the row's layout is two tokens
+    long, ``num_computed_tokens`` is 1, and its one feature sits at position
+    1, placed as the processor places it (:func:`feature_placement_fault`),
+    with a stream unit's item (:func:`encoder_item_fault`).
+
+    These checks run on the host, from what core keeps on the host. Core
+    keeps no host copy of the input's token, so whether that token is the
+    stream carrier is checked on the device (``ROW_STATUS_ROLE_MISMATCH``),
+    where a mismatch fails the row alone."""
+    for index, feature in enumerate(mm_features):
+        if getattr(feature, "mm_position", None) is None:
+            raise ValueError(f"multimodal feature {index} has no position metadata")
+    start = int(num_computed_tokens)
+    if start != 1:
+        return f"a later input starts at position {start}, not past its frontier token"
+    if int(layout_length) != start + 1:
+        return (
+            f"a later input holds {int(layout_length) - start} tokens past its "
+            "frontier token, not one"
+        )
+    placement = feature_placement_fault(mm_features)
+    if placement is not None:
+        return placement
+    if len(mm_features) != 1:
+        return f"a later input carries {len(mm_features)} features, not one"
+    offset = int(mm_features[0].mm_position.offset)
+    if offset != start:
+        return f"a later input's feature at position {offset} is not on its carrier"
+    return _item_of_kind_fault(
+        mm_features[0], STREAM_ITEM_FIELDS, carrier_width=carrier_width
+    )
+
+
+# @spec REG-STATE-015
+def check_envelope_header(
+    header: Sequence[float] | None,
+    request_id: str,
+    *,
+    num_prompts: int,
+    num_geometries: int,
+) -> tuple[int, int, int]:
+    """Validate a stream CHUNK row's envelope header; return its geometry,
+    prompt index and admission stamp. Every fault is the request's
+    (:class:`RequestRowFault`): the header is the client's envelope."""
+    if header is None:
+        raise RequestRowFault(
+            f"CHUNK row {request_id!r} has no overlapping envelope header"
+        )
+    if len(header) != ENVELOPE_HEADER_SLOTS:
+        raise RequestRowFault(
+            f"envelope header for {request_id!r} has {len(header)} slots, "
+            f"expected {ENVELOPE_HEADER_SLOTS}"
+        )
+    if _header_int(header, ENV_VERSION, "version") not in ACCEPTED_ENVELOPE_VERSIONS:
+        raise RequestRowFault(
+            f"envelope header for {request_id!r} carries version "
+            f"{header[ENV_VERSION]!r}, expected one of "
+            f"{', '.join(str(v) for v in ACCEPTED_ENVELOPE_VERSIONS)}"
+        )
+    if _header_int(header, ENV_VALID_SAMPLES, "valid_samples") < 0:
+        raise RequestRowFault(
+            f"envelope header for {request_id!r} carries a negative valid-sample count"
+        )
+    final = _header_int(header, ENV_FINAL_TAIL, "final_tail")
+    if final not in (0, 1):
+        raise RequestRowFault(
+            f"envelope header for {request_id!r} carries a non-boolean final "
+            f"flag {final}"
+        )
+    geometry = _header_int(header, ENV_GEOMETRY_ID, "geometry_id")
+    if not 0 <= geometry < num_geometries:
+        raise RequestRowFault(
+            f"envelope header for {request_id!r} carries geometry {geometry} "
+            "outside the admitted set"
+        )
+    prompt = _header_int(header, ENV_PROMPT_INDEX, "prompt_index")
+    if not 0 <= prompt < num_prompts:
+        raise RequestRowFault(
+            f"envelope header for {request_id!r} carries prompt {prompt} "
+            "outside the prompt dictionary"
+        )
+    # Host-side mirror of the device-side range check (design
+    # §Ingress-deadline plumbing) — the same dual-validation pattern used
+    # for geometry/prompt.
+    admission_ms_mod = _header_int(header, ENV_ADMISSION_MS_MOD, "admission_ms_mod")
+    if not 0 <= admission_ms_mod < ADMISSION_EPOCH_MODULUS_MS:
+        raise RequestRowFault(
+            f"envelope header for {request_id!r} carries "
+            f"admission_ms_mod {admission_ms_mod} outside "
+            f"[0, {ADMISSION_EPOCH_MODULUS_MS})"
+        )
+    return geometry, prompt, admission_ms_mod
 
 
 def _reconstruct_deadline_ns(
@@ -211,9 +581,8 @@ def _reconstruct_deadline_ns(
 def _row_deadline_ns(
     row: ObservedRow, admission_ms_mod: int, *, now_ns: int, geometry: int
 ) -> int:
-    """A CHUNK row's ready deadline; a FILE row has none (it sorts last)."""
-    if row.is_file:
-        return FILE_READY_DEADLINE_NS
+    """A CHUNK row's ready deadline."""
+    del row
     return _reconstruct_deadline_ns(admission_ms_mod, now_ns=now_ns, geometry=geometry)
 
 
@@ -225,7 +594,10 @@ class ObservedRow:
     of the CPU feature overlapping a CHUNK row's scheduled token,
     irrespective of encoder-cache hit/miss; ``None`` for non-CHUNK rows.
     ``has_prior_state`` mirrors the scheduler's freshness authority
-    (``num_computed_tokens > 0``).
+    (``num_computed_tokens > 0``). ``scheduled_token_id`` is the stream
+    carrier for every unit row of an input-driven stream: core keeps no host
+    copy of a later input's token, so the transaction checks the token on
+    the device (``ROW_STATUS_ROLE_MISMATCH``).
     """
 
     request_id: str
@@ -233,18 +605,20 @@ class ObservedRow:
     scheduled_token_id: int
     has_prior_state: bool
     envelope_header: tuple[float, ...] | None
-    endpoint_mode: int = 0
-    endpoint_threshold_frames: int = 0
-    endpoint_residue_frames: int = 0
-    is_file: bool = False
-    file_advances: bool = False
+    #: The row's admitted endpoint policy (REG-STATE-020, PORT-SEG-002): the
+    #: window ``T``, the host-computed ``K`` and the ``int64`` window mask;
+    #: ``(0, 0, 0)`` when endpointing is disabled.
+    endpoint_window: int = 0
+    endpoint_min_blank: int = 0
+    endpoint_mask: int = 0
+    #: ``extra_args["label_confidence"]`` (REG-STATE-020): the row's labels
+    #: carry their entropy confidence; otherwise the value is 0.0.
+    label_confidence: bool = False
     #: Bind the row as non-CHUNK so the transaction fails it alone.
     reject: bool = False
 
     def advances_chunk(self, placeholder_id: int) -> bool:
         """Whether the row's role this step is a CHUNK (host authority)."""
-        if self.is_file:
-            return self.file_advances
         return self.scheduled_token_id == placeholder_id
 
 
@@ -269,22 +643,16 @@ class PlanContext:
     admission_generation: torch.Tensor
     ready_deadline_ns: torch.Tensor
     live_block_ids: torch.Tensor
-    endpoint_mode: torch.Tensor
-    endpoint_threshold_frames: torch.Tensor
-    endpoint_residue_frames: torch.Tensor
-    is_file: torch.Tensor = field(
+    endpoint_window: torch.Tensor
+    endpoint_min_blank: torch.Tensor
+    endpoint_mask: torch.Tensor
+    label_confidence: torch.Tensor = field(
         default_factory=lambda: torch.zeros(0, dtype=torch.bool)
     )
     #: Per-row planned-rejection bits (TXG-COV-010): a row that planning
     #: failed stays in the plan, bound non-CHUNK, with its bit set. Empty
     #: when no row failed at planning.
     planned_rejection: torch.Tensor = field(
-        default_factory=lambda: torch.zeros(0, dtype=torch.bool)
-    )
-    #: Per-row forced-EOU candidate bits (TXG-COV-012): a non-CHUNK row whose
-    #: host-recorded scheduled token is the EOU token. Empty when no row is
-    #: one.
-    forced_eou_candidate: torch.Tensor = field(
         default_factory=lambda: torch.zeros(0, dtype=torch.bool)
     )
 
@@ -295,41 +663,13 @@ class _Session:
     generation: int
     geometry_id: int
     prompt_index: int
-    pending_prompt_index: int | None = None
-    progress_unit: int = -1
-    progress_counter: int = 0
-    progress_key: tuple[int, int, int] = (-1, -1, -1)
-    progress_flushed: bool = False
 
 
-def reject_unsupported_outer_graph_mode(compilation_config: object) -> None:
-    """Fail startup when the outer runner would capture full decode.
-
-    Phase 6c owns an eager transaction whose row plan and commit sink are
-    host-step state. Piecewise graphs may cover lower operators, but the
-    runner must not capture/replay the whole model ``forward`` until an
-    exact padded-plan and replay-safe handoff exist (PORT-ADV-003).
-    """
-    mode = getattr(compilation_config, "cudagraph_mode", None)
-    if mode is None:
-        return
-    decode_mode = getattr(mode, "decode_mode", None)
-    runtime = decode_mode() if callable(decode_mode) else mode
-    name = getattr(runtime, "name", str(runtime)).upper()
-    if name == "FULL":
-        raise ValueError(
-            "Nemotron ASR rejects full CUDA graph decode until the runner "
-            "provides exact padded RowPlan and commit-handoff replay semantics; "
-            "use cudagraph_mode=NONE or PIECEWISE"
-        )
-
-
-def _header_int(header: tuple[float, ...], slot: int, name: str) -> int:
+def _header_int(header: Sequence[float], slot: int, name: str) -> int:
     value = header[slot]
     if not math.isfinite(value) or value != math.trunc(value):
-        raise ValueError(
-            f"envelope header {name} is not an exact integer: {value!r} "
-            "— the serving tier mints headers, so this is a port defect"
+        raise RequestRowFault(
+            f"envelope header {name} is not an exact integer: {value!r}"
         )
     return int(value)
 
@@ -359,50 +699,6 @@ class SessionRegistry:
         for req_id in [r for r in self._sessions if r not in keep]:
             session = self._sessions.pop(req_id)
             self._blocks.pop(session.block_id, None)
-
-    # @spec PORT-SESS-016
-    def publish_progress(
-        self,
-        request_id: str,
-        generation: int,
-        raw: tuple[int, int, int],
-        *,
-        starts_chunk: bool,
-    ) -> tuple[int, int, int] | None:
-        """Consume one status-clean transaction after registry lease validation.
-
-        The worker's consume-once commit sink is the authority for control
-        commits. Logical units include forced controls as well as CHUNKs;
-        frontend counters alone cannot identify those ticketless units.
-        """
-        session = self._sessions.get(request_id)
-        if (
-            session is None
-            or session.generation != generation
-            or session.progress_flushed
-        ):
-            return None
-        sequence, cursor, phase = raw
-        if starts_chunk:
-            if sequence <= session.progress_counter:
-                return None
-            session.progress_counter = sequence
-            session.progress_unit += 1
-        elif phase in (4, 5):
-            session.progress_unit += 1
-            phase -= 3
-            if phase == 1:
-                # Forced EOU commit alone is not a CHUNK, cursor advance,
-                # or legal park. Retain its unit identity without progress.
-                return None
-        elif phase == 3:
-            session.progress_unit += 1
-            session.progress_flushed = True
-        key = (session.progress_unit, cursor, phase)
-        if key <= session.progress_key:
-            return None
-        session.progress_key = key
-        return key
 
     def live_block_ids(self) -> list[int]:
         """The registry's allocated-block liveness authority, sorted."""
@@ -441,85 +737,19 @@ class SessionRegistry:
             return False
         return True
 
-    def resolve_status(
-        self,
-        *,
-        request_id: str,
-        admission_generation: int,
-        clean: bool,
-    ) -> bool:
-        """Resolve one staged prompt proposal at status consumption.
-
-        Returns ``False`` for a stale request/generation report instead
-        of raising: this runs after resident commit at the scheduling
-        boundary, where ABA drift is a recorded fatal fact.
-        """
-        session = self._sessions.get(request_id)
-        if session is None or session.generation != admission_generation:
-            return False
-        if clean and session.pending_prompt_index is not None:
-            session.prompt_index = session.pending_prompt_index
-        session.pending_prompt_index = None
-        return True
-
+    @staticmethod
     def _parse_chunk_header(
-        self,
         row: ObservedRow,
         *,
         num_prompts: int,
         num_geometries: int,
     ) -> tuple[int, int, int]:
-        header = row.envelope_header
-        if header is None:
-            raise ValueError(
-                f"CHUNK row {row.request_id!r} has no overlapping envelope "
-                "header — the serving tier mints one per CHUNK"
-            )
-        if len(header) != ENVELOPE_HEADER_SLOTS:
-            raise ValueError(
-                f"envelope header for {row.request_id!r} has {len(header)} slots, "
-                f"expected {ENVELOPE_HEADER_SLOTS}"
-            )
-        if _header_int(header, ENV_VERSION, "version") != ENVELOPE_VERSION:
-            raise ValueError(
-                f"envelope header for {row.request_id!r} carries version "
-                f"{header[ENV_VERSION]!r}, expected {ENVELOPE_VERSION}"
-            )
-        if _header_int(header, ENV_VALID_SAMPLES, "valid_samples") < 0:
-            raise ValueError(
-                f"envelope header for {row.request_id!r} carries a negative "
-                "valid-sample count"
-            )
-        final = _header_int(header, ENV_FINAL_TAIL, "final_tail")
-        if final not in (0, 1):
-            raise ValueError(
-                f"envelope header for {row.request_id!r} carries a non-boolean final "
-                f"flag {final}"
-            )
-        _header_int(header, ENV_CHUNK_SEQUENCE, "chunk_sequence")
-        geometry = _header_int(header, ENV_GEOMETRY_ID, "geometry_id")
-        if not 0 <= geometry < num_geometries:
-            raise ValueError(
-                f"envelope header for {row.request_id!r} carries geometry {geometry} "
-                "outside the admitted set"
-            )
-        prompt = _header_int(header, ENV_PROMPT_INDEX, "prompt_index")
-        if not 0 <= prompt < num_prompts:
-            raise ValueError(
-                f"envelope header for {row.request_id!r} carries prompt {prompt} "
-                "outside the prompt dictionary"
-            )
-        # Host-side mirror of the device-side range check (design
-        # §Ingress-deadline plumbing) — the same dual-validation
-        # pattern already used for geometry/prompt.
-        admission_ms_mod = _header_int(header, ENV_ADMISSION_MS_MOD, "admission_ms_mod")
-        if not 0 <= admission_ms_mod < ADMISSION_EPOCH_MODULUS_MS:
-            raise ValueError(
-                f"envelope header for {row.request_id!r} carries "
-                f"admission_ms_mod {admission_ms_mod} outside "
-                f"[0, {ADMISSION_EPOCH_MODULUS_MS})"
-            )
-        return geometry, prompt, admission_ms_mod
+        return check_envelope_header(
+            row.envelope_header,
+            row.request_id,
+            num_prompts=num_prompts,
+            num_geometries=num_geometries,
+        )
 
     # @spec SESS-MODEL-001, SESS-MODEL-002
     def bind_rows(
@@ -573,7 +803,7 @@ class SessionRegistry:
                 )
         new_sessions: dict[str, _Session] = {}
         new_blocks: dict[int, str] = {}
-        prompt_updates: dict[str, int | None] = {}
+        prompt_updates: dict[str, int] = {}
         staged_generation = self._generation
 
         def visible_session(request_id: str) -> _Session | None:
@@ -599,6 +829,47 @@ class SessionRegistry:
                     f"request {row.request_id!r} appears twice in one step's row plan"
                 )
             seen.add(row.request_id)
+            if row.reject:
+                # TXG-COV-010, REG-STATE-015: a row the model state failed at
+                # planning stays at its position, bound non-CHUNK. Its request
+                # is registered when it is new, so the step's lease holds.
+                session = visible_session(row.request_id)
+                if session is None:
+                    owner = visible_block_owner(row.block_id)
+                    if owner is not None:
+                        raise ValueError(
+                            f"block {row.block_id} is already owned by {owner!r} — "
+                            "duplicate ownership"
+                        )
+                    staged_generation += 1
+                    session = _Session(
+                        block_id=row.block_id,
+                        generation=staged_generation,
+                        geometry_id=0 if server_geometry is None else server_geometry,
+                        prompt_index=0,
+                    )
+                    new_sessions[row.request_id] = session
+                    new_blocks[row.block_id] = row.request_id
+                elif session.block_id != row.block_id:
+                    raise ValueError(
+                        f"request {row.request_id!r} block remapped from "
+                        f"{session.block_id} to {row.block_id} — resident "
+                        "state never migrates outside park serialization"
+                    )
+                bindings.append(
+                    PreparedRowBinding(
+                        request_id=row.request_id,
+                        block_id=row.block_id,
+                        admission_generation=session.generation,
+                        geometry_id=session.geometry_id,
+                        prompt_index=session.prompt_index,
+                        prior_prompt_index=session.prompt_index,
+                        allow_prompt_transition=False,
+                        is_chunk=False,
+                        ready_deadline_ns=0,
+                    )
+                )
+                continue
             is_chunk = row.advances_chunk(placeholder_id)
             if not is_chunk and row.envelope_header is not None:
                 raise ValueError(
@@ -634,9 +905,7 @@ class SessionRegistry:
                 new_blocks[row.block_id] = row.request_id
                 # SESS-MODEL-002: the first unit fixes the stream's geometry;
                 # one other than the server's fails the row.
-                unserved = row.reject or (
-                    server_geometry is not None and geometry != server_geometry
-                )
+                unserved = server_geometry is not None and geometry != server_geometry
                 bindings.append(
                     PreparedRowBinding(
                         request_id=row.request_id,
@@ -666,21 +935,14 @@ class SessionRegistry:
                     f"{session.block_id} to {row.block_id} — resident "
                     "state never migrates outside park serialization"
                 )
-            if session.pending_prompt_index is not None:
-                raise ValueError(
-                    f"request {row.request_id!r} has a prompt status pending from the "
-                    "previous CHUNK"
-                )
             if is_chunk:
                 header_geometry, prompt, admission_ms_mod = self._parse_chunk_header(
                     row,
                     num_prompts=num_prompts,
                     num_geometries=num_geometries,
                 )
-                if (
-                    row.reject
-                    or header_geometry != session.geometry_id
-                    or (server_geometry is not None and header_geometry != server_geometry)
+                if header_geometry != session.geometry_id or (
+                    server_geometry is not None and header_geometry != server_geometry
                 ):
                     # SESS-MODEL-001: a stream's geometry is fixed by its
                     # first unit; a later unit for another geometry fails the
@@ -701,9 +963,11 @@ class SessionRegistry:
                     )
                     continue
                 prior = session.prompt_index
-                # Provisional only: resolve_status publishes it after a
-                # clean transaction status, or clears it on failure.
-                prompt_updates[row.request_id] = prompt if prompt != prior else None
+                # The transition takes effect at planning: a row that fails on
+                # the device marks its stream failed, so no later row runs on
+                # the recorded prompt.
+                if prompt != prior:
+                    prompt_updates[row.request_id] = prompt
                 bindings.append(
                     PreparedRowBinding(
                         request_id=row.request_id,
@@ -746,8 +1010,8 @@ class SessionRegistry:
             self.prune(keep)
         self._sessions.update(new_sessions)
         self._blocks.update(new_blocks)
-        for request_id, pending_prompt in prompt_updates.items():
-            self._sessions[request_id].pending_prompt_index = pending_prompt
+        for request_id, prompt in prompt_updates.items():
+            self._sessions[request_id].prompt_index = prompt
         self._generation = staged_generation
         return tuple(bindings)
 
@@ -764,17 +1028,12 @@ def prepare_plan_context(
     now_ns: int,
     step: int,
     server_geometry: int | None = None,
-    eou_token_id: int | None = None,
 ) -> PlanContext:
     """One hook invocation: prune, mint bindings, build the columns.
 
     A row that planning failed (a foreign geometry, or a row the caller
     marked ``reject``) stays at its position, bound non-CHUNK, with its
     planned-rejection bit set (TXG-COV-010).
-
-    ``eou_token_id``: the served EOU token; with it, every non-CHUNK row
-    whose scheduled token is that token is marked a forced-EOU candidate
-    (TXG-COV-012).
     """
     bindings = registry.bind_rows(
         rows,
@@ -789,11 +1048,6 @@ def prepare_plan_context(
         row.reject or (row.advances_chunk(placeholder_id) and not binding.is_chunk)
         for row, binding in zip(rows, bindings)
     ]
-    candidates = forced_eou_candidates(
-        [row.scheduled_token_id for row in rows],
-        [binding.is_chunk for binding in bindings],
-        eou_token_id,
-    )
     return PlanContext(
         step=step,
         request_ids=tuple(b.request_id for b in bindings),
@@ -814,24 +1068,21 @@ def prepare_plan_context(
             [b.ready_deadline_ns for b in bindings], dtype=torch.int64
         ),
         live_block_ids=torch.tensor(registry.live_block_ids(), dtype=torch.int64),
-        endpoint_mode=torch.tensor(
-            [row.endpoint_mode for row in rows], dtype=torch.int64
+        endpoint_window=torch.tensor(
+            [row.endpoint_window for row in rows], dtype=torch.int64
         ),
-        endpoint_threshold_frames=torch.tensor(
-            [row.endpoint_threshold_frames for row in rows],
+        endpoint_min_blank=torch.tensor(
+            [row.endpoint_min_blank for row in rows],
             dtype=torch.int64,
         ),
-        endpoint_residue_frames=torch.tensor(
-            [row.endpoint_residue_frames for row in rows],
+        endpoint_mask=torch.tensor(
+            [row.endpoint_mask for row in rows],
             dtype=torch.int64,
         ),
-        is_file=torch.tensor([row.is_file for row in rows], dtype=torch.bool),
-        planned_rejection=torch.tensor(
-            failed if any(failed) else [], dtype=torch.bool
+        label_confidence=torch.tensor(
+            [row.label_confidence for row in rows], dtype=torch.bool
         ),
-        forced_eou_candidate=torch.tensor(
-            candidates if any(candidates) else [], dtype=torch.bool
-        ),
+        planned_rejection=torch.tensor(failed if any(failed) else [], dtype=torch.bool),
     )
 
 
@@ -906,11 +1157,10 @@ def build_row_plan(
         request_ids=context.request_ids,
         execution_tier=execution_tier,
         bindings=context.bindings,
-        endpoint_mode=context.endpoint_mode,
-        endpoint_threshold_frames=context.endpoint_threshold_frames,
-        endpoint_residue_frames=context.endpoint_residue_frames,
-        is_file=context.is_file,
-        forced_eou_candidate=context.forced_eou_candidate,
+        endpoint_window=context.endpoint_window,
+        endpoint_min_blank=context.endpoint_min_blank,
+        endpoint_mask=context.endpoint_mask,
+        label_confidence=context.label_confidence,
         **_planned_rejection_field(context),
     )
 

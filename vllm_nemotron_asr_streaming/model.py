@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Engine-facing streaming model.
 
-The implementation lives in ``nemotron_asr``. This module is the lazy
-registry target, so importing it loads the ported model.
+The implementation lives in ``nemotron_asr``. The registry names the class
+through the package (REG-003), whose ``__getattr__`` imports this module on
+first access (REG-019); importing it loads the ported model.
 """
 
 from vllm_nemotron_asr_streaming.engine_flags import check_adapter_dependencies

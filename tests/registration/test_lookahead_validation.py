@@ -17,6 +17,7 @@ import logging
 import re
 
 import pytest
+from support import runner_conditions as rc
 from support.card import (
     BLANK,
     CARD_DEFAULT_LOOKAHEAD,
@@ -176,38 +177,43 @@ def test_stale_stored_right_context_is_replaced(
     assert model_config.hf_config.att_context_right == 3
 
 
-# @spec REG-LA-007
-def test_native_burst_on_the_card_default_is_refused_naming_both(
-    make_model_config, card_dir
+# --------------------------------------------------------------------------
+# Native burst's lookahead (REG-LA-007, REG-ENG-019)
+#
+# The model has no native-burst mode, so startup refuses native burst
+# outright (REG-ENG-019) at every lookahead.
+# --------------------------------------------------------------------------
+
+
+#: Advice to serve lookahead 1 (160 ms), REG-LA-007's remedy.
+_LOOKAHEAD_ONE_ADVICE = re.compile(
+    r"(?i)(?:\blookahead\b|num_lookahead_tokens)[^;]{0,60}?(?<![\d.])1(?![\d])"
+    r"|\b160\s?ms\b"
+)
+
+
+@pytest.mark.parametrize("lookahead", [3, 0])
+# @spec REG-ENG-019, REG-LA-007
+def test_native_burst_at_another_lookahead_is_refused_once_for_the_state_layer(
+    make_model_config, make_vllm_config, card_dir, lookahead
 ):
+    """Startup on this core refuses native burst once, for the state layer,
+    naming its removal. It does not ask for lookahead 1 first (REG-LA-007's
+    remedy, whose premise does not hold here): a user who followed that
+    advice would only meet the same refusal."""
     with pytest.raises(ValueError) as excinfo:
-        make_model_config(
-            card_dir, lookahead=None, overrides={"experimental_native_burst": True}
+        make_vllm_config(
+            make_model_config(
+                card_dir,
+                lookahead=lookahead,
+                overrides={"experimental_native_burst": True},
+            )
         )
     message = str(excinfo.value)
-    assert "experimental_native_burst" in message
-    assert re.search(r"\b3\b", message) and re.search(r"\b1\b", message)
-
-
-@pytest.mark.parametrize("lookahead", [0, 6, 13])
-# @spec REG-LA-007
-def test_native_burst_with_another_lookahead_is_refused(
-    make_model_config, card_dir, lookahead
-):
-    with pytest.raises(ValueError, match="experimental_native_burst"):
-        make_model_config(
-            card_dir,
-            lookahead=lookahead,
-            overrides={"experimental_native_burst": True},
-        )
-
-
-# @spec REG-LA-007
-def test_native_burst_at_lookahead_one_is_accepted(make_model_config, card_dir):
-    model_config = make_model_config(
-        card_dir, lookahead=1, overrides={"experimental_native_burst": True}
-    )
-    assert _served(model_config) == 1
+    assert re.search(r"(?i)experimental_native_burst|native burst", message), message
+    assert rc.state_layer_mentions(message) == 1, message
+    assert re.search(r"(?i)\bremov", message), message
+    assert not _LOOKAHEAD_ONE_ADVICE.search(message), message
 
 
 # @spec REG-LA-007
@@ -300,7 +306,9 @@ def test_max_model_len_must_fit_one_stream_unit(make_model_config, card_dir, ext
         REALTIME_MAX_TOKENS,
     )
 
-    smallest = 1 + REALTIME_MAX_TOKENS
+    # A compacted stream holds core's frontier token and the unit's input
+    # token before the unit's emitted tokens.
+    smallest = 2 + REALTIME_MAX_TOKENS
     assert smallest == 143
     if extra < 0:
         with pytest.raises(ValueError, match="max_model_len"):
@@ -366,7 +374,6 @@ def test_every_failed_check_is_listed_in_one_error(make_model_config, tmp_path):
             lookahead=12,
             overrides={
                 "supported_num_lookahead_tokens": [11],
-                "experimental_native_burst": True,
                 "language_locales": {"en": "fr-FR"},
                 "vocab_size": BLANK + 5,
             },
@@ -377,7 +384,6 @@ def test_every_failed_check_is_listed_in_one_error(make_model_config, tmp_path):
     for needle in (
         "12",  # REG-LA-002
         "supported_num_lookahead_tokens",  # REG-LA-008
-        "experimental_native_burst",  # REG-LA-007
         "fr-FR",  # REG-VAL-002
         "vocab_size",  # REG-VAL-001
         "max_model_len",  # REG-VAL-001
@@ -633,7 +639,9 @@ def test_the_engine_hook_includes_every_condition_the_check_returns(
     import sys
 
     model_config = make_model_config(
-        card_dir, lookahead=0, overrides={"transaction_graph_populations": [2]}
+        card_dir,
+        lookahead=0,
+        overrides={"transaction_graph_populations": [2]},
     )
     owner = _transaction_graph_check_owner(repo_root)
     assert owner is not None, "no module defines transaction_graph_config_errors"

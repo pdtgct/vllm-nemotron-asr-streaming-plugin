@@ -3,19 +3,22 @@
 """Feature-gated execution for the static streaming encoder transition.
 
 All arms execute the same encoder, language-conditioning, and padded-row
-zeroing function. Inductor specializes the compiled arms for exact tensor
-shapes with compiler-owned CUDA graphs disabled. Batch-invariant mode shares
-one bounded dynamic population frame plus a singleton frame per geometry.
+zeroing function. Inductor compiles the compiled arms with compiler-owned
+CUDA graphs disabled, as one singleton frame plus one bounded dynamic
+population frame per geometry, with batch-invariant mode on or off.
 The dense-graphed arm then
 captures that compiled transition with explicit, stable graph-owned scratch.
 The experimental eager-graphed arm captures native eager arithmetic with the
-same scratch ownership, exact population domain, and fail-closed lifecycle.
+same scratch ownership and fail-closed lifecycle. Both graphed arms capture at
+the encoder capture sizes (``capture_sizes``); a served bucket replays the
+smallest captured size that holds it, with masked pad rows.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import time
 from collections.abc import Callable, Generator
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
@@ -24,6 +27,12 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, TypeVar, cast
 
 import torch
 
+from vllm_nemotron_asr_streaming.capture_sizes import (
+    capture_size_errors,
+    capture_size_for,
+    encoder_capture_sizes,
+    served_mode,
+)
 from vllm_nemotron_asr_streaming.nemotron_asr.batch_invariance import (
     MODE_OFF,
     BatchInvariantExecution,
@@ -475,28 +484,6 @@ def _bank_rows(bank: torch.Tensor, like: torch.Tensor) -> torch.Tensor:
     return rows
 
 
-def _population_capture_tiers(maximum: int) -> tuple[int, ...]:
-    """Return the bounded dense-graph capture domain for an opt-in bucketed arm."""
-    if isinstance(maximum, bool) or not isinstance(maximum, int) or maximum <= 0:
-        raise ValueError("maximum encoder population must be positive")
-    tiers: list[int] = []
-    tier = 1
-    while tier < maximum:
-        tiers.append(tier)
-        tier *= 2
-    tiers.append(maximum)
-    return tuple(tiers)
-
-
-def _capture_tier(*, live: int, tiers: tuple[int, ...]) -> int:
-    if isinstance(live, bool) or not isinstance(live, int) or live <= 0:
-        raise ValueError("encoder live population must be positive")
-    for tier in tiers:
-        if live <= tier:
-            return tier
-    raise ValueError("encoder live population exceeds the declared capture domain")
-
-
 def _row_major_bucket_signature(
     signature: TensorSignature,
     *,
@@ -504,7 +491,7 @@ def _row_major_bucket_signature(
     tier: int,
     name: str,
 ) -> TensorSignature:
-    """Normalize one validated row-major tensor to its captured tier shape."""
+    """Normalize one validated row-major tensor to its captured size's shape."""
     if (
         not signature.shape
         or signature.shape[0] != live
@@ -512,7 +499,7 @@ def _row_major_bucket_signature(
         or signature.storage_offset != 0
     ):
         raise ValueError(
-            f"bucketed encoder {name} is not zero-offset row-major storage"
+            f"padded encoder {name} is not zero-offset row-major storage"
         )
     expected_stride: list[int] = []
     stride = 1
@@ -520,7 +507,7 @@ def _row_major_bucket_signature(
         expected_stride.append(stride)
         stride *= dimension
     if tuple(reversed(expected_stride)) != signature.stride:
-        raise ValueError(f"bucketed encoder {name} is not contiguous row-major storage")
+        raise ValueError(f"padded encoder {name} is not contiguous row-major storage")
     return signature._replace(shape=(tier, *signature.shape[1:]))
 
 
@@ -533,7 +520,7 @@ def _bucketed_encoder_signature(
     """Map an admitted live row prefix to one declared static graph contract."""
     if signature.cache_type != _GATHERED_CACHE_TYPE:
         raise TypeError(
-            "bucketed encoder requires the row-major gathered-cache adapter"
+            "padded encoder replay requires the row-major gathered-cache adapter"
         )
 
     def row(item: TensorSignature, name: str) -> TensorSignature:
@@ -644,7 +631,12 @@ def _compiler_specialization_budget(
     exact: bool = False,
     entries_taken: int = 0,
 ) -> Generator[None, None, None]:
-    """Scope Dynamo's process-global limits to one declared-domain call."""
+    """Scope Dynamo's process-global limits to one declared-domain call.
+
+    ``entries_taken`` counts the cache entries other compilations of the same
+    code object already hold (an earlier binding in the process); Dynamo
+    counts them against the per-code-object limit, so ``exact`` permits
+    exactly ``specializations`` entries beyond them."""
     if specializations <= 0:
         raise ValueError("compiler specialization budget must be positive")
     with _COMPILER_BUDGET_LOCK:
@@ -653,7 +645,7 @@ def _compiler_specialization_budget(
         original_accumulated_cache_size = int(config.accumulated_cache_size_limit)
         try:
             config.cache_size_limit = (
-                specializations
+                entries_taken + specializations
                 if exact
                 else max(
                     original_cache_size,
@@ -677,9 +669,12 @@ class ResolvedEncoderExecution:
     arm: str
     transition: EncoderTransition
     warmup_geometries: tuple[int, ...] = ()
+    #: The encoder capture sizes of a graphed arm (REG-MEM-030); every count
+    #: from 1 to ``max_num_seqs`` for ``compiled-static``.
     warmup_populations: tuple[int, ...] = ()
+    #: The served ``encoder_capture_sizes`` of a graphed arm.
+    capture_sizes_mode: str = "exact"
     _batch_invariant_mode: BatchInvariantExecution = MODE_OFF
-    _population_bucketing: bool = False
     t_cap: int = 0
     _history_frames: int = 0
     _geometry_shapes: dict[int, EncoderGeometryShape] = field(
@@ -707,14 +702,6 @@ class ResolvedEncoderExecution:
         default_factory=dict,
         repr=False,
     )
-    # Experimental CHUNK capture owns these exact cells instead of a second
-    # standalone encoder graph/cache bank. Entries publish only as a full set.
-    _chunk_graph_cells: frozenset[tuple[int, int]] = field(
-        default_factory=frozenset, repr=False
-    )
-    _chunk_graph_entries: dict[tuple[Any, ...], Any] = field(
-        default_factory=dict, repr=False
-    )
     _staging_cell: tuple[int, int] | None = field(default=None, repr=False)
     _pending_graph_entries: dict[tuple[Any, ...], _EncoderGraphEntry] = field(
         default_factory=dict,
@@ -727,6 +714,11 @@ class ResolvedEncoderExecution:
     #: Set while :meth:`profile_uncaptured_cell` authorizes the uncaptured
     #: transition of a sealed graphed arm whose graphs are not captured.
     _uncaptured_active: bool = field(default=False, repr=False)
+    #: A compiled arm's frames as they compiled: ``(geometry, singleton,
+    #: wall seconds of the call that traced and compiled the frame)``.
+    _compiled_frames: list[tuple[int, bool, float]] = field(
+        default_factory=list, repr=False
+    )
     _uncaptured_transitions: dict[tuple[Any, ...], EncoderTransition] = field(
         default_factory=dict, repr=False
     )
@@ -747,19 +739,10 @@ class ResolvedEncoderExecution:
                 for geometry in self.warmup_geometries
                 for population in self.warmup_populations
             }
-            encoder_keys, chunk_keys = (
-                set(self._graph_entries),
-                set(self._chunk_graph_entries),
-            )
             return (
                 self._sealed
-                and encoder_keys
-                == {
-                    self.graph_key("cuda", cell)
-                    for cell in expected - self._chunk_graph_cells
-                }
-                and chunk_keys
-                == {self.graph_key("chunk", cell) for cell in self._chunk_graph_cells}
+                and set(self._graph_entries)
+                == {self.graph_key("cuda", cell) for cell in expected}
                 and not self._failed
             )
         return self._sealed and not self._failed
@@ -770,7 +753,7 @@ class ResolvedEncoderExecution:
         return all(
             wrapper_holds_graph(entry.wrapper, entry.descriptor)
             for entry in self._graph_entries.values()
-        ) and all(entry.holds_graph() for entry in self._chunk_graph_entries.values())
+        )
 
     def graph_key(self, kind: str, cell: tuple[int, int]) -> tuple[Any, ...]:
         """@spec PORT-PREC-019, PORT-PREC-025: preserve the off-mode cell tuple."""
@@ -780,50 +763,6 @@ class ResolvedEncoderExecution:
     def cell_active(self) -> bool:
         """Whether product-owned startup code authorized the current call."""
         return self._active_cell is not None
-
-    def reserve_chunk_graph_cells(self, cells: frozenset[tuple[int, int]]) -> None:
-        """Partition the startup inventory before any model warmup or capture."""
-        if (
-            self.arm != "eager-graphed"
-            or self._sealed
-            or self._warmup_signatures
-            or self._chunk_graph_cells
-        ):
-            raise ValueError(
-                "CHUNK ownership requires an untouched native encoder domain"
-            )
-        expected = {
-            (g, n) for g in self.warmup_geometries for n in self.warmup_populations
-        }
-        if (
-            not cells
-            or not cells <= expected
-            or any(g != 1 or n not in (1, 31, 63) for g, n in cells)
-        ):
-            raise ValueError(
-                "CHUNK pilot cells must be declared exact 160-ms populations 1/31/63"
-            )
-        self._chunk_graph_cells = cells
-
-    def publish_chunk_graphs(self, entries: dict[tuple[int, int], Any]) -> None:
-        """Publish the entire replacement inventory after successful capture."""
-        self._raise_if_failed()
-        if (
-            not self._sealed
-            or set(entries) != self._chunk_graph_cells
-            or self._chunk_graph_entries
-        ):
-            raise ValueError(
-                "CHUNK capture inventory differs from its startup reservation"
-            )
-        if any(
-            self.graph_key("cuda", cell) in self._graph_entries for cell in entries
-        ) or not all(callable(value) for value in entries.values()):
-            raise ValueError("CHUNK and encoder graph owners overlap or are malformed")
-        self._assert_model_state()
-        self._chunk_graph_entries = {
-            self.graph_key("chunk", cell): entry for cell, entry in entries.items()
-        }
 
     def warmup_cell(
         self,
@@ -914,13 +853,6 @@ class ResolvedEncoderExecution:
         cell = (int(geometry), int(population))
         try:
             self._assert_model_state()
-            if cell in self._chunk_graph_cells:
-                # The whole CHUNK transition owns this cell. Its binding checks
-                # the complete gathered input signature before staging; there
-                # is deliberately no standalone encoder replay to count here.
-                result = invoke()
-                self._assert_model_state()
-                return result
             before = self._invocations
             result = self._invoke_declared_cell(cell=cell, invoke=invoke)
             if (
@@ -966,7 +898,6 @@ class ResolvedEncoderExecution:
         self._profile_signature = None
         self._allowed_signatures = frozenset()
         self._graph_entries.clear()
-        self._chunk_graph_entries.clear()
         self._pending_graph_entries.clear()
         self._uncaptured_transitions.clear()
         self._staging_cell = None
@@ -1108,6 +1039,8 @@ class ResolvedEncoderExecution:
         except Exception:
             self._discard()
             raise
+        if self.arm in _COMPILED_ARMS:
+            _log_compile_attribution(self)
 
     @property
     def warmed(self) -> bool:
@@ -1120,7 +1053,7 @@ class ResolvedEncoderExecution:
     @property
     def graphs_captured(self) -> bool:
         """Whether a graphed arm holds captured graph entries."""
-        return bool(self._graph_entries or self._chunk_graph_entries)
+        return bool(self._graph_entries)
 
     # @spec REG-MEM-007
     def capture_graph_domain(
@@ -1130,8 +1063,8 @@ class ResolvedEncoderExecution:
         stream: Any = None,
         graph_pool: Any = None,
     ) -> None:
-        """Capture a graphed arm's graph at every declared cell except the
-        CHUNK-bucket cells, over the sealed domain. ``stream`` and
+        """Capture a graphed arm's graph at every declared cell, over the
+        sealed domain. ``stream`` and
         ``graph_pool`` (core's capture hook) capture on that stream into that
         pool; by default core's capture context picks the stream and the
         wrapper its global pool. A failure discards the graphs this call
@@ -1147,14 +1080,10 @@ class ResolvedEncoderExecution:
         )
         try:
             if self.arm == "dense-graphed":
-                # Initial warmup intentionally specializes. After sealing,
-                # staging and capture must reuse exactly that compiler domain.
-                with (
-                    _compiler_specialization_budget(len(cells))
-                    if not self._batch_invariant_mode.enabled
-                    else nullcontext(),
-                    torch._dynamo.config.patch(error_on_recompile=True),
-                ):
+                # Initial warmup compiles the frames per geometry. After
+                # sealing, staging and capture must reuse exactly that
+                # compiler domain: no compile inside a capture.
+                with torch._dynamo.config.patch(error_on_recompile=True):
                     self._capture_graph_domain(
                         cells=cells, invoke=invoke, stream=stream, graph_pool=graph_pool
                     )
@@ -1172,7 +1101,6 @@ class ResolvedEncoderExecution:
         over them, keeping the sealed domain: a capture core releases
         (``clear_cudagraphs``, ``shutdown``) or a failed capture call."""
         self._graph_entries.clear()
-        self._chunk_graph_entries.clear()
         self._pending_graph_entries.clear()
         self._uncaptured_transitions.clear()
         self._staging_cell = None
@@ -1215,18 +1143,27 @@ class ResolvedEncoderExecution:
 
     # @spec TXG-CAP-003
     def uncaptured_transition(self, *, geometry: int, count: int) -> EncoderTransition:
-        """The transition at one captured CHUNK count, run eagerly over that
-        entry's own storage (no graph replay), for a capture that encloses it.
-        The same callable is returned for a count until the graphs are
-        released."""
-        key = self.graph_key("cuda", (int(geometry), int(count)))
+        """The transition for one CHUNK count, run eagerly (no graph replay)
+        over the storage of the entry a served bucket of ``count`` rows
+        replays, for a capture that encloses it: the entry of capture size
+        ``capture_size_for(count)``, with the bucket's rows first and masked
+        rows after them, staged by the code a served padded replay runs
+        (REG-MEM-031). The callable carries that size as ``capture_size``,
+        refuses a bucket of any other count or signature, or any call once the
+        domain is discarded, before staging, and is returned
+        for the count until the graphs are released; counts that share a
+        size share the entry, not the callable."""
+        count = int(count)
+        key = self.graph_key("cuda", (int(geometry), count))
         transition = self._uncaptured_transitions.get(key)
         if transition is not None:
             return transition
-        entry = self._graph_entries.get(key)
+        size = capture_size_for(count, self.warmup_populations)
+        entry = self._graph_entries.get(self.graph_key("cuda", (int(geometry), size)))
         if entry is None:
             raise ValueError(
-                f"no captured encoder entry at geometry={geometry} count={count}"
+                f"no captured encoder entry at geometry={geometry} size={size} "
+                f"for count={count}"
             )
 
         def transition(
@@ -1238,6 +1175,9 @@ class ResolvedEncoderExecution:
             prompt_index: torch.Tensor,
             mel_lengths: torch.Tensor | None = None,
         ) -> tuple[torch.Tensor, torch.Tensor]:
+            # As the served path does: a discarded domain stages nothing, even
+            # through a callable handed out before the discard.
+            self._raise_if_failed()
             signature = _encoder_signature(
                 mel,
                 caches,
@@ -1247,14 +1187,36 @@ class ResolvedEncoderExecution:
                 prompt_index,
                 mel_lengths,
             )
+            rows = signature.mel.shape[0] if signature.mel.shape else None
+            if rows != count:
+                raise ValueError(
+                    f"uncaptured encoder transition at count {count} received a "
+                    f"bucket of {rows} rows"
+                )
+            if size != count:
+                signature = _bucketed_encoder_signature(
+                    signature, live=count, tier=size
+                )
             if signature != entry.signature:
                 raise ValueError(
                     "uncaptured encoder transition differs from its captured entry"
                 )
             runtime = self._graph_runtime
             assert runtime is not None
-            return self._stage_and_call(
+            if size == count:
+                return self._stage_and_call(
+                    entry,
+                    mel=mel,
+                    caches=caches,
+                    out_offsets=out_offsets,
+                    out_lengths=out_lengths,
+                    prompt_index=prompt_index,
+                    mel_lengths=mel_lengths,
+                    mode=runtime.eager_mode,
+                )
+            return self._stage_padded_and_call(
                 entry,
+                live=count,
                 mel=mel,
                 caches=caches,
                 out_offsets=out_offsets,
@@ -1264,6 +1226,7 @@ class ResolvedEncoderExecution:
                 mode=runtime.eager_mode,
             )
 
+        transition.capture_size = size  # type: ignore[attr-defined]
         self._uncaptured_transitions[key] = transition
         return transition
 
@@ -1285,8 +1248,44 @@ class ResolvedEncoderExecution:
                 f"{self.arm} encoder warmup cells differ from authority: "
                 f"missing={missing}, unexpected={unexpected}"
             )
+        if self.arm in _COMPILED_ARMS:
+            self._assert_compiled_frames()
         self._allowed_signatures = frozenset(self._warmup_signatures.values())
         self._sealed = True
+
+    # @spec REG-MEM-030
+    def _assert_compiled_frames(self) -> None:
+        """A compiled arm's warm-up compiled exactly its frame inventory: per
+        geometry one singleton frame, plus one batch-dynamic frame when the
+        largest population is at least 2. Anything else (no frame because
+        compilation is disabled, or a frame missing or repeated) fails, so
+        the arm never runs eagerly under its compiled name."""
+        dynamic = max(self.warmup_populations) >= 2
+        expected = sorted(
+            (geometry, singleton)
+            for geometry in self.warmup_geometries
+            for singleton in ((True, False) if dynamic else (True,))
+        )
+        compiled = sorted(
+            (geometry, singleton) for geometry, singleton, _ in self._compiled_frames
+        )
+        if compiled != expected:
+
+            def names(frames: list[tuple[int, bool]]) -> list[str]:
+                return [
+                    f"geometry {geometry} "
+                    + ("singleton" if singleton else "batch-dynamic")
+                    for geometry, singleton in frames
+                ]
+
+            raise ValueError(
+                f"{self.arm} encoder warm-up compiled frames {names(compiled)}, "
+                f"expected {names(expected)} (one singleton frame per geometry, "
+                "plus one batch-dynamic frame when max_num_seqs is at least 2); "
+                "torch.compile may be disabled (TORCHDYNAMO_DISABLE or "
+                "TORCH_COMPILE_DISABLE), which the compiled encoder arms do not "
+                "support: select encoder_execution_arm eager-graphed"
+            )
 
     def _seed_graph_entry(
         self, entry: _EncoderGraphEntry, *, variant: str = "full"
@@ -1468,13 +1467,17 @@ class ResolvedEncoderExecution:
             entry.wrapper.graph_pool = self._capture_graph_pool
         return entry
 
+    # @spec REG-MEM-030
     def _graph_bank(self, cell: tuple[int, int]) -> _EncoderGraphEntry | None:
-        """Return the staged largest-population entry of this cell's geometry."""
+        """Return the staged largest-population entry of this cell's geometry.
+        Entries are matched by their own ``(geometry, count)`` key, not the
+        dictionary key, which ``graph_key`` wraps in the batch-invariant mode
+        tag, so the bank is shared with the mode on or off."""
         bank = max(
             (
                 entry
-                for key, entry in self._pending_graph_entries.items()
-                if key[0] == cell[0]
+                for entry in self._pending_graph_entries.values()
+                if entry.key[0] == cell[0]
             ),
             key=lambda entry: entry.key[1],
             default=None,
@@ -1584,7 +1587,7 @@ class ResolvedEncoderExecution:
         # and capture into the shared graph pool proceeds from the largest.
         cells = tuple(
             sorted(
-                (cell for cell in cells if cell not in self._chunk_graph_cells),
+                cells,
                 key=lambda cell: cell[1],
                 reverse=True,
             )
@@ -1766,7 +1769,8 @@ class ResolvedEncoderExecution:
             _copy_cache_storage_(caller_storage, entry.cache_storage())
             return entry.raw.clone(), entry.conditioned.clone()
 
-    def _replay_bucketed_graph_entry(
+    # @spec REG-MEM-032, REG-MEM-034
+    def _replay_padded_graph_entry(
         self,
         *,
         signature: EncoderSignature,
@@ -1779,7 +1783,10 @@ class ResolvedEncoderExecution:
         prompt_index: torch.Tensor,
         mel_lengths: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Replay one captured tier from a validated live row prefix."""
+        """Replay the entry of capture size ``tier`` for a validated bucket of
+        ``live`` rows: the bucket's rows in rows ``0..live-1``, masked rows
+        after them; only the bucket's rows leave the entry. A replay failure
+        propagates and keeps the domain, as the exact path's does."""
         normalized = _bucketed_encoder_signature(signature, live=live, tier=tier)
         matches = [
             entry
@@ -1787,11 +1794,53 @@ class ResolvedEncoderExecution:
             if entry.signature == normalized
         ]
         if len(matches) != 1:
-            raise ValueError("bucketed encoder signature has no unique captured graph")
+            raise ValueError("padded encoder signature has no unique captured graph")
         entry = matches[0]
-        if entry.key[1] != tier or type(caches) is not type(entry.caches):
+        if entry.key[1] != tier:
+            raise ValueError(
+                f"padded encoder graph has capture size {entry.key[1]}, "
+                f"expected {tier} for a bucket of {live} rows"
+            )
+        runtime = self._graph_runtime
+        if runtime is None:
+            raise ValueError("graphed encoder runtime authority is unavailable")
+        return self._stage_padded_and_call(
+            entry,
+            live=live,
+            mel=mel,
+            caches=caches,
+            out_offsets=out_offsets,
+            out_lengths=out_lengths,
+            prompt_index=prompt_index,
+            mel_lengths=mel_lengths,
+            mode=runtime.graph_mode,
+        )
+
+    # @spec REG-MEM-031
+    def _stage_padded_and_call(
+        self,
+        entry: _EncoderGraphEntry,
+        *,
+        live: int,
+        mel: torch.Tensor,
+        caches: EncoderCaches,
+        out_offsets: torch.Tensor,
+        out_lengths: torch.Tensor,
+        prompt_index: torch.Tensor,
+        mel_lengths: torch.Tensor | None,
+        mode: Any,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Stage a validated bucket of ``live`` rows into ``entry``'s storage,
+        rows ``0..live-1``, with masked rows after them; run the entry's
+        wrapper in ``mode`` (the graph mode replays, the served padded path;
+        the eager mode runs the uncaptured transition over the same storage, a
+        transaction-graph chunk cell's nested encoder); and copy back and
+        return only the bucket's rows. A failure propagates and keeps the
+        domain, as the exact path's does."""
+        tier = entry.key[1]
+        if type(caches) is not type(entry.caches):
             raise TypeError(
-                "bucketed encoder cache adapter differs from its captured graph"
+                "padded encoder cache adapter differs from its captured graph"
             )
         caller_storage = _cache_storage(caches)
         if (
@@ -1799,7 +1848,7 @@ class ResolvedEncoderExecution:
             != entry.storage_signature
         ):
             raise ValueError(
-                "bucketed encoder cache storage differs from its captured graph"
+                "padded encoder cache storage differs from its captured graph"
             )
         graph_storage = entry.cache_storage()
         copies = tuple(
@@ -1811,27 +1860,27 @@ class ResolvedEncoderExecution:
                 destination_family, source_family, strict=True
             )
         )
-        runtime = self._graph_runtime
-        if runtime is None:
-            raise ValueError("graphed encoder runtime authority is unavailable")
         controls = [
             (entry.mel, mel),
             (entry.out_offsets, out_offsets),
             (entry.out_lengths, out_lengths),
             (entry.prompt_index, prompt_index),
         ]
-        if entry.mel_lengths is not None and mel_lengths is not None:
-            controls.append((entry.mel_lengths, mel_lengths))
         with phase("port.encode.stage_in"):
+            # Masked rows: zero mel, caches (valid 0), output offsets and
+            # lengths and prompt index, written on every replay so no row
+            # depends on an earlier step; any finite value would do, since
+            # the graph has no value-dependent control flow and every encoder
+            # operation is row-local.
             for destination, source in (*controls, *copies):
                 destination[live:].zero_()
                 destination[:live].copy_(source)
-        try:
-            with phase("port.encode.replay"):
-                self._call_graph_entry(entry, mode=runtime.graph_mode)
-        except Exception:
-            self._discard()
-            raise
+            if entry.mel_lengths is not None and mel_lengths is not None:
+                # A masked row reads the full mel width, as the full seed does.
+                entry.mel_lengths[live:].fill_(int(entry.mel.shape[-1]))
+                entry.mel_lengths[:live].copy_(mel_lengths)
+        with phase("port.encode.replay"):
+            self._call_graph_entry(entry, mode=mode)
         with phase("port.encode.stage_out"):
             for source, destination in copies:
                 destination[:live].copy_(source[:live])
@@ -1853,15 +1902,9 @@ class ResolvedEncoderExecution:
             receipt["captured_keys"] = [
                 list(key) for key in sorted(self._graph_entries)
             ]
-        if self._chunk_graph_cells:
-            receipt["chunk_graph_keys"] = [
-                list(cell) for cell in sorted(self._chunk_graph_entries)
-            ]
-            receipt["reserved_chunk_graph_keys"] = [
-                list(cell) for cell in sorted(self._chunk_graph_cells)
-            ]
-        if self._population_bucketing:
-            receipt["population_bucketing"] = "powers_of_two_plus_exact_cap"
+        if self.arm in _GRAPHED_ARMS:
+            receipt["encoder_capture_sizes"] = self.capture_sizes_mode
+            receipt["capture_sizes"] = list(self.warmup_populations)
         if self._memory_diagnostics:
             receipt["memory_diagnostics"] = list(self._memory_diagnostics)
         if (
@@ -1913,6 +1956,61 @@ def execute_encoder_transition(
     return encoded, conditioned
 
 
+def _compile_reading(read: Callable[[], Any]) -> str:
+    """One attribution reading on one line, or ``"unavailable"`` where this
+    torch lacks it."""
+    try:
+        value = read()
+    except Exception:
+        return "unavailable"
+    text = value if isinstance(value, str) else repr(value)
+    return " | ".join(part.strip() for part in text.splitlines() if part.strip())
+
+
+def _cache_counters(group: str) -> Any:
+    """The cache hit and miss entries of one ``torch._dynamo.utils.counters``
+    group."""
+    from torch._dynamo.utils import counters
+
+    return {
+        name: count
+        for name, count in counters[group].items()
+        if "hit" in name or "miss" in name
+    }
+
+
+def _log_compile_attribution(execution: ResolvedEncoderExecution) -> None:
+    """One INFO line, once a compiled arm's warm-up has compiled and sealed
+    its frames, attributing the cold compile time. Only compiled arms call
+    it; each reading falls back to ``"unavailable"``."""
+    try:
+        frames = [
+            {
+                "geometry": geometry,
+                "frame": "singleton" if singleton else "batch-dynamic",
+                "seconds": round(seconds, 3),
+            }
+            for geometry, singleton, seconds in execution._compiled_frames
+        ]
+        logger.info(
+            "Nemotron compiled encoder (%s) compile attribution: frames=%s; "
+            "compile_times=%s; inductor cache=%s; aot_autograd cache=%s; "
+            "generated_kernel_count=%s; compile_threads=%s",
+            execution.arm,
+            frames,
+            _compile_reading(
+                lambda: torch._dynamo.utils.compile_times(repr="str")
+            ),
+            _compile_reading(lambda: _cache_counters("inductor")),
+            _compile_reading(lambda: _cache_counters("aot_autograd")),
+            _compile_reading(lambda: torch._inductor.metrics.generated_kernel_count),
+            _compile_reading(lambda: torch._inductor.config.compile_threads),
+        )
+    except Exception:
+        # Diagnostics never fail startup.
+        logger.info("Nemotron compiled encoder compile attribution unavailable")
+
+
 # @spec PORT-PERF-009, PORT-PERF-010, PORT-PERF-011, PORT-PREC-029
 def build_encoder_execution(
     core: NemotronASRCore,
@@ -1926,16 +2024,22 @@ def build_encoder_execution(
     """Resolve the analysis-only encoder execution arm at startup.
 
     ``eager`` is the compatibility baseline when the field is absent.
-    ``compiled-static`` uses a full, static graph and deliberately has no
-    eager fallback: a graph break or compilation failure invalidates that
-    experimental arm. ``dynamic=False`` may cache multiple exact-shape
-    specializations; batch-invariant mode marks only population axes and
-    permits one singleton and one bounded dynamic frame per geometry.
-    The profiling warmup must cover the measured shapes.
+    ``compiled-static`` uses a full graph and deliberately has no eager
+    fallback: a graph break or compilation failure invalidates that arm.
+    With batch-invariant mode on or off, the compile marks only population
+    axes dynamic and permits exactly one singleton frame per geometry plus,
+    when ``maximum_population`` is at least 2, one bounded dynamic frame (2
+    to ``maximum_population`` rows); a further variant fails, and sealing
+    fails on any other inventory. Warm-up compiles the frames, before any
+    capture.
     ``dense-graphed`` retains that compiler domain and then explicitly captures
-    every exact geometry/population transition through the platform graph seam.
+    each geometry/size transition through the platform graph seam.
     ``eager-graphed`` captures the uncompiled transition, including its native
-    learned position projections, for every exact population without padding.
+    learned position projections. Both graphed arms capture at the encoder
+    capture sizes ``encoder_capture_sizes`` selects (``"vllm"``, the default,
+    or ``"exact"``), and a served bucket of ``n`` rows replays the smallest
+    size that holds it with masked pad rows; ``compiled-static`` warms every
+    count from 1 to ``maximum_population``.
     """
     if (
         isinstance(maximum_population, bool)
@@ -1956,6 +2060,11 @@ def build_encoder_execution(
             f"unknown encoder_execution_arm {arm!r} "
             "(known: ['compiled-static', 'dense-graphed', 'eager', 'eager-graphed'])"
         )
+    # @spec REG-VAL-009: every arm refuses what the configuration hook
+    # refuses, so a configuration built without the hook fails here.
+    capture_errors = capture_size_errors(hf_config)
+    if capture_errors:
+        raise ValueError("; ".join(capture_errors))
 
     def transition(
         mel: torch.Tensor,
@@ -2015,155 +2124,172 @@ def build_encoder_execution(
     )
     geometry_shape_by_id = dict(zip(geometries, geometry_shapes, strict=True))
     t_cap = max(shape.out_width + history_frames for shape in geometry_shapes)
-    population_bucketing = getattr(hf_config, "encoder_population_bucketing", False)
-    if not isinstance(population_bucketing, bool):
-        raise ValueError("encoder_population_bucketing must be boolean")
-    if population_bucketing and arm != "dense-graphed":
-        raise ValueError(
-            "encoder_population_bucketing requires dense-graphed execution"
-        )
-    populations = (
-        _population_capture_tiers(maximum_population)
-        if population_bucketing
-        else tuple(range(1, maximum_population + 1))
-    )
-    specialization_budget = len(geometries) * len(populations)
+    # @spec REG-MEM-030: the graphed arms warm, stage and capture at the
+    # encoder capture sizes.
+    capture_sizes_mode = served_mode(hf_config) if arm in _GRAPHED_ARMS else "exact"
+    populations = encoder_capture_sizes(maximum_population, capture_sizes_mode)
     run_transition = transition
     if arm in _COMPILED_ARMS:
-        if not execution_mode(core).enabled:
-            run_transition = torch.compile(
-                transition,
-                fullgraph=True,
-                dynamic=False,
-                options={"triton.cudagraphs": False},
-            )
-        else:
-            from torch._dynamo.backends.registry import lookup_backend
-            from torch._dynamo.eval_frame import _debug_get_cache_entry_list
-            from torch.compiler import config as compiler_config
+        # Batch-invariant mode on or off, the compiled arms compile per
+        # geometry a singleton frame and, when ``maximum_population`` is at
+        # least 2, one frame whose population axes are dynamic from 2 to
+        # ``maximum_population``. A graphed arm captures every encoder
+        # capture size from those frames.
+        batch_invariant = execution_mode(core).enabled
+        from torch._dynamo.backends.registry import lookup_backend
+        from torch._dynamo.eval_frame import _debug_get_cache_entry_list
+        from torch.compiler import config as compiler_config
 
-            region_budget = 2 * len(geometries)
-            frame_counts: dict[tuple[int, bool], int] = {}
-            compiling_class: tuple[int, bool] | None = None
-            inductor = lookup_backend("inductor")
+        region_budget = 2 * len(geometries)
+        frame_counts: dict[tuple[int, bool], int] = {}
+        compiling_class: tuple[int, bool] | None = None
+        inductor = lookup_backend("inductor")
 
-            def counted_backend(graph: Any, inputs: Any, **kwargs: Any) -> Any:
-                if compiling_class is None or execution._sealed:
-                    raise RuntimeError(
-                        "encoder compiler frame requested outside warmup"
-                    )
-                if frame_counts.get(compiling_class, 0):
-                    raise RuntimeError(
-                        "extra encoder compiler variant for geometry/class "
-                        f"{compiling_class}"
-                    )
-                # Callable backends receive options directly; unlike the
-                # named Inductor backend they do not get its config wrapper.
-                options = kwargs.pop("options", {})
-                # AOT/FX cache hits can import guards from a narrower marked
-                # range (e.g. B<=64 into a B<=128 region). Preserve caching,
-                # but bind artifacts to this region's population bounds.
-                cache_tag = (
-                    f"{compiler_config.cache_key_tag}"
-                    f"|nemotron-bi-population:2:{maximum_population}"
+        def counted_backend(graph: Any, inputs: Any, **kwargs: Any) -> Any:
+            if compiling_class is None or execution._sealed:
+                raise RuntimeError(
+                    "encoder compiler frame requested outside warmup"
                 )
-                with (
-                    torch._inductor.config.patch(options),
-                    compiler_config.patch(cache_key_tag=cache_tag),
-                ):
-                    result = inductor(graph, inputs, **kwargs)
-                frame_counts[compiling_class] = 1
-                return result
-
-            compiled = torch.compile(
-                transition,
-                backend=counted_backend,
-                fullgraph=True,
-                dynamic=False,
-                # PORT-PREC-026: retain eager ATen pointwise semantics between
-                # the opaque reductions/GEMMs. Cast emulation alone can elide
-                # the mel FP32->FP16->FP32 round trip; fused SiLU/GLU, division
-                # and residuals can also change eager rounding. Selective
-                # decomposition plus ATen lowering keeps those boundaries in
-                # the full compiled graph, including its dynamic B frame.
-                # Outer CUDA capture still records the launches. This trades
-                # pointwise fusion/storage savings for exact eager numerics.
-                options={
-                    "triton.cudagraphs": False,
-                    "selective_decompose": True,
-                    "fallback_by_default": True,
-                },
+            if frame_counts.get(compiling_class, 0):
+                raise RuntimeError(
+                    "extra encoder compiler variant for geometry/class "
+                    f"{compiling_class}"
+                )
+            # Callable backends receive options directly; unlike the
+            # named Inductor backend they do not get its config wrapper.
+            options = kwargs.pop("options", {})
+            # AOT/FX cache hits can import guards from a narrower marked
+            # range (e.g. B<=64 into a B<=128 region). Preserve caching,
+            # but bind artifacts to this region's population bounds.
+            cache_tag = (
+                f"{compiler_config.cache_key_tag}"
+                f"|{population_tag}:2:{maximum_population}"
             )
+            with (
+                torch._inductor.config.patch(options),
+                compiler_config.patch(cache_key_tag=cache_tag),
+            ):
+                result = inductor(graph, inputs, **kwargs)
+            frame_counts[compiling_class] = 1
+            return result
 
-            def dynamic_transition(
-                mel: torch.Tensor,
-                caches: EncoderCaches,
-                out_offsets: torch.Tensor,
-                out_lengths: torch.Tensor,
-                out_width: int,
-                prompt_index: torch.Tensor,
-                mel_lengths: torch.Tensor | None = None,
-            ) -> tuple[torch.Tensor, torch.Tensor]:
-                nonlocal compiling_class
-                # This guard also covers fresh graph-owned scratch, bypassing
-                # the public admission wrapper during staging and capture.
-                if mel.shape[0] >= 2:
-                    axes = [
-                        (tensor, 0)
-                        for tensor in (mel, out_offsets, out_lengths, prompt_index)
-                    ]
-                    if mel_lengths is not None:
-                        axes.append((mel_lengths, 0))
-                    if isinstance(caches.channel, torch.Tensor):
-                        axes.extend(
-                            ((caches.channel, 1), (caches.time, 1), (caches.valid, 0))
-                        )
-                    else:
-                        axes.extend(
-                            (tensor, 0)
-                            for family in _cache_storage(caches)
-                            for tensor in family
-                        )
-                    for tensor, axis in axes:
-                        torch._dynamo.mark_dynamic(
-                            tensor, axis, min=2, max=maximum_population
-                        )
-                with _COMPILER_BUDGET_LOCK:
-                    previous_class = compiling_class
-                    cell = execution._active_cell
-                    compiling_class = (
-                        None if cell is None else (cell[0], mel.shape[0] == 1)
+        if batch_invariant:
+            population_tag = "nemotron-bi-population"
+            # PORT-PREC-026: retain eager ATen pointwise semantics between
+            # the opaque reductions/GEMMs. Cast emulation alone can elide
+            # the mel FP32->FP16->FP32 round trip; fused SiLU/GLU, division
+            # and residuals can also change eager rounding. Selective
+            # decomposition plus ATen lowering keeps those boundaries in
+            # the full compiled graph, including its dynamic B frame.
+            # Outer CUDA capture still records the launches. This trades
+            # pointwise fusion/storage savings for exact eager numerics.
+            compile_options = {
+                "triton.cudagraphs": False,
+                "selective_decompose": True,
+                "fallback_by_default": True,
+            }
+        else:
+            # Outside batch-invariant mode Inductor keeps its default
+            # fusion; the startup check compares each captured graph with
+            # the compiled frame it captures (_capture_graph_entry).
+            population_tag = "nemotron-population"
+            compile_options = {"triton.cudagraphs": False}
+        compiled = torch.compile(
+            transition,
+            backend=counted_backend,
+            fullgraph=True,
+            dynamic=False,
+            options=compile_options,
+        )
+
+        def dynamic_transition(
+            mel: torch.Tensor,
+            caches: EncoderCaches,
+            out_offsets: torch.Tensor,
+            out_lengths: torch.Tensor,
+            out_width: int,
+            prompt_index: torch.Tensor,
+            mel_lengths: torch.Tensor | None = None,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            nonlocal compiling_class
+            # This guard also covers fresh graph-owned scratch, bypassing
+            # the public admission wrapper during staging and capture.
+            if mel.shape[0] >= 2:
+                axes = [
+                    (tensor, 0)
+                    for tensor in (mel, out_offsets, out_lengths, prompt_index)
+                ]
+                if mel_lengths is not None:
+                    axes.append((mel_lengths, 0))
+                if isinstance(caches.channel, torch.Tensor):
+                    axes.extend(
+                        ((caches.channel, 1), (caches.time, 1), (caches.valid, 0))
                     )
-                    try:
-                        entries = len(_debug_get_cache_entry_list(transition))
-                        with (
-                            _compiler_specialization_budget(
-                                region_budget, exact=True, entries_taken=entries
-                            ),
-                            torch._dynamo.config.patch(error_on_recompile=True)
-                            if execution._sealed
-                            else nullcontext(),
+                else:
+                    axes.extend(
+                        (tensor, 0)
+                        for family in _cache_storage(caches)
+                        for tensor in family
+                    )
+                for tensor, axis in axes:
+                    torch._dynamo.mark_dynamic(
+                        tensor, axis, min=2, max=maximum_population
+                    )
+            with _COMPILER_BUDGET_LOCK:
+                previous_class = compiling_class
+                cell = execution._active_cell
+                compiling_class = (
+                    None if cell is None else (cell[0], mel.shape[0] == 1)
+                )
+                try:
+                    # Entries of other bindings in this process share the
+                    # code object's limit; this binding's own frames do not
+                    # widen it.
+                    entries = len(_debug_get_cache_entry_list(transition)) - sum(
+                        frame_counts.values()
+                    )
+                    with (
+                        _compiler_specialization_budget(
+                            region_budget, exact=True, entries_taken=max(entries, 0)
+                        ),
+                        torch._dynamo.config.patch(error_on_recompile=True)
+                        if execution._sealed
+                        else nullcontext(),
+                    ):
+                        frames_before = sum(frame_counts.values())
+                        started = time.perf_counter()
+                        result = compiled(
+                            mel,
+                            caches,
+                            out_offsets,
+                            out_lengths,
+                            out_width,
+                            prompt_index,
+                            mel_lengths,
+                        )
+                        if (
+                            compiling_class is not None
+                            and sum(frame_counts.values()) > frames_before
                         ):
-                            return compiled(
-                                mel,
-                                caches,
-                                out_offsets,
-                                out_lengths,
-                                out_width,
-                                prompt_index,
-                                mel_lengths,
+                            execution._compiled_frames.append(
+                                (
+                                    compiling_class[0],
+                                    compiling_class[1],
+                                    time.perf_counter() - started,
+                                )
                             )
-                    finally:
-                        compiling_class = previous_class
+                        return result
+                finally:
+                    compiling_class = previous_class
 
-            run_transition = dynamic_transition
+        run_transition = dynamic_transition
     execution = ResolvedEncoderExecution(
         arm=arm,
         transition=transition,
         _batch_invariant_mode=execution_mode(core),
         warmup_geometries=geometries,
         warmup_populations=populations,
-        _population_bucketing=population_bucketing,
+        capture_sizes_mode=capture_sizes_mode,
         t_cap=t_cap,
         _history_frames=history_frames,
         _geometry_shapes=geometry_shape_by_id,
@@ -2207,25 +2333,24 @@ def build_encoder_execution(
             raise ValueError(
                 "encoder graph staging cell differs from active transition cell"
             )
-        bucketed_replay = (
+        served_graph_call = (
             execution._sealed
-            and execution._population_bucketing
+            and execution.arm in _GRAPHED_ARMS
             and active_cell is None
             and staging_cell is None
         )
         replay_tier = population
         replay_signature = signature
-        if bucketed_replay:
-            # A served underfilled bucket is a live prefix of one declared
-            # capture tier. Normalize before the exact-population and
-            # signature gates, which remain strict for every startup,
-            # profile, capture, and non-bucketed invocation.
-            replay_tier = _capture_tier(
-                live=population, tiers=execution.warmup_populations
-            )
-            replay_signature = _bucketed_encoder_signature(
-                signature, live=population, tier=replay_tier
-            )
+        if served_graph_call:
+            # A served bucket replays the smallest capture size that holds it
+            # (REG-MEM-031). A bucket below that size is a live prefix of it:
+            # normalize before the signature gate, which stays strict for
+            # every startup, profile, capture and exact-size invocation.
+            replay_tier = capture_size_for(population, execution.warmup_populations)
+            if replay_tier != population:
+                replay_signature = _bucketed_encoder_signature(
+                    signature, live=population, tier=replay_tier
+                )
         elif population not in execution.warmup_populations:
             raise ValueError(f"{arm} encoder population {population} was not declared")
         required = int(out_width) + execution._history_frames
@@ -2291,8 +2416,8 @@ def build_encoder_execution(
                         mel_lengths,
                     )
                 else:
-                    if bucketed_replay:
-                        result = execution._replay_bucketed_graph_entry(
+                    if replay_tier != population:
+                        result = execution._replay_padded_graph_entry(
                             signature=signature,
                             live=population,
                             tier=replay_tier,
@@ -2342,20 +2467,17 @@ def build_encoder_execution(
                 mel_lengths,
                 runner_device=execution._runner_device,
             )
-            with (
-                _compiler_specialization_budget(specialization_budget)
-                if arm in _COMPILED_ARMS and not execution._batch_invariant_mode.enabled
-                else nullcontext()
-            ):
-                result = run_transition(
-                    mel,
-                    caches,
-                    out_offsets,
-                    out_lengths,
-                    out_width,
-                    prompt_index,
-                    mel_lengths,
-                )
+            # A compiled arm's frames are counted and budgeted inside
+            # ``dynamic_transition``.
+            result = run_transition(
+                mel,
+                caches,
+                out_offsets,
+                out_lengths,
+                out_width,
+                prompt_index,
+                mel_lengths,
+            )
         execution._invocations += 1
         execution._last_signature = signature
         return result

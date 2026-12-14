@@ -1,41 +1,34 @@
 # SPDX-License-Identifier: Apache-2.0
 """``vllm.general_plugins`` entry point.
 
-``register`` checks the client calls the plugin uses, then registers the
-streaming architecture, its model-configuration hook, the card parser and the
-tokenizer mode. It does not import the model module, initialize a device or
-load weights, so a process that has not initialized CUDA can still load the
-plugin. The model adapter's own dependencies are checked when the model class
-module is imported (``engine_flags.check_adapter_dependencies``).
+``register`` checks that the vLLM build carries the state-layer surface the
+model uses (``_require_core``), then registers the streaming architecture, its
+model-configuration hook, the card parser and the tokenizer mode. It does not
+import a model class module, initialize a device or load weights, so a
+process that has not initialized CUDA can still load the plugin. The model
+adapter's own dependencies are checked when the model class module is
+imported (``engine_flags.check_adapter_dependencies``).
 """
 
 from __future__ import annotations
 
-import inspect
 
+# @spec REG-002
+def _require_core() -> None:
+    """Refuse a vLLM build without RFC 1's state layer and vllm#67583's
+    model-state hooks, naming every missing item, before any registry
+    changes (``engine_flags.CORE_CHECK_DEPENDENCIES``). No client call is checked:
+    on the target core ``AsyncLLM.generate`` admits a persistent-state
+    stream without an admission argument, and the session factory checks its
+    own calls."""
+    from vllm_nemotron_asr_streaming.engine_flags import missing_core_items
 
-def _require_client_path() -> None:
-    """Fail plugin load when the RFC 1 stream-admission client calls are absent."""
-    from vllm.v1.engine.async_llm import AsyncLLM
-
-    missing: list[str] = []
-    generate = getattr(AsyncLLM, "generate", None)
-    try:
-        has_admission = (
-            generate is not None
-            and "stream_admission" in inspect.signature(generate).parameters
-        )
-    except (TypeError, ValueError):
-        has_admission = False
-    if not has_admission:
-        missing.append("AsyncLLM.generate(stream_admission=...)")
-    if not hasattr(AsyncLLM, "wait_stream_retired"):
-        missing.append("AsyncLLM.wait_stream_retired")
+    missing = missing_core_items()
     if missing:
         raise RuntimeError(
-            "vllm-nemotron-asr-streaming requires a vLLM build with RFC 1 "
-            "stream admission (vllm#67375 on #67374); "
-            "this build lacks " + ", ".join(missing)
+            "vllm-nemotron-asr-streaming requires a vLLM build with RFC 1's "
+            "state layer and vllm#67583's model-state hooks; this build lacks "
+            + ", ".join(missing)
         )
 
 
@@ -46,7 +39,7 @@ def register() -> None:
     Safe to call more than once in one process. Never writes the offline
     architecture key or its configuration hook.
     """
-    _require_client_path()
+    _require_core()
 
     from vllm.model_executor.models import ModelRegistry
     from vllm.model_executor.models.config import MODELS_CONFIG_MAP
