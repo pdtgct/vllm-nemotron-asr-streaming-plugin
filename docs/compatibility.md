@@ -61,6 +61,7 @@ otherwise. Rows marked Target await a later run.
 | --- | --- | --- |
 | gRPC `Recognize` | Measured | Transcripts equal core's whole-file route at matched `en-US` settings on eight AMI clips ([evidence](evidence.md#tier-1-and-the-stage-2-recognize-round-on-plugin-5f1ca15)) |
 | gRPC `StreamingRecognize`, final transcript | Measured | Same record; eight paced sessions |
+| `Recognize` with endpointing | Differs | On input-driven cores the frontend serves `Recognize` through the streaming path and refuses any non-zero `endpointing_config` field. The 2026-12-13 NIM run did not send `Recognize` with endpointing, so the NIM's behaviour there is unmeasured |
 | Interim cadence | In the port | One interim per 160 ms unit once an utterance has text, changed or not, as the NIM sends |
 | Leading space on later finals | In the port | Finals after a stream's first begin with a space, so finals concatenate into the stream transcript, as the NIM sends. A per-stream session option, `leading_space`, default on |
 | Session factory conformance | Measured | Frontend seam conformance suite `v0.4.0b4`, 76 passed ([evidence](evidence.md#tier-1-and-the-stage-2-recognize-round-on-plugin-5f1ca15)) |
@@ -73,7 +74,7 @@ otherwise. Rows marked Target await a later run.
 | `stability` on interim results | In the port | Unset (0.0 on the wire), as the NIM sends |
 | Punctuation cleanup | In the port | The frontend turns it on. It removes leading punctuation and collapses a run of punctuation labels, including a run separated by a space, within one utterance. With `enable_automatic_punctuation` false (the proto default), marks are removed and text is lowercased, as the NIM does |
 | Whitespace before a punctuation mark | Target | Transcript text keeps the tokenizer's spacing; words drop the space. The 2026-12-13 run emitted no such pattern |
-| Endpointing parameters | In the port | `stop_history` is rounded to 80 ms frames; above 5120 ms it is refused. `stop_threshold`, `start_history`, `start_threshold`, `stop_history_eou` and `stop_threshold_eou` are accepted and ignored, as the NIM does |
+| Endpointing parameters | In the port | `stop_history` is rounded to the nearest 80 ms frame, halves up; from 5160 ms (more than 64 frames) it is refused. A negative or fractional value is refused. `stop_threshold`, `start_history`, `start_threshold`, `stop_history_eou` and `stop_threshold_eou` are accepted and ignored, as the NIM does |
 | Riva Realtime WebSocket (`/plugins/riva/v1/realtime?intent=transcription`) | Not measured | Follows the NIM Realtime reference only. No stage 2 record exists ([manual](manual.md#limits-and-the-support-boundary)) |
 | Realtime `commit` | In the port | The NIM transcribes only after the first `input_audio_buffer.commit`; the frontend holds audio until then (30 s bound). Per-utterance `completed` events, then one cumulative `completed` with `is_last_result` |
 
