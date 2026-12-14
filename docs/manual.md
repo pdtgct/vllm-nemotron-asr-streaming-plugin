@@ -1131,9 +1131,11 @@ which only a client that bypasses the plugin's packer and processor can send.
     as that fraction of the window's acoustic-model output having non-blank tokens, says the decoder
     is then reset, and gives no value for either field. This detector reads the condition as a blank
     fraction and uses 0.98: both the reading and the value come from measured behaviour of the
-    public Speech NIM, whose finals the harness experiment `experiments/2026-12-13-t6-nim-blackbox`
-    (`replay/rev12_replay.py`) matches on 43 of 63 separating runs with them and the counted labels
-    below (42 when every label counts), where 0.5 mispredicts.
+    public Speech NIM. With that reading and value and every label counted, the harness experiment
+    `experiments/2026-12-13-t6-nim-blackbox` (`replay/rev12_replay.py`) matches the NIM's finals on
+    42 of 63 separating runs; with the counted labels below, its detector matches 43 (the utterance
+    finals design, revision 12.2, E34, measured in the harness's
+    `experiments/2026-12-14-e2e-utterance-finals-a40/analysis/rev12-2/`); 0.5 mispredicts.
     On firing this plugin resets only the detector's window state (`hist`, `seen`, `has_label`),
     never the decoder or encoder state; the final-tail rule is also this plugin's choice. A Riva
     `stop_history` in milliseconds maps to the nearest whole 80 ms

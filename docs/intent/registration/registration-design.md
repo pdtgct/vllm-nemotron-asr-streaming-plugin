@@ -1414,9 +1414,11 @@ repository) defines, for `EndpointingConfig`, a window of `stop_history` millise
 `stop_threshold`; its comment states the end-of-utterance condition as that fraction of the window's
 acoustic-model output having non-blank tokens, says the decoder is then reset, and gives no value
 for either field. This detector reads the condition as a blank fraction and uses 0.98: both the
-reading and the value come from measured behaviour of the public Speech NIM, whose finals the
-harness experiment `experiments/2026-12-13-t6-nim-blackbox` (`replay/rev12_replay.py`) matches on 43
-of 63 separating runs with them and the counted labels below (42 when every label counts), where 0.5
+reading and the value come from measured behaviour of the public Speech NIM. With that reading and
+value and every label counted, the harness experiment `experiments/2026-12-13-t6-nim-blackbox`
+(`replay/rev12_replay.py`) matches the NIM's finals on 42 of 63 separating runs; with the counted
+labels below, its detector matches 43 (the utterance finals design, revision 12.2, E34, measured in
+the harness's `experiments/2026-12-14-e2e-utterance-finals-a40/analysis/rev12-2/`); 0.5
 mispredicts. On firing this plugin resets only the
 detector's window state (`hist`, `seen`, `has_label`), never the decoder or encoder state; the
 final-tail rule is also this plugin's choice. The
@@ -1431,8 +1433,9 @@ does not skip (no leading `▁`), minus the apostrophe. A punctuation label is a
 leading `▁` removed, consists of one or more marks of the set (`...` is one); an opening mark is
 `¿`, `¡` or a character of Unicode category Ps or Pi. The public Speech NIM's sentence mark does
 not delay its end of utterance, and with these labels blank the window rule matches one more
-separating run of the harness replay (43 of 63) and loses none. The model builds the per-ID table
-once per vocabulary when it is constructed: it reads the served tokenizer's `tokenizer.json` (the
+separating run of the harness replay (43 of 63, the utterance finals design, revision 12.2, E34) and
+loses none. The model builds the per-ID table
+once per vocabulary when it is constructed (REG-STATE-025): it reads the served tokenizer's `tokenizer.json` (the
 tokenizer path and revision of the model configuration, through `transformers.utils.cached_file`
 and the `tokenizers` library, no vLLM symbol), refuses a tokenizer without that file or with fewer
 than `blank` pieces, and keeps the table as a non-persistent `bool` buffer over every ID the decode
