@@ -8,7 +8,12 @@ one ``PrecisionPolicy``; no call site hardcodes a dtype. The policy's
 identifier is a content hash over the per-tensor-class mapping and the
 cuDNN FP32 precision value (PORT-PREC-034), and keys golden/run
 provenance and parity tolerances in the evaluation harness, so the hash
-scheme here must stay byte-compatible with it.
+scheme here must stay byte-compatible with it. This is identity schema 2,
+from v0.2.0rc2: an identity is preserved within one schema, and rc2 is the
+migration boundary (PORT-PREC-013, PORT-PREC-019, PORT-PREC-034). Schema 1,
+the mapping alone, remains the identity of the CPU oracle goldens; a
+consumer that holds both kinds compares full content hashes and never a
+served identity with a golden's.
 
 Recurrent per-session state (predictor LSTM ``(h, c)``, depthwise-conv
 page) is an independent precision axis that defaults fp32 and is never
@@ -229,13 +234,13 @@ def resolve_precision_policy(hf_config: object) -> PrecisionPolicy:
     return _with_cudnn(base, cudnn_fp32_precision)
 
 
-_VARIANTS: dict[tuple[int, str], PrecisionPolicy] = {}
+_VARIANTS: dict[tuple[PrecisionPolicy, str], PrecisionPolicy] = {}
 
 
 def _with_cudnn(base: PrecisionPolicy, value: str) -> PrecisionPolicy:
     """One policy object per (named policy, value), so repeated resolution
     returns the same object."""
-    key = (id(base), value)
+    key = (base, value)
     variant = _VARIANTS.get(key)
     if variant is None:
         variant = _VARIANTS[key] = base.with_cudnn_fp32_precision(value)

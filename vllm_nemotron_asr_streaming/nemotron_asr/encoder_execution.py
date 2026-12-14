@@ -688,6 +688,9 @@ class ResolvedEncoderExecution:
         repr=False,
     )
     _core: Any | None = field(default=None, repr=False)
+    # The precision policy the receipt records, set for every arm; ``_core``
+    # stays unset on the eager float32 arm because it gates eager behaviour.
+    _policy: Any | None = field(default=None, repr=False)
     _runner_device: torch.device | None = field(default=None, repr=False)
     _invocations: int = 0
     _last_signature: EncoderSignature | None = None
@@ -1913,14 +1916,22 @@ class ResolvedEncoderExecution:
             receipt["capture_sizes"] = list(self.warmup_populations)
         if self._memory_diagnostics:
             receipt["memory_diagnostics"] = list(self._memory_diagnostics)
-        if self._core is not None:
-            # @spec PORT-PREC-034: every policy, with the effective cuDNN FP32
-            # precision settings read now.
-            receipt["precision_policy"] = self._core.policy.identifier
-            receipt["precision_policy_hash"] = self._core.policy.content_hash
-            for setting, value in cudnn_fp32_flags():
-                name = setting.removeprefix("torch.backends.").replace(".", "_")
-                receipt[name] = value
+        if self._policy is not None:
+            # @spec PORT-PREC-034: every policy and every arm, with the
+            # effective cuDNN FP32 precision settings read when the receipt
+            # is built. The model builds it on request after readiness, when
+            # post_warmup has compared both settings with their values at
+            # capture, so these are the values after compile, warm-up and
+            # capture.
+            receipt["precision_policy"] = self._policy.identifier
+            receipt["precision_policy_hash"] = self._policy.content_hash
+            flags = dict(cudnn_fp32_flags())
+            receipt["cudnn_conv_fp32_precision"] = flags[
+                "torch.backends.cudnn.conv.fp32_precision"
+            ]
+            receipt["cudnn_rnn_fp32_precision"] = flags[
+                "torch.backends.cudnn.rnn.fp32_precision"
+            ]
         return self._batch_invariant_mode.readiness_receipt(receipt)
 
 
@@ -2111,6 +2122,7 @@ def build_encoder_execution(
             transition=transition,
             _batch_invariant_mode=execution_mode(core),
             _core=core if policy.encoder_compute_override == "fp16" else None,
+            _policy=policy,
         )
     if arm in _GRAPHED_ARMS and vllm_config is None:
         raise ValueError("graphed encoder execution requires vllm_config")
@@ -2302,6 +2314,7 @@ def build_encoder_execution(
         _history_frames=history_frames,
         _geometry_shapes=geometry_shape_by_id,
         _core=core,
+        _policy=getattr(core, "policy", FP32_BRINGUP),
         _compiled_transition=run_transition,
         _vllm_config=vllm_config,
         _graph_runtime=(

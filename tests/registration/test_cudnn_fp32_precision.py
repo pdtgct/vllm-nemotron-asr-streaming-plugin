@@ -312,14 +312,17 @@ def _overrides(encoder: str, value: str | None) -> dict:
     return overrides
 
 
+@pytest.mark.parametrize("arm", ("eager", "eager-graphed"))
 @pytest.mark.parametrize("encoder", ENCODER_POLICIES)
 @pytest.mark.parametrize("value", VALUES)
 # @spec PORT-PREC-034
 def test_the_constructor_sets_reads_back_logs_and_records(
-    tmp_path, captured_logs, encoder, value
+    tmp_path, captured_logs, encoder, value, arm
 ):
     start = "tf32" if value == "ieee" else "ieee"
-    vllm_config = _vllm_config(tmp_path, _overrides(encoder, value))
+    vllm_config = _vllm_config(
+        tmp_path, {**_overrides(encoder, value), "encoder_execution_arm": arm}
+    )
     _set_flags(start, start)
     model = h.build_model(vllm_config)
     assert _flags() == (value, value)
