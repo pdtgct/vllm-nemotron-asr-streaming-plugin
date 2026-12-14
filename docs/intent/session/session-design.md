@@ -573,7 +573,9 @@ of its first label's `▁`, except while the stream has returned no closed repor
 stream's first final and its interims begin without it and the finals concatenate into the
 stream's transcript (SESS-SEG-012). With `False` every report loses all its leading spaces, and the
 finals no longer concatenate. A later segment that begins with a continuation piece, a Han
-character or a piece left by C-LEAD has no leading space. The session
+character or a piece left by C-LEAD has no leading space. With `punctuation_cleanup` the
+whitespace rules below apply first: W2's carry gives such a segment one leading space, and W3
+removes the leading space before a CJK first word. The session
 reads the tokenizer once at startup and classes each label (SESS-TOK-001): special (locale tags,
 `<unk>`), `▁`, punctuation (NeMo's model set: every Unicode P character except the apostrophe) or
 content, with CJK pieces marked. A tokenizer with byte-fallback pieces is refused, since one label
@@ -631,7 +633,26 @@ separator.
 punctuation (C-LEAD), and a run, a mark and the marks and `▁` labels directly after it up to the
 next content label, keeps one mark (C-RUN, the first unless `PUNCT_RUN_KEEP` says last) and all its
 `▁` labels, within the open segment only, so `, ▁ ¿ cómo` reads `, cómo` and a final is never
-revised. The black-box NIM run (T6 of the utterance finals design) settles the targets.
+revised. C-LEAD also removes every `▁` label before the last removed leading mark, so
+`? ▁ <es-US> ▁ ¿ P or` reads `Por`; a `▁` after it stays (`, ▁ no` reads ` no` after the first
+final). The black-box NIM run (T6 of the utterance finals design) settles the targets.
+
+**Whitespace (utterance finals design revision 12.2, A15).** With `punctuation_cleanup` the
+session builds each report's text in a fixed order (SESS-SEG-017), matching the NIM's observed
+texts: no run of two spaces, no final ending with a space, and no leading space before a CJK
+first word. W1 collapses every run of U+0020 to one, before the first final loses its leading
+space, so `▁ <en-US> ▁Hello` reads `Hello`. W2 drops a closed report's trailing `▁` labels from its
+text; when it drops any on a non-terminal close, it sets a carry, one flag per stream, and every
+report of the next segments with text begins with one U+0020 until a segment closes with text:
+`▁costs ▁`, a boundary, then `2 0` gives `costs` and ` 20`, and its interims ` 2`, ` 20`. The
+first-final rule, `leading_space=False` and W3 win over the carry. W3 removes the leading space
+before a Han, Hiragana or Katakana first word. The rules change text only; words, times and
+confidence are those of the labels, and an open report keeps its trailing space. With cleanup off
+the text keeps the tokenizer's spacing. A mark belongs to the segment open when its label arrives,
+and the session writes no mark that no label carries. With cleanup on, a mark that arrives after
+its sentence's end of utterance opens the next segment, where C-LEAD removes it, so a final
+without the NIM's closing mark is a known difference
+([manual](../../manual.md#transcript-differences-from-the-speech-nim)).
 
 ## Words
 
