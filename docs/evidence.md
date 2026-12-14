@@ -1103,12 +1103,22 @@ different batch compositions.
   `eager-graphed`). Every transcript text was equal in every server.
 - **With cuDNN convolutions and RNNs in IEEE FP32.** All 200 were equal at every chunk size, and
   median GPU time per step was about 4 to 9 % higher at 160 to 1120 ms.
+- **Label confidences.** A second A40 round ran the same pre-release build in IEEE FP32 (plugin
+  `83a24c9`, same core) and compared each utterance served among 31 and among 63 sessions with the
+  same utterance served alone. Every label id, frame and end-of-utterance label was equal on 200 of
+  200 at every chunk size. The largest confidence difference on an equal label was 4.87e-5 / 5.31e-5
+  (31 / 63 sessions) at 80 ms, 7.41e-5 / 4.30e-5 at 160 ms, 2.46e-4 / 2.47e-4 at 320 ms, 7.50e-5 /
+  6.62e-5 at 560 ms and 1.02e-4 / 3.19e-4 at 1120 ms. In TF32, an earlier A40 round (plugin
+  `9b35673`, core `dae15daae7a8e0190042cc8b937323d0eaa62add`) served 8 utterances and files up to 60 s in five request variants at
+  320 ms, together at concurrency 63 and alone: labels were equal on 75 of 80 rows, and the same
+  label in the same frame differed in confidence by up to 4.5e-3.
 - **Not covered.** One server per configuration and chunk size, two passes each. Batch invariance
   is checked only under `VLLM_BATCH_INVARIANT=1`, by final transcripts at 32, 8 and 1 sessions
   (REG-ENG-015; [Runner-mode matrix on the target core](#runner-mode-matrix-on-the-target-core)).
 
-Evidence: `pdtgct/nemotron-omni-port` branch `lab/plugin-d4-a40-20261213` at `9e14833` (driver
-`d4_driver.py`); the round's packet and analysis are not yet published.
+Evidence: `pdtgct/nemotron-omni-port` branch `lab/plugin-d4-a40-20261213` at `477d5a6` (driver
+`d4_driver.py`, analysis `experiments/2026-12-14-plugin-rc2-r2/analyze_r2.py`); the rounds' packets
+are not yet published.
 
 ## Default encoder arm on an A40
 
