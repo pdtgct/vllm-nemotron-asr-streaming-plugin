@@ -974,8 +974,7 @@ def stream_step(
 ) -> torch.Tensor:
     """One cached streaming encoder step (batch of sessions).
 
-    ``chunk_mel``: (B, feat, mel [+9-mel pre-encode context for
-    non-first chunks]). Advances the caches in place — numerically the
+    ``chunk_mel``: (B, feat, the pre-encode prefix + the chunk's mel). Advances the caches in place — numerically the
     cached form of the prefix computation the P3 probes proved
     golden-exact.
 

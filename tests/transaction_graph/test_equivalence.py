@@ -449,7 +449,7 @@ def chunk_rows_160(env):
         tx.final_tail(cont, 900, L),
         tx.final_tail(cont, 0, L),
         # A fresh final tail under one hop commits no mel frame: the zero-frame
-        # row TXG-EQ-009 needs (a continuing final commits at least seven).
+        # row TXG-EQ-009 needs (as does the empty continuing final above).
         tx.final_tail(env.accepted(("chunk", True)), 100, L),
     ]
     for fixture in rows:
@@ -474,7 +474,7 @@ def test_160_ms_chunk_targets(txn_env, monkeypatch):
     for j, fixture in enumerate(rows):
         if not bool(final[j]):
             seq = position_of(fixture)
-            assert int(targets[j]) == (8 * L + 1) + REGULAR_FRAMES * seq == 9 + 16 * seq
+            assert int(targets[j]) == REGULAR_FRAMES * (seq + 1) == 16 * (seq + 1)
 
 
 @pytest.mark.engine
@@ -494,7 +494,9 @@ def test_160_ms_final_tail_ignores_its_target(txn_env, monkeypatch):
 # @spec TXG-EQ-008
 def test_160_ms_mel_prefix_and_pre_encode_drop(txn_env, monkeypatch):
     from vllm_nemotron_asr_streaming.nemotron_asr.advance import PRE_ENCODE_DROP
-    from vllm_nemotron_asr_streaming.nemotron_asr.frontend import MEL_TAIL_FRAMES
+    from vllm_nemotron_asr_streaming.nemotron_asr.manifests import (
+        pre_encode_prefix_frames,
+    )
 
     env = txn_env(L)
     rows = chunk_rows_160(env)
@@ -503,15 +505,13 @@ def test_160_ms_mel_prefix_and_pre_encode_drop(txn_env, monkeypatch):
     env.run(env.compose(rows))
     counts = fronts[0]["counts"]
     drop, mel_len = encoders[0]["drop"], encoders[0]["mel_len"]
-    assert MEL_TAIL_FRAMES == 9
+    assert pre_encode_prefix_frames(L) == 9
+    assert any(position_of(fixture) == 0 for fixture in rows)
     for j, fixture in enumerate(rows):
-        first = position_of(fixture) == 0
-        if first:
-            assert int(mel_len[j]) == int(counts[j]), fixture.name
-            assert int(drop[j]) == 0, fixture.name
-        else:
-            assert int(mel_len[j]) == int(counts[j]) + 9, fixture.name
-            assert int(drop[j]) == PRE_ENCODE_DROP, fixture.name
+        # Every row, a stream's first included, takes the nine-frame prefix
+        # and the drop.
+        assert int(mel_len[j]) == int(counts[j]) + 9, fixture.name
+        assert int(drop[j]) == PRE_ENCODE_DROP, fixture.name
 
 
 @pytest.mark.engine

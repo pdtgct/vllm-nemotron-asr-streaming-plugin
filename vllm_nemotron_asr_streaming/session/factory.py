@@ -1051,13 +1051,15 @@ class StreamingSessionFactory:
 def _frame_geometry(right_context: int) -> FrameGeometry:
     """The served model's front end, read from the model package."""
     from vllm_nemotron_asr_streaming.nemotron_asr.advance import PRE_ENCODE_DROP
-    from vllm_nemotron_asr_streaming.nemotron_asr.frontend import MEL_TAIL_FRAMES
+    from vllm_nemotron_asr_streaming.nemotron_asr.manifests import (
+        pre_encode_prefix_frames,
+    )
 
     from .packer import FRAME_SAMPLES
 
     geometry = FrameGeometry(
         right_context=right_context,
-        mel_tail_frames=MEL_TAIL_FRAMES,
+        prefix_frames=pre_encode_prefix_frames(right_context),
         pre_encode_drop=PRE_ENCODE_DROP,
     )
     if geometry.frame_samples != FRAME_SAMPLES:

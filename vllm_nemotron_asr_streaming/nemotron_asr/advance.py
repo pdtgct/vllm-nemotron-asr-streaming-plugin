@@ -234,7 +234,8 @@ class SessionStateBatch:
 
     Frontend continuity (the incremental STFT frontend advances inside
     ``advance_session``):
-      ``raw_tail``: ``(B, R)`` FP32 bounded raw-sample tail;
+      ``raw_tail``: ``(B, R)`` FP32 raw-sample tail, the hop of samples
+      before the next chunk;
       ``mel_tail``: ``(B, 128, 9)`` FP32 committed-boundary mel tail;
       ``frontend_counters``: ``(B, 8)`` int64 control counters, in
       ``manifests.FRONTEND_COUNTER_FIELDS`` order (the manifest is the
@@ -844,11 +845,11 @@ def advance_session(
     adapter-neutral :class:`AdvanceResult`.
 
     Length-aware (PORT-ADV-004): one call serves one profile+geometry
-    bucket carrying mixed session-first / continuing / final /
-    zero-frame rows. Every shape is host-derived from the bucket
-    geometry (padded frontend width ``C``, matching the reference's
-    largest single regular/final cadence shift, and encoder
-    width from the subsampling formula); decode receives only the
+    bucket carrying mixed first / continuing / final / zero-frame rows,
+    every row the same computation. Every shape is host-derived from the
+    bucket geometry (padded frontend width ``C``, one chunk, the encoder
+    input ``P + C`` mel frames, and the encoder width from the subsampling
+    formula); decode receives only the
     geometry manifest's maximum-valid encoder prefix, while named
     captures retain the full padded encoder width. Validity is per-row
     length tensors. Every per-row failure — wrong chunk sequence, audio
@@ -910,11 +911,12 @@ def advance_session(
         CTR_COMMITTED_MEL_FRAMES,
         CTR_ENCODED_MEL_FRAMES,
         CTR_EXPECTED_CHUNK_SEQUENCE,
-        MEL_TAIL_FRAMES,
+        CTR_MEL_TAIL_LENGTH,
         ROW_STATUS_FINAL_OVERSIZE,
         ROW_STATUS_GEOMETRY,
         ROW_STATUS_SEQUENCE,
         advance_frontend,
+        assemble_encoder_input,
     )
     from vllm_nemotron_asr_streaming.nemotron_asr.manifests import (
         CADENCES,
@@ -931,12 +933,10 @@ def advance_session(
     lookahead = lookaheads[geometry]
     geometry_shape = encoder_geometry_shape(core, geometry)
     cadence = geometry_shape.cadence_frames
-    # The bucket's padded frontend width is one reference cadence
-    # shift: first rows commit C-7, continuing rows C, session-first
-    # final rows at most C-7, and continuing final rows at most C before
-    # dropping a remainder under seven frames.
+    # The bucket's padded frontend width is one chunk: a regular row commits
+    # C frames and a final row floor(v / hop) < C.
     pad_frames = cadence
-    mel_width = geometry_shape.mel_width
+    prefix_frames = geometry_shape.mel_width - cadence
 
     counters = state.frontend_counters
     # Envelope-protocol status bits (PORT-ADV-004), all on device: the
@@ -959,17 +959,14 @@ def advance_session(
     incoming |= (
         batch.final_tail.to(device) & (batch.valid_samples.to(device) >= cadence * hop)
     ).to(torch.int32) * ROW_STATUS_FINAL_OVERSIZE
-    # Regular-cadence targets, vectorized: B_{seq+1} = (8L+1) + seq·C
-    # (final rows ignore targets inside the frontend).
-    targets = (8 * lookahead + 1) + batch.chunk_sequence * cadence
-    session_first = batch.chunk_sequence == 0
+    # Regular-chunk targets, vectorized: (seq + 1)·C (final rows ignore
+    # targets inside the frontend).
+    targets = (batch.chunk_sequence + 1) * cadence
 
-    # Pre-consume snapshot: the fixed-width mel-tail prefix is the
-    # encoder's pre-encode cache (NeMo semantics: the FULL nine-slot
-    # tail, zeros where not yet valid, with the CONFIGURED two-output
-    # post-first-chunk drop — never a dynamic overlap); session-first
-    # rows take no prefix and drop nothing.
+    # Pre-consume snapshot: the encoder's prefix is the mel tail and its
+    # valid length BEFORE this chunk's update.
     prefix = state.mel_tail.clone()
+    prefix_length = counters[:, CTR_MEL_TAIL_LENGTH].clone()
 
     with phase("port.featurize"):
         new_frames, counts, row_status = advance_frontend(
@@ -988,29 +985,23 @@ def advance_session(
     row_ok = row_status == 0
     counters[:, CTR_EXPECTED_CHUNK_SEQUENCE] += row_ok.to(torch.int64)
 
-    # Per-row encoder input on the bucket's fixed grid: column j of
-    # row b reads [prefix | new][j + 9 - p_b] — p_b is 9 for
-    # continuing rows (the full nine-slot pre-encode cache) and 0 for
-    # session-first rows. One batched gather, no phase branch.
-    p = torch.where(
-        session_first,
-        torch.zeros_like(counts),
-        torch.full_like(counts, MEL_TAIL_FRAMES),
+    # Every row's encoder input on the bucket's fixed grid: the P-frame
+    # prefix, then the chunk's frames; every row drops the configured
+    # pre-encode outputs. One computation for every row, no phase branch.
+    mel, mel_len = assemble_encoder_input(
+        prefix,
+        prefix_length,
+        new_frames,
+        counts,
+        prefix_frames=prefix_frames,
+        cadence_frames=cadence,
     )
-    combined = torch.cat([prefix, new_frames], dim=2)
-    col = torch.arange(mel_width, device=device).view(1, 1, -1)
-    gidx = (col + (MEL_TAIL_FRAMES - p).view(-1, 1, 1)).clamp(max=combined.shape[2] - 1)
-    mel = combined.gather(2, gidx.expand(n_rows, combined.shape[1], mel_width))
-    mel_len = p + counts
-    mel = torch.where(col < mel_len.view(-1, 1, 1), mel, mel.new_zeros(()))
+    col = torch.arange(geometry_shape.mel_width, device=device).view(1, 1, -1)
 
     # Per-row pre-encode drop and logical encoder lengths; the padded
-    # encoder width is the host formula on the fixed mel width.
-    drop = torch.where(
-        session_first,
-        torch.zeros_like(counts),
-        torch.full_like(counts, PRE_ENCODE_DROP),
-    )
+    # encoder width is the host formula on the fixed mel width. A final
+    # row keeps every output it yields (at most L + 1).
+    drop = torch.full_like(counts, PRE_ENCODE_DROP)
     enc_lengths = torch.where(
         counts > 0,
         torch.clamp(
@@ -1055,7 +1046,7 @@ def advance_session(
                 last_label=decode_in.last_label.clone(),
             )
             # The padded encoder grid includes PRE_ENCODE_DROP trailing
-            # outputs produced from its nine-frame overlap prefix. They are
+            # outputs produced from its pre-encode prefix. They are
             # zeroed above and excluded by enc_lengths, but are not part of
             # the geometry's valid decode domain or dense graph key. Keep the
             # full tensor for named captures and pass a zero-copy prefix view
@@ -1226,9 +1217,10 @@ def advance_session(
     )
 
 
-#: The configured pre-encode overlap dropped from every non-first
-#: chunk's encoder output (the checkpoint's nine-mel cache -> two
-#: subsampled outputs; a value, never derived per row).
+#: The configured pre-encode outputs dropped from every chunk's encoder
+#: output, the first chunk included (NeMo's ``drop_extra_pre_encoded`` of 2
+#: on every step of the cache-aware inference pipeline; a value, never
+#: derived per row).
 PRE_ENCODE_DROP = 2
 
 
@@ -1874,7 +1866,6 @@ def _counter_invariant_rows(
     raw_tail_capacity: int,
     mel_tail_capacity: int,
     hop_length: int,
-    n_fft: int,
     cadence_frames: torch.Tensor,
 ) -> torch.Tensor:
     """Return rows whose persisted frontend-control state is impossible."""
@@ -1900,35 +1891,10 @@ def _counter_invariant_rows(
     chunk_samples = cadence_frames * hop_length
     regular_chunks_from_total = total // chunk_samples
     regular_remainder = total % chunk_samples
-    expected_regular_committed = torch.where(
-        regular_chunks_from_total == 0,
-        torch.zeros_like(committed),
-        regular_chunks_from_total * cadence_frames - 7,
-    )
-    final_base_committed = torch.where(
-        regular_chunks_from_total == 0,
-        torch.zeros_like(committed),
-        regular_chunks_from_total * cadence_frames - 7,
-    )
-    final_available = total // hop_length
-    final_remaining = final_available - final_base_committed
-    # A session-first final is the walk's first chunk: at most C-7
-    # frames, none for a stream under one hop (mirrors ``advance_frontend``).
-    first_final_count = torch.clamp(
-        torch.minimum(final_remaining, cadence_frames - 7), min=0
-    )
-    # A later final commits min(remainder, C) when the remainder is at
-    # least seven (mirrors ``advance_frontend``).
-    final_count = torch.where(
-        regular_chunks_from_total == 0,
-        first_final_count,
-        torch.where(
-            final_remaining >= 7,
-            torch.minimum(final_remaining, cadence_frames),
-            torch.zeros_like(final_remaining),
-        ),
-    )
-    expected_final_committed = final_base_committed + final_count
+    # Chunk k commits frames [kC, (k + 1)C); a final chunk commits every
+    # whole hop of its valid samples (mirrors ``advance_frontend``).
+    expected_regular_committed = regular_chunks_from_total * cadence_frames
+    expected_final_committed = total // hop_length
     finalized_bad = (finalized == 1) & (
         (expected_sequence != regular_chunks_from_total + 1)
         | (committed != expected_final_committed)
@@ -1937,15 +1903,9 @@ def _counter_invariant_rows(
         committed,
         torch.full_like(committed, mel_tail_capacity),
     )
-    bounded_committed = torch.minimum(
-        committed.clamp(min=0),
-        (total // hop_length).clamp(min=0),
-    )
-    expected_raw_origin = torch.clamp(
-        bounded_committed * hop_length - n_fft // 2 - 1,
-        min=0,
-    )
-    expected_raw_length = torch.clamp(total - expected_raw_origin, min=0)
+    # The raw tail is the last hop of samples before the next chunk.
+    expected_raw_origin = torch.clamp(total - hop_length, min=0)
+    expected_raw_length = total - expected_raw_origin
     raw_retention_bad = torch.where(
         finalized == 1,
         (raw_origin != total) | (raw_length != 0),
@@ -2190,7 +2150,6 @@ def advance_chunk_bucket(
         CTR_EXPECTED_CHUNK_SEQUENCE,
         CTR_FINALIZED,
         CTR_TOTAL_VALID_SAMPLES,
-        MEL_TAIL_FRAMES,
     )
     from vllm_nemotron_asr_streaming.nemotron_asr.manifests import (
         ADMISSION_EPOCH_MODULUS_MS,
@@ -2275,22 +2234,13 @@ def advance_chunk_bucket(
             next_counters[:, CTR_COMMITTED_MEL_FRAMES]
             - old_counters[:, CTR_COMMITTED_MEL_FRAMES]
         ).clamp(min=0)
-        session_first = batch.chunk_sequence == 0
+        capture_prefix = capture_geometry.mel_width - capture_geometry.cadence_frames
         capture_mel_lengths = torch.where(
             committed_delta > 0,
-            committed_delta
-            + torch.where(
-                session_first,
-                torch.zeros_like(committed_delta),
-                torch.full_like(committed_delta, MEL_TAIL_FRAMES),
-            ),
+            committed_delta + capture_prefix,
             torch.zeros_like(committed_delta),
         )
-        capture_drop = torch.where(
-            session_first,
-            torch.zeros_like(committed_delta),
-            torch.full_like(committed_delta, PRE_ENCODE_DROP),
-        )
+        capture_drop = torch.full_like(committed_delta, PRE_ENCODE_DROP)
         capture_encoder_lengths = torch.where(
             committed_delta > 0,
             torch.clamp(
@@ -2334,7 +2284,6 @@ def advance_chunk_bucket(
         raw_tail_capacity=int(state.raw_tail.shape[1]),
         mel_tail_capacity=int(state.mel_tail.shape[2]),
         hop_length=hop,
-        n_fft=int(core.featurizer.n_fft),
         cadence_frames=torch.full_like(
             state.frontend_counters[:, CTR_EXPECTED_CHUNK_SEQUENCE], cadence
         ),
@@ -3101,7 +3050,6 @@ def model_rows_body(
         raw_tail_capacity=int(frontend_raw_pool.shape[1]),
         mel_tail_capacity=int(frontend_mel_pool.shape[2]),
         hop_length=hop,
-        n_fft=int(core.featurizer.n_fft),
         cadence_frames=vectors.cadence_frames,
     )
     status = torch.zeros(n_real, dtype=torch.int32, device=device)

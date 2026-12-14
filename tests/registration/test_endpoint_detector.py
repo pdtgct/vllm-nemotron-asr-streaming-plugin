@@ -168,7 +168,7 @@ def test_the_page_ends_with_the_schema_v3_book():
     """The state manifest ends with the three ``int64`` endpoint book
     entries, 8-byte aligned and adjacent, so the book projects as one
     ``[blocks, 3]`` write-through matrix; the published checkpoint's page is
-    6,314,896 bytes (24 for the book)."""
+    6,307,720 bytes (24 for the book)."""
     from vllm_nemotron_asr_streaming.nemotron_asr.configuration_nemotron_asr import (
         NemotronASRConfig,
     )
@@ -190,7 +190,7 @@ def test_the_page_ends_with_the_schema_v3_book():
     ]
     assert all(e["dtype"] == "int64" and e["shape"] == [1] for e in tail)
     assert all(e["init"] == "zeros" for e in tail)
-    assert manifest["total_page_bytes"] == 6_314_896
+    assert manifest["total_page_bytes"] == 6_307_720
     layout = build_nemotron_state_layout(config)
     offsets = [d.offset_bytes for d in layout.descriptors[-3:]]
     assert offsets[0] % 8 == 0 and offsets == [offsets[0] + 8 * i for i in range(3)]
