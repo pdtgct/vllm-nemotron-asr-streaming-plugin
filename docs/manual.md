@@ -1116,8 +1116,10 @@ which only a client that bypasses the plugin's packer and processor can send.
   at 560 and 1120 ms (with `eager-graphed`, 199 at 160 ms; other chunk sizes not measured), with
   every transcript text equal
   ([evidence](evidence.md#cudnn-fp32-precision-and-repeatability-on-an-a40)). Label confidences
-  have no bound across batch compositions in this mode: the same label in the same frame differed by
-  up to 4.5e-3 at 320 ms, and by up to 3.19e-4 with cuDNN in IEEE FP32. For bitwise batch
+  have no bound across batch compositions in this mode: in one measurement (8 utterances and files
+  up to 60 s served together at concurrency 63 and alone, 320 ms, `eager-graphed` encoder), the
+  same label in the same frame
+  differed by up to 4.5e-3. For bitwise batch
   invariance, serve with `VLLM_BATCH_INVARIANT=1`. In an earlier measurement its segment graphs
   retained 436 to 534 MiB more at 80 and 320 ms
   ([evidence](evidence.md#encoder-capture-sizes-on-the-target-core)); its latency cost is not yet

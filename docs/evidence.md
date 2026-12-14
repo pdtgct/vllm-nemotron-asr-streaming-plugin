@@ -1103,29 +1103,35 @@ different batch compositions.
   `eager-graphed`). Every transcript text was equal in every server.
 - **With cuDNN convolutions and RNNs in IEEE FP32.** All 200 were equal at every chunk size, and
   median GPU time per step was about 4 to 9 % higher at 160 to 1120 ms.
-- **Label confidences.** A second A40 round ran the same pre-release build in IEEE FP32 (plugin
-  `83a24c9`, same core) and compared each utterance served among 31 and among 63 sessions with the
-  same utterance served alone. Every label id, frame and end-of-utterance label was equal on 200 of
-  200 at every chunk size. The largest confidence difference on an equal label was 4.87e-5 / 5.31e-5
+- **Label confidences.** A second A40 round ran another pre-release build with cuDNN in IEEE FP32
+  (plugin `83a24c9`, same core, `eager-graphed` encoder) and compared each utterance served among
+  31 and among 63 sessions with the same utterance served alone. Every label id, frame and
+  end-of-utterance label was equal on 200 of 200 at every chunk size. The largest confidence difference on an equal label was 4.87e-5 / 5.31e-5
   (31 / 63 sessions) at 80 ms, 7.41e-5 / 4.30e-5 at 160 ms, 2.46e-4 / 2.47e-4 at 320 ms, 7.50e-5 /
-  6.62e-5 at 560 ms and 1.02e-4 / 3.19e-4 at 1120 ms. In TF32, an earlier A40 round (plugin
-  `9b35673`, core `dae15daae7a8e0190042cc8b937323d0eaa62add`) served 8 utterances and files up to 60 s in five request variants at
-  320 ms, together at concurrency 63 and alone: labels were equal on 75 of 80 rows, and the same
-  label in the same frame differed in confidence by up to 4.5e-3.
-- **Not covered.** One server per configuration and chunk size, two passes each. Batch invariance
-  is checked only under `VLLM_BATCH_INVARIANT=1`, by final transcripts at 32, 8 and 1 sessions
-  (REG-ENG-015; [Runner-mode matrix on the target core](#runner-mode-matrix-on-the-target-core)).
+  6.62e-5 at 560 ms and 1.02e-4 / 3.19e-4 at 1120 ms. An earlier A40 round (plugin `9b35673`,
+  core `dae15daae7a8e0190042cc8b937323d0eaa62add`, `eager-graphed` encoder) served 8 utterances and
+  files up to 60 s in five request variants at 320 ms, together at concurrency 63 and alone. In
+  TF32, labels were equal on 75 of 80 rows, and the same label in the same frame differed in
+  confidence by up to 4.5e-3. With cuDNN in IEEE FP32, labels were equal on 80 of 80 and
+  confidences differed by up to 2.1e-5. Under `VLLM_BATCH_INVARIANT=1`, every row was bitwise equal
+  (80 of 80), confidences included on the 48 rows that request them.
+- **Not covered.** One server per configuration and chunk size, two passes each. Bitwise batch
+  invariance is checked only under `VLLM_BATCH_INVARIANT=1`: by final transcripts at 32, 8 and 1
+  sessions (REG-ENG-015;
+  [Runner-mode matrix on the target core](#runner-mode-matrix-on-the-target-core)), and at 320 ms
+  by labels and confidences served together at concurrency 63 and alone (above).
 
 Evidence: `pdtgct/nemotron-omni-port` branch `lab/plugin-d4-a40-20261213` at `477d5a6` (driver
-`d4_driver.py`, analysis `experiments/2026-12-14-plugin-rc2-r2/analyze_r2.py`); the rounds' packets
-are not yet published.
+`d4_driver.py`, analysis `experiments/2026-12-14-plugin-rc2-r2/analyze_r2.py`), and branch
+`lab/plugin-rc2-r1-pod1-20261214` at `771e8ff` (the second round's pod scripts and NeMo references);
+the rounds' packets are not yet published.
 
 ## Default encoder arm on an A40
 
 Recorded 2026-12-14 for v0.2.0rc2. One A40 (Secure Cloud) ran plugin `5b582ed` on core
 `fab1cba8362a36f888c1fccd2c4e9f6c5b881782`, float32, with cuDNN convolutions and RNNs in IEEE FP32
-(set through a pre-release configuration value that v0.2.0rc2 removes; served runs keep PyTorch's
-TF32 default), under the README serve command (`--max-num-seqs 64`, `--max-model-len 77000`, no runner flag, asynchronous
+(set through a pre-release configuration value that v0.2.0rc2 does not ship; v0.2.0rc2 keeps
+PyTorch's TF32 default), under the README serve command (`--max-num-seqs 64`, `--max-model-len 77000`, no runner flag, asynchronous
 scheduling), one server per encoder arm and chunk size. Each server played the 200-utterance
 LibriSpeech test-clean set twice through 31 paced lanes (400 streams, each input at its real-time
 arrival, endpointing off), measured in the driver on `AsyncLLM`, without a profiler.
