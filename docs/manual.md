@@ -1132,7 +1132,8 @@ which only a client that bypasses the plugin's packer and processor can send.
     is then reset, and gives no value for either field. This detector reads the condition as a blank
     fraction and uses 0.98: both the reading and the value come from measured behaviour of the
     public Speech NIM, whose finals the harness experiment `experiments/2026-12-13-t6-nim-blackbox`
-    (`replay/rev12_replay.py`) matches on 42 of 63 separating runs with them, where 0.5 mispredicts.
+    (`replay/rev12_replay.py`) matches on 43 of 63 separating runs with them and the counted labels
+    below (42 when every label counts), where 0.5 mispredicts.
     On firing this plugin resets only the detector's window state (`hist`, `seen`, `has_label`),
     never the decoder or encoder state; the final-tail rule is also this plugin's choice. A Riva
     `stop_history` in milliseconds maps to the nearest whole 80 ms
@@ -1140,11 +1141,17 @@ which only a client that bypasses the plugin's packer and processor can send.
     1, 800 ms gives 10 and 4500 ms gives 56; from 5160 ms `T` exceeds 64 and is not supported. The
     model computes `K = (98 * T + 99) // 100`, the smallest integer of at least 0.98 `T`, on the
     host at admission; `K` is not a request field. At the end of each regular unit the model emits
-    the EOU token after the unit's labels when a label arrived since the stream's last EOU, at
-    least `T` encoder frames passed since that EOU (or the stream's start), and at least `K` of the
-    last `T` frames emitted no label. Up to `T = 49` (3920 ms) the whole window must be blank; from
-    `T = 50` one frame with a label is tolerated. A label is any non-blank output, special tokens
-    included.
+    the EOU token after the unit's labels when a counted label arrived since the stream's last EOU,
+    at least `T` encoder frames passed since that EOU (or the stream's start), and at least `K` of
+    the last `T` frames emitted no counted label. Up to `T = 49` (3920 ms) the whole window must be
+    blank; from `T = 50` one frame with a counted label is tolerated. A counted label is any
+    non-blank output except a punctuation label without an opening mark, so a sentence mark after
+    the last word does not hold off the EOU: the EOU fires `T` blank frames after the last counted
+    label, and a mark that arrives after it opens the next segment. `▁` labels, special-token labels
+    and opening marks (`¿`, `¡`, or a Unicode Ps or Pi character) count. The punctuation set is
+    NeMo's: every punctuation character of a non-special piece without a leading `▁`, minus the
+    apostrophe; the model reads it from the served tokenizer's `tokenizer.json` when it starts and
+    logs the table's digest.
   - **Resets.** An EOU the model emits resets the window, so the next EOU waits for `T` frames
     after it. A forced EOU resets nothing: the model has no forced path, and the unit that a
     session pads to complete a forced segment is an ordinary unit whose frames enter the window. A
