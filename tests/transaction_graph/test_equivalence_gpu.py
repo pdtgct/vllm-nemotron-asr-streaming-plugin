@@ -59,7 +59,7 @@ def mixed_scenario(env, driver, *, silent_phase: bool = True):
     d = driver
     d.add_stream("s1", [{}, {}, {}, {}, {"samples": 600, "final": True}])
     d.add_stream(
-        "pol", [{} for _ in range(8)], endpoint_threshold=1, label_confidence=True
+        "pol", [{} for _ in range(8)], endpoint_window=1, label_confidence=True
     )
     d.step()
     d.add_stream("s2", [{}, {"samples": 0, "final": True}], prompt=1)

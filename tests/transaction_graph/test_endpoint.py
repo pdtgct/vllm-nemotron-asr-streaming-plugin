@@ -50,10 +50,11 @@ OC = ("other", False)
 
 # @spec TXG-EXEC-005
 def test_the_arena_holds_the_endpoint_vectors_of_its_rows(on_cpu, monkeypatch):
-    """The arena holds, with the other per-row vectors, the endpoint mode,
-    threshold and residue frames of its live CHUNK rows in ascending step
-    position, the output slot index and the rejection mask over the step's
-    positions (set at the row that failed at planning)."""
+    """The arena holds, with the other per-row vectors, the endpoint window
+    ``T``, the host-computed ``K`` and the window mask of its live CHUNK rows
+    in ascending step position, a different ``T`` per row included, the output
+    slot index and the rejection mask over the step's positions (set at the
+    row that failed at planning)."""
     graph = api.graph_module()
     advance = api.advance_module()
     run = on_cpu(n=3, max_num_seqs=3)
@@ -63,8 +64,9 @@ def test_the_arena_holds_the_endpoint_vectors_of_its_rows(on_cpu, monkeypatch):
     step = env.compose(fixtures, endpoint=True)
     plan = dataclasses.replace(
         step.plan,
-        endpoint_threshold_frames=torch.tensor([5, 6, 7]),
-        endpoint_residue_frames=torch.tensor([1, 2, 3]),
+        endpoint_window=torch.tensor([5, 50, 64]),
+        endpoint_min_blank=torch.tensor([5, 49, 63]),
+        endpoint_mask=torch.tensor([31, (1 << 50) - 1, -1]),
         execution_tier=env.model._decode_graph_binding.execution_tier(2),
     )
     kwargs = env.kwargs
@@ -89,9 +91,9 @@ def test_the_arena_holds_the_endpoint_vectors_of_its_rows(on_cpu, monkeypatch):
         binding._pack_arena(prepared, chunk, slot, host)
     n = binding.n
     for field, source in (
-        (graph.F_ENDPOINT_MODE, plan.endpoint_mode),
-        (graph.F_ENDPOINT_THRESHOLD, plan.endpoint_threshold_frames),
-        (graph.F_ENDPOINT_RESIDUE, plan.endpoint_residue_frames),
+        (graph.F_ENDPOINT_WINDOW, plan.endpoint_window),
+        (graph.F_ENDPOINT_MIN_BLANK, plan.endpoint_min_blank),
+        (graph.F_ENDPOINT_MASK, plan.endpoint_mask),
         (graph.F_POSITION, torch.arange(3)),
     ):
         stored = host[field * n : field * n + len(chunk)]
@@ -126,48 +128,59 @@ def test_every_cell_is_captured_with_the_endpoint_arguments(on_cpu):
     pools = signature_fields(next(iter(binding.cells.values())))["pools"]
     views = t.state_layer_of(env).component_pools
     assert "endpoint.history" not in views
-    book = views["endpoint.book.run"]
+    book = views["endpoint.book.hist"]
     assert book.data_ptr() in {entry[0] for entry in pools}, "no endpoint pool"
 
 
-# @spec TXG-COV-012, TXG-CELL-001, TXG-CELL-002
-@pytest.mark.parametrize("threshold", [0, 1, 2])
-def test_policy_rows_replay_their_cells_bit_for_bit(on_cpu, monkeypatch, threshold):
-    """A covered step whose rows carry an endpoint policy, with each
-    continuing row's endpoint book primed at the firing count and a label
-    seen, replays its cell, records no fallback, and equals the graphs-off
-    transaction of the same plan in every output ring row and every page,
-    the endpoint book included. The primed row FIRES inside the cell, beside
-    a row that failed at planning and a fresh live row."""
+# @spec TXG-COV-012, TXG-CELL-001, TXG-CELL-002, PORT-SEG-002
+@pytest.mark.parametrize("windows", [(1, 64, 2), (2, 1, 10), (64, 50, 10)])
+def test_policy_rows_replay_their_cells_bit_for_bit(on_cpu, monkeypatch, windows):
+    """A covered step whose rows carry window endpoint policies, a different
+    ``T`` per row, with the continuing row's endpoint book primed with a full
+    blank window and a label seen, replays its cell, records no fallback, and
+    equals the graphs-off transaction of the same plan in every output ring
+    row and every page, the endpoint book included. The primed row FIRES
+    inside the cell, beside a row that failed at planning and a fresh live
+    row."""
     from vllm_nemotron_asr_streaming.nemotron_asr.endpointing import (
         BOOK_HAS_LABEL,
-        BOOK_RUN,
-        TRAILING_BLANK_MARGIN,
+        BOOK_HIST,
+        BOOK_SEEN,
+        EndpointPolicy,
     )
 
     run = on_cpu(n=3, max_num_seqs=3)
     steps = eager.build_covered(monkeypatch, run)
     env = steps.env
-    cap = threshold + TRAILING_BLANK_MARGIN
     cont = env.accepted(CC)
+    columns = torch.tensor(
+        [EndpointPolicy.window(t).columns() for t in windows], dtype=torch.int64
+    )
 
     def primed(embed):
         step = env.compose(
             [cont.but(embed=embed), env.accepted(OC), env.accepted(CF)], endpoint=True
         )
         n = len(step.plan.request_ids)
+        assert n == len(windows)
         plan = dataclasses.replace(
-            step.plan, endpoint_threshold_frames=torch.full((n,), threshold)
+            step.plan,
+            endpoint_window=columns[:, 0].clone(),
+            endpoint_min_blank=columns[:, 1].clone(),
+            endpoint_mask=columns[:, 2].clone(),
         )
         step = dataclasses.replace(step, plan=plan)
         book = step.pools.tensors["endpoint_book_pool"]
-        assert book.shape[1] == 2, book.shape
-        book[1, BOOK_RUN] = cap
+        assert book.shape[1] == 3 and book.dtype == torch.int64, book.shape
+        # Every bit set, the oldest frame's bit 63 included.
+        book[1, BOOK_HIST] = -1
+        book[1, BOOK_SEEN] = 64
         book[1, BOOK_HAS_LABEL] = 1
         return step
 
     def fired(pools):
-        return pools.tensors["endpoint_book_pool"][1].tolist() == [cap, 0]
+        # The EOU resets hist, seen and has_label.
+        return pools.tensors["endpoint_book_pool"][1].tolist() == [0, 0, 0]
 
     # The test model's weights are not trained and emit a label on every
     # frame, so bias its joint toward blank, in both arms: every frame of the
@@ -186,14 +199,122 @@ def test_policy_rows_replay_their_cells_bit_for_bit(on_cpu, monkeypatch, thresho
     step = primed(cont.embed)
     assert fired(env.run(step).pools), "the primed row did not fire graphs-off"
     plan = step.plan
-    assert bool((plan.endpoint_mode[plan.is_chunk] == 1).all())
+    assert bool((plan.endpoint_window[plan.is_chunk] > 0).all())
+    assert len(set(plan.endpoint_window[plan.is_chunk].tolist())) > 1
     before = dict(t.counter(run.env, "fallbacks"))
     assert steps.compare(step) == []
     assert dict(t.counter(run.env, "fallbacks")) == before
     # The comparison is not vacuous: the primed row fired inside the cell,
-    # which clears its has_label and appends the EOU token.
+    # which resets its book and appends the EOU token.
     outcome = steps.run(step)
     assert outcome is not None and fired(outcome.pools)
+
+
+# @spec REG-STATE-020, PORT-SEG-002, TXG-COV-012
+def test_a_row_without_a_policy_neither_reads_nor_writes_its_endpoint_book(
+    on_cpu, monkeypatch
+):
+    """A continuing row without a policy whose resident endpoint book is
+    poisoned with non-zero values runs beside a policy row primed to fire and
+    a fresh policy row, graphs off and in its cell: its endpoint book's bytes
+    are unchanged, its gather reads the null page (block 0), its outputs equal
+    those of the same step with a clean book, and the policy row still fires.
+    """
+    from vllm_nemotron_asr_streaming.nemotron_asr.endpointing import (
+        EndpointPolicy,
+    )
+
+    advance = api.advance_module()
+    run = on_cpu(n=3, max_num_seqs=3)
+    steps = eager.build_covered(monkeypatch, run)
+    env = steps.env
+    columns = torch.tensor(
+        [
+            EndpointPolicy.disabled().columns(),
+            EndpointPolicy.window(2).columns(),
+            EndpointPolicy.window(1).columns(),
+        ],
+        dtype=torch.int64,
+    )
+    poison = [0x5A5A5A5A5A5A5A5A, 37, 1]
+
+    def composed(book_row):
+        step = env.compose(
+            [env.accepted(CC), env.accepted(CC), env.accepted(CF)], endpoint=True
+        )
+        plan = dataclasses.replace(
+            step.plan,
+            endpoint_window=columns[:, 0].clone(),
+            endpoint_min_blank=columns[:, 1].clone(),
+            endpoint_mask=columns[:, 2].clone(),
+        )
+        step = dataclasses.replace(step, plan=plan)
+        book = step.pools.tensors["endpoint_book_pool"]
+        # Block 1: the row without a policy. Block 2: the policy row, primed
+        # with a full blank window and a label seen, so it fires.
+        book[1] = torch.tensor(book_row, dtype=torch.int64)
+        book[2] = torch.tensor([-1, 64, 1], dtype=torch.int64)
+        return step
+
+    indices = []
+    original = advance._endpoint_gather_index
+
+    def spy(window, state_index, null_block_id):
+        index = original(window, state_index, null_block_id)
+        indices.append((window.clone(), index.clone(), null_block_id))
+        return index
+
+    monkeypatch.setattr(advance, "_endpoint_gather_index", spy)
+    # The endpoint book's scatter descriptor: its skip mask must name the
+    # row without a policy (a write of unchanged values would leave the
+    # bytes equal too, so the bytes alone cannot show the skip).
+    skips = []
+    descriptor = advance._ScatterDescriptor
+
+    def recording(pool, scratch, blocks, row_status):
+        if pool.dtype == torch.int64 and pool.dim() == 2 and pool.shape[1] == 3:
+            skips.append(row_status.clone())
+        return descriptor(pool, scratch, blocks, row_status)
+
+    monkeypatch.setattr(advance, "_ScatterDescriptor", recording)
+    from vllm_nemotron_asr_streaming.nemotron_asr.rnnt import Joint
+
+    for joint in (m for m in env.model.modules() if isinstance(m, Joint)):
+        final = joint.joint_net[-1]
+        bias = final.bias.detach().clone()
+        bias[-1] += 1.0e4
+        monkeypatch.setattr(
+            final, "bias", torch.nn.Parameter(bias, requires_grad=False)
+        )
+
+    clean_off = env.run(composed([0, 0, 0]))
+    for label, outcome in (
+        ("graphs off", env.run(composed(poison))),
+        ("cell", steps.run(composed(poison))),
+    ):
+        assert outcome is not None and outcome.error is None, label
+        book = outcome.pools.tensors["endpoint_book_pool"]
+        assert book[1].tolist() == poison, label
+        # The policy row fired: the EOU resets its book.
+        assert book[2].tolist() == [0, 0, 0], label
+        for name, value in outcome.outputs().items():
+            assert torch.equal(value[0], getattr(clean_off, name)[0]), (label, name)
+    assert skips, "the transaction planned no endpoint book scatter"
+    for skip in skips:
+        assert skip.tolist()[0] != 0 and skip.tolist()[1:] == [0, 0], skip
+    assert indices, "the transaction gathered no endpoint book"
+    for window, index, null_block in indices:
+        assert null_block == 0
+        assert index[window == 0].tolist() == [null_block] * int((window == 0).sum())
+        assert bool((index[window != 0] != null_block).any())
+
+
+def test_the_endpoint_gather_index_reads_the_null_page_without_a_policy():
+    advance = api.advance_module()
+    index = advance._endpoint_gather_index(
+        torch.tensor([0, 10, 0, 64]), torch.tensor([3, 4, 5, 0]), 0
+    )
+    assert index.tolist() == [0, 4, 0, 0]
 
 
 # ---------------------------------------------------------------------------
@@ -219,7 +340,7 @@ class Schedule:
         request = t.stream_unit(self.env, req_id, sequence=sequence)
         if not policy:
             return request
-        request = t.with_endpoint_policy(request, threshold_frames=1)
+        request = t.with_endpoint_policy(request, window_frames=1)
         extra = dict(request.sampling_params.extra_args or {})
         extra["label_confidence"] = True
         return h.with_extra_args(request, extra)
@@ -302,7 +423,7 @@ def run_endpoint_schedule(schedule: Schedule) -> dict[str, int]:
     # A policy row next to a policy-free row; the policy row emitted labels.
     s.step(s.unit("c", policy=True), s.unit("a"))
     mark("policy row")
-    # Blank units until the policy row's run reaches its threshold and it
+    # Blank units until the policy row's window (T = 1) is blank and it
     # fires inside a cell, emitting the EOU token alone.
     with blank_bias(s.env):
         for _ in range(3):
@@ -362,8 +483,11 @@ def test_the_forward_with_the_option_on_equals_b_hook_endpoint_pages_included(
     assert fired["values"]["c"] == [[0.0, -1.0]], fired["values"]
     # Policy-free and policy rows store endpoint pages in covered steps.
     book = cells.pools["endpoint_book_pool"]
-    assert book.shape[1] == 2
-    assert bool(book[on.slots["a"]].any()) and bool(book[on.slots["c"]].any())
+    assert book.shape[1] == 3
+    # The policy row stores its window book in covered steps; a row without a
+    # policy never reads or writes its book, which stays zero.
+    assert bool(book[on.slots["c"]].any())
+    assert not bool(book[on.slots["a"]].any())
 
     off_env, off_core, _ = start(on_cpu, monkeypatch, on=False)
     off = Schedule(off_env, off_core)
@@ -418,5 +542,5 @@ def test_every_transaction_of_a_real_step_receives_the_endpoint_arguments(
         assert "endpoint_history_pool" not in transaction, name
         book = transaction["endpoint_book_pool"]
         assert book is not None, name
-        assert book.data_ptr() == views["endpoint.book.run"].data_ptr(), name
-        assert book.shape[1] == 2, name
+        assert book.data_ptr() == views["endpoint.book.hist"].data_ptr(), name
+        assert book.shape[1] == 3, name

@@ -296,8 +296,8 @@ far smaller than this bound.
   | Tokens for 600 s | 82,513 | 78,773 | 76,918 | 76,114 | 75,578 |
 
 `--max-model-len 77000` therefore holds a 600 s file at lookahead 3, 6 and 13. An override to 0
-needs at least 82,513, and an override to 1 at least 78,773. Streams need only 144 tokens, and a
-`--max-model-len` below 144 is refused. If you raise `VLLM_MAX_AUDIO_DECODE_DURATION_S`, raise
+needs at least 82,513, and an override to 1 at least 78,773. Streams need only 143 tokens, and a
+`--max-model-len` below 143 is refused. If you raise `VLLM_MAX_AUDIO_DECODE_DURATION_S`, raise
 `--max-model-len` with it. Each token costs no KV memory and about 4 bytes of token history per slot
 (`max_num_seqs × max_model_len` tokens in all).
 
@@ -307,15 +307,17 @@ and leaves the token budget to core
 
 #### Serving streams only
 
-A server that serves only `/v1/realtime` streams can run `--max-model-len 144`, the smallest value
-that holds one stream unit. Its token budget is core's default of 2048 with chunked prefill on or
-off. On one A40, the `--enforce-eager` stream-only servers at 80, 320 and 1120 ms on core
+A server that serves only `/v1/realtime` streams can run `--max-model-len 143`, the smallest value
+that holds one stream unit: the frontier token, the unit's input token and the row bound of 141
+labels, which counts the optional EOU; the model emits no park token. Its token budget is core's default of 2048 with chunked prefill on or
+off. On one A40, the `--enforce-eager` stream-only servers at `--max-model-len 144` (the floor
+then) at 80, 320 and 1120 ms on core
 `9503e3b878`, measured with chunked prefill off, matched the startup-memory figures and all 200
 transcripts of the corresponding servers on core `cbf13fed4a`, which ran with chunked prefill on at
 the manual's full context lengths
-([evidence](evidence.md#stream-only-servers-at---max-model-len-144)). Core stops a file request at 144 tokens, so send files to a server whose `--max-model-len` holds the
-longest file. The stream-only measurements ran under `--enforce-eager`; the serve command at
-`--max-model-len 144` is unmeasured. Change only the last flag of the serve command:
+([evidence](evidence.md#stream-only-servers-at---max-model-len-144)). Core stops a file request at the `--max-model-len`, so send files to a server whose `--max-model-len` holds the
+longest file. The stream-only measurements ran under `--enforce-eager` at 144; the serve command at
+`--max-model-len 143` is unmeasured. Change only the last flag of the serve command:
 
 ```bash
 vllm serve nvidia/nemotron-3.5-asr-streaming-0.6b \
@@ -323,7 +325,7 @@ vllm serve nvidia/nemotron-3.5-asr-streaming-0.6b \
     --config-format nemotron_asr_streaming \
     --tokenizer-mode nemotron_asr_streaming \
     --max-num-seqs 64 \
-    --max-model-len 144
+    --max-model-len 143
 ```
 
 ### Chunked prefill and the token budget
@@ -699,8 +701,8 @@ each capture took about 70 to 74 s. If startup exceeds `VLLM_ENGINE_READY_TIMEOU
   counted.
 - A step whose structural inputs differ from its cells' (`signature`) also runs without transaction
   graphs and is counted. On plugin-packed input, a nonzero `signature` count is a defect. A step
-  whose rows carry an endpoint policy, which only a direct engine stream client sets, replays its
-  cells like any other step.
+  whose rows carry endpoint policies, whatever their windows, replays its cells like any other step:
+  each row's policy is a per-row input of the cell.
 - A step that holds a row of more than one token (`multi-token`) runs without transaction graphs and
   is counted; that row's request fails. Only a direct engine client sends such a row.
 - `transaction_graph_counters` reads the counters, including the `(K, E)` histogram. Under a
@@ -1013,7 +1015,7 @@ failed start names every problem. The message begins with one of these prefixes:
 | `supported_num_lookahead_tokens ... is refused` | a server serves one lookahead | remove it; use `num_lookahead_tokens` |
 | `num_lookahead_tokens ... is not an implemented right context (one of 0, 1, 3, 6, 13)` | an unimplemented lookahead | use one of the listed values |
 | `the server's lookahead is not set` | the checkpoint sets no default lookahead | set `num_lookahead_tokens` in `--hf-overrides` |
-| `max_model_len <n> is below 144` | too small for one stream unit | raise `--max-model-len` ([sizing](#sizing---max-model-len)) |
+| `max_model_len <n> is below 143` | too small for one stream unit | raise `--max-model-len` ([sizing](#sizing---max-model-len)) |
 | `the default sampling parameters set max_tokens` | a token limit from the generation configuration | pass `--generation-config vllm` and remove any token-limit `--override-generation-config` |
 | `the generation configuration has eos_token_id ...` | an EOS other than the park token | pass `--generation-config <dir>` whose `generation_config.json` has no other EOS |
 | `language_locales entry ...` | an entry that names no locale of the table, or a locale of another language | correct the entry |
@@ -1102,10 +1104,38 @@ which only a client that bypasses the plugin's packer and processor can send.
   293 s file in flight, the p95 final latency of eight concurrent streams rose from 0.55 s to
   3.64 s ([evidence, historical entries](evidence.md#historical-entries)). Until tier 4 is met,
   serve file traffic from a separate server, or keep files short.
-- The plugin's routes set no endpoint policy, so every stream and file they serve runs with
-  endpointing disabled and the model emits no end-of-utterance token. A direct engine client may set
-  one in the request's sampling parameters: `extra_args={"endpoint_policy": {"mode": "greedy_blank",
-  "threshold_frames": <n>, "residue_frames": <n>}}`; a malformed policy fails that request.
+- A stream runs with endpointing disabled, and the model emits no end-of-utterance (EOU) token,
+  unless its request carries an endpoint policy in its sampling parameters:
+  `extra_args={"endpoint_policy": {"mode": "window", "window_frames": T}}`, with `T` an integer
+  from 1 to 64. No `endpoint_policy` key, or `{"mode": "disabled"}`, disables endpointing; any other
+  value (`None`, another mode, a missing or extra key, a `T` that is a `bool`, not an integer or
+  outside 1 to 64) fails that request alone. Core's `/v1/realtime` route passes no `extra_args`, so it always
+  runs with endpointing disabled.
+  - **Window rule.** The public Riva ASR proto (`riva/proto/riva_asr.proto` in the public
+    `nvidia-riva/common` repository) defines, for `EndpointingConfig`, a window of `stop_history`
+    milliseconds and a fraction `stop_threshold`; its comment states the end-of-utterance condition
+    as that fraction of the window's acoustic-model output having non-blank tokens, says the decoder
+    is then reset, and gives no value for either field. This detector reads the condition as a blank
+    fraction and uses 0.98: both the reading and the value come from measured behaviour of the
+    public Speech NIM, whose finals the harness experiment `experiments/2026-12-13-t6-nim-blackbox`
+    (`replay/rev12_replay.py`) matches on 42 of 63 separating runs with them, where 0.5 mispredicts.
+    On firing this plugin resets only the detector's window state (`hist`, `seen`, `has_label`),
+    never the decoder or encoder state; the final-tail rule is also this plugin's choice. A Riva
+    `stop_history` in milliseconds maps to the nearest whole 80 ms
+    encoder frame, halves rounded up: `T = max(1, (stop_history_ms + 40) // 80)`, so 100 ms gives
+    1, 800 ms gives 10 and 4500 ms gives 56; from 5160 ms `T` exceeds 64 and is not supported. The
+    model computes `K = (98 * T + 99) // 100`, the smallest integer of at least 0.98 `T`, on the
+    host at admission; `K` is not a request field. At the end of each regular unit the model emits
+    the EOU token after the unit's labels when a label arrived since the stream's last EOU, at
+    least `T` encoder frames passed since that EOU (or the stream's start), and at least `K` of the
+    last `T` frames emitted no label. Up to `T = 49` (3920 ms) the whole window must be blank; from
+    `T = 50` one frame with a label is tolerated. A label is any non-blank output, special tokens
+    included.
+  - **Resets.** An EOU the model emits resets the window, so the next EOU waits for `T` frames
+    after it. A forced EOU resets nothing: the model has no forced path, and the unit that a
+    session pads to complete a forced segment is an ordinary unit whose frames enter the window. A
+    final-tail unit never fires. The model decides once per unit, so a pause that ends inside a unit
+    is missed.
 - Native burst (`experimental_native_burst`) is refused on the target core.
 - The plugin was measured only on one NVIDIA A40 at FP32 with CUDA, on the earlier state-pool
   build. On a device without static graphs, the graphed arms run eagerly and log one INFO line.

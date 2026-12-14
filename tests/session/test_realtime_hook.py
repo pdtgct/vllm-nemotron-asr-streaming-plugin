@@ -242,7 +242,12 @@ def test_hook_prompts_carry_no_endpoint_policy():
 def test_model_class_bound_is_the_manifest_definition():
     from vllm_nemotron_asr_streaming.nemotron_asr.manifests import (
         REALTIME_MAX_TOKENS,
+        SESSION_LIMITS,
     )
 
-    assert REALTIME_MAX_TOKENS == 142
+    assert REALTIME_MAX_TOKENS == SESSION_LIMITS["queue_capacity"]
     assert model_class().realtime_max_tokens == REALTIME_MAX_TOKENS
+    assert (
+        model_class().persistent_state_max_row_output_tokens
+        == SESSION_LIMITS["queue_capacity"]
+    )

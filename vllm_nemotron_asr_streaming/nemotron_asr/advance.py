@@ -48,7 +48,10 @@ from typing import TYPE_CHECKING, Any, ClassVar, Protocol
 
 import torch
 
-from vllm_nemotron_asr_streaming.nemotron_asr.endpointing import ENDPOINT_BOOK_FIELDS
+from vllm_nemotron_asr_streaming.nemotron_asr.endpointing import (
+    ENDPOINT_BOOK_FIELDS,
+    valid_policy_columns,
+)
 from vllm_nemotron_asr_streaming.nemotron_asr.output_ring import (
     TOKEN_VALUE_NAMES,
     RingSlot,
@@ -431,6 +434,11 @@ class RowPlan:
     the body gives it a nonzero status whatever its kind, freshness or token,
     so its masked scatter stores nothing (TXG-MASK-006).
 
+    ``endpoint_window``, ``endpoint_min_blank`` and ``endpoint_mask``: empty
+    (no row has an endpoint policy) or one ``int64`` per row, the row's
+    admitted window policy ``(T, K, mask)`` (REG-STATE-020, PORT-SEG-002);
+    ``(0, 0, 0)`` is endpointing disabled.
+
     ``label_confidence``: empty (no row opted in) or
     ``(num_decodes + num_prefills,)`` bool, the rows whose stream set
     ``label_confidence``: only their labels' confidence column is reported;
@@ -468,13 +476,13 @@ class RowPlan:
     request_ids: tuple[str, ...]
     execution_tier: int
     bindings: tuple[PreparedRowBinding, ...]
-    endpoint_mode: torch.Tensor = field(
+    endpoint_window: torch.Tensor = field(
         default_factory=lambda: torch.zeros(0, dtype=torch.int64)
     )
-    endpoint_threshold_frames: torch.Tensor = field(
+    endpoint_min_blank: torch.Tensor = field(
         default_factory=lambda: torch.zeros(0, dtype=torch.int64)
     )
-    endpoint_residue_frames: torch.Tensor = field(
+    endpoint_mask: torch.Tensor = field(
         default_factory=lambda: torch.zeros(0, dtype=torch.int64)
     )
     planned_rejection: torch.Tensor = field(
@@ -1450,9 +1458,9 @@ class HostStaging:
         "admitted_prompt",
         "prior_prompt",
         "cadence_frames",
-        "endpoint_mode",
-        "endpoint_threshold",
-        "endpoint_residue",
+        "endpoint_window",
+        "endpoint_min_blank",
+        "endpoint_mask",
         # The model's forward stages these two, before the transaction, in a
         # staging ring of its own (``NemotronASRModel._page_staging``): the
         # fresh rows' slots for the fresh-page initialization (REG-STATE-010)
@@ -1689,9 +1697,9 @@ def _structural_preflight(
         ):
             raise ValueError(f"plan.{name} must be CPU {dtype} shaped ({n_real},)")
     for name, tensor in (
-        ("endpoint_mode", plan.endpoint_mode),
-        ("endpoint_threshold_frames", plan.endpoint_threshold_frames),
-        ("endpoint_residue_frames", plan.endpoint_residue_frames),
+        ("endpoint_window", plan.endpoint_window),
+        ("endpoint_min_blank", plan.endpoint_min_blank),
+        ("endpoint_mask", plan.endpoint_mask),
     ):
         if tensor.numel() and (
             tensor.device.type != "cpu"
@@ -1845,6 +1853,19 @@ def _initial_state_index(
     (TXG-TXN-004). Scatters keep naming each row's own block.
     """
     return torch.where(is_fresh, null_block_id, blocks)
+
+
+def _endpoint_gather_index(
+    endpoint_window: torch.Tensor,
+    state_index: torch.Tensor,
+    null_block_id: int,
+) -> torch.Tensor:
+    """The page each row reads its endpoint book from: the row's state index
+    (:func:`_initial_state_index`) when the row carries a policy, the null
+    page when it does not (``T = 0``), so a row without a policy never reads
+    its own endpoint book. One select, the same whatever the rows' policies,
+    so every shape stays fixed (PORT-SEG-002)."""
+    return torch.where(endpoint_window != 0, state_index, null_block_id)
 
 
 def _counter_invariant_rows(
@@ -2603,9 +2624,9 @@ class PreparedRows:
     admitted_prompt: torch.Tensor
     prior_prompt: torch.Tensor
     cadence_frames: torch.Tensor
-    endpoint_mode: torch.Tensor
-    endpoint_threshold: torch.Tensor
-    endpoint_residue: torch.Tensor
+    endpoint_window: torch.Tensor
+    endpoint_min_blank: torch.Tensor
+    endpoint_mask: torch.Tensor
     buckets: tuple[PreparedBucket, ...]
     chunk_all: torch.Tensor
 
@@ -2630,9 +2651,9 @@ class RowVectors:
     cadence_frames: torch.Tensor
     bucket_rows: tuple[torch.Tensor, ...]
     chunk_all: torch.Tensor
-    endpoint_mode: torch.Tensor | None = None
-    endpoint_threshold: torch.Tensor | None = None
-    endpoint_residue: torch.Tensor | None = None
+    endpoint_window: torch.Tensor | None = None
+    endpoint_min_blank: torch.Tensor | None = None
+    endpoint_mask: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -2784,7 +2805,7 @@ def prepare_model_rows(
         if resident.endpoint_book is None or eou_token_id is None:
             raise ValueError("endpoint execution requires a book and the EOU id")
         if (
-            resident.endpoint_book.dtype != torch.int32
+            resident.endpoint_book.dtype != torch.int64
             or resident.endpoint_book.dim != 2
             or resident.endpoint_book.shape[1] != len(ENDPOINT_BOOK_FIELDS)
         ):
@@ -2891,25 +2912,28 @@ def prepare_model_rows(
         ]
     )
 
-    endpoint_mode_cpu = (
-        plan.endpoint_mode
-        if plan.endpoint_mode.numel()
+    endpoint_window_cpu = (
+        plan.endpoint_window
+        if plan.endpoint_window.numel()
         else torch.zeros(n_real, dtype=torch.int64)
     )
-    endpoint_threshold_cpu = (
-        plan.endpoint_threshold_frames
-        if plan.endpoint_threshold_frames.numel()
+    endpoint_min_blank_cpu = (
+        plan.endpoint_min_blank
+        if plan.endpoint_min_blank.numel()
         else torch.zeros(n_real, dtype=torch.int64)
     )
-    endpoint_residue_cpu = (
-        plan.endpoint_residue_frames
-        if plan.endpoint_residue_frames.numel()
+    endpoint_mask_cpu = (
+        plan.endpoint_mask
+        if plan.endpoint_mask.numel()
         else torch.zeros(n_real, dtype=torch.int64)
     )
-    if (
-        bool(((endpoint_mode_cpu != 0) & (endpoint_mode_cpu != 1)).any())
-        or bool((endpoint_threshold_cpu < 0).any())
-        or bool((endpoint_residue_cpu < 0).any())
+    # Every row's policy is one that admission produces (REG-STATE-020):
+    # disabled (0, 0, 0), or a window T in 1..64 with its host-computed K and
+    # mask (PORT-SEG-002), checked against the host tables in one comparison.
+    if not bool(
+        valid_policy_columns(
+            endpoint_window_cpu, endpoint_min_blank_cpu, endpoint_mask_cpu
+        ).all()
     ):
         raise ValueError("endpoint policy is outside the admitted vocabulary")
 
@@ -2958,9 +2982,9 @@ def prepare_model_rows(
             [8 * (lookahead + 1) for lookahead in lookaheads],
             dtype=torch.int64,
         ).index_select(0, plan.geometry_id),
-        endpoint_mode=endpoint_mode_cpu,
-        endpoint_threshold=endpoint_threshold_cpu,
-        endpoint_residue=endpoint_residue_cpu,
+        endpoint_window=endpoint_window_cpu,
+        endpoint_min_blank=endpoint_min_blank_cpu,
+        endpoint_mask=endpoint_mask_cpu,
         buckets=tuple(buckets),
         chunk_all=(
             torch.cat([b.positions for b in buckets])
@@ -3048,9 +3072,20 @@ def model_rows_body(
     )
     counters_small = frontend_counter_pool.index_select(0, gidx)
     endpoint_book: torch.Tensor | None = None
+    endpoint_row: torch.Tensor | None = None
     if endpoint_enabled:
         assert endpoint_book_pool is not None
-        endpoint_book = endpoint_book_pool.index_select(0, gidx)
+        assert vectors.endpoint_window is not None
+        # A row without a policy (T = 0) neither reads nor writes its
+        # endpoint book: its gather reads the null page and its scatter is
+        # skipped below, with every shape fixed (PORT-SEG-002).
+        endpoint_row = vectors.endpoint_window != 0
+        endpoint_book = endpoint_book_pool.index_select(
+            0,
+            _endpoint_gather_index(
+                vectors.endpoint_window, gidx, int(plan.null_block_id)
+            ),
+        )
 
     # ---- device status composition ----
     is_chunk_dev = vectors.is_chunk
@@ -3189,8 +3224,9 @@ def model_rows_body(
                 )
             assert endpoint_book is not None
             assert eou_token_id is not None
-            assert vectors.endpoint_mode is not None
-            assert vectors.endpoint_threshold is not None
+            assert vectors.endpoint_window is not None
+            assert vectors.endpoint_min_blank is not None
+            assert vectors.endpoint_mask is not None
             endpoint_transition = observe_chunk_tensors(
                 book=endpoint_book.index_select(0, rows_dev),
                 frame_emission_counts=result.frame_emission_counts,
@@ -3199,8 +3235,10 @@ def model_rows_body(
                 token_lengths=result.token_lengths,
                 token_values=result.token_values,
                 final_tail=batch.final_tail.to(device),
-                mode=vectors.endpoint_mode.index_select(0, rows_dev),
-                threshold_frames=vectors.endpoint_threshold.index_select(0, rows_dev),
+                window_frames=vectors.endpoint_window.index_select(0, rows_dev),
+                min_blank_frames=vectors.endpoint_min_blank.index_select(0, rows_dev),
+                mask=vectors.endpoint_mask.index_select(0, rows_dev),
+                policy_table=core.endpoint_policy_table,
                 eou_token_id=int(eou_token_id),
                 row_clean=result.row_status == 0,
             )
@@ -3320,8 +3358,16 @@ def model_rows_body(
     if endpoint_enabled:
         assert endpoint_book_pool is not None
         assert endpoint_book is not None
+        assert endpoint_row is not None
+        # A failed row and a row without a policy store no endpoint book, and
+        # nothing is ever stored to the null page that disabled rows gather.
+        endpoint_skip = (
+            ((status != 0) | ~endpoint_row | (didx == int(plan.null_block_id)))
+            .to(torch.int32)
+            .contiguous()
+        )
         scatter_ops.append(
-            _ScatterDescriptor(endpoint_book_pool, endpoint_book, didx, status)
+            _ScatterDescriptor(endpoint_book_pool, endpoint_book, didx, endpoint_skip)
         )
     # Complete-plan validation: no descriptor launches before every later
     # descriptor is known good.
@@ -3490,18 +3536,18 @@ def advance_model_rows(
                 for b in prepared.buckets
             ),
             chunk_all=_stage("chunk_all", prepared.chunk_all),
-            endpoint_mode=(
-                _stage("endpoint_mode", prepared.endpoint_mode) if endpoint_on else None
-            ),
-            endpoint_threshold=(
-                _stage("endpoint_threshold", prepared.endpoint_threshold)
+            endpoint_window=(
+                _stage("endpoint_window", prepared.endpoint_window)
                 if endpoint_on
                 else None
             ),
-            endpoint_residue=(
-                _stage("endpoint_residue", prepared.endpoint_residue)
+            endpoint_min_blank=(
+                _stage("endpoint_min_blank", prepared.endpoint_min_blank)
                 if endpoint_on
                 else None
+            ),
+            endpoint_mask=(
+                _stage("endpoint_mask", prepared.endpoint_mask) if endpoint_on else None
             ),
         )
     finally:

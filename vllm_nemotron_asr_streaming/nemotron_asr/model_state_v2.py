@@ -129,6 +129,9 @@ class _Request:
     #: A row of the stream failed at planning: every later row fails at
     #: planning too, and the stream is recorded once (REG-FAIL-003).
     planning_failed: bool = False
+    #: The stream's endpoint ``(T, K, mask)``, resolved from its request at
+    #: its first screened row and fixed for the stream (REG-STATE-020).
+    endpoint: tuple[int, int, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -144,6 +147,8 @@ class _Screen:
     failed: frozenset[str]
     headers: dict[str, tuple[float, ...]]
     encoder_inputs: dict[str, list[int]]
+    #: Each clean row's endpoint ``(T, K, mask)``.
+    endpoints: dict[str, tuple[int, int, int]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -187,6 +192,8 @@ class ProjectionSnapshot:
     #: Each clean row's validated envelope header, from the step's screening
     #: (REG-STATE-015).
     stream_headers: dict[str, tuple[float, ...]] = field(default_factory=dict)
+    #: Each clean row's endpoint ``(T, K, mask)``, resolved once per stream.
+    stream_endpoints: dict[str, tuple[int, int, int]] = field(default_factory=dict)
     #: The output ring, whose forward-return buffer every forward returns.
     ring: OutputRing | None = None
     #: The real step's output slot (``None`` for a dummy step).
@@ -629,6 +636,7 @@ class NemotronASRModelState(ModelState):
         prefill_lens = getattr(input_batch, "prefill_len_np", None)
         failed: set[str] = set()
         headers: dict[str, tuple[float, ...]] = {}
+        endpoints: dict[str, tuple[int, int, int]] = {}
         features: dict[str, list[Any]] = {}
         for index, req_id in enumerate(req_ids):
             record = self._requests[req_id]
@@ -661,8 +669,11 @@ class NemotronASRModelState(ModelState):
                         raise RequestRowFault(fault)
                 if endpoint_controls is not None:
                     # Every request's endpoint policy is the client's
-                    # (REG-STATE-020).
-                    endpoint_controls(record.metadata)
+                    # (REG-STATE-020), resolved once per stream: a policy
+                    # that faults fails the stream at planning for good.
+                    if record.endpoint is None:
+                        record.endpoint = endpoint_controls(record.metadata)
+                    endpoints[req_id] = record.endpoint
                 if label_confidence is not None:
                     # A malformed opt-in fails its request alone.
                     label_confidence(record.metadata)
@@ -697,6 +708,7 @@ class NemotronASRModelState(ModelState):
             self._runnable_encoder_inputs(
                 scheduled_encoder_inputs, features, carrier_width=carrier_width
             ),
+            {r: e for r, e in endpoints.items() if r not in failed},
         )
 
     # @spec REG-STATE-015
@@ -820,6 +832,7 @@ class NemotronASRModelState(ModelState):
                 # TXG-FAIL-008: the rows the model state failed at planning.
                 planning_failed=set(screen.failed),
                 stream_headers=dict(screen.headers),
+                stream_endpoints=dict(screen.endpoints),
                 ring=ring,
                 output_slot=slot,
             )

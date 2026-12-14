@@ -703,9 +703,12 @@ def _int_constants(path: Path) -> dict[int, list[int]]:
 def test_realtime_max_tokens_has_one_definition(repo_root):
     from vllm_nemotron_asr_streaming.nemotron_asr.manifests import (
         REALTIME_MAX_TOKENS,
+        SESSION_LIMITS,
     )
 
-    assert REALTIME_MAX_TOKENS == 142
+    # The per-unit bound is the row bound: the model emits no park token
+    # (REG-INPUT-002), and the row bound already counts the optional EOU.
+    assert REALTIME_MAX_TOKENS == SESSION_LIMITS["queue_capacity"] == 141
     for path in _runtime_sources(repo_root):
         constants = _int_constants(path)
         for literal in (
@@ -724,10 +727,21 @@ def test_model_class_attribute_is_the_manifest_value(run_fresh):
         """
 from vllm_nemotron_asr_streaming.nemotron_asr import manifests
 from vllm_nemotron_asr_streaming.model import Nemotron3_5AsrStreamingForRNNT as M
-emit(model=M.realtime_max_tokens, manifest=manifests.REALTIME_MAX_TOKENS)
+emit(
+    model=M.realtime_max_tokens,
+    row_bound=M.persistent_state_max_row_output_tokens,
+    manifest=manifests.REALTIME_MAX_TOKENS,
+    queue_capacity=manifests.SESSION_LIMITS["queue_capacity"],
+)
 """
     )
-    assert out["model"] == out["manifest"] == 142
+    assert (
+        out["model"]
+        == out["row_bound"]
+        == out["manifest"]
+        == out["queue_capacity"]
+        == 141
+    )
 
 
 @pytest.mark.card

@@ -471,8 +471,8 @@ class Stream:
     req_id: str
     units: list[dict]
     prompt: int = 0
-    #: The endpoint policy's threshold in frames (``None``: no policy).
-    endpoint_threshold: int | None = None
+    #: The endpoint policy's window ``T`` in frames (``None``: no policy).
+    endpoint_window: int | None = None
     label_confidence: bool = False
     delivered: int = 0
     done: bool = False
@@ -508,16 +508,16 @@ class Driver:
         units: list[dict],
         prompt: int = 0,
         *,
-        endpoint_threshold: int | None = None,
+        endpoint_window: int | None = None,
         label_confidence: bool = False,
     ) -> Stream:
         """A stream of ``units`` (each a keyword dict of
         ``txg_transaction.stream_envelope``: ``samples``, ``final``,
-        ``oversize``, ...). ``endpoint_threshold`` gives every unit's request
-        an endpoint policy of that many frames; ``label_confidence`` opts the
+        ``oversize``, ...). ``endpoint_window`` gives every unit's request
+        the window endpoint policy of that many frames; ``label_confidence`` opts the
         stream's labels into the confidence column."""
         self.streams[req_id] = Stream(
-            req_id, list(units), prompt, endpoint_threshold, label_confidence
+            req_id, list(units), prompt, endpoint_window, label_confidence
         )
         return self.streams[req_id]
 
@@ -539,10 +539,8 @@ class Driver:
             audio=row,
             identifier=f"uuid-{s.req_id}-{s.delivered}",
         )
-        if s.endpoint_threshold is not None:
-            request = t.with_endpoint_policy(
-                request, threshold_frames=s.endpoint_threshold
-            )
+        if s.endpoint_window is not None:
+            request = t.with_endpoint_policy(request, window_frames=s.endpoint_window)
         if s.label_confidence:
             extra = dict(request.sampling_params.extra_args or {})
             extra["label_confidence"] = True
@@ -628,7 +626,7 @@ def step_cases(record: StepRecord, env: GpuEnv) -> set[str]:
     labels = record.outcome.labels.cpu()
     sampled = record.outcome.num_sampled.cpu().tolist()
     eou = int(env.config.eou_token_id)
-    policy = plan.endpoint_mode.tolist() if plan.endpoint_mode.numel() else []
+    policy = plan.endpoint_window.tolist() if plan.endpoint_window.numel() else []
     policy = policy or [0] * count
     confidence = (
         plan.label_confidence.tolist() if plan.label_confidence.numel() else []
@@ -654,7 +652,7 @@ def step_cases(record: StepRecord, env: GpuEnv) -> set[str]:
     if any_(lambda i: planned[i]) and any_(lambda i: live[i]):
         cases.add("planning-failed row beside CHUNK rows")
     if any_(
-        lambda i: live[i] and policy[i] == 1 and eou in labels[i, : sampled[i]].tolist()
+        lambda i: live[i] and policy[i] > 0 and eou in labels[i, : sampled[i]].tolist()
     ):
         cases.add("endpoint-policy row firing EOU")
     if any_(lambda i: live[i] and confidence[i]):

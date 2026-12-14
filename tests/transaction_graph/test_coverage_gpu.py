@@ -125,23 +125,24 @@ def test_a_signature_mismatch_falls_back_with_one_warning(
     assert len(warnings) == 1, [r.getMessage() for r in caplog.records]
 
 
-# @spec TXG-COV-012, TXG-CELL-001
+# @spec TXG-COV-012, TXG-CELL-001, PORT-SEG-002
 def test_endpoint_policy_rows_replay_their_cells_bit_for_bit(on_cuda):
-    """A stream with an endpoint policy of one frame and the label-confidence
-    opt-in runs beside two plain streams. Its first unit emits labels; the
+    """Two streams with window endpoint policies of different ``T`` in the same
+    steps, ``p`` with ``T = 1`` and the label-confidence opt-in and ``q`` with
+    ``T = 3``, run beside a plain stream. Their first unit emits labels; the
     joint's blank logit is then biased in place (every captured address
-    stays), so every frame is blank and the policy row fires its end of
-    utterance inside a replayed cell, emitting the EOU token. Every step is
-    covered by a cell, and its output ring slot rows and every page equal the
-    graphs-off transaction's bit for bit."""
+    stays), so every frame is blank and each policy row fires its end of
+    utterance inside a replayed cell, emitting the EOU token alone: ``p`` on
+    the first blank unit and ``q`` on the third (one frame per unit at
+    lookahead 0, ``K = T``). Every step is covered by a cell, and its output
+    ring slot rows and every page equal the graphs-off transaction's bit for
+    bit."""
     env = on_cuda(startup=True, lookahead=0, n=4)
     records = env.compare()
     eou = int(env.config.eou_token_id)
     d = g.Driver(env)
-    d.add_stream(
-        "p", [{} for _ in range(7)], endpoint_threshold=1, label_confidence=True
-    )
-    d.add_stream("q", [{} for _ in range(7)])
+    d.add_stream("p", [{} for _ in range(7)], endpoint_window=1, label_confidence=True)
+    d.add_stream("q", [{} for _ in range(7)], endpoint_window=3)
     d.add_stream("r", [{} for _ in range(7)])
     before = fallbacks(env)
     before_replays = replays(env)
@@ -150,9 +151,10 @@ def test_endpoint_policy_rows_replay_their_cells_bit_for_bit(on_cuda):
     row = first.plan.request_ids.index("p")
     sampled = int(first.outcome.num_sampled[row])
     assert sampled > 0, "the first unit emitted no label"
+    assert int(first.outcome.num_sampled[first.plan.request_ids.index("q")]) > 0
     # The label-confidence row reports a confidence per label; a plain row's
     # column stays zero.
-    plain = first.plan.request_ids.index("q")
+    plain = first.plan.request_ids.index("r")
     assert bool((first.outcome.values[row, :sampled, 0] != 0).all())
     assert bool((first.outcome.values[plain, :, 0] == 0).all())
     with env.silent():
@@ -162,24 +164,36 @@ def test_endpoint_policy_rows_replay_their_cells_bit_for_bit(on_cuda):
     assert not [r.problems for r in records if r.problems]
     assert fallbacks(env) == before
     assert replays(env) - before_replays == len(records)
-    fired = [
-        (r, i)
-        for r in records
-        for i, rid in enumerate(r.plan.request_ids)
-        if rid == "p"
-        and eou in r.outcome.labels[i, : int(r.outcome.num_sampled[i])].tolist()
-    ]
-    assert fired, "the policy row never fired its end of utterance in a cell"
-    record, i = fired[0]
-    assert int(record.plan.endpoint_mode[i]) == 1
-    assert record.outcome.labels[i, : int(record.outcome.num_sampled[i])].tolist() == [
-        eou
-    ]
-    assert int(record.outcome.status[i]) == 0 and not bool(record.outcome.failed[i])
-    # The neighbours emitted nothing in that step: every frame was blank.
-    for other in ("q", "r"):
-        j = record.plan.request_ids.index(other)
-        assert int(record.outcome.num_sampled[j]) == 0
+
+    def fires(req_id):
+        return [
+            (index, r, i)
+            for index, r in enumerate(records)
+            for i, rid in enumerate(r.plan.request_ids)
+            if rid == req_id
+            and eou in r.outcome.labels[i, : int(r.outcome.num_sampled[i])].tolist()
+        ]
+
+    fired_p, fired_q = fires("p"), fires("q")
+    assert fired_p, "the T = 1 policy row never fired its end of utterance"
+    assert fired_q, "the T = 3 policy row never fired its end of utterance"
+    assert not fires("r")
+    # T = 1 fires on the first blank unit, T = 3 two units later.
+    assert fired_q[0][0] - fired_p[0][0] == 2, (fired_p[0][0], fired_q[0][0])
+    for (_, record, i), window, k in ((fired_p[0], 1, 1), (fired_q[0], 3, 3)):
+        assert int(record.plan.endpoint_window[i]) == window
+        assert int(record.plan.endpoint_min_blank[i]) == k
+        assert int(record.plan.endpoint_mask[i]) == (1 << window) - 1
+        assert record.outcome.labels[
+            i, : int(record.outcome.num_sampled[i])
+        ].tolist() == [eou]
+        assert int(record.outcome.status[i]) == 0
+        assert not bool(record.outcome.failed[i])
+    # The plain neighbour emitted nothing in p's firing step: every frame
+    # was blank.
+    _, record, _ = fired_p[0]
+    j = record.plan.request_ids.index("r")
+    assert int(record.outcome.num_sampled[j]) == 0
     assert "endpoint-policy row firing EOU" in g.step_cases(record, env)
 
 

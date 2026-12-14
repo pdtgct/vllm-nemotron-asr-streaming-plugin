@@ -132,9 +132,11 @@ def watch_body(env, step, pools):
 def test_fresh_rows_gather_zero_initial_state_from_the_null_page(txn_env, endpoint):
     """Every gather of a zero-initial state tensor reads the null page (block
     0) for each fresh row and the row's own page for each continuing row; the
-    book is gathered by the rows' own pages; no gathered state is overwritten
-    by a fill (one select on the gather index, not one per state tensor); and
-    the null-page gather is read-only: the null page is unchanged."""
+    endpoint book of a row without an endpoint policy is gathered from the
+    null page too, so the row never reads its own (REG-STATE-020); the book is
+    gathered by the rows' own pages; no gathered state is overwritten by a
+    fill (one select on the gather index, not one per state tensor); and the
+    null-page gather is read-only: the null page is unchanged."""
     env = txn_env(0)
     configs = [CF, CC, OF, OC]
     rows = [env.accepted(c) for c in configs]
@@ -145,6 +147,10 @@ def test_fresh_rows_gather_zero_initial_state_from_the_null_page(txn_env, endpoi
     chunk = [f.kind == "chunk" for f in rows]
     assert null not in blocks
     initial = [null if fresh[i] else blocks[i] for i in range(len(rows))]
+    # ``compose`` gives every live CHUNK row a policy when ``endpoint`` is set.
+    endpoint_index = [
+        initial[i] if endpoint and chunk[i] else null for i in range(len(rows))
+    ]
     expected = {
         # step-level gathers (queue, counters, endpoint pages): every row
         len(rows): initial,
@@ -163,6 +169,8 @@ def test_fresh_rows_gather_zero_initial_state_from_the_null_page(txn_env, endpoi
     for name, index in watch.gathers:
         if name == "book_pool":
             assert list(index) == blocks, name
+        elif name == "endpoint_book_pool":
+            assert list(index) == endpoint_index, (name, index)
         else:
             assert list(index) == expected[len(index)], (name, index)
     assert watch.fills == [], f"fills of gathered state: {sorted(set(watch.fills))}"

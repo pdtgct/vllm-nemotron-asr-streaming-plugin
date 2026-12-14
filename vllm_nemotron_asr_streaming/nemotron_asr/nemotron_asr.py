@@ -56,6 +56,7 @@ from vllm_nemotron_asr_streaming.nemotron_asr.encoder import (
 from vllm_nemotron_asr_streaming.nemotron_asr.encoder_execution import (
     build_encoder_execution,
 )
+from vllm_nemotron_asr_streaming.nemotron_asr.endpointing import policy_table
 from vllm_nemotron_asr_streaming.nemotron_asr.featurizer import (
     MelFeaturizer,
 )
@@ -114,12 +115,9 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 logger = init_logger(__name__)
 
 #: The sampling ``extra_args`` key that carries a request's endpoint policy
-#: (REG-STATE-020), and the policy's modes by name, as the row plan's
-#: ``endpoint_mode`` column holds them.
+#: (REG-STATE-020): ``{"mode": "window", "window_frames": T}``, or
+#: ``{"mode": "disabled"}``; the row plan holds the admitted ``(T, K, mask)``.
 ENDPOINT_POLICY_KEY = "endpoint_policy"
-ENDPOINT_MODES = {"disabled": 0, "greedy_blank": 1}
-#: The largest count the row plan's ``int64`` endpoint columns hold.
-_MAX_INT64 = torch.iinfo(torch.int64).max
 
 #: The captures that create segment graphs (REG-MEM-015): the first profiling
 #: dummy step under ``--enforce-eager``, and core's capture hook's profiling
@@ -214,6 +212,11 @@ class NemotronASRCore(nn.Module):
             vocab_size=vocab_size,
         )
         bind_batch_invariant_mode(self, self.batch_invariant_mode)
+        # The endpoint detector's table of admitted (K, mask) by T, built on
+        # the host here and read on the device at a fixed address, so a
+        # captured cell checks each row's policy without computing K
+        # (PORT-SEG-002). Not a checkpoint tensor.
+        self.register_buffer("endpoint_policy_table", policy_table(), persistent=False)
         self._pred_layers = pred_rnn_layers
         self._pred_hidden = pred_hidden
 
@@ -814,15 +817,23 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
     # @spec REG-STATE-020
     @staticmethod
     def _endpoint_controls(request: Any) -> tuple[int, int, int]:
-        """The request's endpoint policy as ``(mode, threshold_frames,
-        residue_frames)``, from its sampling parameters'
-        ``extra_args["endpoint_policy"]`` (core delivers the sampling
-        parameters with the request): ``(0, 0, 0)``, endpointing disabled,
-        without ``extra_args`` or without the key. A count the policy omits
-        is 0. A malformed policy (not a mapping, an unknown mode, or a count
-        that is not a non-negative integer the plan's ``int64`` columns hold)
-        is the request's own fault (:class:`RequestRowFault`, REG-STATE-015).
+        """The request's endpoint policy as the row plan's ``(T, K, mask)``,
+        from its sampling parameters' ``extra_args["endpoint_policy"]`` (core
+        delivers the sampling parameters with the request): ``(0, 0, 0)``,
+        endpointing disabled, without ``extra_args``, without the key, or for
+        exactly ``{"mode": "disabled"}``; a present key whose value is
+        ``None`` is malformed, not disabled. ``{"mode": "window", "window_frames": T}``
+        with an ``int`` ``T`` (not a ``bool``) in 1 to 64 is the window rule
+        (PORT-SEG-002): the host computes ``K = (98 T + 99) // 100`` and the
+        mask ``(1 << T) - 1`` as an ``int64`` bit pattern; neither is a
+        request field. Any other policy (not a mapping, another mode, a
+        missing or extra key, ``None``, or another ``T``) is the request's
+        own fault (:class:`RequestRowFault`, REG-STATE-015).
         """
+        from vllm_nemotron_asr_streaming.nemotron_asr.endpointing import (
+            EndpointPolicy,
+        )
+
         params = getattr(request, "sampling_params", None)
         extra_args = getattr(params, "extra_args", None)
         if extra_args is None:
@@ -831,28 +842,11 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
             raise RequestRowFault("request's sampling extra_args is not a mapping")
         if ENDPOINT_POLICY_KEY not in extra_args:
             return 0, 0, 0
-        policy = extra_args[ENDPOINT_POLICY_KEY]
-        if not isinstance(policy, Mapping):
-            raise RequestRowFault("request's endpoint policy is not a mapping")
-        mode_name = policy.get("mode")
-        if not isinstance(mode_name, str) or mode_name not in ENDPOINT_MODES:
-            raise RequestRowFault(
-                f"request carries an unknown endpoint mode {mode_name!r}"
-            )
-        counts = []
-        for name in ("threshold_frames", "residue_frames"):
-            value = policy.get(name, 0)
-            if (
-                isinstance(value, bool)
-                or not isinstance(value, int)
-                or not 0 <= value <= _MAX_INT64
-            ):
-                raise RequestRowFault(
-                    f"request's endpoint policy {name} {value!r} is not a "
-                    "non-negative integer"
-                )
-            counts.append(value)
-        return ENDPOINT_MODES[mode_name], counts[0], counts[1]
+        try:
+            policy = EndpointPolicy.from_request(extra_args[ENDPOINT_POLICY_KEY])
+        except ValueError as error:
+            raise RequestRowFault(f"request's {error}") from None
+        return policy.columns()
 
     # @spec REG-STATE-020
     @staticmethod
@@ -886,6 +880,7 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
         # screened header.
         planning_failed = getattr(projection, "planning_failed", None) or ()
         stream_headers = projection.stream_headers
+        stream_endpoints = getattr(projection, "stream_endpoints", None) or {}
         carrier = int(self.config.audio_chunk_token_id)
         rows: list[ObservedRow] = []
         for index, (request_id, binding) in enumerate(
@@ -912,9 +907,12 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
                     f"row {request_id!r} schedules more than one token but did "
                     "not fail at planning"
                 )
-            endpoint_mode, endpoint_threshold, endpoint_residue = (
-                self._endpoint_controls(request)
-            )
+            # The model state resolved the stream's policy once; a projection
+            # without it (a direct caller) resolves it here.
+            endpoint = stream_endpoints.get(request_id)
+            if endpoint is None:
+                endpoint = self._endpoint_controls(request)
+            endpoint_window, endpoint_min_blank, endpoint_mask = endpoint
             rows.append(
                 ObservedRow(
                     request_id=request_id,
@@ -922,9 +920,9 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
                     scheduled_token_id=carrier,
                     has_prior_state=not bool(binding.fresh),
                     envelope_header=stream_headers.get(request_id),
-                    endpoint_mode=endpoint_mode,
-                    endpoint_threshold_frames=endpoint_threshold,
-                    endpoint_residue_frames=endpoint_residue,
+                    endpoint_window=endpoint_window,
+                    endpoint_min_blank=endpoint_min_blank,
+                    endpoint_mask=endpoint_mask,
                     label_confidence=self._label_confidence(request),
                 )
             )

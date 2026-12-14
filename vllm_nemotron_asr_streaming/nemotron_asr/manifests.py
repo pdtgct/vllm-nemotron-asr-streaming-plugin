@@ -31,8 +31,11 @@ from typing import Any
 import regex as re
 
 from vllm_nemotron_asr_streaming.nemotron_asr.endpointing import (
+    BLANK_FRACTION_DENOMINATOR,
+    BLANK_FRACTION_NUMERATOR,
     ENDPOINT_BOOK_FIELDS,
-    TRAILING_BLANK_MARGIN,
+    ENDPOINT_BOOK_SCHEMA,
+    MAX_WINDOW_FRAMES,
 )
 
 #: The five published att-context (left, right) pairs, by nominal
@@ -166,17 +169,22 @@ SESSION_LIMITS: dict[str, int] = {
 
 def max_emission_tokens(right_context: int) -> int:
     """The per-unit token bound of a geometry: ``(right_context + 1)``
-    encoder frames of at most ``max_symbols_per_step`` labels each, one
-    optional EOU and the park token (PORT-INT-002)."""
-    return (right_context + 1) * SESSION_LIMITS["max_symbols_per_step"] + 2
+    encoder frames of at most ``max_symbols_per_step`` labels each and one
+    optional EOU (PORT-INT-002). The model emits no park token
+    (REG-INPUT-002)."""
+    return (right_context + 1) * SESSION_LIMITS["max_symbols_per_step"] + 1
 
 
 #: The one definition of the per-unit emission bound: the largest bound of
-#: any implemented geometry. The model class's ``realtime_max_tokens``, the
-#: session's ``max_tokens`` and the startup threshold all take this value.
+#: any implemented geometry, which is the row bound
+#: ``SESSION_LIMITS["queue_capacity"]``. The model class's
+#: ``realtime_max_tokens`` and ``persistent_state_max_row_output_tokens``,
+#: the session's ``max_tokens`` and the startup threshold all take this value.
 REALTIME_MAX_TOKENS: int = max(
     max_emission_tokens(right) for _, right in CADENCES.values()
 )
+if REALTIME_MAX_TOKENS != SESSION_LIMITS["queue_capacity"]:
+    raise AssertionError("the per-unit emission bound is not the row bound")
 
 
 def canonical_json(obj: Any) -> str:
@@ -235,12 +243,16 @@ def author_state_manifest(config: Any) -> dict[str, Any]:
       ``decode.layers.0.replay.book.{name}`` ``[1]`` int32 entry per
       :data:`BOOK_FIELDS` pair, in tuple order, each with ITS OWN
       ``init`` (the pair's second element — the book never initializes
-      wholesale).
+      wholesale);
+    - one ``endpoint.book.{name}`` ``[1]`` int64 zeros per
+      :data:`~vllm_nemotron_asr_streaming.nemotron_asr.endpointing.ENDPOINT_BOOK_FIELDS`
+      name (``hist``, ``seen``, ``has_label``: the window detector's
+      schema v3 book, PORT-SEG-002).
 
     ``init`` vocabulary: ``"zeros"`` | ``"blank_label"`` |
     ``"admitted_prompt"`` | ``"admitted_geometry"``.
     ``total_page_bytes`` is the exact sum over entries (the A8 pin:
-    6,314,944 for the published checkpoint's geometry).
+    6,314,896 for the published checkpoint's geometry).
 
     Args:
         config: the checkpoint's ``NemotronASRConfig`` (or equivalent),
@@ -341,13 +353,15 @@ def author_state_manifest(config: Any) -> dict[str, Any]:
                 "init": "zeros",
             }
         )
-    # PORT-SEG-002: the run-length detector keeps two integers per row.
+    # PORT-SEG-002: the window detector's book, schema v3 (hist, seen,
+    # has_label), one int64 each; the predictor's float32 entries end on an
+    # 8-byte boundary, so the book needs no padding.
     for name in ENDPOINT_BOOK_FIELDS:
         entries.append(
             {
                 "name": f"endpoint.book.{name}",
                 "shape": [1],
-                "dtype": "int32",
+                "dtype": "int64",
                 "init": "zeros",
             }
         )
@@ -407,10 +421,12 @@ def author_geometry_manifest(config: Any) -> dict[str, Any]:
         "carrier_width": config.hidden_size,
         "frontend": FRONTEND_CONSTANTS,
         "endpoint": {
-            "algorithm": "cache-aware-greedy-blank-run-length-v2",
-            "installed_modes": ["disabled", "greedy_blank"],
+            "algorithm": "blank-fraction-window-v3",
+            "installed_modes": ["disabled", "window"],
+            "book_schema": ENDPOINT_BOOK_SCHEMA,
             "frame_stride_ms": 80,
-            "trailing_blank_margin": TRAILING_BLANK_MARGIN,
+            "max_window_frames": MAX_WINDOW_FRAMES,
+            "blank_fraction": [BLANK_FRACTION_NUMERATOR, BLANK_FRACTION_DENOMINATOR],
         },
     }
 
@@ -450,7 +466,7 @@ def author_emission_manifest(config: Any) -> dict[str, Any]:
     {"max_valid_encoder_frames": int, "max_symbols_per_step":
     SESSION_LIMITS["max_symbols_per_step"], "max_emission_tokens":
     frames * symbols + 1}, ...}}`` — the PORT-INT-002 budget formula,
-    ``+ 1`` for the park token, one entry per :data:`CADENCES` label
+    ``+ 1`` for the optional EOU, one entry per :data:`CADENCES` label
     with ``max_valid_encoder_frames = frames_per_chunk`` for that
     cadence. ``config`` is accepted for signature uniformity.
     """

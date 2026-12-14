@@ -225,17 +225,13 @@ def foreign_geometry(env: Any) -> int:
     return (env.geometry + 1) % len(LOOKAHEADS)
 
 
-def with_endpoint_policy(request: Any, *, threshold_frames: int = 2) -> Any:
-    """``request`` carrying an endpoint policy in its sampling parameters'
-    ``extra_args`` (REG-STATE-020), as only a direct engine stream client sets
-    one (SESS-EP-001): its row then carries endpoint mode 1 in the row plan
+def with_endpoint_policy(request: Any, *, window_frames: int = 2) -> Any:
+    """``request`` carrying the window endpoint policy of ``window_frames``
+    frames in its sampling parameters' ``extra_args`` (REG-STATE-020), as the
+    session sends it: its row then carries ``(T, K, mask)`` in the row plan
     (TXG-COV-012)."""
     extra_args = dict(request.sampling_params.extra_args or {})
-    extra_args["endpoint_policy"] = {
-        "mode": "greedy_blank",
-        "threshold_frames": threshold_frames,
-        "residue_frames": 0,
-    }
+    extra_args["endpoint_policy"] = {"mode": "window", "window_frames": window_frames}
     return h.with_extra_args(request, extra_args)
 
 
@@ -1137,13 +1133,22 @@ def is_scatter_warmup(call: dict[str, Any]) -> bool:
     cell. The kernel-specialization warm-up (``warmup_masked_page_scatter``,
     logged as ``"warmup"``) is not one. A device launch's statuses are not
     read (``status`` is ``None``, see :class:`ScatterSpy`), so it is never
-    classed as a warm-up; the warm-up fault injection runs on host pools."""
+    classed as a warm-up; the warm-up fault injection runs on host pools.
+
+    A transaction also launches one-row scatters whose row is skipped: a
+    row's endpoint book is not stored when the row carries no endpoint
+    policy (REG-STATE-020), so the one-row profile transaction, whose row has
+    none, launches one. ``ScatterSpy`` therefore records whether a launch
+    came from the warm-up's launcher (``rejected_launch``), and a logged
+    launch is a warm-up only if it did; an entry without the key (a test's
+    hand-built entry) is judged by its shape alone."""
     status = call["status"]
     return (
         call["fn"] == "execute"
         and call["rows"] == 1
         and status is not None
         and all(s != 0 for s in status)
+        and call.get("rejected_launch", True)
     )
 
 
@@ -1181,6 +1186,9 @@ class ScatterSpy:
         #: (``is_scatter_warmup``), TXG-MEM-010's warm-up phase.
         self.fail_warmup: int | None = None
         self.warmups = 0
+        #: Set while ``state_scatter.launch_rejected_row_scatter``, the
+        #: transaction-graph warm-up's launcher, runs.
+        self._rejected_launch = False
 
     def _log(self, name: str, pool: Any, block_ids: Any, row_status: Any) -> None:
         host = block_ids.device.type == "cpu" and row_status.device.type == "cpu"
@@ -1195,6 +1203,7 @@ class ScatterSpy:
             "status": (
                 [int(v) for v in row_status.reshape(-1).tolist()] if host else None
             ),
+            "rejected_launch": self._rejected_launch,
         }
         self.calls.append(entry)
         self.events.append(("scatter", entry))
@@ -1205,6 +1214,16 @@ class ScatterSpy:
         spy = self
         execute = state_scatter.execute_masked_page_scatter_
         warmup = state_scatter.warmup_masked_page_scatter
+        rejected = state_scatter.launch_rejected_row_scatter
+
+        def rejected_spy(pool, page=1):
+            spy._rejected_launch = True
+            try:
+                return rejected(pool, page=page)
+            finally:
+                spy._rejected_launch = False
+
+        monkeypatch.setattr(state_scatter, "launch_rejected_row_scatter", rejected_spy)
 
         def execute_spy(pool, scratch, block_ids, row_status):
             spy._log("execute", pool, block_ids, row_status)

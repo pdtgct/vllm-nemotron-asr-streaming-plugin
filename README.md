@@ -144,7 +144,7 @@ vllm serve nvidia/nemotron-3.5-asr-streaming-0.6b \
   (2048 tokens for `vllm serve` on an A40); the
   [user manual's Serving configurations](docs/manual.md#serving-configurations) gives the token
   budget with chunked prefill on and off and the memory cost of each. A server that serves only
-  streams can run `--max-model-len 144` instead
+  streams can run `--max-model-len 143` instead
   ([user manual, Serving streams only](docs/manual.md#serving-streams-only)).
 - The plugin turns vLLM's multimodal processor cache off for this model (`mm_processor_cache_gb`
   0), so `--mm-processor-cache-gb` has no effect; startup logs one INFO line saying so. The cache

@@ -385,13 +385,14 @@ the field.
 The forward gives every transaction it runs on a real step the endpoint book pool and the EOU
 token ID, with the option on or off, so the transaction always runs with `endpoint_enabled` true,
 as in `B_hook`. Every cell is captured that way and runs the *endpoint bookkeeping* exactly as the
-graphs-off transaction does: each clean regular CHUNK row's endpoint book (`run`, the saturating
-count of trailing blank frames, and `has_label`; PORT-SEG-002) follows its observed output, and
-each fresh row's endpoint pages are initialized and stored. A row's endpoint policy
-(`extra_args["endpoint_policy"]`, REG-STATE-020) and its `label_confidence` bit are per-row inputs
-in the step arena, so a step whose rows carry a policy or opt into confidence replays its cell: the
-cell runs the decision, appends the EOU token and writes each label's values (`registration`,
-Output ring) with no fallback. The model has no forced-EOU path; a row whose scheduled token is the
+graphs-off transaction does: the endpoint book of each clean CHUNK row with a policy (schema v3:
+`hist`, the 64-frame blank bitmask, `seen` and `has_label`; PORT-SEG-002) follows its observed
+output, and a row without a policy neither reads nor writes its book: its gather reads the null
+page (block 0) and its scatter is skipped, with every shape fixed. A row's endpoint policy (`extra_args["endpoint_policy"]`, REG-STATE-020), as the
+window `T` with the `K` and window mask the host computed at admission, and its `label_confidence`
+bit are per-row inputs in the step arena, so a step whose rows carry policies, with a different `T`
+per row, or opt into confidence replays its cell: the cell runs the decision, appends the EOU token
+and writes each label's values (`registration`, Output ring) with no fallback. The model has no forced-EOU path; a row whose scheduled token is the
 bare EOU token fails at planning (`registration`, Error boundary).
 
 ## Asynchronous scheduling
@@ -1251,7 +1252,7 @@ engine.
 | Block count | At least the admission limit plus one, checked in the configuration hook under an override and at the serving capture's pool access otherwise | Leave every check to core's scheduler | Core builds its scheduler after the captures, so a short count would capture every cell, twice when the estimate runs, and then fail |
 | Qualification adapter | The input-driven core's lifecycle: one `add_request` per stream, later inputs through `CachedRequestData`, up to `B` steps in flight, no commit wait | A removal and addition per input; one step at a time | The driver must exercise the lifecycle and the ring the served engine uses |
 | Exactness copy extent | Block 0 and one page per request the run can hold; every other committed page digested | Copy every committed page | Under the extensible KV cache a whole-cache copy would shrink the cache under test; a digest still catches a write to an unassigned page |
-| Endpoint-policy rows | Replay their cells: the policy and the `label_confidence` bit are per-row arena inputs, and the cell runs the decision | A `signature` fallback for every policy row | The run-length detector is loop-free and shape-independent of the policy, so a cell runs it exactly as the graphs-off transaction does, and a direct client's policy keeps the step on graphs |
+| Endpoint-policy rows | Replay their cells: the policy and the `label_confidence` bit are per-row arena inputs, and the cell runs the decision | A `signature` fallback for every policy row | The window detector is loop-free and shape-independent of the policy: every quantity is a fixed-shape per-row integer (a shift, an OR, a masked SWAR popcount and two compares), so a cell runs it exactly as the graphs-off transaction does, and a policy keeps the step on graphs |
 | `--enforce-eager` | Explicit request refused; once default-on at a geometry, the default resolves off with a log line | Silently off | An explicit request is never ignored |
 | Second serving capture | Refused at entry once attempted; worker-fatal; recovery by restart | Recapture over live pools | Recapture would bake new addresses while streams hold slots |
 | Failure recovery | Worker-fatal latch from the first launch on; engine restart | Roll back pages; fall back after a launch error | `Post` may already have scattered, so partial mutation is unknowable |

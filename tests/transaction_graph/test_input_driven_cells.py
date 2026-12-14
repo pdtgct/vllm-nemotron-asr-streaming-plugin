@@ -174,7 +174,7 @@ def _policy_unit(env, **kwargs):
 
     def build(req_id):
         request = t.with_endpoint_policy(
-            t.stream_unit(env, req_id, **kwargs), threshold_frames=1
+            t.stream_unit(env, req_id, **kwargs), window_frames=1
         )
         extra = dict(request.sampling_params.extra_args or {})
         extra["label_confidence"] = True

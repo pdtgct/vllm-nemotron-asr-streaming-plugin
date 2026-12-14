@@ -349,15 +349,16 @@ def test_a_fresh_planning_failed_row_equals_the_option_off_transaction(
 
 # @spec TXG-CELL-001, TXG-COV-012
 def test_a_covered_step_stores_its_endpoint_pages(covered):
-    """The cells run with the endpoint arguments: a fresh CHUNK row's
-    endpoint pages are initialized and stored, and a CHUNK row's endpoint
-    book follows its output, exactly as in the option-off transaction (the
-    comparison above). Here: those pages do change, so that comparison is
-    not one of untouched pages."""
+    """The cells run with the endpoint arguments: a fresh CHUNK row that
+    carries an endpoint policy stores its initialized endpoint book, and a
+    CHUNK row's endpoint book follows its output, exactly as in the
+    option-off transaction (the comparison above). Here: those pages do
+    change, so that comparison is not one of untouched pages. A row without
+    a policy stores no endpoint book (REG-STATE-020; ``test_endpoint``)."""
     steps = covered(0)
     env = steps.env
     fresh, cont = env.accepted(CF), env.accepted(CC)
-    step = env.compose([fresh, cont])
+    step = env.compose([fresh, cont], endpoint=True)
     for block in (1, 2):
         step.pools.fill_page(block, "random", seed=block)
     # The continuing row keeps a valid page; only its endpoint pages are

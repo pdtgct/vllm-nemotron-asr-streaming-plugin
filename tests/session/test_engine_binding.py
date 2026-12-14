@@ -68,6 +68,7 @@ def test_sampling_parameters(build):
 
     from vllm_nemotron_asr_streaming.nemotron_asr.manifests import (
         REALTIME_MAX_TOKENS,
+        SESSION_LIMITS,
     )
 
     async def scenario():
@@ -79,7 +80,7 @@ def test_sampling_parameters(build):
     (params,) = engine.sampling_params
     assert params.n == 1
     assert params.temperature == 0
-    assert params.max_tokens == REALTIME_MAX_TOKENS == 142
+    assert params.max_tokens == REALTIME_MAX_TOKENS == SESSION_LIMITS["queue_capacity"]
     assert params.output_kind == RequestOutputKind.DELTA
     assert params.skip_special_tokens is True
     assert not params.stop, "no stop strings"

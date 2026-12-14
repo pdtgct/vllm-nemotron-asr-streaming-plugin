@@ -605,9 +605,12 @@ class ObservedRow:
     scheduled_token_id: int
     has_prior_state: bool
     envelope_header: tuple[float, ...] | None
-    endpoint_mode: int = 0
-    endpoint_threshold_frames: int = 0
-    endpoint_residue_frames: int = 0
+    #: The row's admitted endpoint policy (REG-STATE-020, PORT-SEG-002): the
+    #: window ``T``, the host-computed ``K`` and the ``int64`` window mask;
+    #: ``(0, 0, 0)`` when endpointing is disabled.
+    endpoint_window: int = 0
+    endpoint_min_blank: int = 0
+    endpoint_mask: int = 0
     #: ``extra_args["label_confidence"]`` (REG-STATE-020): the row's labels
     #: carry their entropy confidence; otherwise the value is 0.0.
     label_confidence: bool = False
@@ -640,9 +643,9 @@ class PlanContext:
     admission_generation: torch.Tensor
     ready_deadline_ns: torch.Tensor
     live_block_ids: torch.Tensor
-    endpoint_mode: torch.Tensor
-    endpoint_threshold_frames: torch.Tensor
-    endpoint_residue_frames: torch.Tensor
+    endpoint_window: torch.Tensor
+    endpoint_min_blank: torch.Tensor
+    endpoint_mask: torch.Tensor
     label_confidence: torch.Tensor = field(
         default_factory=lambda: torch.zeros(0, dtype=torch.bool)
     )
@@ -1065,15 +1068,15 @@ def prepare_plan_context(
             [b.ready_deadline_ns for b in bindings], dtype=torch.int64
         ),
         live_block_ids=torch.tensor(registry.live_block_ids(), dtype=torch.int64),
-        endpoint_mode=torch.tensor(
-            [row.endpoint_mode for row in rows], dtype=torch.int64
+        endpoint_window=torch.tensor(
+            [row.endpoint_window for row in rows], dtype=torch.int64
         ),
-        endpoint_threshold_frames=torch.tensor(
-            [row.endpoint_threshold_frames for row in rows],
+        endpoint_min_blank=torch.tensor(
+            [row.endpoint_min_blank for row in rows],
             dtype=torch.int64,
         ),
-        endpoint_residue_frames=torch.tensor(
-            [row.endpoint_residue_frames for row in rows],
+        endpoint_mask=torch.tensor(
+            [row.endpoint_mask for row in rows],
             dtype=torch.int64,
         ),
         label_confidence=torch.tensor(
@@ -1154,9 +1157,9 @@ def build_row_plan(
         request_ids=context.request_ids,
         execution_tier=execution_tier,
         bindings=context.bindings,
-        endpoint_mode=context.endpoint_mode,
-        endpoint_threshold_frames=context.endpoint_threshold_frames,
-        endpoint_residue_frames=context.endpoint_residue_frames,
+        endpoint_window=context.endpoint_window,
+        endpoint_min_blank=context.endpoint_min_blank,
+        endpoint_mask=context.endpoint_mask,
         label_confidence=context.label_confidence,
         **_planned_rejection_field(context),
     )

@@ -1392,29 +1392,56 @@ binds them, and latches on any other (TXG-LIFE-009).
 
 ### Endpoint policy
 
-A request carries an endpoint policy in its sampling parameters: `extra_args["endpoint_policy"]`, a
-mapping with `mode` (`"disabled"` or `"greedy_blank"`), `threshold_frames` and `residue_frames`
-(non-negative integers at most the `int64` maximum, which the row plan's columns hold). Core passes
-a request's sampling parameters to the model state with the request
-(`NewRequestData.sampling_params`), so the model reads the policy when core delivers the request
-and keeps it for the stream's life, since core fixes `extra_args` at the stream's admission
-(PSTATE-DECL-028). A request without the key runs with
-endpointing disabled. A malformed policy (an unknown mode, or a count outside that range) is the
-request's own fault: it fails that request alone (REG-STATE-015). The plugin's own paths set no
-policy (the session factory, `buffer_realtime_audio` and the chunk prompts; SESS-EP-001), so only a
-direct engine client sets one.
+A request carries an endpoint policy in its sampling parameters: `extra_args["endpoint_policy"]`,
+either `{"mode": "window", "window_frames": T}` with `T` an `int` (not a `bool`) from 1 to 64, or
+`{"mode": "disabled"}`. Core passes a request's sampling parameters to the model state with the
+request (`NewRequestData.sampling_params`), so the model reads the policy when core delivers the
+request and keeps it for the stream's life, since core fixes `extra_args` at the stream's admission
+(PSTATE-DECL-028). A request without the key runs with endpointing disabled. Any other value (not a
+mapping, `None` included, another mode, a missing or extra key, a `T` outside that range or of
+another type) is the request's own fault: it fails that request alone (REG-STATE-015). The run-length mapping of earlier
+revisions (`greedy_blank`, `threshold_frames`, `residue_frames`) is refused like any other mode. At
+admission the host computes `K = (98 T + 99) // 100`, the smallest integer of at least 0.98 `T`,
+and the window mask `(1 << T) − 1` as an `int64` bit pattern (`T = 64` gives all ones, −1); neither
+is a request field. The row plan carries the row's `(T, K, mask)` in its `endpoint_window`,
+`endpoint_min_blank` and `endpoint_mask` columns, `(0, 0, 0)` when endpointing is disabled, and a
+transaction graph's step arena carries them per row (TXG-EXEC-005), so a step of rows with different
+windows replays its cells. A client that serves Riva's `stop_history` maps it to
+`T = max(1, (stop_history_ms + 40) // 80)`, the nearest whole 80 ms frame with halves rounded up.
 
-The detector is NeMo's greedy-blank endpointing on `stop_history` (public NVIDIA-NeMo/Speech,
-`inference/streaming/endpointing/greedy`), restated for one unit at a time (PORT-SEG-002). The page's endpoint book holds `run`,
-the number of trailing blank encoder frames since the stream's last label (saturating at
-`threshold_frames + 2`), and `has_label`, set by a label and cleared by an EOU. A frame is blank
-when its decode trip emitted no label. At the end of each clean regular unit with at least one
-valid frame, the row emits the EOU token after its labels when the policy's mode is
-`greedy_blank`, `has_label` is set and `run >= threshold_frames + 2`; the two extra frames are the
-trailing-blank margin, so a pause is declared only after the newest frames are blank too. A final
-tail never fires. `residue_frames` is validated and not read by the detector. Two integers replace
-a frame history, so the state layout and its fingerprint change. A forced end of utterance is a
-session signal: the model has no forced-EOU path.
+The public Riva ASR proto (`riva/proto/riva_asr.proto` in the public `nvidia-riva/common`
+repository) defines, for `EndpointingConfig`, a window of `stop_history` milliseconds and a fraction
+`stop_threshold`; its comment states the end-of-utterance condition as that fraction of the window's
+acoustic-model output having non-blank tokens, says the decoder is then reset, and gives no value
+for either field. This detector reads the condition as a blank fraction and uses 0.98: both the
+reading and the value come from measured behaviour of the public Speech NIM, whose finals the
+harness experiment `experiments/2026-12-13-t6-nim-blackbox` (`replay/rev12_replay.py`) matches on 42
+of 63 separating runs with them, where 0.5 mispredicts. On firing this plugin resets only the
+detector's window state (`hist`, `seen`, `has_label`), never the decoder or encoder state; the
+final-tail rule is also this plugin's choice. The
+rule is restated for one unit at a time (PORT-SEG-002); NeMo's cache-aware RNN-T streaming (public
+NVIDIA-NeMo/Speech) supplies the labels.
+A frame is blank when its decode trip emitted no label; a label is any non-blank output, special
+tokens included. The page's endpoint book, schema v3, holds `hist`, whose bit `i` is 1 iff the
+`(i + 1)`-th newest encoder frame since the last reset was blank, `seen`, the frames since the last
+reset saturating at 64, and `has_label`, set by a label; all three start at 0. After each unit of
+`n_u` frames, `hist = (hist << n_u) | blank`, keeping the low 64 bits (bit `j` of `blank` is 1 iff
+frame `n_u − 1 − j` was blank; `hist` is never shifted right), `seen = min(seen + n_u, 64)` and
+`has_label` records a label. A clean regular unit fires when `has_label`, `seen >= T` and
+`popcount(hist & mask) >= K`: the row emits the EOU token after its labels and resets `hist`, `seen`
+and `has_label` to 0, so the next EOU waits for `T` frames after this one. The popcount is the SWAR
+form on `int64`, whose right shifts are masked to clear bit 63 and whose multiply wraps, so every
+shift behaves as a logical one. A final tail advances the book and never fires. A failed row keeps
+its book. A row with endpointing disabled neither reads nor writes its book: with every shape
+fixed, its gather reads the null page (block 0) instead of its own and its scatter is skipped, as a
+failed row's is. The device checks each row's `(T, K, mask)` against a table of the admitted
+`(K, mask)` by `T`, built on the host at model initialization and kept in a model buffer, and
+flags a row whose triple differs as a decode invariant; it never computes `K`. The host refuses
+such a row first, against the same table. Every quantity is a
+fixed-shape per-row integer, so the decision runs inside a captured cell and depends only on its
+row. Three integers replace v2's `(run, has_label)`, so the state layout and its fingerprint change.
+A forced end of utterance is a session signal: the model has no forced-EOU path, and a unit the
+session pads is an ordinary unit whose frames enter the window.
 
 The `label_confidence` key of `extra_args`, a `bool`, opts a stream into per-label confidence
 (Output ring, Per-label values); it is read and kept like the policy, and a value that is not a
@@ -1476,7 +1503,9 @@ state manifest (`nemotron_asr/manifests.py`) lays out each page in this order: t
 caches (`encoder.layers.*`), `frontend.raw_tail`, `frontend.mel_tail`, the label queue
 `decode.layers.0.replay.queue`, a seven-field `int32` book, `int32` padding when it is not empty,
 eight `int64` frontend counters, the predictor's `h` and `c` (`predictor.layers.0.lstm_state.*`)
-and the two-field `int32` endpoint book `endpoint.book.{run, has_label}` (Endpoint policy):
+and the three-field `int64` endpoint book `endpoint.book.{hist, seen, has_label}`, schema v3
+(Endpoint policy), 24 bytes that start 8-byte aligned and end the page (the published checkpoint's
+page is 6,314,896 bytes):
 - **Book.** `decode.layers.0.replay.book.{queue_head, queue_length, last_label, prompt, geometry,
   pending_echo, expected_label}` at book indices 0 to 6: `last_label` is predictor state,
   initialized to the blank label; `prompt` is the admitted prompt row and `geometry` the admitted

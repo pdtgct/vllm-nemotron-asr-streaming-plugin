@@ -942,11 +942,7 @@ def run_fallbacks(ctx: Any, n: int) -> dict[str, Any]:
         policy,
         {
             **(policy.sampling_params.extra_args or {}),
-            "endpoint_policy": {
-                "mode": "greedy_blank",
-                "threshold_frames": 2,
-                "residue_frames": 0,
-            },
+            "endpoint_policy": {"mode": "window", "window_frames": 2},
         },
     )
     step(new=[policy], label="endpoint policy")

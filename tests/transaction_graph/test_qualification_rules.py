@@ -523,7 +523,7 @@ def test_the_run_record_resolves_the_encoder_capture_sizes(value):
 
 
 #: The published checkpoint's state page (the manifest's ``total_page_bytes``).
-PAGE_BYTES = 6_314_880
+PAGE_BYTES = 6_314_896
 
 
 def _headroom_reply(**changes):

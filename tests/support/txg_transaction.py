@@ -666,7 +666,7 @@ class TransactionEnv:
         ``1..n``). A ``"chunk"`` fixture is a live CHUNK row; an ``"other"``
         fixture a row that failed at planning (bound non-CHUNK, its
         planned-rejection bit set). ``endpoint`` gives every live row an
-        endpoint policy (mode 1, threshold 2)."""
+        endpoint policy (window ``T = 2``)."""
         from vllm_nemotron_asr_streaming.nemotron_asr.advance import (
             PreparedRowBinding,
             RowPlan,
@@ -719,13 +719,16 @@ class TransactionEnv:
             request_ids=tuple(b.request_id for b in bindings),
             execution_tier=0,
             bindings=bindings,
-            endpoint_mode=torch.tensor(
-                [int(e) for e in endpoint_on], dtype=torch.int64
-            ),
-            endpoint_threshold_frames=torch.tensor(
+            # An endpoint row's window policy, T = 2 (K = 2, mask 0b11).
+            endpoint_window=torch.tensor(
                 [2 if e else 0 for e in endpoint_on], dtype=torch.int64
             ),
-            endpoint_residue_frames=torch.zeros(n, dtype=torch.int64),
+            endpoint_min_blank=torch.tensor(
+                [2 if e else 0 for e in endpoint_on], dtype=torch.int64
+            ),
+            endpoint_mask=torch.tensor(
+                [3 if e else 0 for e in endpoint_on], dtype=torch.int64
+            ),
             planned_rejection=torch.tensor(
                 planned if any(planned) else [], dtype=torch.bool
             ),

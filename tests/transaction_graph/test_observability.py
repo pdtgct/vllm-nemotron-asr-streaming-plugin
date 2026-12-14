@@ -145,6 +145,34 @@ def test_the_capture_record_names_the_encoder_capture_sizes(on_cpu, value, expec
     assert identity["encoder_capture_sizes"] == expected, identity
 
 
+# @spec TXG-OBS-003
+def test_configurations_differing_only_in_b_have_different_identities(
+    monkeypatch, tmp_path
+):
+    """Two configurations that differ only in ``B``, the in-flight batch
+    count (``max_concurrent_batches``), give configuration identities that
+    differ exactly in ``B``."""
+    from support import txgcap_harness as t
+
+    def identity(name):
+        (tmp_path / name).mkdir()
+        env = t.build_on_cpu(monkeypatch, tmp_path / name)
+        return t.record(env)[api.Record.IDENTITY], env.vllm_config
+
+    one, vllm_config = identity("one")
+    monkeypatch.setattr(
+        type(vllm_config),
+        "max_concurrent_batches",
+        property(lambda self: 3),
+    )
+    three, _ = identity("three")
+    assert one["B"] != three["B"] and three["B"] == 3, (one, three)
+    # Each environment writes its checkpoint under its own directory, so the
+    # model path differs too; every other field is equal.
+    differing = {k for k in one if one[k] != three[k]} - {"model"}
+    assert differing == {"B"}, (one, three)
+
+
 # @spec TXG-OBS-001, TXG-OBS-002
 def test_the_served_reader_returns_json_safe_counters(on_cpu, monkeypatch, off_model):
     """After two covered steps and three declined ones, the served counters

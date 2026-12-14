@@ -179,9 +179,9 @@ def build_profile_invocation(
         request_ids=request_ids,
         execution_tier=0,
         bindings=bindings,
-        endpoint_mode=torch.zeros(rows, dtype=torch.int64),
-        endpoint_threshold_frames=torch.zeros(rows, dtype=torch.int64),
-        endpoint_residue_frames=torch.zeros(rows, dtype=torch.int64),
+        endpoint_window=torch.zeros(rows, dtype=torch.int64),
+        endpoint_min_blank=torch.zeros(rows, dtype=torch.int64),
+        endpoint_mask=torch.zeros(rows, dtype=torch.int64),
     )
     input_ids = torch.full(
         (rows,),

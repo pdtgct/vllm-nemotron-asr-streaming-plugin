@@ -2647,39 +2647,81 @@ def test_a_structure_fault_keeps_the_encoder_output_a_shared_item_needs(
 # ---------------------------------------------------------------------------
 # REG-STATE-020: the endpoint policy, from the sampling parameters' extra_args
 
-#: A well-formed endpoint policy with distinct counts.
-_POLICY = {"mode": "greedy_blank", "threshold_frames": 2, "residue_frames": 1}
+#: A well-formed window endpoint policy, as the session sends it.
+_POLICY = {"mode": "window", "window_frames": 50}
 
 
 def _endpoint_row(env, req_id: str) -> tuple[int, int, int]:
-    """The endpoint mode, threshold and residue of ``req_id``'s row in the
+    """The endpoint window ``T``, ``K`` and mask of ``req_id``'s row in the
     step's row plan (the row transaction's plan)."""
     plan = env.advance.calls[-1]
     row = plan.request_ids.index(req_id)
     return (
-        int(plan.endpoint_mode[row]),
-        int(plan.endpoint_threshold_frames[row]),
-        int(plan.endpoint_residue_frames[row]),
+        int(plan.endpoint_window[row]),
+        int(plan.endpoint_min_blank[row]),
+        int(plan.endpoint_mask[row]),
     )
 
 
 # @spec REG-STATE-020
-def test_the_endpoint_policy_is_read_from_the_sampling_extra_args(build):
+@pytest.mark.parametrize(
+    ("window", "k", "mask"),
+    [(1, 1, 1), (10, 10, 1023), (50, 49, (1 << 50) - 1), (64, 63, -1)],
+)
+def test_the_endpoint_policy_is_read_from_the_sampling_extra_args(
+    build, window, k, mask
+):
+    """The row plan holds the request's ``T`` and the ``K`` and mask the host
+    computed from it; neither ``K`` nor the mask is a request field."""
     env = build()
     env.runner.profile_run(core_embeds=False)
     pool(env)
-    policy = h.with_extra_args(stream(env, "p"), {"endpoint_policy": dict(_POLICY)})
+    policy = h.with_extra_args(
+        stream(env, "p"),
+        {"endpoint_policy": {"mode": "window", "window_frames": window}},
+    )
     error = _step_with_a_clean_row(env, policy, {"p": [0]})
     assert error is None, repr(error)
     assert env.runner.failed_log == [None]
-    assert _endpoint_row(env, "p") == (1, 2, 1)
+    assert _endpoint_row(env, "p") == (window, k, mask)
     assert _endpoint_row(env, "s1") == (0, 0, 0)
+
+
+# @spec REG-STATE-020
+def test_the_endpoint_policy_is_resolved_once_per_stream(build):
+    """The model state resolves a stream's ``(T, K, mask)`` once, when it
+    screens the stream's row, keeps it on the stream's record and hands it to
+    the forward's plan with the projection: the forward resolves no policy
+    again."""
+    env = build()
+    env.runner.profile_run(core_embeds=False)
+    pool(env)
+    resolve = env.model._endpoint_controls
+    calls: list[str] = []
+
+    def counting(request):
+        calls.append(request.req_id)
+        return resolve(request)
+
+    env.model._endpoint_controls = counting
+    policy = h.with_extra_args(
+        stream(env, "p"),
+        {"endpoint_policy": {"mode": "window", "window_frames": 10}},
+    )
+    error = _step_with_a_clean_row(env, policy, {"p": [0]})
+    assert error is None, repr(error)
+    assert sorted(calls) == ["p", "s1"]
+    assert env.state._requests["p"].endpoint == (10, 10, 1023)
+    assert env.state._requests["s1"].endpoint == (0, 0, 0)
+    assert _endpoint_row(env, "p") == (10, 10, 1023)
 
 
 def _without_the_key(env, carrier: str):
     request = stream(env, "p")
     if carrier == "extra_args without the key":
         return h.with_extra_args(request, {"other_option": 1})
+    if carrier == "the disabled mode":
+        return h.with_extra_args(request, {"endpoint_policy": {"mode": "disabled"}})
     if carrier == "a policy only in additional_information":
         # The request field an earlier design read; core carries no such field
         # to the model state, so a policy there is never read.
@@ -2692,6 +2734,7 @@ def _without_the_key(env, carrier: str):
     [
         "no extra_args",
         "extra_args without the key",
+        "the disabled mode",
         "a policy only in additional_information",
     ],
 )
@@ -2708,32 +2751,31 @@ def test_a_request_without_the_policy_key_runs_with_endpointing_disabled(
     assert _endpoint_row(env, "p") == (0, 0, 0)
 
 
-#: Endpoint policies a direct engine client can send that are not a mapping
-#: of a known mode and non-negative integer counts.
+#: Endpoint policies a direct engine client can send that are not
+#: ``{"mode": "window", "window_frames": T}`` with an ``int`` ``T`` in 1 to 64
+#: or ``{"mode": "disabled"}``. The run-length mapping of earlier revisions is
+#: refused like any other mode.
 _MALFORMED_POLICIES = {
-    "unknown mode": {"mode": "eager", "threshold_frames": 2, "residue_frames": 0},
-    "no mode": {"threshold_frames": 2, "residue_frames": 0},
-    "negative threshold": {
-        "mode": "greedy_blank",
-        "threshold_frames": -1,
-        "residue_frames": 0,
-    },
-    "fractional residue": {
+    "T 0": {"mode": "window", "window_frames": 0},
+    "T 65": {"mode": "window", "window_frames": 65},
+    "boolean T": {"mode": "window", "window_frames": True},
+    "float T": {"mode": "window", "window_frames": 10.0},
+    "string T": {"mode": "window", "window_frames": "10"},
+    "no T": {"mode": "window"},
+    "extra key": {"mode": "window", "window_frames": 10, "min_blank_frames": 10},
+    "K sent": {"mode": "window", "window_frames": 10, "mask": 1023},
+    "disabled with a T": {"mode": "disabled", "window_frames": 10},
+    "unknown mode": {"mode": "eager", "window_frames": 10},
+    "no mode": {"window_frames": 10},
+    "greedy_blank": {
         "mode": "greedy_blank",
         "threshold_frames": 2,
-        "residue_frames": 0.5,
-    },
-    "string threshold": {
-        "mode": "greedy_blank",
-        "threshold_frames": "2",
         "residue_frames": 0,
     },
-    "boolean threshold": {
-        "mode": "greedy_blank",
-        "threshold_frames": True,
-        "residue_frames": 0,
-    },
-    "not a mapping": "greedy_blank",
+    "not a mapping": "window",
+    # A present key whose value is None is malformed, never disabled: only a
+    # missing key or exactly {"mode": "disabled"} disables endpointing.
+    "None": None,
 }
 
 
@@ -2784,6 +2826,120 @@ def test_a_bool_label_confidence_is_accepted(build, value):
     error = _step_with_a_clean_row(env, good, {"p": [0]})
     assert error is None, repr(error)
     assert env.runner.failed_log == [None]
+
+
+# REG-STATE-020 end to end: the policy the session factory sends reaches model
+# admission unchanged.
+
+
+def _session_endpointing_options():
+    """The session package's endpointing options class, when the session
+    resolves ``stop_history`` to an endpoint policy (design 3.3); ``None``
+    while the factory sends none."""
+    from vllm_nemotron_asr_streaming import session
+    from vllm_nemotron_asr_streaming.session.factory import StreamingSessionFactory
+
+    options = getattr(session, "EndpointingOptions", None)
+    if options is None:
+        return None
+    if "endpointing" not in inspect.signature(StreamingSessionFactory.open).parameters:
+        return None
+    return options
+
+
+_SESSION_SENDS_NO_POLICY = (
+    "the session factory sends no endpoint policy yet: "
+    "StreamingSessionFactory.open has no `endpointing` option and "
+    "session/factory.py:_sampling_params builds SamplingParams without "
+    "extra_args. Needed (session package, design 3.3): open(*, locale, "
+    "endpointing: EndpointingOptions | None = None) resolving stop_history_ms "
+    "to T = max(1, (stop_history_ms + 40) // 80) and building "
+    'SamplingParams(extra_args={"endpoint_policy": {"mode": "window", '
+    '"window_frames": T}}) for the stream\'s generate() call'
+)
+
+
+def _session_sampling_params(stop_history_ms: int | None):
+    """Open a session on the fake engine (the session tests' double of core's
+    stream), feed one unit and flush; return the ``SamplingParams`` the
+    factory handed to ``generate()``."""
+    from support.fake_engine import FakeEngine, make_hf_config
+    from support.fake_engine import run as run_session
+
+    from vllm_nemotron_asr_streaming.session.factory import StreamingSessionFactory
+
+    engine = FakeEngine()
+    hf = make_hf_config()
+    factory = StreamingSessionFactory(engine, hf)
+    locale = sorted(factory.locales)[0]
+    kwargs = {}
+    if stop_history_ms is not None:
+        options = _session_endpointing_options()
+        kwargs["endpointing"] = (
+            None if options is None else options(stop_history_ms=stop_history_ms)
+        )
+
+    async def scenario():
+        lease = await factory.open(locale=locale, **kwargs)
+        await lease.feed(
+            np.zeros(1280, dtype=np.float32) + 1e-3, on_accepted=lambda n: None
+        )
+        await lease.flush()
+
+    run_session(scenario())
+    (call,) = engine.generate_calls
+    return call.sampling_params
+
+
+def _admitted_through(env, sampling_params):
+    """Model admission of a stream unit whose request carries the session's
+    ``SamplingParams`` as core delivers them; returns the row's ``(T, K,
+    mask)``."""
+    request = dataclasses.replace(stream(env, "p"), sampling_params=sampling_params)
+    error = _step_with_a_clean_row(env, request, {"p": [0]})
+    assert error is None, repr(error)
+    assert env.runner.failed_log == [None], "the session's policy was refused"
+    return _endpoint_row(env, "p")
+
+
+# @spec REG-STATE-020, SESS-ENG-001
+def test_the_sessions_disabled_endpointing_is_admitted_end_to_end(build):
+    """Endpointing off: the session sends no ``endpoint_policy`` key, and the
+    model admits the stream with endpointing disabled."""
+    params = _session_sampling_params(None)
+    assert "endpoint_policy" not in (params.extra_args or {})
+    env = build()
+    env.runner.profile_run(core_embeds=False)
+    pool(env)
+    assert _admitted_through(env, params) == (0, 0, 0)
+
+
+@pytest.mark.xfail(
+    _session_endpointing_options() is None,
+    reason=_SESSION_SENDS_NO_POLICY,
+    strict=True,
+)
+@pytest.mark.parametrize(
+    ("stop_history_ms", "columns"),
+    [(800, (10, 10, 1023)), (4500, (56, 55, (1 << 56) - 1)), (5159, (64, 63, -1))],
+)
+# @spec REG-STATE-020, SESS-EP-002
+def test_the_sessions_window_policy_is_admitted_end_to_end(
+    build, stop_history_ms, columns
+):
+    """Endpointing on: the session sends exactly ``{"mode": "window",
+    "window_frames": T}``, and the model admits it with the ``K`` and mask it
+    computes on the host."""
+    params = _session_sampling_params(stop_history_ms)
+    window = columns[0]
+    assert (params.extra_args or {}).get("endpoint_policy") == {
+        "mode": "window",
+        "window_frames": window,
+    }
+    env = build()
+    env.runner.profile_run(core_embeds=False)
+    pool(env)
+    assert _admitted_through(env, params) == columns
 
 
 # ===========================================================================

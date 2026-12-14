@@ -135,11 +135,12 @@ PROFILING_ONLY = (
 # scalar field, then the rows' initial book rows as an ``(N, BOOK_SLOTS)``
 # row-major block, so that a cell's view of each is contiguous; then the
 # step's output-slot index (one entry) and the planned-rejection mask over the
-# ``P_max`` step positions. The endpoint mode, threshold and residue frames
-# and the label-confidence bit are per-row inputs (TXG-COV-012).
+# ``P_max`` step positions. The endpoint policy, the window ``T``, the
+# host-computed ``K`` and the window mask (PORT-SEG-002), and the
+# label-confidence bit are per-row inputs (TXG-COV-012).
 F_BLOCK, F_POSITION, F_FRESH, F_GEOMETRY = range(4)
 F_ADMITTED, F_PRIOR, F_CADENCE = range(4, 7)
-F_ENDPOINT_MODE, F_ENDPOINT_THRESHOLD, F_ENDPOINT_RESIDUE = range(7, 10)
+F_ENDPOINT_WINDOW, F_ENDPOINT_MIN_BLANK, F_ENDPOINT_MASK = range(7, 10)
 F_LABEL_CONFIDENCE = 10
 SCALAR_FIELDS = 11
 BOOK_SLOTS = 7
@@ -656,6 +657,9 @@ class TransactionGraphBinding:
         return {
             KEY: list(self.populations),
             "N": self.n,
+            # B, the in-flight batch count (``max_concurrent_batches``): it
+            # sizes the output ring and the staging rings (TXG-OBS-003).
+            "B": self.in_flight,
             "geometry": self.label,
             "lookahead": self.lookahead,
             "encoder_execution_arm": getattr(config, "encoder_execution_arm", None),
@@ -990,9 +994,9 @@ class TransactionGraphBinding:
         table[F_ADMITTED] = prepared.admitted_prompt
         table[F_PRIOR] = prepared.prior_prompt
         table[F_CADENCE] = prepared.cadence_frames
-        table[F_ENDPOINT_MODE] = prepared.endpoint_mode
-        table[F_ENDPOINT_THRESHOLD] = prepared.endpoint_threshold
-        table[F_ENDPOINT_RESIDUE] = prepared.endpoint_residue
+        table[F_ENDPOINT_WINDOW] = prepared.endpoint_window
+        table[F_ENDPOINT_MIN_BLANK] = prepared.endpoint_min_blank
+        table[F_ENDPOINT_MASK] = prepared.endpoint_mask
         table[F_LABEL_CONFIDENCE] = prepared.label_confidence
         n, scalars = self.n, SCALAR_FIELDS * self.n
         count = int(chunk_positions.numel())
@@ -1081,9 +1085,9 @@ class TransactionGraphBinding:
             cadence_frames=field(F_CADENCE),
             bucket_rows=(rows,),
             chunk_all=rows,
-            endpoint_mode=field(F_ENDPOINT_MODE),
-            endpoint_threshold=field(F_ENDPOINT_THRESHOLD),
-            endpoint_residue=field(F_ENDPOINT_RESIDUE),
+            endpoint_window=field(F_ENDPOINT_WINDOW),
+            endpoint_min_blank=field(F_ENDPOINT_MIN_BLANK),
+            endpoint_mask=field(F_ENDPOINT_MASK),
         )
         assert self._ids_static is not None and self._embeds_static is not None
         body = advance.model_rows_body(

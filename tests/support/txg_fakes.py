@@ -247,9 +247,9 @@ def row_plan(
         request_ids=tuple(b.request_id for b in bindings),
         execution_tier=0,
         bindings=bindings,
-        endpoint_mode=torch.zeros(n, dtype=torch.int64),
-        endpoint_threshold_frames=torch.zeros(n, dtype=torch.int64),
-        endpoint_residue_frames=torch.zeros(n, dtype=torch.int64),
+        endpoint_window=torch.zeros(n, dtype=torch.int64),
+        endpoint_min_blank=torch.zeros(n, dtype=torch.int64),
+        endpoint_mask=torch.zeros(n, dtype=torch.int64),
     )
     wants = (
         any(r.failed for r in plan_rows)
