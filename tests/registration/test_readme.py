@@ -109,11 +109,24 @@ def test_readme_defines_stage_2_with_its_commit(readme):
 
 # @spec REG-DOC-001
 def test_readme_says_the_session_factory_is_qualified_by_tier_1_and_stage_2(readme):
-    assert qualification(
-        readme, "tier 1", "v0.4.0b4", "A40", "stage 2", "2026-12-08"
+    """The README pairs the factory with v0.5.0rc1 and states that the
+    qualification on record is the earlier one, against v0.4.0b4."""
+    assert find(
+        readme,
+        "factory",
+        "tier 1",
+        "v0.4.0b4",
+        "A40",
+        "stage 2",
+        "2026-12-08",
+        "historical",
     ), (
-        "no passage states that the session factory is qualified by a tier 1 run "
-        "against v0.4.0b4 and the A40 stage 2 round of 2026-12-08"
+        "no passage states that the session factory's qualification on record is "
+        "the tier 1 run against v0.4.0b4 and the A40 stage 2 round of 2026-12-08, "
+        "historical for the current release"
+    )
+    assert find(readme, "factory", "paired", "v0.5.0rc1"), (
+        "no passage pairs the session factory with v0.5.0rc1"
     )
 
 
@@ -354,39 +367,51 @@ def test_manual_builds_section_gives_each_build_with_its_commit(manual):
 # @spec REG-DOC-006
 def test_manual_builds_section_says_the_session_factory_is_qualified(manual):
     builds = section(manual, "Builds and compatibility")
-    assert qualification(
-        builds, "tier 1", "v0.4.0b4", "A40", "stage 2", "2026-12-08"
+    assert find(
+        builds,
+        "factory",
+        "qualification on record",
+        "tier 1",
+        "v0.4.0b4",
+        "A40",
+        "stage 2",
+        "2026-12-08",
     ), (
-        "the builds section does not state that the session factory is qualified "
-        "by tier 1 against v0.4.0b4 and the A40 stage 2 round of 2026-12-08"
+        "the builds section does not state that the session factory's "
+        "qualification on record is the tier 1 run against v0.4.0b4 and the A40 "
+        "stage 2 round of 2026-12-08"
+    )
+    assert find(builds, "factory", "paired", "v0.5.0rc1"), (
+        "the builds section does not pair the session factory with v0.5.0rc1"
     )
 
 
 # @spec REG-DOC-006
-def test_manual_installs_the_plugin_at_the_qualified_commit(manual):
-    commit = "5f1ca15d28b71a159aeef795b9703dca90e4437e"
+def test_manual_installs_the_plugin_at_the_release_tag(manual):
+    tag = "v0.2.0rc1"
     install = section(manual, "Installation")
-    assert f"vllm-nemotron-asr-streaming-plugin.git@{commit}" in install, (
-        "the installation does not pin the plugin at the qualified commit"
+    assert f"vllm-nemotron-asr-streaming-plugin.git@{tag}" in install, (
+        "the installation does not pin the plugin at the release tag"
     )
     assert "plugin.git@main" not in manual, "the manual installs the plugin from main"
 
 
 # @spec REG-DOC-006
-def test_quickstart_installs_the_plugin_at_the_qualified_commit(quickstart):
-    commit = "5f1ca15d28b71a159aeef795b9703dca90e4437e"
-    assert f"vllm-nemotron-asr-streaming-plugin.git@{commit}" in quickstart, (
-        "the quick start's install command does not pin the plugin commit"
+def test_quickstart_installs_the_plugin_at_the_release_tag(quickstart):
+    tag = "v0.2.0rc1"
+    assert f"vllm-nemotron-asr-streaming-plugin.git@{tag}" in quickstart, (
+        "the quick start's install command does not pin the plugin release tag"
     )
     assert "plugin.git@main" not in quickstart, "the quick start installs from main"
     rows = [ln for ln in quickstart.splitlines() if ln.startswith("| This plugin")]
-    assert rows and commit in rows[0], "the revision table does not name the commit"
+    assert rows and tag in rows[0], "the revision table does not name the release tag"
 
 
 # @spec REG-DOC-006
-def test_manual_opening_names_the_qualified_plugin_commit(manual):
+def test_manual_opening_names_the_release_and_its_core(manual):
     opening = manual.split("\n## ", 1)[0]
-    assert "5f1ca15d28b71a159aeef795b9703dca90e4437e" in opening
+    assert "v0.2.0rc1" in opening
+    assert "19abffca4fda2491040886167d8d3e03f100d191" in opening
     assert "at `main`" not in opening
 
 

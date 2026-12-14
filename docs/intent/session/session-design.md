@@ -498,15 +498,16 @@ release whose seam conformance suite and factory obligations state this design's
 - `expired` means the engine ended an idle stream (a pause in abort mode, core's shutdown or an
   operator abort), not an engine deadline.
 
-The counterpart release is `vllm-riva-frontend` v0.4.0b4 (`b625886`), whose suite states the
-above; the pin and the README's compatibility line name it. Ordered read-ahead within a feed
+The counterpart release is `vllm-riva-frontend` v0.5.0rc1 (`6cd0a5c`), whose suite
+states the above and the utterance finals protocol; the pin and the README's compatibility line name it. Ordered read-ahead within a feed
 leaves the protocol unchanged, but an unchanged signature does not establish compatibility, so
 the pair is requalified on this design: tier 1's seam conformance suite with nothing skipped, and
 a stage 2 round on `Recognize` and `StreamingRecognize`. The frontend maps both `rejected_input`
 and `abnormal_end` to `internal` (its ING-ERR-013), so a failed row reaches its clients as it did
 before. The suite of v0.4.0b3 holds and fails a retirement
 wait apart from the generation task, which the target core offers no way to arrange, so v0.4.0b3 is
-not a counterpart release.
+not a counterpart release. The suite of v0.4.0b4 states the pre-finals protocol (`feed` returns
+strings), so v0.4.0b4 is not one either.
 
 ## Core `/v1/realtime`
 
@@ -709,9 +710,10 @@ state.
 ### Deferred
 1. **Cleanup targets.** C-LEAD, C-RUN and `PUNCT_RUN_KEEP` are provisional until the black-box
    NIM run (T6) settles them (Future roadmap 5).
-2. **Counterpart frontend release.** The seam conformance suite at the pinned `vllm-riva-frontend`
-   v0.4.0b4 states the pre-finals protocol (`feed` returns strings), so tier 1 (SESS-FAC-007) is
-   not met until the frontend releases its utterance finals suite and the pin moves to it.
+2. **Counterpart frontend release.** The pin names `vllm-riva-frontend` v0.5.0rc1, whose seam
+   conformance suite states the utterance finals protocol (`feed` returns utterance results), so
+   tier 1 (SESS-FAC-007) is met only with both distributions installed at the pinned commit. The
+   earlier release v0.4.0b4 states the pre-finals protocol and does not meet it.
 
 ## References
 

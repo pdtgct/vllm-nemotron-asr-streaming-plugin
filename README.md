@@ -44,6 +44,17 @@ The builds below are defined on `pdtgct/vllm`. Neither includes RFC 3.
 
 ## Builds
 
+**The current release.** Plugin v0.2.0rc1 pairs with `vllm-riva-frontend` v0.5.0rc1 (commit
+`6cd0a5c9e22971b560363959ed207922e72bcd7b`) and runs on core `pdtgct/vllm`, branch `stage2-d4-token-values-20261214`, at
+`19abffca4fda2491040886167d8d3e03f100d191`. That core is RFC 1 persistent state, plus
+input-driven streams (D4), plus `token_values`
+([vllm#74077](https://github.com/vllm-project/vllm/pull/74077)), plus RFC 2. It is built on the
+same upstream commit, `842f74fa8dff2c6792bd68b021c92d8fbf2b93bc`, as the builds below, so it
+installs over the same precompiled wheel. The previous release, v0.1.0b2, paired with frontend
+v0.4.0b3 and ran on the state-pool build. The stage 1 and stage 2 builds below are the earlier
+builds that the recorded measurements ran on; the evidence document marks each record with its
+build, and it records no measurement of v0.2.0rc1 on the current core.
+
 Stage 1 serves the model alone, on core's `/v1/realtime` and `/v1/audio/transcriptions`. It is
 `pdtgct/vllm` at `9503e3b878` (branch `pstate-impl-20261122`) alone, called the target core: RFC 1's state layer with vllm#67583's
 model-state hooks, through which core captures the model's graphs, and the state-group layout
@@ -61,8 +72,10 @@ vllm#67144 nor #67151.
 
 The session factory, through which a frontend serves streams, runs each session as one
 `AsyncLLM.generate` task with an input generator on the target core's persistent-state stream. It
-is qualified by tier 1 against `vllm-riva-frontend` v0.4.0b4 and by an A40 stage 2 round, both of
-2026-12-08 ([evidence](docs/evidence.md#tier-1-and-the-stage-2-recognize-round-on-plugin-5f1ca15)).
+is paired with `vllm-riva-frontend` v0.5.0rc1, whose seam conformance suite tier 1 runs. The
+factory's qualification on record is the earlier one, by tier 1 against v0.4.0b4 and by an A40 stage 2
+round, both of 2026-12-08, for plugin `5f1ca15` on the stage 2 build; it is historical for v0.2.0rc1
+([evidence](docs/evidence.md#tier-1-and-the-stage-2-recognize-round-on-plugin-5f1ca15)).
 
 Through the frontend, the round exercised gRPC `StreamingRecognize`, which uses the factory, and
 gRPC `Recognize`, which runs through the frontend's file path to core's transcription service. The
@@ -171,7 +184,7 @@ prefill on), tier 2's serving checks pass at every chunk size at `--max-num-seqs
 equal those with chunked prefill off
 ([evidence](docs/evidence.md#chunked-prefill-on-and-off-on-the-target-core)). No latency tier is
 met on the target core for any configuration, and the serve command's latency is unmeasured.
-All figures below come from one serving run of the last release, `v0.1.0b2`, on the earlier state-pool build (`hook-build-20261114b`, which carried
+All figures below come from one serving run of the previous release, `v0.1.0b2`, on the earlier state-pool build (`hook-build-20261114b`, which carried
 the state pool and stream admission of vllm#67374 and #67375), on one NVIDIA A40 at FP32, at
 320 ms, in the hook configuration with `--max-num-seqs 64` and the default segment arms, with
 chunked prefill on, which that build's core turned on for the model
@@ -230,8 +243,8 @@ Install the package with its PEP 735 `test` dependency group. The group pins `vl
 and its conformance suite, `vllm-riva-frontend-dev`, at one commit of the frontend repository. The
 `test` extra installs only pytest.
 
-The pinned commit, `b62588698939afbcc2d237083aabf9047d78a0c6`, is the frontend release tag
-v0.4.0b4, which opens streams by locale only. The plugin–frontend protocol has no version
+The pinned commit, `6cd0a5c9e22971b560363959ed207922e72bcd7b` (short form `6cd0a5c`), is the frontend release tag
+v0.5.0rc1, which opens streams by locale only and states the utterance finals protocol. The plugin–frontend protocol has no version
 negotiation, so the two are released and qualified as a pair. An earlier frontend that reads the
 factory's served cadences at startup, such as v0.4.0b1, fails its own startup against this plugin.
 The pinned release's seam conformance suite follows the session design: the factory determines retirement from how the generation task ends; an end that does not establish retirement records a cleanup fault and closes admission.

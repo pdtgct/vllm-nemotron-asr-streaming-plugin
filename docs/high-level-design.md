@@ -339,8 +339,9 @@ docstrings; the leaf designs cite them where they depend on them.
   the tiers met; a tier met on another core or in the turn mode is a historical record until it is
   met again on the target core. Python `>=3.11,<3.15`.
 - **Rollback.** The input-driven mode is fixed per model class, so the rollback is a release pair:
-  the last turn-mode plugin `86cc01f` on core `9503e3b878` with frontend `b625886`, tagged as a
-  release before this design's port merges. Release tags are Pete's.
+  the last turn-mode plugin `86cc01f` on core `9503e3b878` with frontend `b625886` (v0.4.0b4), tagged as a
+  release before this design's port merges. The release that carries this design is plugin v0.2.0rc1
+  with frontend v0.5.0rc1 on core `19abffca4fda2491040886167d8d3e03f100d191`. Release tags are Pete's.
 - **Engine settings.** The resolved engine settings must be no prefix caching, no chunked prefill
   and a runner that captures no CUDA graph over the model's forward and compiles none of the
   model, and the plugin refuses to start otherwise. Asynchronous scheduling is accepted with

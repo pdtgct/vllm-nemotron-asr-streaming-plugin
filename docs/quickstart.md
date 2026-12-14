@@ -1,12 +1,12 @@
 # Quick start
 
-This page installs `vllm-nemotron-asr-streaming` on the stage 1 build, the target core, serves
+This page installs `vllm-nemotron-asr-streaming` v0.2.0rc1 on the release core (the versions table below), serves
 [`nvidia/nemotron-3.5-asr-streaming-0.6b`](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b)
-from one `vllm serve` process, and checks that the server answers. Stage 1 runs the plugin alone:
-core's `/v1/realtime` and `POST /v1/audio/transcriptions` serve requests directly.
+from one `vllm serve` process, and checks that the server answers. Without a frontend, the plugin
+runs alone: core's `/v1/realtime` and `POST /v1/audio/transcriptions` serve requests directly.
 
-Stage 2 adds the Riva frontend, whose streaming routes use this plugin's session factory. The
-factory is qualified by tier 1 and by an A40 round on stage 2 build `bd06e77e05` through gRPC
+The release pairs with the Riva frontend v0.5.0rc1, whose streaming routes use this plugin's
+session factory. The qualification on record is the earlier one, by tier 1 and by an A40 round on stage 2 build `bd06e77e05` through gRPC
 `StreamingRecognize`. The round also exercised gRPC `Recognize`, which uses the frontend's file
 path to core's transcription service
 ([manual, Builds and compatibility](manual.md#builds-and-compatibility)). This page does not
@@ -18,12 +18,17 @@ The [user manual](manual.md) covers every setting, the clients, operations and t
 
 On the target core, tier 2's serving checks pass for this page's serve command at every chunk size
 with `--max-num-seqs 64` on one A40 at FP32
-([evidence](evidence.md#second-round-split-limit-and-plain-default)). The last release, `v0.1.0b2`, ran on the
+([evidence](evidence.md#second-round-split-limit-and-plain-default)). Those runs, and every record in the evidence
+document that names the target core, were measured on the earlier stage 1 build `9503e3b878` with
+plugin `5f1ca15`, not on the release build; the evidence document records no measurement of v0.2.0rc1.
+The previous release, `v0.1.0b2`, ran on the
 earlier state-pool build, where it partly met tier 2, the installed-engine acceptance tier, on one
 NVIDIA A40 at FP32 at 320 ms in the hook configuration
 ([evidence](evidence.md#tier-2-on-the-state-pool-build)). `v0.1.0b2` requires the earlier state-pool
-build and does not run on the target core. The plugin at commit
-`5f1ca15d28b71a159aeef795b9703dca90e4437e` (branch `feat/core-graphs-20261123`, unreleased) requires the target core and no other RFC 1
+build and does not run on the release core. The current release, plugin `v0.2.0rc1`, requires the
+release core, `pdtgct/vllm` `19abffca4fda2491040886167d8d3e03f100d191` (branch
+`stage2-d4-token-values-20261214`: RFC 1 persistent state, input-driven streams (D4), `token_values`
+([vllm#74077](https://github.com/vllm-project/vllm/pull/74077)) and RFC 2), and no other RFC 1
 build
 ([high-level design, Constraints](high-level-design.md#constraints)).
 
@@ -34,13 +39,14 @@ The install and serve commands below have not been run as written. The
 
 | Component | Repository | Revision |
 | --- | --- | --- |
-| This plugin | `pdtgct/vllm-nemotron-asr-streaming-plugin` | `5f1ca15d28b71a159aeef795b9703dca90e4437e` (branch `feat/core-graphs-20261123`, unreleased) |
-| vLLM, stage 1 (the target core) | `pdtgct/vllm`, branch `pstate-impl-20261122` | `9503e3b878f3b0c8e2ce4a308721971bbd524a91` |
+| This plugin | `pdtgct/vllm-nemotron-asr-streaming-plugin` | tag `v0.2.0rc1` (release `v0.2.0rc1`) |
+| vLLM, the release core | `pdtgct/vllm`, branch `stage2-d4-token-values-20261214` | `19abffca4fda2491040886167d8d3e03f100d191` |
+| vLLM, stage 1 (the earlier target core, where the recorded measurements ran) | `pdtgct/vllm`, branch `pstate-impl-20261122` | `9503e3b878f3b0c8e2ce4a308721971bbd524a91` |
 
-No released vLLM provides the interfaces the plugin needs. The target core is upstream vLLM `main`
-at `842f74fa8dff2c6792bd68b021c92d8fbf2b93bc` with RFC 1's state layer, vllm#67583's model-state
-hooks and the state-group layout accessor on top. It changes no compiled code, so it installs over
-the precompiled wheel of that upstream commit.
+No released vLLM provides the interfaces the plugin needs. The release core and the earlier stage 1
+core are each upstream vLLM `main` at `842f74fa8dff2c6792bd68b021c92d8fbf2b93bc` with the RFC 1 and
+RFC 2 changes on top. Neither changes compiled code or requirements, so each installs over the
+precompiled wheel of that upstream commit.
 
 ## Requirements
 
@@ -59,16 +65,16 @@ python -m venv .venv
 source .venv/bin/activate
 pip install --upgrade pip
 
-git clone --branch pstate-impl-20261122 --single-branch https://github.com/pdtgct/vllm.git
+git clone --branch stage2-d4-token-values-20261214 --single-branch https://github.com/pdtgct/vllm.git
 cd vllm
-git checkout 9503e3b878f3b0c8e2ce4a308721971bbd524a91
+git checkout 19abffca4fda2491040886167d8d3e03f100d191
 VLLM_USE_PRECOMPILED=1 \
 VLLM_PRECOMPILED_WHEEL_COMMIT=842f74fa8dff2c6792bd68b021c92d8fbf2b93bc \
 VLLM_PRECOMPILED_WHEEL_VARIANT=cu132 \
     pip install -e .
 cd ..
 
-pip install "git+https://github.com/pdtgct/vllm-nemotron-asr-streaming-plugin.git@5f1ca15d28b71a159aeef795b9703dca90e4437e"
+pip install "git+https://github.com/pdtgct/vllm-nemotron-asr-streaming-plugin.git@v0.2.0rc1"
 ```
 
 `VLLM_PRECOMPILED_WHEEL_COMMIT` must be the full 40-character commit. Do not install

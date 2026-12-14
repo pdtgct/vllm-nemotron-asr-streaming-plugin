@@ -1,9 +1,13 @@
 # User manual
 
-This manual covers `vllm-nemotron-asr-streaming` at commit
-`5f1ca15d28b71a159aeef795b9703dca90e4437e` (branch `feat/core-graphs-20261123`, unreleased) on the target core, RFC 1's state
-layer (`pdtgct/vllm` at `9503e3b878`). For the shortest path to a running server, use the
-[quick start](quickstart.md).
+This manual covers `vllm-nemotron-asr-streaming` v0.2.0rc1, which pairs with `vllm-riva-frontend`
+v0.5.0rc1 and runs on the release core, `pdtgct/vllm` branch `stage2-d4-token-values-20261214` at
+`19abffca4fda2491040886167d8d3e03f100d191` (RFC 1 persistent state, input-driven streams (D4),
+`token_values` ([vllm#74077](https://github.com/vllm-project/vllm/pull/74077)) and RFC 2). For the
+shortest path to a running server, use the [quick start](quickstart.md). The measurements this manual
+cites were taken on earlier builds, each named where it is cited: the stage 1 build, RFC 1's state
+layer (`pdtgct/vllm` at `9503e3b878`, called the target core below), the stage 2 build `bd06e77e05`
+and the state-pool build. The evidence document records no measurement of v0.2.0rc1 on the release core.
 
 On the target core, tier 2 (the installed-engine cycle) is met at all five chunk sizes for
 `--enforce-eager` and the hook configuration, both with `--no-async-scheduling` and chunked prefill
@@ -15,7 +19,7 @@ runner flag). The hook configuration, no
 runner flag and asynchronous scheduling with or without `--enforce-eager` gave served transcripts
 equal to `--enforce-eager --no-async-scheduling` at every chunk size, and under batch invariance a
 session's transcript did not depend on how many sessions shared its batches
-([evidence](evidence.md#runner-mode-matrix-on-the-target-core)). The last release, `v0.1.0b2`, ran
+([evidence](evidence.md#runner-mode-matrix-on-the-target-core)). The previous release, `v0.1.0b2`, ran
 on the earlier state-pool build (`hook-build-20261114b`), where it partly met tier 2 (the installed-engine
 cycle) at 320 ms in the hook configuration and did not meet tier 5 (transaction graphs), on one
 NVIDIA A40 at FP32. Those runs are a historical record for this plugin until they are repeated on
@@ -91,8 +95,12 @@ on a fork branch of upstream vLLM `main`, which carries changes that upstream ha
 
 | Build | `pdtgct/vllm` branch | Commit | Carries |
 | --- | --- | --- | --- |
+| The release core (v0.2.0rc1) | `stage2-d4-token-values-20261214` | `19abffca4fda2491040886167d8d3e03f100d191` | RFC 1 persistent state, input-driven streams (D4), `token_values` ([vllm#74077](https://github.com/vllm-project/vllm/pull/74077)) and RFC 2, on upstream `main` at `842f74fa8dff2c6792bd68b021c92d8fbf2b93bc` |
 | Stage 1 (the target core) | `pstate-impl-20261122` | `9503e3b878f3b0c8e2ce4a308721971bbd524a91` | RFC 1's state layer, vllm#67583's model-state hooks and the state-group layout accessor `ModelState.state_group_layouts`, on upstream `main` at `842f74fa8dff2c6792bd68b021c92d8fbf2b93bc` |
 | Stage 2 | `stage2-build-20261208` | `bd06e77e058fc7baf019087e119d9a5b37551423` | stage 1 plus RFC 2 (#65546 as merged upstream, `33d6db79bc`, and #67294's own changes, its head `59a263c92b` against its main parent, without its `/health_generate` changes, which need upstream code newer than the base) and a frontend endpoint plugin |
+
+The release core, not stage 1 or stage 2, is the build that plugin v0.2.0rc1 runs on; the two
+earlier builds are the ones the recorded measurements ran on.
 
 RFC 1's state layer keeps each request's state in one page of a non-recomputable state group:
 core allocates the page when it first schedules the request, never preempts the request, keeps
@@ -104,8 +112,8 @@ Stage 1 carries neither vllm#67144 nor #67151, so core's transcription route has
 core without them ([Limits](#limits-and-the-support-boundary)). It changes no compiled code, so it
 installs over vLLM's precompiled wheel of its upstream base. Stage 2 installs over the same wheel
 (`842f74fa8d`, `cu132`) and carries neither vllm#67144 nor #67151. The frontend's streaming routes
-use the session factory, which is qualified by tier 1 on the target core (CPU) and by an A40 round
-on stage 2 ([The session factory](#the-session-factory)).
+use the session factory, whose qualification on record is the earlier tier 1 run on the target core (CPU) and
+the A40 round on stage 2 ([The session factory](#the-session-factory)).
 
 ### The session factory
 
@@ -118,9 +126,11 @@ takes a session's slot as retired only on evidence in how the `generate` task en
 end it records a cleanup fault, which the next `drain` returns, and refuses every later open with
 `retirement_failed`.
 
-The factory is qualified by tier 1 against `vllm-riva-frontend` v0.4.0b4, whose seam conformance
-suite follows the session design (the factory determines retirement from how the generation task ends; an end that does not establish retirement records a cleanup fault and closes admission), and by
-an A40 stage 2 round, both of 2026-12-08
+The factory is paired with `vllm-riva-frontend` v0.5.0rc1, whose seam conformance suite follows
+the session design (the factory determines retirement from how the generation task ends; an end that
+does not establish retirement records a cleanup fault and closes admission) and states the utterance
+finals protocol. The qualification on record is the earlier one, by tier 1 against v0.4.0b4 and by
+an A40 stage 2 round, both of 2026-12-08, for plugin `5f1ca15`
 ([evidence](evidence.md#tier-1-and-the-stage-2-recognize-round-on-plugin-5f1ca15);
 [session design, Compatibility with frontends](intent/session/session-design.md#compatibility-with-frontends)).
 gRPC `StreamingRecognize` uses the factory; gRPC `Recognize` runs through the frontend's file path
@@ -128,8 +138,9 @@ to core's transcription service. The round exercised gRPC `Recognize` and `Strea
 
 The factory's `open` takes a locale only. The plugin and the frontend are released and qualified
 as a pair, because their protocol has no version negotiation
-([README, Install and test](../README.md#install-and-test)). The last released pair, plugin
-`v0.1.0b2` with frontend `v0.4.0b3`, ran on the state-pool build; the qualified pair is plugin
+([README, Install and test](../README.md#install-and-test)). The previous released pair, plugin
+`v0.1.0b2` with frontend `v0.4.0b3`, ran on the state-pool build; the current pair is plugin
+`v0.2.0rc1` with frontend `v0.5.0rc1`. The earlier qualified pair was plugin
 `5f1ca15` with frontend `v0.4.0b4`. A frontend that reads the
 factory's served cadences at startup, such as `v0.4.0b1`, fails its own startup against this
 plugin.
@@ -148,15 +159,16 @@ plugin.
 Use a fresh virtual environment, with Python 3.11 or 3.12. The plugin declares Python
 `>=3.11,<3.15`.
 
-1. Install the target core. `setup.py` reads `VLLM_PRECOMPILED_WHEEL_COMMIT` and
+1. Install the release core (or, to reproduce the recorded measurements, the stage 1 core of the
+   table above, whose branch and commit replace the two in the clone commands). `setup.py` reads `VLLM_PRECOMPILED_WHEEL_COMMIT` and
    `VLLM_PRECOMPILED_WHEEL_VARIANT`. The commit must be the full 40-character hash of the upstream
    base in the table above. The A40 rounds ran the variant `cu132` with this commit. No record executes
    these installation commands verbatim.
 
    ```bash
-   git clone --branch pstate-impl-20261122 --single-branch https://github.com/pdtgct/vllm.git
+   git clone --branch stage2-d4-token-values-20261214 --single-branch https://github.com/pdtgct/vllm.git
    cd vllm
-   git checkout 9503e3b878f3b0c8e2ce4a308721971bbd524a91
+   git checkout 19abffca4fda2491040886167d8d3e03f100d191
    VLLM_USE_PRECOMPILED=1 \
    VLLM_PRECOMPILED_WHEEL_COMMIT=842f74fa8dff2c6792bd68b021c92d8fbf2b93bc \
    VLLM_PRECOMPILED_WHEEL_VARIANT=cu132 \
@@ -164,14 +176,15 @@ Use a fresh virtual environment, with Python 3.11 or 3.12. The plugin declares P
    cd ..
    ```
 
-2. Install the plugin at commit `5f1ca15d28b71a159aeef795b9703dca90e4437e` (branch `feat/core-graphs-20261123`), the
-   commit the A40 stage 2 round qualified, until a release carries it. `main` is release
-   `v0.1.0b2`, which needs the state-pool build and does not run on the target core.
+2. Install the plugin at the release tag `v0.2.0rc1`, never from `main`. The previous release,
+   `v0.1.0b2`, needs the state-pool build and does not run on the release core. The A40 stage 2
+   round of 2026-12-08 ran the earlier plugin commit `5f1ca15d28b71a159aeef795b9703dca90e4437e`
+   (branch `feat/core-graphs-20261123`).
 
    ```bash
-   pip install "git+https://github.com/pdtgct/vllm-nemotron-asr-streaming-plugin.git@5f1ca15d28b71a159aeef795b9703dca90e4437e"
+   pip install "git+https://github.com/pdtgct/vllm-nemotron-asr-streaming-plugin.git@v0.2.0rc1"
    # or uv
-   uv pip install "git+https://github.com/pdtgct/vllm-nemotron-asr-streaming-plugin.git@5f1ca15d28b71a159aeef795b9703dca90e4437e"
+   uv pip install "git+https://github.com/pdtgct/vllm-nemotron-asr-streaming-plugin.git@v0.2.0rc1"
    ```
 
    Do not install `vllm-riva-frontend-dev` into a serving environment. It is the frontend's
@@ -876,21 +889,20 @@ model.
 The [`vllm-riva-frontend`](https://github.com/pdtgct/vllm-riva-frontend) plugin serves Riva gRPC
 `StreamingRecognize` and `Recognize`, the Riva Realtime WebSocket and a file route,
 `POST /plugins/riva/v1/audio/transcriptions`, in the same process as core's routes
-([frontend `docs/deployment.md`](https://github.com/pdtgct/vllm-riva-frontend/blob/v0.4.0b4/docs/deployment.md)).
-Its streaming routes use this plugin's session factory. The stage 2 build is `bd06e77e05`
+([frontend `docs/deployment.md`](https://github.com/pdtgct/vllm-riva-frontend/blob/v0.5.0rc1/docs/deployment.md)).
+Its streaming routes use this plugin's session factory. The release core carries RFC 2, so it
+serves the frontend's routes; the earlier stage 2 build is `bd06e77e05`
 ([The builds](#the-builds)).
 
-Install the stage 2 core as stage 1 is installed ([Installation](#installation)), with branch
-`stage2-build-20261208` and commit `bd06e77e058fc7baf019087e119d9a5b37551423`, and the same
-`VLLM_PRECOMPILED_WHEEL_COMMIT` and `VLLM_PRECOMPILED_WHEEL_VARIANT`. Install the plugin at commit
-`5f1ca15d28b71a159aeef795b9703dca90e4437e`, as Installation step 2 gives it. Install the frontend's
-runtime distribution at the commit of release `v0.4.0b4`, never `vllm-riva-frontend-dev`:
+Install the release core and the plugin as [Installation](#installation) gives them. Install the
+frontend's runtime distribution at the commit of release `v0.5.0rc1` (`6cd0a5c`), never
+`vllm-riva-frontend-dev`:
 
 ```bash
-pip install "git+https://github.com/pdtgct/vllm-riva-frontend.git@b62588698939afbcc2d237083aabf9047d78a0c6"
+pip install "git+https://github.com/pdtgct/vllm-riva-frontend.git@6cd0a5c9e22971b560363959ed207922e72bcd7b"
 ```
 
-The following command uses the A40 stage 2 round's serving configuration of 2026-12-08, the plain
+The following command uses the serving configuration of the A40 stage 2 round of 2026-12-08, run on the earlier stage 2 build with frontend `v0.4.0b4`, the plain
 serve command at 320 ms plus the frontend's settings, with default provenance metadata
 (`deployment_image` and `pin` at their defaults):
 
@@ -909,7 +921,7 @@ vllm serve nvidia/nemotron-3.5-asr-streaming-0.6b --served-model-name nemotron-a
 The round also set `deployment_image` and `pin` under `riva_frontend` in `--additional-config`,
 served the card's snapshot path, and set `VLLM_ENGINE_READY_TIMEOUT_S=1800`; the [round record](evidence.md#tier-1-and-the-stage-2-recognize-round-on-plugin-5f1ca15) names the
 harness commit that holds its exact command. The command sets neither `--enforce-eager` nor
-`--no-async-scheduling`. The frontend's deployment guide at v0.4.0b4 still shows
+`--no-async-scheduling`. The frontend's deployment guide at v0.4.0b4, the version the round used, shows
 `--enforce-eager --no-async-scheduling --no-enable-prefix-caching`; those flags are not this
 plugin's serve command, and the frontend repository owns that guide. The guide describes the
 frontend's routes, its drain on shutdown and its security settings.
