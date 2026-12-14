@@ -507,13 +507,14 @@ transaction of the same row plan bit for bit.
 ## Geometry rows
 
 At lookahead `L`, a regular chunk is `C = 8(L + 1)` mel frames of `1280(L + 1)` samples. Each CHUNK
-row's frontend target is `(8L + 1) + c · C` for the stream's applied-input count `c`, which the
+row's frontend target is `(c + 1) · C` for the stream's applied-input count `c`, which the
 model keeps on the page (the `registration` design, sequence rule); a final tail ignores its
 target, and a final tail of `1280(L + 1)` samples or more is rejected with
-`ROW_STATUS_FINAL_OVERSIZE`. A stream's first row (`c = 0`) takes no mel-tail prefix and drops
-nothing; a continuing row takes the nine-frame prefix and drops the configured pre-encode outputs;
-each row's encoder length is its own, clamped at zero, and zero when the row produced no new
-frames. Decode reads at most the first `L + 1` encoder frames. These are per-row device values
+`ROW_STATUS_FINAL_OVERSIZE`. Every row, a stream's first (`c = 0`) included, takes the geometry's
+`P`-frame mel-tail prefix (8 frames at 80 ms, 9 otherwise) and drops the configured pre-encode
+outputs (the `registration` design, Frontend geometry); each row's encoder length is its own,
+clamped at zero, and zero when the row produced no new frames. Decode reads at most the first
+`L + 1` encoder frames. These are per-row device values
 within one cell. They are the acoustic transition's behaviour with the option off; this component
 states them because its cells must reproduce them at every geometry, and they add no requirement
 on the transition. A row that arrives after its stream's final tail fails on the device and is

@@ -1505,7 +1505,7 @@ caches (`encoder.layers.*`), `frontend.raw_tail`, `frontend.mel_tail`, the label
 eight `int64` frontend counters, the predictor's `h` and `c` (`predictor.layers.0.lstm_state.*`)
 and the three-field `int64` endpoint book `endpoint.book.{hist, seen, has_label}`, schema v3
 (Endpoint policy), 24 bytes that start 8-byte aligned and end the page (the published checkpoint's
-page is 6,314,896 bytes):
+page is 6,307,720 bytes):
 - **Book.** `decode.layers.0.replay.book.{queue_head, queue_length, last_label, prompt, geometry,
   pending_echo, expected_label}` at book indices 0 to 6: `last_label` is predictor state,
   initialized to the blank label; `prompt` is the admitted prompt row and `geometry` the admitted
@@ -1518,7 +1518,7 @@ page is 6,314,896 bytes):
   scalars, as the state profile's adjacent-matrix view requires
   (`nemotron_asr/state_profile.py:173`, `:254`).
 - **Alignment.** The counters start 8-byte aligned. The manifest computes the `int32` padding
-  over every component before the counters, which is 0 bytes at the published card (`n_layers` 24; `manifests.py:288-291`), and
+  over every component before the counters, which is 0 bytes at the published card (`n_layers` 24; `manifests.py:370-379`), and
   publishes no padding descriptor when the padding is empty.
 
 The page size is the manifest's `total_page_bytes`; `tests/registration/test_state_layer.py:181`
@@ -1655,9 +1655,9 @@ The model keeps each stream's position on the device, in the page: the count of 
 `frontend_counters[:, CTR_EXPECTED_CHUNK_SEQUENCE]` (`int64`, one row per slot;
 `nemotron_asr/advance.py:225`). The fresh-page initializer zeroes it (State-slot access, Fresh
 page), so a new stream on a reused slot counts from 0. Each row that commits advances the count by
-one (`advance.py:1381`). The row's frontend reads it: a row with count 0 is the stream's first and
-takes no pre-encode prefix and no drop, and every other row's frontend target is
-`(8L + 1) + count × C` for lookahead `L` and cadence `C`.
+one (`advance.py:1381`). The row's frontend reads it: every row, a stream's first included,
+takes the geometry's `P`-frame pre-encode prefix and drops two pre-encode outputs, and its frontend
+target is `(count + 1) × C` for cadence `C` (Frontend geometry).
 
 For a stream whose earlier rows all committed, the count equals the number of inputs the stream
 applied, so the host's freshness (a row at `num_computed_tokens` 0) and the device's (a count of
@@ -1672,6 +1672,40 @@ header's reserved slot, and the envelope version is 3. For the transition the mo
 accepts version 2, whose header has the same layout, and fails a row of any other version at
 planning (`nemotron_asr/plan.py:524-528`; Future roadmap, item 18). An `int64` count at 80 ms per unit lasts
 about 2.3 × 10^10 years, so a stream has no length limit.
+
+### Frontend geometry
+
+The frontend and the encoder input follow the stream geometry of public NeMo's cache-aware
+streaming inference pipeline (NeMo `981fd4e`, `nemo/collections/asr/inference`, configured by
+`examples/asr/conf/asr_streaming_inference/cache_aware_rnnt.yaml`), and equal it bitwise on CPU at
+every geometry (`tests/registration/test_frontend_inference_pipeline.py`). At lookahead `L` a chunk
+is `C = 8(L + 1)` mel frames of `160C` samples:
+
+- **Commit.** Chunk `k` (0-based) commits mel frames `[kC, (k + 1)C)` (`commit_rule`
+  `inference-pipeline-chunk-window-v1`). It is featurized over the samples
+  `[160kC − 160, 160(k + 1)C)`, zeros before the stream starts, with pre-emphasis restarted at the
+  window start; the centered STFT of the window has `C + 2` columns, and columns `1..C` are the
+  chunk's frames (`streaming/buffering/cache_feature_bufferer.py:128-148`, `:199-219`). Frames are
+  never recomputed: the first frame of a later chunk and the last frame of every chunk see zeros
+  where a whole-signal STFT would see samples. The page keeps the hop of samples before the next
+  chunk (`frontend.raw_tail`, 160 samples).
+- **Encoder input.** Every chunk, a stream's first included, is a `P`-frame prefix followed by the
+  chunk's frames, and its encoder output drops two pre-encode outputs
+  (`pipelines/cache_aware_rnnt_pipeline.py:440`). The prefix is the last `P` committed frames; a
+  prefix column with no committed frame behind it holds `log(2**-24)`, the value NeMo's feature
+  buffer is reset to (`cache_feature_bufferer.py:73-94`, `inference/utils/constants.py:21`). `P` is
+  9, and 8 at 80 ms, where the pipeline's float arithmetic truncates its buffer from 17 to 16 frames
+  (`cache_aware_rnnt_pipeline.py:144-172`, `cache_feature_bufferer.py:87`;
+  `manifests.PRE_ENCODE_PREFIX_FRAMES`). The encoder input is `P + C` frames wide: 16, 25, 41, 65 and
+  121 at 80, 160, 320, 560 and 1120 ms. A regular chunk yields `L + 1` encoder frames.
+- **Final tail.** A final tail of `v < 160C` valid samples is zero-padded to one chunk; its
+  pre-emphasised samples at and past the stream's end are zero
+  (`parts/preprocessing/features.py:430-434`). It commits `floor(v / 160)` frames (`final_tail_rule` `zero-padded-chunk-keep-all-v1`), its
+  encoder length is `output_lengths(P + floor(v / 160)) − 2`, and every frame it yields is decoded
+  (`streaming/framing/mono_stream.py:84-95`, `cache_aware_rnnt_pipeline.py:513-518`, `:589`). A
+  stream that ends on a chunk boundary sends an empty final tail, which yields no frame; the
+  pipeline marks that last full chunk final instead, which changes nothing because its output
+  length is already `L + 1`.
 
 ## Model-adapter dependencies
 

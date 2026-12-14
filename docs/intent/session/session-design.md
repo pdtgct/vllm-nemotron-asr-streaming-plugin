@@ -589,11 +589,16 @@ after a regular unpadded unit, `n_u` being the unit's encoder frame count, the `
 a padded unit, never its padding, and the final tail's valid samples, so the terminal report's
 `processed_samples` is all the real audio. A label kept from a padded unit has
 `frame < b = ceil(m / s)`, so after any number of forced EOUs a word time lags its position in the
-real audio by less than one frame and never leads it. `n_u` follows the model's
-front end at the server's geometry: the first unit commits `C − 7` feature frames, later units
-`C = 8(r + 1)`, and three causal stride-2 convolutions with the model's mel tail and pre-encode
-drop give `r + 1` encoder frames per regular unit; the final tail commits its remaining frames
-(none when fewer than 7). The factory reads the front-end constants from the model package.
+real audio by less than one frame and never leads it. A label's time is its frame's start,
+`frame · s` into the unit, whatever sample its frame's evidence ends at, so `b` does not depend on
+the encoder's frame phase. `n_u` follows the model's front end at the server's geometry (the
+`registration` design, Frontend geometry): every regular unit, the stream's first included,
+commits `C = 8(r + 1)` feature frames, and three causal stride-2 convolutions over the geometry's
+`P`-frame prefix and the unit's frames, less the pre-encode drop of 2, give `r + 1` encoder frames
+per regular unit; the final tail of `v` valid samples commits `floor(v / 160)` frames and keeps
+every encoder frame they yield. `token_values.frame` is the unit-local index of the decoded frame,
+so unit `k`'s frame `i` of an unpadded stream is the model's stream frame `k(r + 1) + i`. The
+factory reads the front-end constants from the model package.
 
 **Boundaries.** An EOU token (`blank + 3`) in an unpadded unit closes a non-empty segment with
 `reason="model"`; an empty segment (no text, or whitespace only) drops the boundary and keeps its
