@@ -9,9 +9,11 @@ cites were taken on the builds named where each is cited: mostly earlier builds,
 RFC 1's state layer (`pdtgct/vllm` at `9503e3b878`, called the target core below), the stage 2
 build `bd06e77e05` and the state-pool build. One A40 round ran v0.2.0rc2's code on the release core
 ([evidence](evidence.md#v020rc2-on-an-a40)); the acceptance tiers are not yet rerun there.
-Earlier pre-release plugin builds also ran on it: `5b582ed` for the default encoder arm and the
-cuDNN precision rounds, and `83a24c9` for the IEEE FP32 label and confidence comparison
-([evidence](evidence.md#default-encoder-arm-on-an-a40)).
+Earlier pre-release plugin builds also ran on it: `5b582ed` for the default encoder arm
+([evidence](evidence.md#default-encoder-arm-on-an-a40)) and the cuDNN precision round
+([evidence](evidence.md#cudnn-fp32-precision-and-repeatability-on-an-a40)), and `83a24c9` for the
+IEEE FP32 label and confidence comparison
+([evidence](evidence.md#labels-against-nemos-cache-aware-inference-pipeline)).
 
 On the target core, tier 2 (the installed-engine cycle) is met at all five chunk sizes for
 `--enforce-eager` and the hook configuration, both with `--no-async-scheduling` and chunked prefill
@@ -58,9 +60,13 @@ per request, keeps while a stream waits for its next input and frees when the re
 same model serves:
 
 - live streams, on core's `/v1/realtime`;
-- complete files, on core's `POST /v1/audio/transcriptions`.
+- complete files, through a frontend's file routes; core's `POST /v1/audio/transcriptions`
+  refuses every file on the release core ([Limits](#limits-and-the-support-boundary)).
 
-A frontend's streaming routes use the session factory (Riva gRPC `StreamingRecognize` uses it), which is qualified for the current pair by tier 1 (CPU); the only A40 stage 2 round is historical.
+A frontend's streaming routes use the session factory (Riva gRPC `StreamingRecognize` uses it).
+Tier 1 (CPU) qualified it for v0.2.0rc1 with v0.5.0rc1 and is not rerun for v0.2.0rc2; one A40
+round ran v0.2.0rc2's code with v0.5.0rc1 ([evidence](evidence.md#v020rc2-on-an-a40)); the A40
+stage 2 round of 2026-12-08 is historical.
 [The session factory](#the-session-factory) states the coverage.
 
 The distribution `vllm-nemotron-asr-streaming` (import package `vllm_nemotron_asr_streaming`) has
@@ -120,8 +126,9 @@ Stage 1 carries neither vllm#67144 nor #67151, so core's transcription route has
 core without them ([Limits](#limits-and-the-support-boundary)). It changes no compiled code, so it
 installs over vLLM's precompiled wheel of its upstream base. Stage 2 installs over the same wheel
 (`842f74fa8d`, `cu132`) and carries neither vllm#67144 nor #67151. The frontend's streaming routes
-use the session factory, which is qualified for the current pair by tier 1 (CPU); the A40 round on stage 2 is historical
-([The session factory](#the-session-factory)).
+use the session factory. Tier 1 (CPU) qualified it for v0.2.0rc1 with v0.5.0rc1 and is not rerun
+for v0.2.0rc2; one A40 round ran v0.2.0rc2's code with v0.5.0rc1; the A40 stage 2 round of
+2026-12-08 is historical ([The session factory](#the-session-factory)).
 
 ### The session factory
 
@@ -158,7 +165,7 @@ The factory's `open` takes a locale only. The plugin and the frontend are releas
 as a pair, because their protocol has no version negotiation
 ([README, Install and test](../README.md#install-and-test)). The previous released pair, plugin
 `v0.1.0b2` with frontend `v0.4.0b3`, ran on the state-pool build; the current pair is plugin
-`v0.2.0rc2` with frontend `v0.5.0rc1`. The earlier qualified pair was plugin
+`v0.2.0rc2` with frontend `v0.5.0rc1`. The last pair qualified on GPU was plugin
 `5f1ca15` with frontend `v0.4.0b4`. A frontend that reads the
 factory's served cadences at startup, such as `v0.4.0b1`, fails its own startup against this
 plugin.
@@ -879,7 +886,9 @@ Install its one dependency with `pip install websockets`.
 
 ### Core `/v1/audio/transcriptions`
 
-Core's file route is `POST /v1/audio/transcriptions`. With `curl`:
+Core's file route is `POST /v1/audio/transcriptions`. On the release core it refuses every file for
+this model ([Limits](#limits-and-the-support-boundary)); send files to a frontend's file routes
+instead. The examples below apply to a core whose route serves the model. With `curl`:
 
 ```bash
 curl -s localhost:8000/v1/audio/transcriptions \

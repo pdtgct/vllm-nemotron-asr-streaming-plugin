@@ -3,13 +3,15 @@
 This page installs `vllm-nemotron-asr-streaming` v0.2.0rc2 on the release core (the versions table below), serves
 [`nvidia/nemotron-3.5-asr-streaming-0.6b`](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b)
 from one `vllm serve` process, and checks that the server answers. Without a frontend, the plugin
-runs alone: core's `/v1/realtime` and `POST /v1/audio/transcriptions` serve requests directly.
+runs alone: core's `/v1/realtime` serves live streams directly. Core's
+`POST /v1/audio/transcriptions` refuses every file for this model on the release core
+([manual, Limits](manual.md#limits-and-the-support-boundary)).
 
 The release pairs with the Riva frontend v0.5.0rc1, whose streaming routes use this plugin's
 session factory. The factory is qualified for v0.2.0rc1 with that frontend by tier 1 (CPU)
 ([evidence](evidence.md#tier-1-on-plugin-v020rc1-with-frontend-v050rc1)); tier 1 is not rerun for
 v0.2.0rc2. One A40 round ran v0.2.0rc2's code with that frontend on the release core
-([evidence](evidence.md#v020rc2-on-an-a40)). The only earlier GPU round on record is the
+([evidence](evidence.md#v020rc2-on-an-a40)). The earlier qualification's GPU round is the
 historical one, of plugin `5f1ca15` with v0.4.0b4 on stage 2 build `bd06e77e05` through gRPC
 `StreamingRecognize`. That round also exercised gRPC `Recognize`, which uses the frontend's file
 path to core's transcription service
@@ -120,22 +122,24 @@ curl -sf localhost:8000/health && echo healthy
 curl -s localhost:8000/v1/models
 ```
 
-`/v1/models` lists `nvidia/nemotron-3.5-asr-streaming-0.6b`. Then transcribe a 16 kHz mono PCM16
-WAV file:
+`/v1/models` lists `nvidia/nemotron-3.5-asr-streaming-0.6b`. Then stream a 16 kHz mono PCM16 WAV
+file to `/v1/realtime` with vLLM's example client
+[`openai_realtime_client.py`](https://github.com/vllm-project/vllm/blob/main/examples/speech_to_text/realtime/openai_realtime_client.py),
+run in the vLLM environment:
 
 ```bash
-curl -s localhost:8000/v1/audio/transcriptions \
-    -F model=nvidia/nemotron-3.5-asr-streaming-0.6b \
-    -F file=@sample.wav
+python openai_realtime_client.py --model nvidia/nemotron-3.5-asr-streaming-0.6b --audio_path sample.wav
 ```
 
-The response is JSON with the transcript in `text`.
+The client prints the transcript as `transcription.delta` events arrive and the whole transcript
+from `transcription.done`. The [manual's Clients section](manual.md#core-v1realtime) gives the
+event sequence and a client that needs only `websockets`.
 
 ## Next
 
 - [Serving configurations](manual.md#serving-configurations): lookahead, `--max-model-len`,
   `--max-num-seqs`, graph memory and transaction graphs.
-- [Clients](manual.md#clients): realtime and file transcription examples.
+- [Clients](manual.md#clients): realtime examples, and file transcription through a frontend.
 - [Troubleshooting](manual.md#troubleshooting): what each startup refusal means.
 
 ## Future roadmap

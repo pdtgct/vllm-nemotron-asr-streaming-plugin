@@ -48,6 +48,19 @@ def find(text: str, *needles: str) -> list[str]:
     return [p for p in passages(text) if all(n.lower() in p.lower() for n in needles)]
 
 
+def stale_realtime(text: str) -> list[str]:
+    """Sentences that list the Riva Realtime WebSocket among routes with no
+    stage 2 record (the v0.2.0rc2 round recorded it)."""
+    return [
+        s
+        for p in passages(text)
+        for s in re.split(r"(?<=[.;])\s+", p)
+        if re.search(r"Riva Realtime WebSocket", s)
+        and re.search(r"(have|has) no stage 2 record", s)
+        and not re.search(r"has one from", s)
+    ]
+
+
 def qualification(text: str, *needles: str) -> list[str]:
     """Passages that state the factory is qualified (the whole word,
     never "unqualified") and carry every needle."""
@@ -146,7 +159,6 @@ def test_readme_states_which_stage_2_routes_have_no_record(readme):
             "no stage 2 record",
         )
         if re.search(r"`Recognize`", p)
-        and not re.search(r"Riva Realtime WebSocket[^.]*no stage 2 record", p)
     ]
     assert covered, (
         "no passage states the stage 2 rounds' coverage (`StreamingRecognize` and "
@@ -155,6 +167,13 @@ def test_readme_states_which_stage_2_routes_have_no_record(readme):
     )
     assert find(readme, "Riva Realtime WebSocket", "v0.2.0rc2", "#v020rc2-on-an-a40"), (
         "the Riva Realtime WebSocket's v0.2.0rc2 record is not cited"
+    )
+    assert not stale_realtime(readme), (
+        "a passage lists the Riva Realtime WebSocket among routes with no "
+        "stage 2 record"
+    )
+    assert not find(readme, "qualified for the current pair"), (
+        "a passage says the factory is qualified for the current pair"
     )
     assert not find(readme, "Riva Realtime WebSocket", "qualified"), (
         "a passage pairs the Riva Realtime WebSocket with qualification"
@@ -380,16 +399,25 @@ def test_manual_builds_section_separates_pin_historical_record_and_qualification
         "v0.5.0rc1",
         "6cd0a5c",
         "current compatibility pin",
-        "qualified for the pair",
+        "qualified for the pair `v0.2.0rc1`",
         "tier 1 on CPU",
-        "no GPU round",
+        "not rerun for v0.2.0rc2",
+        "#v020rc2-on-an-a40",
         "historical qualification record",
         "v0.4.0b4",
         "5f1ca15",
         "2026-12-08",
     ), (
-        "the builds section does not separate the current pin, the current "
-        "pair's tier 1 qualification and the historical 2026-12-08 record"
+        "the builds section does not separate the current pin, the v0.2.0rc1 "
+        "tier 1 qualification, the v0.2.0rc2 round and the historical "
+        "2026-12-08 record"
+    )
+    assert not find(manual, "qualified for the current pair"), (
+        "a passage says the factory is qualified for the current pair"
+    )
+    assert not stale_realtime(manual), (
+        "a passage lists the Riva Realtime WebSocket among routes with no "
+        "stage 2 record"
     )
 
 

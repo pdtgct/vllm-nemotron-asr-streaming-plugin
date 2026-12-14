@@ -45,7 +45,7 @@ The builds below are defined on `pdtgct/vllm`. Neither includes RFC 3.
 ## Builds
 
 **The current release.** Plugin v0.2.0rc2 pairs with `vllm-riva-frontend` v0.5.0rc1 (commit
-`6cd0a5c9e22971b560363959ed207922e72bcd7b`) and runs on core `pdtgct/vllm`, branch `stage2-d4-token-values-20261214`, at
+`6cd0a5c9e22971b560363959ed207922e72bcd7b`) and runs on the release core, `pdtgct/vllm` branch `stage2-d4-token-values-20261214` at
 `fab1cba8362a36f888c1fccd2c4e9f6c5b881782`. That core is RFC 1 persistent state, plus
 input-driven streams (D4), plus `token_values`
 ([vllm#74077](https://github.com/vllm-project/vllm/pull/74077)), plus RFC 2. It is built on the
@@ -53,11 +53,13 @@ same upstream commit, `842f74fa8dff2c6792bd68b021c92d8fbf2b93bc`, as the builds 
 installs over the same precompiled wheel. The previous release, v0.1.0b2, paired with frontend
 v0.4.0b3 and ran on the state-pool build. The stage 1 and stage 2 builds below are the earlier
 builds that most recorded measurements ran on; the evidence document marks each record with its
-build. One A40 round ran v0.2.0rc2's code on the current core
+build. One A40 round ran v0.2.0rc2's code on the release core
 ([evidence](docs/evidence.md#v020rc2-on-an-a40)); the acceptance tiers are not yet rerun there.
-Earlier pre-release plugin builds also ran on it: `5b582ed` for the default encoder arm and the
-cuDNN precision rounds, and `83a24c9` for the IEEE FP32 label and confidence comparison
-([evidence](docs/evidence.md#default-encoder-arm-on-an-a40)).
+Earlier pre-release plugin builds also ran on it: `5b582ed` for the default encoder arm
+([evidence](docs/evidence.md#default-encoder-arm-on-an-a40)) and the cuDNN precision round
+([evidence](docs/evidence.md#cudnn-fp32-precision-and-repeatability-on-an-a40)), and `83a24c9` for the
+IEEE FP32 label and confidence comparison
+([evidence](docs/evidence.md#labels-against-nemos-cache-aware-inference-pipeline)).
 
 Stage 1 serves the model alone, on core's `/v1/realtime` and `/v1/audio/transcriptions`. It is
 `pdtgct/vllm` at `9503e3b878` (branch `pstate-impl-20261122`) alone, called the target core: RFC 1's state layer with vllm#67583's
@@ -88,8 +90,9 @@ qualification before these, a tier 1 run against v0.4.0b4 and an A40 stage 2 rou
 
 Through the frontend, the historical round exercised gRPC `StreamingRecognize`, which uses the
 factory, and gRPC `Recognize`, which runs through the frontend's file path to core's transcription
-service. The v0.2.0rc2 round replayed the Speech NIM 1.5.1 probes over the Riva Realtime WebSocket
-at 160 ms, 155 runs each ending OK ([evidence](docs/evidence.md#v020rc2-on-an-a40)). The frontend's
+service. The v0.2.0rc2 round replayed the Speech NIM 1.5.1 probes over gRPC (143 runs) and the
+Riva Realtime WebSocket (155 runs) at 160 ms, each run ending OK
+([evidence](docs/evidence.md#v020rc2-on-an-a40)). The frontend's
 file route, mixed concurrent traffic and shutdown with open streams have no stage 2 record.
 
 The [user manual](docs/manual.md#builds-and-compatibility) gives the stage 1 and stage 2 commits and how to
@@ -97,8 +100,10 @@ install them.
 
 ## What you can serve
 
-On stage 1, core's own routes serve the model with no frontend: live streams on `/v1/realtime` and
-complete files on `POST /v1/audio/transcriptions`.
+Without a frontend, core's own routes serve the model: live streams on `/v1/realtime`. On the
+release core, core's `POST /v1/audio/transcriptions` refuses every file for this model; a
+frontend's file routes serve complete files
+([manual, Limits](docs/manual.md#limits-and-the-support-boundary)).
 
 The [`vllm-riva-frontend`](https://github.com/pdtgct/vllm-riva-frontend) plugin serves Riva gRPC
 `StreamingRecognize` and `Recognize`, the Riva Realtime WebSocket, and a file route,
@@ -306,8 +311,9 @@ deferred items it carries with their trigger and shape. The items that change th
 - **Measured figures on the target core.** Expected performance cites only the state-pool build.
   Trigger: tiers 4 and 5 met on the target core. Shape: Expected performance cites those
   records.
-- **Stage 2 routes without a record.** The Riva Realtime WebSocket, the frontend's file route,
-  mixed concurrent traffic and shutdown with open streams have no stage 2 record. Trigger: a stage
+- **Stage 2 routes without a record.** The frontend's file route, mixed concurrent traffic and
+  shutdown with open streams have no stage 2 record (the Riva Realtime WebSocket has one from the
+  v0.2.0rc2 round). Trigger: a stage
   2 round that covers them. Shape: the evidence records the round, and What you can serve cites it.
 - **Frontend streaming on stage 2 with input-driven streams.** Tier 4 on the stage 2 build is
   deferred. Trigger: D4 (input-driven streams) lands. Shape: the evidence records a tier 4 run on

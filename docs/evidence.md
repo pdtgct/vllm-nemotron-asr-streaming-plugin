@@ -1027,7 +1027,7 @@ protocol.
 
 - **Achieved, tier 1 (CPU conformance, SESS-FAC-007), on plugin `v0.2.0rc1`** (tree `3bd2372` plus
   the documentation and test fixes of the release review that followed it, which change no plugin
-  code), with the release core (stage 2 plus D4 and `token_values`), `pdtgct/vllm`
+  code), with the v0.2.0rc1 release core (stage 2 plus D4 and `token_values`), `pdtgct/vllm`
   `19abffca4fda2491040886167d8d3e03f100d191`, from its source tree on `PYTHONPATH`, on macOS arm64
   with Python 3.12.10, against non-editable VCS installs of both frontend distributions at the pinned
   commit (`uv pip install --no-deps --target`, from the GitHub URLs of the pin; both report version
@@ -1038,7 +1038,7 @@ protocol.
   failed or expected to fail. `tests/session` alone reported 1,866 passed, 32 skipped under the same
   environment. The full suite was not rerun for this record. The GPU rounds of the earlier sections
   stay historical for this release.
-- This record covers no GPU round (tier 2 to tier 5) of `v0.2.0rc1` on the release core. No
+- This record covers no GPU round (tier 2 to tier 5) of `v0.2.0rc1` on the v0.2.0rc1 release core. No
   stage 2 round of the pair `v0.2.0rc1` with `v0.5.0rc1` is recorded.
 
 ## Tier 1 and the stage 2 `Recognize` round on plugin `5f1ca15`
@@ -1078,7 +1078,10 @@ suite.
 - With the tier 1 run, this round completes the session factory's qualification as the plugin's
   docs define it: a tier 1 run against the frontend release after `v0.4.0b3` and an A40 stage 2
   round. gRPC `StreamingRecognize` uses the factory; gRPC `Recognize` runs through the frontend's
-  file path to core's transcription service. The round exercised gRPC `Recognize` and `StreamingRecognize` only; the Riva Realtime WebSocket, the frontend's file route, mixed concurrent traffic and shutdown with open streams have no stage 2 record.
+  file path to core's transcription service. This round exercised gRPC `Recognize` and `StreamingRecognize` only; it recorded nothing for
+  the Riva Realtime WebSocket, the frontend's file route, mixed concurrent traffic or shutdown with
+  open streams. The Realtime WebSocket's stage 2 record is
+  [v0.2.0rc2 on an A40](#v020rc2-on-an-a40).
 - Not met by this record: tier 4 on stage 2 (`bd06e77e05`), which stays deferred until input-driven streams land.
   The record claims no stage 2 latency figure.
 - Build: `pdtgct/vllm` `stage2-build-20261208` @ `bd06e77e05`, precompiled wheel `842f74fa8d`
@@ -1359,8 +1362,9 @@ Owed lists the records due on the target core now. These records wait on a trigg
   the round, for example the upper bound of a block-bootstrap interval for the pooled p95 ratio
   at most 1.10, with more blocks than the five of
   [Tiers 1 to 4 on plugin `61ffe98`](#tiers-1-to-4-on-plugin-61ffe98).
-- **Stage 2 routes without a record.** The Riva Realtime WebSocket, the frontend's file route,
-  mixed concurrent traffic and shutdown with open streams have no stage 2 record. Trigger: a stage
+- **Stage 2 routes without a record.** The frontend's file route, mixed concurrent traffic and
+  shutdown with open streams have no stage 2 record (the Riva Realtime WebSocket has one from
+  [v0.2.0rc2 on an A40](#v020rc2-on-an-a40)). Trigger: a stage
   2 round that covers them. Shape: an entry for that round on a recorded stage 2 commit.
 - **Stage 2 records beyond 320 ms.** The stage 2 round ran at 320 ms. Trigger: a deployment serves
   a frontend at another chunk size, or tier 4 runs on stage 2. Shape: tier 2 and tier 3 entries for
