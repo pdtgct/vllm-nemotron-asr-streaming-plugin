@@ -9,6 +9,9 @@ cites were taken on the builds named where each is cited: mostly earlier builds,
 RFC 1's state layer (`pdtgct/vllm` at `9503e3b878`, called the target core below), the stage 2
 build `bd06e77e05` and the state-pool build. One A40 round ran v0.2.0rc2's code on the release core
 ([evidence](evidence.md#v020rc2-on-an-a40)); the acceptance tiers are not yet rerun there.
+Earlier pre-release plugin builds also ran on it: `5b582ed` for the default encoder arm and the
+cuDNN precision rounds, and `83a24c9` for the IEEE FP32 label and confidence comparison
+([evidence](evidence.md#default-encoder-arm-on-an-a40)).
 
 On the target core, tier 2 (the installed-engine cycle) is met at all five chunk sizes for
 `--enforce-eager` and the hook configuration, both with `--no-async-scheduling` and chunked prefill
@@ -137,9 +140,10 @@ does not establish retirement records a cleanup fault and closes admission) and 
 finals protocol. It is the current compatibility pin (`6cd0a5c`). The factory is qualified for the
 pair `v0.2.0rc1` with `v0.5.0rc1` by tier 1 on CPU, with nothing skipped
 ([evidence](evidence.md#tier-1-on-plugin-v020rc1-with-frontend-v050rc1)); tier 1 is not rerun for
-v0.2.0rc2, and no GPU round of the acceptance tiers has run the pair. One A40 round ran v0.2.0rc2's code with
-`v0.5.0rc1` ([evidence](evidence.md#v020rc2-on-an-a40)). The historical qualification record is a tier 1 run against v0.4.0b4 and an A40 stage 2
-round, both of 2026-12-08, for plugin `5f1ca15`
+v0.2.0rc2, and no GPU round of the acceptance tiers has run the pair. One A40 round ran
+v0.2.0rc2's code with `v0.5.0rc1` ([evidence](evidence.md#v020rc2-on-an-a40)). The historical
+qualification record is a tier 1 run against v0.4.0b4 and an A40 stage 2 round, both of
+2026-12-08, for plugin `5f1ca15`
 ([evidence](evidence.md#tier-1-and-the-stage-2-recognize-round-on-plugin-5f1ca15);
 [session design, Compatibility with frontends](intent/session/session-design.md#compatibility-with-frontends)).
 gRPC `StreamingRecognize` uses the factory; gRPC `Recognize` runs through the frontend's file path
@@ -192,7 +196,8 @@ Use a fresh virtual environment, with Python 3.11 or 3.12. The plugin declares P
 2. Install the plugin at the release tag `v0.2.0rc2`, never from `main`. The previous release,
    `v0.1.0b2`, needs the state-pool build and does not run on the release core. The A40 stage 2
    round of 2026-12-08 ran the earlier plugin commit `5f1ca15d28b71a159aeef795b9703dca90e4437e`
-   (branch `feat/core-graphs-20261123`).
+   (branch `feat/core-graphs-20261123`). The v0.2.0rc2 A40 round ran plugin `5daf67c`, whose
+   package code equals the `v0.2.0rc2` tag's.
 
    ```bash
    pip install "git+https://github.com/pdtgct/vllm-nemotron-asr-streaming-plugin.git@v0.2.0rc2"

@@ -6,8 +6,8 @@ from one `vllm serve` process, and checks that the server answers. Without a fro
 runs alone: core's `/v1/realtime` and `POST /v1/audio/transcriptions` serve requests directly.
 
 The release pairs with the Riva frontend v0.5.0rc1, whose streaming routes use this plugin's
-session factory. The factory is qualified for that pair by tier 1 (CPU)
-([evidence](evidence.md#tier-1-on-plugin-v020rc1-with-frontend-v050rc1)), not rerun for
+session factory. The factory is qualified for v0.2.0rc1 with that frontend by tier 1 (CPU)
+([evidence](evidence.md#tier-1-on-plugin-v020rc1-with-frontend-v050rc1)); tier 1 is not rerun for
 v0.2.0rc2. One A40 round ran v0.2.0rc2's code with that frontend on the release core
 ([evidence](evidence.md#v020rc2-on-an-a40)). The only earlier GPU round on record is the
 historical one, of plugin `5f1ca15` with v0.4.0b4 on stage 2 build `bd06e77e05` through gRPC
@@ -49,7 +49,7 @@ The install and serve commands below have not been run as written. The
 | --- | --- | --- |
 | This plugin | `pdtgct/vllm-nemotron-asr-streaming-plugin` | tag `v0.2.0rc2` (release `v0.2.0rc2`) |
 | vLLM, the release core | `pdtgct/vllm`, branch `stage2-d4-token-values-20261214` | `fab1cba8362a36f888c1fccd2c4e9f6c5b881782` |
-| vLLM, stage 1 (the earlier target core, where the recorded measurements ran) | `pdtgct/vllm`, branch `pstate-impl-20261122` | `9503e3b878f3b0c8e2ce4a308721971bbd524a91` |
+| vLLM, stage 1 (the earlier target core, where most recorded measurements ran) | `pdtgct/vllm`, branch `pstate-impl-20261122` | `9503e3b878f3b0c8e2ce4a308721971bbd524a91` |
 
 No released vLLM provides the interfaces the plugin needs. The release core and the earlier stage 1
 core are each upstream vLLM `main` at `842f74fa8dff2c6792bd68b021c92d8fbf2b93bc` with the RFC 1 and

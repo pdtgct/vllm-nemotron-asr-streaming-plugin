@@ -1043,10 +1043,10 @@ protocol.
 
 ## Tier 1 and the stage 2 `Recognize` round on plugin `5f1ca15`
 
-Recorded 2026-12-08, historical for v0.2.0rc1 (the pair qualified here is plugin `5f1ca15` with `v0.4.0b4`): it ran plugin `5f1ca15` with frontend `v0.4.0b4` on the
-stage 2 build `bd06e77e05`, and this document records no GPU or stage 2 round of v0.2.0rc1 with
-frontend `v0.5.0rc1` on the release core (`19abffca4fda2491040886167d8d3e03f100d191`); tier 1 for that pair
-is the CPU record above. The test
+Recorded 2026-12-08, historical (the pair qualified here is plugin `5f1ca15` with `v0.4.0b4`): it
+ran plugin `5f1ca15` with frontend `v0.4.0b4` on the stage 2 build `bd06e77e05`. Tier 1 for
+v0.2.0rc1 with frontend `v0.5.0rc1` is the CPU record above; the GPU round of v0.2.0rc2's code
+with that frontend is [v0.2.0rc2 on an A40](#v020rc2-on-an-a40). The test
 dependency group then pinned `vllm-riva-frontend` and
 `vllm-riva-frontend-dev` at `b62588698939afbcc2d237083aabf9047d78a0c6`, the commit of frontend
 release tag `v0.4.0b4`; v0.2.0rc1 pins `v0.5.0rc1` (`6cd0a5c9e22971b560363959ed207922e72bcd7b`). The `v0.4.0b4` seam conformance suite follows the session design: the factory determines retirement from how the generation task ends; an end that does not establish retirement records a cleanup fault and closes admission. The plugin's conftest does not skip the

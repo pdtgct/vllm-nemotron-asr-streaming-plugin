@@ -55,6 +55,9 @@ v0.4.0b3 and ran on the state-pool build. The stage 1 and stage 2 builds below a
 builds that most recorded measurements ran on; the evidence document marks each record with its
 build. One A40 round ran v0.2.0rc2's code on the current core
 ([evidence](docs/evidence.md#v020rc2-on-an-a40)); the acceptance tiers are not yet rerun there.
+Earlier pre-release plugin builds also ran on it: `5b582ed` for the default encoder arm and the
+cuDNN precision rounds, and `83a24c9` for the IEEE FP32 label and confidence comparison
+([evidence](docs/evidence.md#default-encoder-arm-on-an-a40)).
 
 Stage 1 serves the model alone, on core's `/v1/realtime` and `/v1/audio/transcriptions`. It is
 `pdtgct/vllm` at `9503e3b878` (branch `pstate-impl-20261122`) alone, called the target core: RFC 1's state layer with vllm#67583's
@@ -73,17 +76,21 @@ vllm#67144 nor #67151.
 
 The session factory, through which a frontend serves streams, runs each session as one
 `AsyncLLM.generate` task with an input generator on the target core's persistent-state stream. It
-is paired with `vllm-riva-frontend` v0.5.0rc1 (`6cd0a5c`), the current compatibility pin. The
-factory is qualified for that pair by tier 1, the CPU run of the frontend's seam conformance suite
-([evidence](docs/evidence.md#tier-1-on-plugin-v020rc1-with-frontend-v050rc1)); no GPU round has run the pair. The qualification before it, a tier 1 run against v0.4.0b4 and an
-A40 stage 2 round, both of 2026-12-08, for plugin `5f1ca15` on the stage 2 build, is historical, as are the
-GPU rounds
+is paired with `vllm-riva-frontend` v0.5.0rc1 (`6cd0a5c`), the current compatibility pin. Tier 1,
+the CPU run of the frontend's seam conformance suite, qualified the factory for plugin v0.2.0rc1
+with that frontend
+([evidence](docs/evidence.md#tier-1-on-plugin-v020rc1-with-frontend-v050rc1)). Tier 1 is not
+rerun for v0.2.0rc2, and no acceptance tier has run on the release core. One A40 round ran
+v0.2.0rc2's code with v0.5.0rc1 ([evidence](docs/evidence.md#v020rc2-on-an-a40)). The
+qualification before these, a tier 1 run against v0.4.0b4 and an A40 stage 2 round, both of
+2026-12-08, for plugin `5f1ca15` on the stage 2 build, is historical, as are its GPU rounds
 ([evidence](docs/evidence.md#tier-1-and-the-stage-2-recognize-round-on-plugin-5f1ca15)).
 
-Through the frontend, the round exercised gRPC `StreamingRecognize`, which uses the factory, and
-gRPC `Recognize`, which runs through the frontend's file path to core's transcription service. The
-Riva Realtime WebSocket, the frontend's file route, mixed concurrent traffic and shutdown with
-open streams have no stage 2 record.
+Through the frontend, the historical round exercised gRPC `StreamingRecognize`, which uses the
+factory, and gRPC `Recognize`, which runs through the frontend's file path to core's transcription
+service. The v0.2.0rc2 round replayed the Speech NIM 1.5.1 probes over the Riva Realtime WebSocket
+at 160 ms, 155 runs each ending OK ([evidence](docs/evidence.md#v020rc2-on-an-a40)). The frontend's
+file route, mixed concurrent traffic and shutdown with open streams have no stage 2 record.
 
 The [user manual](docs/manual.md#builds-and-compatibility) gives the stage 1 and stage 2 commits and how to
 install them.
@@ -105,7 +112,7 @@ Hugging Face Transformers and the OpenAI audio API.
 
 ## Quick start
 
-The [quick start](docs/quickstart.md) installs the stage 1 build and the plugin, serves the model
+The [quick start](docs/quickstart.md) installs the release core and the plugin, serves the model
 and checks that the server answers.
 
 ## Serve

@@ -109,24 +109,26 @@ def test_readme_defines_stage_2_with_its_commit(readme):
 
 # @spec REG-DOC-001
 def test_readme_separates_pin_historical_record_and_current_qualification(readme):
-    """Three things, kept apart: the current pin (v0.5.0rc1 at 6cd0a5c), the
-    historical record (5f1ca15 with v0.4.0b4, 2026-12-08) and the current
-    pair's tier 1 qualification; the GPU rounds are historical."""
+    """Kept apart: the current pin (v0.5.0rc1 at 6cd0a5c), the historical
+    record (5f1ca15 with v0.4.0b4, 2026-12-08), the v0.2.0rc1 tier 1
+    qualification, not rerun for v0.2.0rc2, and the v0.2.0rc2 A40 round."""
     assert find(
         readme,
         "factory",
         "v0.5.0rc1",
         "6cd0a5c",
         "current compatibility pin",
-        "qualified for that pair by tier 1",
-        "no GPU round",
+        "qualified the factory for plugin v0.2.0rc1",
+        "not rerun for v0.2.0rc2",
+        "no acceptance tier has run on the release core",
+        "#v020rc2-on-an-a40",
         "v0.4.0b4",
         "5f1ca15",
         "2026-12-08",
         "historical",
     ), (
-        "no passage separates the current pin, the current pair's tier 1 "
-        "qualification and the historical 2026-12-08 record"
+        "no passage separates the current pin, the v0.2.0rc1 tier 1 "
+        "qualification, the v0.2.0rc2 round and the historical 2026-12-08 record"
     )
 
 
@@ -138,18 +140,21 @@ def test_readme_states_which_stage_2_routes_have_no_record(readme):
             readme,
             "exercised",
             "`StreamingRecognize`",
-            "Riva Realtime WebSocket",
             "file route",
             "mixed concurrent traffic",
             "shutdown with open streams",
             "no stage 2 record",
         )
         if re.search(r"`Recognize`", p)
+        and not re.search(r"Riva Realtime WebSocket[^.]*no stage 2 record", p)
     ]
     assert covered, (
-        "no passage states the stage 2 round's coverage (`StreamingRecognize` and "
-        "`Recognize`) and the routes without a stage 2 record (Riva Realtime "
-        "WebSocket, file route, mixed concurrent traffic, shutdown with open streams)"
+        "no passage states the stage 2 rounds' coverage (`StreamingRecognize` and "
+        "`Recognize`) and the routes without a stage 2 record (file route, mixed "
+        "concurrent traffic, shutdown with open streams)"
+    )
+    assert find(readme, "Riva Realtime WebSocket", "v0.2.0rc2", "#v020rc2-on-an-a40"), (
+        "the Riva Realtime WebSocket's v0.2.0rc2 record is not cited"
     )
     assert not find(readme, "Riva Realtime WebSocket", "qualified"), (
         "a passage pairs the Riva Realtime WebSocket with qualification"
@@ -396,7 +401,7 @@ def test_manual_install_offers_no_historical_core_with_the_release_plugin(manual
 
 
 # @spec SESS-FAC-008
-def test_evidence_records_tier_1_for_the_current_pair(evidence):
+def test_evidence_records_tier_1_for_the_rc1_pair(evidence):
     record = section(evidence, "Tier 1 on plugin `v0.2.0rc1` with frontend `v0.5.0rc1`")
     assert "6cd0a5c9e22971b560363959ed207922e72bcd7b" in record
     assert find(record, "Achieved", "tier 1", "SESS-FAC-007", "none skipped")
