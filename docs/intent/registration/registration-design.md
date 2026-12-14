@@ -1415,19 +1415,40 @@ repository) defines, for `EndpointingConfig`, a window of `stop_history` millise
 acoustic-model output having non-blank tokens, says the decoder is then reset, and gives no value
 for either field. This detector reads the condition as a blank fraction and uses 0.98: both the
 reading and the value come from measured behaviour of the public Speech NIM, whose finals the
-harness experiment `experiments/2026-12-13-t6-nim-blackbox` (`replay/rev12_replay.py`) matches on 42
-of 63 separating runs with them, where 0.5 mispredicts. On firing this plugin resets only the
+harness experiment `experiments/2026-12-13-t6-nim-blackbox` (`replay/rev12_replay.py`) matches on 43
+of 63 separating runs with them and the counted labels below (42 when every label counts), where 0.5
+mispredicts. On firing this plugin resets only the
 detector's window state (`hist`, `seen`, `has_label`), never the decoder or encoder state; the
 final-tail rule is also this plugin's choice. The
 rule is restated for one unit at a time (PORT-SEG-002); NeMo's cache-aware RNN-T streaming (public
 NVIDIA-NeMo/Speech) supplies the labels.
-A frame is blank when its decode trip emitted no label; a label is any non-blank output, special
-tokens included. The page's endpoint book, schema v3, holds `hist`, whose bit `i` is 1 iff the
-`(i + 1)`-th newest encoder frame since the last reset was blank, `seen`, the frames since the last
-reset saturating at 64, and `has_label`, set by a label; all three start at 0. After each unit of
+A frame is blank when its decode trip emitted no counted label. A counted label is any non-blank
+output except a punctuation label without an opening mark: `▁` labels, special-token labels and
+opening marks count. The punctuation set is NeMo's model set (public NVIDIA-NeMo:
+`extract_punctuation_from_vocab` and the ASR inference wrapper's `supported_punctuation`): every
+character of Unicode category P in a vocabulary piece that is not a special token and that NeMo
+does not skip (no leading `▁`), minus the apostrophe. A punctuation label is a piece that, with a
+leading `▁` removed, consists of one or more marks of the set (`...` is one); an opening mark is
+`¿`, `¡` or a character of Unicode category Ps or Pi. The public Speech NIM's sentence mark does
+not delay its end of utterance, and with these labels blank the window rule matches one more
+separating run of the harness replay (43 of 63) and loses none. The model builds the per-ID table
+once per vocabulary when it is constructed: it reads the served tokenizer's `tokenizer.json` (the
+tokenizer path and revision of the model configuration, through `transformers.utils.cached_file`
+and the `tokenizers` library, no vLLM symbol), refuses a tokenizer without that file or with fewer
+than `blank` pieces, and keeps the table as a non-persistent `bool` buffer over every ID the decode
+emits, the blank included, which is never punctuation. On the served vocabulary the table holds 21
+IDs (`.`, `,`, `?`, `!`, `"`, `-`, `...`, `▁.`, `▁,` and the Arabic, Devanagari, CJK and fullwidth
+marks); `¿`, the apostrophe, `▁` and the locale tags count. The model logs the table's digest
+(`sha256` over its size and sorted IDs) when it is built, and the geometry manifest names the
+counted labels (`counted_labels`). The device gathers a unit's labels through the table, takes a
+prefix sum over the row's labels and reads it at each frame's label bounds (the frames' emission
+counts), so the lookup is a fixed-shape gather inside the captured cell. The page's endpoint book,
+schema v3, holds `hist`, whose bit `i` is 1 iff the `(i + 1)`-th newest encoder frame since the
+last reset was blank, `seen`, the frames since the last reset saturating at 64, and `has_label`,
+set by a counted label; all three start at 0. After each unit of
 `n_u` frames, `hist = (hist << n_u) | blank`, keeping the low 64 bits (bit `j` of `blank` is 1 iff
 frame `n_u − 1 − j` was blank; `hist` is never shifted right), `seen = min(seen + n_u, 64)` and
-`has_label` records a label. A clean regular unit fires when `has_label`, `seen >= T` and
+`has_label` records a counted label. A clean regular unit fires when `has_label`, `seen >= T` and
 `popcount(hist & mask) >= K`: the row emits the EOU token after its labels and resets `hist`, `seen`
 and `has_label` to 0, so the next EOU waits for `T` frames after this one. The popcount is the SWAR
 form on `int64`, whose right shifts are masked to clear bit 63 and whose multiply wraps, so every
