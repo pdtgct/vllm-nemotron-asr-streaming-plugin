@@ -22,7 +22,8 @@ with `--max-num-seqs 64` on one A40 at FP32
 ([evidence](evidence.md#second-round-split-limit-and-plain-default)). Those runs, and every record in the evidence
 document that names the target core, were measured on the earlier stage 1 build `9503e3b878` with
 earlier development revisions of the plugin (the split-limit round, for example, ran `4dbbc2c`), not on the release build; each record in the
-[evidence document](evidence.md) names its own plugin revision, and none is a measurement of v0.2.0rc1.
+[evidence document](evidence.md) names its own plugin revision, and none of these GPU measurements ran
+v0.2.0rc1. Tier 1 for v0.2.0rc1 with frontend `v0.5.0rc1` is a CPU record in the same document.
 The previous release, `v0.1.0b2`, ran on the
 earlier state-pool build, where it partly met tier 2, the installed-engine acceptance tier, on one
 NVIDIA A40 at FP32 at 320 ms in the hook configuration
