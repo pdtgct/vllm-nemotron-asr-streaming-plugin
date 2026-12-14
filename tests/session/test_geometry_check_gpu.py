@@ -228,7 +228,8 @@ def closed_normally(stream) -> bool:
 
 def failed(stream) -> bool:
     """The stream ended as a failure: ``generate`` raised, or its last output
-    is finished with finish reason ``error``."""
+    is finished with finish reason ``error``. The weaker form of
+    ``failed_its_row``, which every failure test also asserts."""
     if stream.error is not None:
         return True
     last = stream.outputs[-1] if stream.outputs else None

@@ -433,7 +433,8 @@ docstrings; the leaf designs cite them where they depend on them.
   cell, or its geometry, count or tier), the graph memory captured so far, and the KV-cache
   sizing. The plugin refuses the CuMem allocator and sleep mode (`registration`'s REG-ENG-003).
 - **Engine surface.** Session operations use only `AsyncLLM` / `EngineClient` public and
-  RFC-proposed calls, never `engine_core` or scheduler internals. The model adapter's own
+  RFC-proposed calls, never `engine_core` or scheduler internals; the factory also reads the served
+  tokenizer once with `vllm.tokenizers.cached_tokenizer_from_config` (SESS-TOK-001). The model adapter's own
   dependencies (model-state interface, the state layer's `MambaSpec` and manager configuration,
   scheduler output types) are an enumerated, permitted set kept in the `registration` design.
 - **One geometry per server, chosen at startup.** The implementation has five geometries (80, 160,

@@ -178,8 +178,8 @@ def max_emission_tokens(right_context: int) -> int:
 #: The one definition of the per-unit emission bound: the largest bound of
 #: any implemented geometry, which is the row bound
 #: ``SESSION_LIMITS["queue_capacity"]``. The model class's
-#: ``realtime_max_tokens`` and ``persistent_state_max_row_output_tokens``,
-#: the session's ``max_tokens`` and the startup threshold all take this value.
+#: ``realtime_max_tokens`` and ``persistent_state_max_row_output_tokens``
+#: and the startup threshold all take this value.
 REALTIME_MAX_TOKENS: int = max(
     max_emission_tokens(right) for _, right in CADENCES.values()
 )

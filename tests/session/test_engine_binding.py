@@ -63,7 +63,7 @@ def events(engine, kind):
     return [e for e in engine.events if e[0] == kind]
 
 
-# @spec SESS-ENG-001, REG-CARD-016
+# @spec SESS-ENG-001
 def test_sampling_parameters(build):
     from vllm.sampling_params import RequestOutputKind, SamplingParams
 
@@ -76,7 +76,9 @@ def test_sampling_parameters(build):
     (params,) = engine.sampling_params
     assert params.n == 1
     assert params.temperature == 0
-    assert params.max_tokens == SamplingParams().max_tokens, "max_tokens unset"
+    assert params.max_tokens == SamplingParams().max_tokens, (
+        "max_tokens left at SamplingParams' default (input-driven streams ignore it)"
+    )
     assert params.detokenize is False
     assert params.output_kind == RequestOutputKind.DELTA
     assert params.skip_special_tokens is True

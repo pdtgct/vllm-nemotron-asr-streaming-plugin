@@ -2832,33 +2832,6 @@ def test_a_bool_label_confidence_is_accepted(build, value):
 # admission unchanged.
 
 
-def _session_endpointing_options():
-    """The session package's endpointing options class, when the session
-    resolves ``stop_history`` to an endpoint policy (design 3.3); ``None``
-    while the factory sends none."""
-    from vllm_nemotron_asr_streaming import session
-    from vllm_nemotron_asr_streaming.session.factory import StreamingSessionFactory
-
-    options = getattr(session, "EndpointingOptions", None)
-    if options is None:
-        return None
-    if "endpointing" not in inspect.signature(StreamingSessionFactory.open).parameters:
-        return None
-    return options
-
-
-_SESSION_SENDS_NO_POLICY = (
-    "the session factory sends no endpoint policy yet: "
-    "StreamingSessionFactory.open has no `endpointing` option and "
-    "session/factory.py:_sampling_params builds SamplingParams without "
-    "extra_args. Needed (session package, design 3.3): open(*, locale, "
-    "endpointing: EndpointingOptions | None = None) resolving stop_history_ms "
-    "to T = max(1, (stop_history_ms + 40) // 80) and building "
-    'SamplingParams(extra_args={"endpoint_policy": {"mode": "window", '
-    '"window_frames": T}}) for the stream\'s generate() call'
-)
-
-
 def _session_sampling_params(stop_history_ms: int | None):
     """Open a session on the fake engine (the session tests' double of core's
     stream), feed one unit and flush; return the ``SamplingParams`` the
@@ -2867,25 +2840,24 @@ def _session_sampling_params(stop_history_ms: int | None):
     from support.fake_engine import run as run_session
     from support.vocab import make_vocabulary
 
+    from vllm_nemotron_asr_streaming.session import EndpointingOptions
     from vllm_nemotron_asr_streaming.session.factory import StreamingSessionFactory
 
     engine = FakeEngine()
     hf = make_hf_config()
-    # No stop_history: endpointing off. The server default is 800 ms (T = 10),
-    # so "off" is the startup setting "disabled", not an absent option.
+    # The server default is 800 ms (T = 10). The factory starts with
+    # endpointing "disabled", so with no stop_history the stream has none, and
+    # with one the stream's own option is what sets the window.
     factory = StreamingSessionFactory(
         engine,
         hf,
         vocabulary=make_vocabulary(hf.blank_token_id),
-        default_stop_history_ms="disabled" if stop_history_ms is None else None,
+        default_stop_history_ms="disabled",
     )
     locale = sorted(factory.locales)[0]
     kwargs = {}
     if stop_history_ms is not None:
-        options = _session_endpointing_options()
-        kwargs["endpointing"] = (
-            None if options is None else options(stop_history_ms=stop_history_ms)
-        )
+        kwargs["endpointing"] = EndpointingOptions(stop_history_ms=stop_history_ms)
 
     async def scenario():
         lease = await factory.open(locale=locale, **kwargs)
@@ -2922,11 +2894,6 @@ def test_the_sessions_disabled_endpointing_is_admitted_end_to_end(build):
     assert _admitted_through(env, params) == (0, 0, 0)
 
 
-@pytest.mark.xfail(
-    _session_endpointing_options() is None,
-    reason=_SESSION_SENDS_NO_POLICY,
-    strict=True,
-)
 @pytest.mark.parametrize(
     ("stop_history_ms", "columns"),
     [(800, (10, 10, 1023)), (4500, (56, 55, (1 << 56) - 1)), (5159, (64, 63, -1))],
