@@ -246,10 +246,13 @@ def test_factory_satisfies_the_protocol_structurally(build):
         ("endpointing", K.KEYWORD_ONLY, False),
         ("word_time_offsets", K.KEYWORD_ONLY, False),
         ("punctuation_cleanup", K.KEYWORD_ONLY, False),
+        ("strip_punctuation", K.KEYWORD_ONLY, False),
+        ("leading_space", K.KEYWORD_ONLY, False),
     ]
     assert factory.supports_endpointing is True
     assert factory.supports_word_time_offsets is True
     assert factory.supports_punctuation_cleanup is True
+    assert factory.supports_strip_punctuation is True
     assert inspect.iscoroutinefunction(factory.drain)
     assert [p[0] for p in _params(factory.drain)] == ["deadline"]
     assert not inspect.iscoroutinefunction(factory.teardown_all)
@@ -295,6 +298,8 @@ def test_open_takes_keyword_only_locale_and_the_stream_options():
         ("endpointing", K.KEYWORD_ONLY, None),
         ("word_time_offsets", K.KEYWORD_ONLY, False),
         ("punctuation_cleanup", K.KEYWORD_ONLY, False),
+        ("strip_punctuation", K.KEYWORD_ONLY, False),
+        ("leading_space", K.KEYWORD_ONLY, True),
     ]
 
 

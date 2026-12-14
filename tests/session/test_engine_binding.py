@@ -110,7 +110,7 @@ def test_units_are_yielded_without_waiting_for_earlier_outcomes(build):
     reads = {e[2]: i for i, e in enumerate(engine.events) if e[0] == "read"}
     assert reads[2] < ends[0], "all three units were read before any report"
     assert ends[0] < ends[1] < ends[2], "reports in input order"
-    assert [r.text for r in reports] == ["good", "good day"]
+    assert [r.text for r in reports] == ["good", "good day", "good day"]
     for item in engine.inputs:
         assert isinstance(item, StreamingInput)
         assert item.sampling_params is None, "no per-input sampling parameters"

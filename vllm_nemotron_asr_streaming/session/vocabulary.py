@@ -100,8 +100,9 @@ class Vocabulary:
     lead: tuple[str, ...]
     follow: tuple[str, ...]
     follow_bytes: tuple[int, ...]
-    lead_bytes: tuple[int, ...]
     marks: frozenset[str]
+    #: The ID of the bare ``▁`` label, or ``None`` if the vocabulary has none.
+    space_id: int | None = None
 
     def kind(self, token_id: int) -> int | None:
         """The label kind, or ``None`` for a control token or an ID outside
@@ -192,8 +193,8 @@ class Vocabulary:
             lead=tuple(lead),
             follow=tuple(follow),
             follow_bytes=tuple(len(t.encode()) for t in follow),
-            lead_bytes=tuple(len(t.encode()) for t in lead),
             marks=marks,
+            space_id=next((i for i in range(blank) if kinds[i] == SPACE), None),
         )
 
     @classmethod

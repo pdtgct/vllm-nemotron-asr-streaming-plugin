@@ -122,8 +122,8 @@ def test_the_transcript_joins_the_finals_in_order(build):
     result = transcribe(build, engine, audio(UNIT * 3 + 10))
     assert isinstance(result, FileTranscript)
     assert [r.reason for r in result.finals] == ["model", "model", "terminal"]
-    assert [r.text for r in result.finals] == ["hello", "wor", "ld"]
-    assert result.text == "hello world", "a final that continues a word joins it"
+    assert [r.text for r in result.finals] == ["hello", " wor", "ld"]
+    assert result.text == "hello world", "the finals concatenate"
     assert result.words is None
 
 
@@ -140,15 +140,30 @@ def test_open_reports_are_not_finals(build):
     assert result.text == "hello world"
 
 
-# @spec SESS-FILE-003
-def test_no_second_space_after_a_final_that_ends_with_one(build):
+# @spec SESS-FILE-003, SESS-SEG-016
+def test_the_transcript_is_the_decoding_of_every_label(build):
+    """SEG-TRANSPARENT: a final that ends with a bare ``▁`` keeps it, so the
+    transcript holds the tokenizer's two spaces, as an unsegmented stream's
+    decoding does."""
     engine = FakeEngine()
     engine.outcomes = [
         Park(ids("▁hello", "▁") + (eou(engine),)),
         Park(ids("▁world")),
     ]
     result = transcribe(build, engine, audio(UNIT + 10))
-    assert result.text == "hello world"
+    assert [r.text for r in result.finals] == ["hello ", " world"]
+    assert result.text == "hello  world"
+
+
+# @spec SESS-FILE-001, SESS-SEG-015
+def test_transcribe_file_passes_strip_punctuation(build):
+    engine = FakeEngine()
+    engine.outcomes = [labelled(("▁ΟΣ", "Α", "."), (0, 0, 0))]
+    result = transcribe(
+        build, engine, audio(UNIT), strip_punctuation=True, word_time_offsets=True
+    )
+    assert result.text == "οσα"
+    assert [w.word for w in result.words] == ["οσα"]
 
 
 # @spec SESS-FILE-003
@@ -290,4 +305,5 @@ def test_transcribe_file_takes_samples_then_opens_keyword_only_options(build):
         ("endpointing", K.KEYWORD_ONLY, None),
         ("word_time_offsets", K.KEYWORD_ONLY, False),
         ("punctuation_cleanup", K.KEYWORD_ONLY, False),
+        ("strip_punctuation", K.KEYWORD_ONLY, False),
     ]

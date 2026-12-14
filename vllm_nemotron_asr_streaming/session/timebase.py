@@ -3,8 +3,8 @@
 
 A label's ``frame`` value is the index, within its unit, of the encoder frame
 whose step emitted it. The session turns it into a stream frame by adding a
-per-stream origin: the number of encoder frames of real audio in the units
-before it. The engine never learns that a unit holds padding, so only the
+per-stream origin: ``floor(O / s)``, where ``O`` counts the real samples of the
+units before it. The engine never learns that a unit holds padding, so only the
 session can count real-audio frames.
 
 Importing this module needs only the standard library. The constants that
@@ -89,8 +89,9 @@ class FrameGeometry:
 
 class TimeBase:
     """Per-stream front-end accounting: each unit's ``n_u``. The segmenter
-    keeps the origin (``Segmenter.origin``): 0 at open, advanced by ``n_u``
-    after an unpadded unit and by ``b`` after a padded one, never reset."""
+    keeps the sample origin ``O`` (``Segmenter.processed_samples``): 0 at
+    open, advanced by each unit's real samples, never by padding, and never
+    reset; a label's stream frame is ``floor(O / s) + frame``."""
 
     def __init__(self, geometry: FrameGeometry) -> None:
         self.geometry = geometry

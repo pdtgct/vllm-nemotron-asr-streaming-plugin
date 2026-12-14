@@ -56,6 +56,9 @@ PIECES: list[str] = [
     "▁it",  # 35
     "▁is",  # 36
     "▁time",  # 37
+    # Upper case for strip's lowercasing (Greek final sigma).
+    "▁ΟΣ",  # 38
+    "Α",  # 39
 ]
 SPECIAL_IDS = (0, 1, 25)
 

@@ -211,7 +211,7 @@ def test_remaining_samples_stay_buffered_across_feeds(build):
 
 
 # @spec SESS-IN-004, SESS-SEG-002
-def test_feed_returns_a_report_after_each_unit_that_changes_the_text(build):
+def test_feed_returns_a_report_after_every_unit_once_the_segment_has_text(build):
     async def scenario():
         engine = FakeEngine(
             outcomes=[
@@ -226,10 +226,10 @@ def test_feed_returns_a_report_after_each_unit_that_changes_the_text(build):
         return result
 
     reports = run(scenario())
-    assert [r.text for r in reports] == ["hel", "hello wor", "hello world"]
+    assert [r.text for r in reports] == ["hel", "hel", "hello wor", "hello world"]
     assert {r.reason for r in reports} == {None}
     assert {r.generation for r in reports} == {0}
-    assert [r.processed_samples for r in reports] == [UNIT, UNIT * 3, UNIT * 4]
+    assert [r.processed_samples for r in reports] == [UNIT * k for k in (1, 2, 3, 4)]
 
 
 # @spec SESS-IN-004
@@ -1296,7 +1296,7 @@ def test_the_park_adds_no_text_and_each_turn_end_ends_its_unit(build):
         return engine, result
 
     engine, result = run(scenario())
-    assert [r.text for r in result] == ["good", "good day"], (
+    assert [r.text for r in result] == ["good", "good", "good day"], (
         "a park-only unit adds nothing"
     )
     assert len(engine.inputs) == 3, "each turn end ended its unit"
@@ -1305,8 +1305,8 @@ def test_the_park_adds_no_text_and_each_turn_end_ends_its_unit(build):
 # @spec SESS-TXT-004
 def test_segment_text_over_one_mebibyte_of_utf8_fails_the_lease(build):
     async def scenario():
-        # 16 long pieces decode to 1 MiB − 1 bytes (the first drops its
-        # space); "é" adds two bytes.
+        # 16 long pieces store 1 MiB, each counted with its leading space;
+        # "é" adds two bytes.
         engine = FakeEngine(outcomes=[Park((LONG,) * 16 + ids("é"))])
         _, _, lease = await opened(build, engine)
         error = await raised(feed(lease, audio(UNIT)))
@@ -1319,14 +1319,17 @@ def test_segment_text_over_one_mebibyte_of_utf8_fails_the_lease(build):
 
 # @spec SESS-TXT-004
 def test_segment_text_of_exactly_one_mebibyte_is_accepted(build):
+    """16 long pieces store exactly 1 MiB, each counted with its leading
+    space; the stream's first report drops one."""
+
     async def scenario():
-        engine = FakeEngine(outcomes=[Park((LONG,) * 16 + ids("."))])
+        engine = FakeEngine(outcomes=[Park((LONG,) * 16)])
         _, _, lease = await opened(build, engine)
         result, _ = await feed(lease, audio(UNIT))
         return result
 
     (report,) = run(scenario())
-    assert len(report.text.encode()) == 1 << 20
+    assert len(report.text.encode()) == (1 << 20) - 1
 
 
 # @spec SESS-TXT-004
@@ -1375,11 +1378,7 @@ def test_the_server_default_binds_an_800_ms_policy_on_the_stream_only(build):
     engine = run(scenario())
     (call,) = engine.generate_calls
     assert call.sampling_params.extra_args == {
-        "endpoint_policy": {
-            "mode": "greedy_blank",
-            "threshold_frames": 10,
-            "residue_frames": 2,
-        }
+        "endpoint_policy": {"mode": "window", "window_frames": 10}
     }
     for streaming_input in engine.inputs:
         assert not contains_key(streaming_input.prompt, "endpoint")

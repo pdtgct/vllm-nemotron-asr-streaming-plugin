@@ -66,14 +66,14 @@ class WordTiming:
 class SegmentReport:
     #: 0-based index of the segment in the stream.
     generation: int
-    #: The tokenizer's decoding of the segment's kept text labels.
+    #: The tokenizer's decoding of the segment's kept text labels, with the
+    #: leading space of SESS-SEG-012.
     text: str
     #: ``None``: the segment is open.
     reason: Reason | None
-    #: Real 16 kHz samples in all completed units; padding excluded.
+    #: The stream's sample origin ``O`` after the report's unit: real 16 kHz
+    #: samples of every completed unit, padding excluded (SESS-SEG-004).
     processed_samples: int
-    #: The first text label does not begin with ``▁``.
-    joins_previous: bool = False
     #: Closed reports only, when the stream requested words.
     words: tuple[WordTiming, ...] | None = None
 
@@ -96,20 +96,11 @@ class FileTranscript:
 
 # @spec SESS-FILE-003
 def join_finals(finals: Sequence[SegmentReport]) -> str:
-    """The finals' texts in order, with one space before each final after
-    the first unless it continues the previous final's word
-    (``joins_previous``) or whitespace already separates the two texts."""
-    parts: list[str] = []
-    for report in finals:
-        if (
-            parts
-            and not report.joins_previous
-            and not parts[-1][-1:].isspace()
-            and not report.text[:1].isspace()
-        ):
-            parts.append(" ")
-        parts.append(report.text)
-    return "".join(parts)
+    """The finals' texts concatenated in order. On a stream opened with
+    ``leading_space=True`` every final after the stream's first with text
+    keeps its leading space, so the concatenation is the stream's transcript
+    (SESS-SEG-012)."""
+    return "".join(report.text for report in finals)
 
 
 class ReportRejected(Exception):
@@ -141,7 +132,8 @@ class _Segment:
 
     ``ids``, ``frames`` (stream frames) and ``confs`` are parallel; text and
     special-token labels are both stored, special-token labels only for the
-    frame move of 4.4.
+    frame move of 4.4. ``pieces`` holds each stored text label's text after
+    another label, parallel to ``text_positions``.
     """
 
     __slots__ = (
@@ -149,21 +141,24 @@ class _Segment:
         "frames",
         "confs",
         "text_positions",
-        "raw",
+        "pieces",
         "text_bytes",
         "has_content",
         "prev_kind",
         "last_space_stored",
+        "run_mark",
+        "in_run",
+        "separator_pending",
     )
 
     def __init__(self) -> None:
         self.ids: list[int] = []
         self.frames: list[int] = []
-        self.confs: list[float] = []
+        #: ``None`` for a label that carries no confidence (a separator).
+        self.confs: list[float | None] = []
         #: Positions of stored text labels.
         self.text_positions: list[int] = []
-        #: Concatenated ``follow`` texts of the stored text labels.
-        self.raw = ""
+        self.pieces: list[str] = []
         self.text_bytes = 0
         #: A content label has arrived: C-LEAD has nothing more to remove.
         self.has_content = False
@@ -171,13 +166,22 @@ class _Segment:
         self.prev_kind: int | None = None
         #: The last arriving text label was a ``▁`` label that is stored.
         self.last_space_stored = False
+        #: A punctuation run is open: since its first mark only marks and
+        #: ``▁`` labels arrived (C-RUN).
+        self.in_run = False
+        #: Index in ``text_positions`` of the run's kept mark, or None.
+        self.run_mark: int | None = None
+        #: Strip removed a ``▁``-initial mark; the next kept text label that
+        #: does not begin with ``▁`` gets a separator before it.
+        self.separator_pending = False
 
 
 class Segmenter:
     """Turns a stream's completion reports into segment reports.
 
-    ``eou_id`` is the model's end-of-utterance token; ``frame_ms`` is ``d``.
-    ``words`` and ``cleanup`` are the stream's options, fixed at open.
+    ``eou_id`` is the model's end-of-utterance token; ``frame_ms`` is ``d``
+    and ``frame_samples`` is ``s``. ``words``, ``cleanup``, ``strip`` and
+    ``leading_space`` are the stream's options, fixed at open.
     """
 
     def __init__(
@@ -186,8 +190,11 @@ class Segmenter:
         *,
         eou_id: int,
         frame_ms: int,
+        frame_samples: int | None = None,
         words: bool = False,
         cleanup: bool = False,
+        strip: bool = False,
+        leading_space: bool = True,
         run_keep: PunctRunKeep = PUNCT_RUN_KEEP,
         confidence_column: int = 0,
         frame_column: int = 1,
@@ -196,30 +203,39 @@ class Segmenter:
     ) -> None:
         if run_keep not in ("first", "last"):
             raise ValueError(f"run_keep must be 'first' or 'last', not {run_keep!r}")
+        if strip and vocabulary.space_id is None:
+            raise ValueError("strip needs a vocabulary with a bare ▁ label")
         self._vocab = vocabulary
         self._eou = int(eou_id)
         self.frame_ms = int(frame_ms)
+        #: ``s``: 16 kHz samples per encoder frame.
+        self.frame_samples = (
+            int(frame_samples) if frame_samples is not None else 16 * self.frame_ms
+        )
         self.words = bool(words)
         self.cleanup = bool(cleanup)
+        self.strip = bool(strip)
+        self.leading_space = bool(leading_space)
         self._run_keep = run_keep
         self._conf_col = confidence_column
         self._frame_col = frame_column
         self._text_limit = text_limit
         self._label_limit = label_limit
         self.generation = 0
+        #: ``O``: 0 at open; advanced by each unit's real samples (``n_u · s``
+        #: for a regular unpadded unit, ``m`` for a padded one, never its
+        #: padding); never reset.
         self.processed_samples = 0
-        #: The origin: stream frame of frame 0 of the next unit.
-        self.origin = 0
         self._segment = _Segment()
-        #: The open segment's text in its last open report.
-        self._reported = ""
+        #: The stream has returned a closed report with non-empty text.
+        self._spoken = False
         #: Stream frame, after the frame move, of the stream's last text
         #: label that is not ``▁`` in a closed segment.
         self._last_frame: int | None = None
 
     # ------------------------------------------------------------- reports
 
-    # @spec SESS-SEG-004, SESS-SEG-005, SESS-SEG-006, SESS-SEG-013
+    # @spec SESS-SEG-002, SESS-SEG-004, SESS-SEG-005, SESS-SEG-013
     def take(
         self, token_ids: Sequence[int], token_values: Any, unit: UnitFrames
     ) -> list[SegmentReport]:
@@ -234,6 +250,7 @@ class Segmenter:
         ids = [int(t) for t in token_ids]
         rows = self._rows(ids, token_values)
         vocab = self._vocab
+        base = self.processed_samples // self.frame_samples
         boundary = False
         for position, token in enumerate(ids):
             kind = vocab.kind(token)
@@ -262,9 +279,10 @@ class Segmenter:
                 frame = 0.0
             if unit.padded_b is not None and not frame < unit.padded_b:
                 continue
-            self._arrive(token, kind, self.origin + int(frame), confidence)
+            self._arrive(token, kind, base + int(frame), confidence)
+        # A regular unpadded unit carries ``n_u · s`` samples; a padded unit
+        # its ``m`` real samples; the final tail its valid samples.
         self.processed_samples += unit.real_samples
-        self.origin += unit.n_u if unit.padded_b is None else unit.padded_b
         if boundary and unit.padded_b is None and not unit.final_tail:
             if not self._empty():
                 return [self._close("model")]
@@ -309,40 +327,66 @@ class Segmenter:
         c, f = self._conf_col, self._frame_col
         return [(float(row[c]), float(row[f])) for row in rows]
 
-    # @spec SESS-SEG-009, SESS-SEG-010, SESS-SEG-014
-    def _arrive(self, token: int, kind: int, frame: int, confidence: float) -> None:
-        """Store one kept label, applying C-RUN and C-LEAD when cleanup is
-        on (4.3)."""
+    def _last_kept_is_space(self) -> bool:
         seg = self._segment
+        return bool(seg.text_positions) and (
+            self._vocab.kinds[seg.ids[seg.text_positions[-1]]] == SPACE
+        )
+
+    # @spec SESS-SEG-009, SESS-SEG-010, SESS-SEG-014, SESS-SEG-015
+    def _arrive(self, token: int, kind: int, frame: int, confidence: float) -> None:
+        """Store one kept label, applying strip, C-RUN and C-LEAD as the
+        stream's options say (4.3)."""
+        seg = self._segment
+        vocab = self._vocab
         if kind == SPECIAL:
             self._store(token, frame, confidence, text=False)
             return
+        if self.strip and kind == PUNCT:
+            # Strip: every punctuation label goes. A ``▁``-initial mark
+            # leaves a pending separator unless a ``▁`` label already ends
+            # the kept text.
+            if vocab.starts_with_space(token) and not self._last_kept_is_space():
+                seg.separator_pending = True
+            return
+        if seg.separator_pending:
+            seg.separator_pending = False
+            if not vocab.starts_with_space(token):
+                space = vocab.space_id
+                assert space is not None
+                self._store(space, frame, None, text=True)
         prev_kind = seg.prev_kind
         prev_space_stored = seg.last_space_stored
         seg.prev_kind = kind
         seg.last_space_stored = False
         if self.cleanup and kind == PUNCT:
-            in_run = prev_kind == PUNCT and not self._vocab.starts_with_space(token)
-            if in_run:
-                if self._run_keep == "first":
-                    return
-                # "last": the run's stored label, if any, gives way.
-                last = seg.text_positions[-1] if seg.text_positions else None
-                if last is not None and self._vocab.kind(seg.ids[last]) == PUNCT:
-                    self._remove_last_text()
             if not seg.has_content:
                 # C-LEAD: no segment begins with punctuation; a ``▁`` label
                 # directly before a removed mark goes with it.
                 if prev_space_stored and prev_kind == SPACE:
-                    self._remove_last_text()
+                    self._remove_text(len(seg.text_positions) - 1)
                 return
+            if seg.in_run:
+                # C-RUN: a run keeps one mark and all its ``▁`` labels.
+                if self._run_keep == "first":
+                    return
+                if seg.run_mark is not None:
+                    self._remove_text(seg.run_mark)
+            self._store(token, frame, confidence, text=True)
+            seg.in_run = True
+            seg.run_mark = len(seg.text_positions) - 1
+            return
         self._store(token, frame, confidence, text=True)
         if kind == SPACE:
             seg.last_space_stored = True
         elif kind == CONTENT:
             seg.has_content = True
+            seg.in_run = False
+            seg.run_mark = None
 
-    def _store(self, token: int, frame: int, confidence: float, *, text: bool) -> None:
+    def _store(
+        self, token: int, frame: int, confidence: float | None, *, text: bool
+    ) -> None:
         seg = self._segment
         if len(seg.ids) >= self._label_limit:
             raise ReportRejected(
@@ -350,74 +394,64 @@ class Segmenter:
                 f"a segment holds more than {self._label_limit} labels",
             )
         if text:
-            # The first text label adds its text as the first label of a
-            # text, which drops a leading space; ``text_bytes`` is exact.
-            vocab = self._vocab
-            size = (vocab.follow_bytes if seg.text_positions else vocab.lead_bytes)[
-                token
-            ]
+            size = self._vocab.follow_bytes[token]
             if seg.text_bytes + size > self._text_limit:
                 raise ReportRejected(
                     "output_capacity",
                     f"a segment's text exceeds {self._text_limit} bytes",
                 )
             seg.text_bytes += size
-            seg.raw += self._vocab.follow[token]
+            seg.pieces.append(self._vocab.follow[token])
             seg.text_positions.append(len(seg.ids))
         seg.ids.append(token)
         seg.frames.append(frame)
         seg.confs.append(confidence)
 
-    def _remove_last_text(self) -> None:
+    def _remove_text(self, index: int) -> None:
+        """Remove the ``index``-th stored text label."""
         seg = self._segment
-        position = seg.text_positions.pop()
+        position = seg.text_positions.pop(index)
         token = seg.ids[position]
         del seg.ids[position], seg.frames[position], seg.confs[position]
-        # Positions after it are special-token labels, not in text_positions.
-        follow = self._vocab.follow[token]
-        if follow:
-            seg.raw = seg.raw[: len(seg.raw) - len(follow)]
-        sizes = (
-            self._vocab.follow_bytes if seg.text_positions else self._vocab.lead_bytes
-        )
-        seg.text_bytes -= sizes[token]
+        seg.pieces.pop(index)
+        seg.text_bytes -= self._vocab.follow_bytes[token]
+        for later in range(index, len(seg.text_positions)):
+            seg.text_positions[later] -= 1
 
-    def _text(self, *, withhold_trailing_mark: bool = False) -> str:
-        seg = self._segment
-        positions = seg.text_positions
-        if not positions:
-            return ""
-        raw = seg.raw
-        if withhold_trailing_mark and self._vocab.kind(seg.ids[positions[-1]]) == PUNCT:
-            if len(positions) == 1:
-                return ""
-            raw = raw[: len(raw) - len(self._vocab.follow[seg.ids[positions[-1]]])]
-        first = seg.ids[positions[0]]
-        return self._vocab.lead[first] + raw[len(self._vocab.follow[first]) :]
+    def _raw(self) -> str:
+        """The segment's text with the leading ``▁`` of its first label kept
+        as U+0020."""
+        return "".join(self._segment.pieces)
 
     def _empty(self) -> bool:
-        return not self._text().strip()
+        return not self._raw().strip()
 
-    def _joins_previous(self) -> bool:
+    # @spec SESS-SEG-012
+    def _text(self) -> str:
         seg = self._segment
-        if not seg.text_positions:
-            return False
-        return not self._vocab.starts_with_space(seg.ids[seg.text_positions[0]])
+        if not seg.pieces:
+            return ""
+        if not self.leading_space:
+            text = self._raw().lstrip(" ")
+        elif self._spoken:
+            text = self._raw()
+        else:
+            # The stream's first final, and its interims, lose the leading
+            # space of the first label: its decoding as the first label.
+            first = seg.ids[seg.text_positions[0]]
+            text = self._vocab.lead[first] + "".join(seg.pieces[1:])
+        return text.lower() if self.strip else text
 
-    # @spec SESS-SEG-005
+    # @spec SESS-SEG-002
     def _open_report(self) -> list[SegmentReport]:
-        withhold = self.cleanup and self._run_keep == "last"
-        text = self._text(withhold_trailing_mark=withhold)
-        if text == self._reported or not text.strip():
+        if self._empty():
             return []
-        self._reported = text
         return [
             SegmentReport(
                 generation=self.generation,
-                text=text,
+                text=self._text(),
                 reason=None,
                 processed_samples=self.processed_samples,
-                joins_previous=self._joins_previous(),
             )
         ]
 
@@ -431,12 +465,12 @@ class Segmenter:
             text="" if empty else self._text(),
             reason=reason,
             processed_samples=self.processed_samples,
-            joins_previous=False if empty else self._joins_previous(),
             words=words,
         )
+        if not empty:
+            self._spoken = True
         self.generation += 1
         self._segment = _Segment()
-        self._reported = ""
         return report
 
     # ---------------------------------------------------------------- words
@@ -536,12 +570,13 @@ class Segmenter:
             text = "".join("".join(vocab.follow[labels[i][0]] for i in group).split())
             if not text:
                 continue
-            mean = sum(labels[i][2] for i in group) / len(group)
+            values = [labels[i][2] for i in group if labels[i][2] is not None]
+            mean = sum(values) / len(values) if values else MIN_CONFIDENCE
             if not mean >= MIN_CONFIDENCE:
                 mean = MIN_CONFIDENCE
             words.append(
                 WordTiming(
-                    word=text,
+                    word=text.lower() if self.strip else text,
                     start_ms=labels[group[0]][1] * self.frame_ms,
                     end_ms=labels[group[-1]][1] * self.frame_ms,
                     confidence=min(mean, 1.0),

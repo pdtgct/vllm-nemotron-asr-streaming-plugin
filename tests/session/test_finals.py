@@ -111,7 +111,7 @@ def test_forced_final_keeps_labels_before_b(forced):
     ]
     final = reports[-1]
     assert final.processed_samples == 5120 + 1500, "padding is not counted"
-    assert lease._segmenter.origin == 4 + 2, "F_u + b"
+    assert lease._segmenter.processed_samples == 5120 + 1500, "O = m, not b"
     assert [(w.word, w.start_ms) for w in final.words] == [
         ("hello", 3 * D),
         ("good", 4 * D),
@@ -170,13 +170,15 @@ def test_a_force_on_an_empty_append_pads_an_earlier_remainder(build):
         ("hello", "forced"),
     ]
     assert reports[-1].processed_samples == 700
-    assert lease._segmenter.origin == 1
+    assert lease._segmenter.processed_samples == 700
 
 
 # @spec SESS-SEG-007
 def test_a_force_before_the_first_unit_then_ordinary_units(build):
     """The padded unit is the stream's first unit; the next regular unit is
-    a later unit, and the origin counts b for the padded one."""
+    a later unit, and the origin counts the padded unit's 100 real samples,
+    so its frame 2 sits at floor(100 / 1280) + 2 = 2: behind the audio's
+    frame 2.08, never ahead of it."""
 
     async def scenario():
         engine = FakeEngine(
@@ -193,17 +195,18 @@ def test_a_force_before_the_first_unit_then_ordinary_units(build):
 
     lease, first, later, final = run(scenario())
     assert [(r.text, r.reason) for r in first] == [("hello", None), ("hello", "forced")]
-    assert [r.text for r in later] == ["good"]
-    assert final.text == "good" and final.reason == "terminal"
-    assert final.words[0].start_ms == (1 + 2) * D, "origin b = 1, then frame 2"
+    assert [r.text for r in later] == [" good"]
+    assert final.text == " good" and final.reason == "terminal"
+    assert final.words[0].start_ms == 2 * D
     assert final.processed_samples == 5220
 
 
 # @spec SESS-SEG-007
 def test_a_force_on_every_20_ms_append_at_1120_ms(build):
     """Lookahead 13 (1,120 ms units): every 20 ms append with a force pads,
-    each final covers all audio sent, and after j padded forces a word time
-    leads the audio position by less than j frames."""
+    each final covers all audio sent, and after any number of padded forces
+    a word time never leads the audio position and lags it by less than one
+    frame: the origin counts samples, so no residue accumulates."""
     appends = 12
     step = 320
 
@@ -219,18 +222,19 @@ def test_a_force_on_every_20_ms_append_at_1120_ms(build):
     engine, finals = run(scenario())
     assert len(engine.inputs) == appends, "every force pads"
     for j, final in enumerate(finals):
-        assert final.reason == "forced" and final.text == "good"
+        assert final.reason == "forced"
+        assert final.text == ("good" if j == 0 else " good")
         assert final.processed_samples == (j + 1) * step
         (word,) = final.words
         audio_ms = j * step // 16
-        assert word.start_ms == j * D
-        assert word.start_ms - audio_ms < max(j, 1) * D
+        assert word.start_ms == (j * step // 1280) * D
+        assert 0 <= audio_ms - word.start_ms < D
 
 
 # ------------------------------------------------------------- time base
 
 
-# @spec SESS-SEG-008, SESS-FLUSH-002
+# @spec SESS-SEG-004, SESS-SEG-008, SESS-FLUSH-002
 def test_a_stream_that_ends_before_its_first_ordinary_unit(build):
     async def scenario():
         engine = FakeEngine(outcomes=[labelled(("▁hello",), (0,))])
@@ -245,7 +249,8 @@ def test_a_stream_that_ends_before_its_first_ordinary_unit(build):
         "terminal",
         "hello",
         500,
-    )
+    ), "O counts the final tail's valid samples, not n_u · s"
+    assert final.processed_samples / 16000 == 0.03125, "audio_processed"
     assert [(w.word, w.start_ms) for w in final.words] == [("hello", 0)]
 
 
@@ -259,7 +264,7 @@ def test_an_empty_report_reads_no_rows(build):
 
     lease, reports = run(scenario())
     assert reports == []
-    assert lease._segmenter.origin == 3
+    assert lease._segmenter.processed_samples == FRAME * 3
 
 
 # @spec SESS-SEG-003
@@ -292,13 +297,49 @@ def test_a_model_boundary_closes_a_segment_with_words(build):
     reports, final = run(scenario())
     assert [(r.text, r.reason, r.generation) for r in reports] == [
         ("hello", "model", 0),
-        ("world", None, 1),
+        (" world", None, 1),
     ]
     (word,) = reports[0].words
     assert (word.word, word.start_ms, word.end_ms) == ("hello", 0, 0)
     assert word.confidence == pytest.approx(0.25)
     assert reports[1].words is None
-    assert final.text == "world" and final.words[0].start_ms == D
+    assert final.text == " world" and final.words[0].start_ms == D
+
+
+# @spec SESS-SEG-015, SESS-FAC-006
+def test_open_strips_and_lowercases_text_and_words(build):
+    async def scenario():
+        engine = FakeEngine()
+        engine.outcomes = [labelled(("▁ΟΣ", "Α", "."), (0, 0, 0))]
+        _, lease = await opened(
+            build, engine, strip_punctuation=True, word_time_offsets=True
+        )
+        reports = await feed(lease, audio(FRAME))
+        return reports, await lease.flush()
+
+    reports, final = run(scenario())
+    assert [r.text for r in reports] == ["οσα"]
+    assert final.text == "οσα"
+    assert [w.word for w in final.words] == ["οσα"]
+
+
+# @spec SESS-SEG-012, SESS-FAC-006
+@pytest.mark.parametrize("leading_space, text", [(True, "   world"), (False, "world")])
+def test_open_passes_leading_space(build, leading_space, text):
+    async def scenario():
+        engine = FakeEngine()
+        engine.outcomes = [
+            labelled(("▁hello",), (0,), eou_id=eou(engine)),
+            labelled(("▁", "▁", "▁world"), (0, 0, 0)),
+        ]
+        _, lease = await opened(build, engine, leading_space=leading_space)
+        return await feed(lease, audio(FRAME * 2))
+
+    reports = run(scenario())
+    assert [(r.text, r.reason) for r in reports] == [
+        ("hello", "model"),
+        (text, None),
+    ]
 
 
 # ---------------------------------------------------------------- options
@@ -309,26 +350,40 @@ def sampling(engine):
     return call.sampling_params
 
 
-# @spec SESS-EP-002, SESS-ENG-013
+NAN = float("nan")
+
+
+# @spec SESS-EP-002, SESS-EP-004, SESS-EP-005, SESS-ENG-013
 @pytest.mark.parametrize(
-    "options, words, policy",
+    "options, words, window",
     [
         (None, False, 10),
         (EndpointingOptions(stop_history_ms=0), False, 10),
-        (EndpointingOptions(stop_history_ms=4500 - 4500 % 80), True, 56),
+        # Half-up rounding to the nearest frame: 100 -> 1, 120 -> 2,
+        # 4480 -> 56, 4500 -> 56, 5159 -> 64.
+        (EndpointingOptions(stop_history_ms=100), False, 1),
+        (EndpointingOptions(stop_history_ms=120), False, 2),
+        (EndpointingOptions(stop_history_ms=4480), True, 56),
+        (EndpointingOptions(stop_history_ms=4500), True, 56),
+        (EndpointingOptions(stop_history_ms=5159), False, 64),
+        (EndpointingOptions(stop_history_ms=1.0), False, 1),
+        # The other five fields are accepted and ignored whatever their value.
         (
             EndpointingOptions(
                 stop_history_ms=240,
-                stop_threshold=0.98,
-                start_history_ms=300,
-                start_threshold=0.2,
+                stop_threshold=0.5,
+                start_history_ms=-3,
+                start_threshold=NAN,
+                early_stop_history_ms=160,
+                early_stop_threshold=7.0,
             ),
             True,
             3,
         ),
+        (SimpleNamespace(stop_history_ms=None, stop_threshold="x"), False, 10),
     ],
 )
-def test_open_options_reach_the_stream_extra_args(build, options, words, policy):
+def test_open_options_reach_the_stream_extra_args(build, options, words, window):
     async def scenario():
         engine = FakeEngine()
         _, lease = await opened(
@@ -340,60 +395,26 @@ def test_open_options_reach_the_stream_extra_args(build, options, words, policy)
     params = sampling(run(scenario()))
     assert params.detokenize is False
     assert params.extra_args[ENDPOINT_POLICY_KEY] == {
-        "mode": "greedy_blank",
-        "threshold_frames": policy,
-        "residue_frames": 2,
+        "mode": "window",
+        "window_frames": window,
     }
     assert params.extra_args.get(LABEL_CONFIDENCE_KEY, False) is words
 
 
-# @spec SESS-EP-004, SESS-EP-005
+# @spec SESS-EP-004
 @pytest.mark.parametrize(
-    "options, field, code",
+    "options, code",
     [
-        (
-            EndpointingOptions(stop_history_ms=100),
-            "stop_history",
-            "invalid_config_field",
-        ),
-        (
-            EndpointingOptions(stop_history_ms=-80),
-            "stop_history",
-            "invalid_config_field",
-        ),
-        (
-            EndpointingOptions(stop_threshold=0.5),
-            "stop_threshold",
-            "unsupported_capability",
-        ),
-        (
-            EndpointingOptions(start_history_ms=200),
-            "start_history",
-            "unsupported_capability",
-        ),
-        (
-            EndpointingOptions(start_threshold=0.3),
-            "start_threshold",
-            "unsupported_capability",
-        ),
-        (
-            EndpointingOptions(early_stop_history_ms=160),
-            "stop_history_eou",
-            "unsupported_capability",
-        ),
-        (
-            EndpointingOptions(early_stop_threshold=0.5),
-            "stop_threshold_eou",
-            "unsupported_capability",
-        ),
-        (
-            SimpleNamespace(stop_history_ms="800"),
-            "stop_history",
-            "invalid_config_field",
-        ),
+        (EndpointingOptions(stop_history_ms=-80), "invalid_config_field"),
+        (EndpointingOptions(stop_history_ms=-1), "invalid_config_field"),
+        (EndpointingOptions(stop_history_ms=NAN), "invalid_config_field"),
+        (SimpleNamespace(stop_history_ms="800"), "invalid_config_field"),
+        (SimpleNamespace(stop_history_ms=True), "invalid_config_field"),
+        (EndpointingOptions(stop_history_ms=5160), "unsupported_capability"),
+        (EndpointingOptions(stop_history_ms=10**9), "unsupported_capability"),
     ],
 )
-def test_refused_endpointing_names_the_riva_field(build, options, field, code):
+def test_refused_endpointing_names_the_riva_field(build, options, code):
     async def scenario():
         engine = FakeEngine()
         _, factory = build(engine)
@@ -406,14 +427,22 @@ def test_refused_endpointing_names_the_riva_field(build, options, field, code):
     engine, factory, error = run(scenario())
     assert getattr(error, "session_error", None) == "refused", repr(error)
     assert error.reason == "endpointing"
-    assert (error.field, error.code) == (field, code)
+    assert (error.field, error.code) == ("stop_history", code)
     assert engine.generate_calls == [] and factory.sessions == {}
 
 
 # @spec SESS-EP-002
-def test_the_server_default_rounds_up_to_whole_frames(build):
-    _, factory = build(default_stop_history_ms=810)
-    assert factory.default_stop_history_ms == 880
+@pytest.mark.parametrize("ms, window", [(810, 10), (100, 1), (4500, 56), (5159, 64)])
+def test_the_server_default_rounds_to_the_nearest_frame(build, ms, window):
+    _, factory = build(default_stop_history_ms=ms)
+    assert factory.default_window_frames == window
+
+
+# @spec SESS-EP-002
+@pytest.mark.parametrize("ms", [5160, 0, -80, True, "soon", NAN])
+def test_a_server_default_outside_the_window_is_refused_at_startup(build, ms):
+    with pytest.raises(ValueError, match="stop_history"):
+        build(default_stop_history_ms=ms)
 
 
 # @spec SESS-EP-002
@@ -432,7 +461,7 @@ def test_a_disabled_default_sends_no_policy_unless_the_stream_sets_one(build):
     engine = run(scenario())
     first, second = (call.sampling_params for call in engine.generate_calls)
     assert first.extra_args is None
-    assert second.extra_args[ENDPOINT_POLICY_KEY]["threshold_frames"] == 2
+    assert second.extra_args[ENDPOINT_POLICY_KEY]["window_frames"] == 2
 
 
 # ------------------------------------------------------- the real reader
@@ -471,25 +500,6 @@ def test_the_vocabulary_reader_reads_the_served_tokenizer(monkeypatch):
 
 
 # --------------------------------------------------------- review fixes
-
-
-# @spec SESS-EP-005
-@pytest.mark.parametrize("field", ["stop_threshold", "start_threshold"])
-def test_build_default_thresholds_survive_float32(build, field):
-    """Riva carries thresholds as float32: 0.98 arrives as 0.9800000190734863."""
-    default = {"stop_threshold": 0.98, "start_threshold": 0.2}[field]
-    wire = float(np.float32(default))
-    assert wire != default
-
-    async def scenario():
-        engine = FakeEngine()
-        _, lease = await opened(
-            build, engine, endpointing=EndpointingOptions(**{field: wire})
-        )
-        await lease.flush()
-        return engine
-
-    assert sampling(run(scenario())).extra_args[ENDPOINT_POLICY_KEY]
 
 
 def failed_feed(build, outcomes, samples=FRAME):

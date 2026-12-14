@@ -152,14 +152,46 @@ def test_cjk_pieces_separated_by_bare_spaces_are_two_words():
 
 
 # @spec SESS-SEG-012
-def test_joins_previous_follows_the_first_text_label():
+def test_finals_after_the_first_keep_their_leading_space_and_concatenate():
+    """N3: the stream's first final has no leading space; every later final
+    keeps the ``▁`` of its first label, and a continuation piece has
+    none, so the finals concatenate into the transcript."""
     seg = segmenter()
-    (first,) = unit(seg, L("▁we"), eou=True)
-    assert first.joins_previous is False
-    (second,) = unit(seg, L(LOCALE_TAG, "ing", "▁it"), eou=True)
-    assert second.text == "ing it" and second.joins_previous is True
+    (interim,) = unit(seg, L("▁we"))
+    assert interim.text == "we"
+    (first,) = unit(seg, L("▁go"), eou=True)
+    assert first.text == "we go"
+    (interim,) = unit(seg, L(LOCALE_TAG, "ing"))
+    assert interim.text == "ing"
+    (second,) = unit(seg, L("▁it"), eou=True)
+    assert second.text == "ing it"
     (third,) = unit(seg, L(LOCALE_TAG, "▁", "2", "0"), eou=True)
-    assert third.text == "20" and third.joins_previous is False
+    assert third.text == " 20"
+    (interim,) = unit(seg, L("▁to"))
+    assert interim.text == " to", "after a final, interims keep the space too"
+    fourth = seg.terminal()
+    assert "".join(r.text for r in (first, second, third, fourth)) == (
+        "we going it 20 to"
+    )
+
+
+# @spec SESS-SEG-012
+def test_an_empty_final_does_not_end_the_first_finals_rule():
+    seg = segmenter()
+    unit(seg, L("▁"))
+    assert seg.force().text == ""
+    (first,) = unit(seg, L("▁we"), eou=True)
+    assert first.text == "we"
+
+
+# @spec SESS-SEG-012
+def test_without_leading_space_every_report_loses_its_leading_spaces():
+    seg = segmenter(leading_space=False)
+    (first,) = unit(seg, L("▁we"), eou=True)
+    (interim,) = unit(seg, L("▁", "▁", "2"))
+    assert (first.text, interim.text) == ("we", "2")
+    (second,) = unit(seg, L("▁go"), eou=True)
+    assert second.text == "2 go"
 
 
 # ------------------------------------------------------------- reports
@@ -168,21 +200,25 @@ def test_joins_previous_follows_the_first_text_label():
 # @spec SESS-SEG-002, SESS-SEG-004
 def test_reports_generations_and_processed_samples():
     seg = segmenter()
-    assert unit(seg, L("▁we"), real=1280)[0].text == "we"
-    assert unit(seg, real=1280) == [], "no text change, no report"
-    (closed,) = unit(seg, L("▁go"), eou=True, real=1280)
-    assert (closed.generation, closed.reason, closed.text) == (0, "model", "we go")
-    assert closed.processed_samples == 3 * 1280
-    (open_,) = unit(seg, L("▁to"), real=640)
+    assert unit(seg, L("▁"), n_u=1) == [], "whitespace only: no report"
+    # The first final loses one leading space: the bare ``▁``'s.
+    assert unit(seg, L("▁we"), n_u=1)[0].text == " we"
+    (again,) = unit(seg, n_u=1)
+    assert again.text == " we", "a report for every unit, changed or not"
+    assert again.processed_samples == 3 * 1280
+    (closed,) = unit(seg, L("▁go"), eou=True, n_u=1)
+    assert (closed.generation, closed.reason, closed.text) == (0, "model", " we go")
+    assert closed.processed_samples == 4 * 1280
+    (open_,) = unit(seg, L("▁to"), n_u=2, real=640, padded_b=1)
     assert open_.generation == 1 and open_.reason is None
-    assert open_.processed_samples == 3 * 1280 + 640
+    assert open_.processed_samples == 4 * 1280 + 640, "O counts real samples"
 
 
 # @spec SESS-SEG-004
 def test_an_empty_report_reads_no_row_and_advances_the_origin():
     seg = segmenter()
     seg.take([], np.empty((0, 2), np.float32), UnitFrames(n_u=4, real_samples=5120))
-    assert seg.origin == 4 and seg.processed_samples == 5120
+    assert seg.processed_samples == 4 * 1280
 
 
 # @spec SESS-SEG-005, SESS-SEG-006
@@ -203,7 +239,7 @@ def test_an_empty_segments_model_boundary_is_dropped_and_its_labels_stay(pieces)
     assert forced.generation == 1 and seg.generation == 2
 
 
-# @spec SESS-SEG-005
+# @spec SESS-SEG-005, SESS-SEG-016
 def test_seg_transparent_with_a_whitespace_only_stretch():
     """Cleanup off, no forced EOU: the joined segment texts equal the
     decoding of the unsegmented labels, up to trailing whitespace."""
@@ -217,19 +253,13 @@ def test_seg_transparent_with_a_whitespace_only_stretch():
     ]
     tokenizer, _ = served()
     seg = segmenter()
-    texts, joins = [], []
+    texts = []
     for labels, eou in script:
         for r in unit(seg, labels, eou=eou):
             if r.reason is not None:
                 texts.append(r.text)
-                joins.append(r.joins_previous)
-    final = seg.terminal()
-    if final.text:
-        texts.append(final.text)
-        joins.append(final.joins_previous)
-    joined = texts[0]
-    for text, join in zip(texts[1:], joins[1:]):
-        joined += text if join else " " + text
+    texts.append(seg.terminal().text)
+    joined = "".join(texts)
     everything = [piece_id(p) for labels, _ in script for p, _, _ in labels]
     assert joined.rstrip() == tokenizer.decode(everything).rstrip()
 
@@ -237,18 +267,22 @@ def test_seg_transparent_with_a_whitespace_only_stretch():
 # @spec SESS-SEG-004
 def test_a_padded_unit_keeps_labels_before_b_and_ignores_the_eou():
     seg = segmenter(words=True)
-    seg.origin = 30
+    seg.processed_samples = 30 * 1280
     labels = at(("▁we", 0), ("▁go", 1), (LOCALE_TAG, 2), ("▁to", 2), ("▁it", 5))
     reports = unit(seg, labels, eou=True, n_u=14, real=1500, padded_b=2)
     assert [r.text for r in reports] == ["we go"]
-    assert seg.origin == 32, "the origin advances by b"
-    assert seg.processed_samples == 1500
+    assert seg.processed_samples == 30 * 1280 + 1500, "O advances by m, not b"
     forced = seg.force()
     assert forced.text == "we go"
     assert [(w.start_ms, w.end_ms) for w in forced.words] == [
         (30 * D,) * 2,
         (31 * D,) * 2,
     ]
+    # The next unit's frame 0 is floor(O / s) = 31: the real audio's frame,
+    # not b = 32, so forced EOUs never push times ahead of the audio.
+    unit(seg, at(("▁to", 0)), n_u=2)
+    (word,) = seg.terminal().words
+    assert word.start_ms == 31 * D
 
 
 # @spec SESS-SEG-008
@@ -304,9 +338,30 @@ def test_a_segment_past_one_mebibyte_of_text_fails_and_a_new_segment_starts_at_z
     seg = Segmenter(vocab, eou_id=43, frame_ms=D)
     for _ in range(2):
         seg.take([LONG] * 16, np.zeros((16, 2), np.float32), UnitFrames(1, 0))
-        seg.take([3, 43], np.array([[0.5, 0], [0, -1]], np.float32), UnitFrames(1, 0))
+        seg.take([43], np.array([[0, -1]], np.float32), UnitFrames(1, 0))
     with pytest.raises(ReportRejected) as raised:
         seg.take([LONG] * 17, np.zeros((17, 2), np.float32), UnitFrames(1, 0))
+    assert raised.value.reason == "output_capacity"
+
+
+# @spec SESS-TXT-004
+@pytest.mark.parametrize("leading_space", [True, False])
+@pytest.mark.parametrize("spoken", [False, True])
+def test_the_text_limit_counts_every_label_with_its_leading_space(
+    leading_space, spoken
+):
+    """16 long pieces store exactly 1 MiB; one more byte fails, whatever the
+    stream's ``leading_space`` and whether a final with text came first."""
+    vocab = make_vocabulary(40)
+    seg = Segmenter(vocab, eou_id=43, frame_ms=D, leading_space=leading_space)
+    if spoken:
+        (first,) = seg.take(
+            [30, 43], np.array([[0.5, 0], [0, -1]], np.float32), UnitFrames(1, 0)
+        )
+        assert first.text == "we"
+    seg.take([LONG] * 16, np.zeros((16, 2), np.float32), UnitFrames(1, 0))
+    with pytest.raises(ReportRejected) as raised:
+        seg.take([3], np.array([[0.5, 0]], np.float32), UnitFrames(1, 0))
     assert raised.value.reason == "output_capacity"
 
 
@@ -349,13 +404,12 @@ def test_cleanup_off_keeps_every_text_label():
 
 # @spec SESS-SEG-009
 def test_c_lead_removes_leading_marks_and_their_spaces():
-    """``▁ . ▁ 2 0`` becomes ``▁ 2 0``: text "20", joins_previous false, one
-    word "20"."""
+    """``▁ . ▁ 2 0`` becomes ``▁ 2 0``: text "20", one word "20"."""
     seg = segmenter(cleanup=True, words=True)
     reports = unit(seg, L("▁", ".", "▁", "2", "0"))
     assert texts_of(reports) == ["20"]
     final = seg.terminal()
-    assert final.text == "20" and final.joins_previous is False
+    assert final.text == "20"
     assert [w.word for w in final.words] == ["20"]
 
 
@@ -364,7 +418,7 @@ def test_c_lead_keeps_the_space_that_starts_the_first_word():
     seg = segmenter(cleanup=True, words=True)
     unit(seg, L("▁", "2", "0"))
     final = seg.terminal()
-    assert final.text == "20" and final.joins_previous is False
+    assert final.text == "20"
     assert [w.word for w in final.words] == ["20"]
 
 
@@ -373,7 +427,7 @@ def test_c_lead_applies_after_each_boundary_and_ignores_locale_tags():
     seg = segmenter(cleanup=True)
     unit(seg, L("▁we", "?"), eou=True)
     (report,) = unit(seg, L(LOCALE_TAG, ".", "▁", ",", "▁go"))
-    assert report.text == "go" and not report.text.startswith((".", ","))
+    assert report.text == " go"
 
 
 # @spec SESS-SEG-010
@@ -385,18 +439,29 @@ def test_c_run_keeps_one_label_of_adjacent_marks():
 
 # @spec SESS-SEG-010
 @pytest.mark.parametrize(
-    "pieces, text",
+    "pieces, first, last",
     [
-        (("?", "▁", "¿"), "we? ¿"),
-        ((".", "▁", ","), "we. ,"),
-        ((".", "▁,"), "we. ,"),
-        (("...",), "we..."),
+        (("?", "▁", "¿", "ing"), "we? ing", "we ¿ing"),
+        ((".", "▁", ",", "▁", "▁go"), "we.   go", "we ,  go"),
+        ((".", "▁,", "▁go"), "we. go", "we , go"),
+        (("...", "▁go"), "we... go", "we... go"),
     ],
 )
-def test_whitespace_ends_a_run(pieces, text):
+def test_a_run_spans_bare_spaces_and_keeps_them(pieces, first, last):
+    """N7: a run is a mark and the marks and ``▁`` labels after it, up to
+    the next content label; it keeps one mark, whole, and every ``▁``
+    label (``, ▁ ¿ cómo`` reads ``, cómo``)."""
+    for keep, text in (("first", first), ("last", last)):
+        seg = segmenter(cleanup=True, run_keep=keep)
+        unit(seg, L("▁we", *pieces))
+        assert seg.terminal().text == text, keep
+
+
+# @spec SESS-SEG-010
+def test_a_content_label_ends_the_run():
     seg = segmenter(cleanup=True)
-    unit(seg, L("▁we", *pieces))
-    assert seg.terminal().text == text
+    unit(seg, L("▁we", ".", "▁go", ",", "▁", "?"))
+    assert seg.terminal().text == "we. go, "
 
 
 # @spec SESS-SEG-010
@@ -424,8 +489,10 @@ def test_a_final_is_never_revised_by_a_mark_after_its_boundary(keep, boundary):
 
 
 # @spec SESS-SEG-010
-@pytest.mark.parametrize("keep", ["first", "last"])
+@pytest.mark.parametrize("keep", ["first"])
 def test_interims_are_prefix_stable(keep):
+    """Under ``first`` cleanup only drops arriving labels, so interims grow
+    by appending; under ``last`` they may change (A12, the next test)."""
     seg = segmenter(cleanup=True, run_keep=keep)
     script = [
         L("▁we", "?"),
@@ -441,6 +508,65 @@ def test_interims_are_prefix_stable(keep):
         assert later.startswith(earlier), (earlier, later)
 
 
+# @spec SESS-SEG-002, SESS-SEG-010
+def test_under_last_an_interim_shows_the_runs_latest_mark():
+    """A12: the next interim replaces the run's mark; the final keeps the
+    run's last mark and is never revised."""
+    seg = segmenter(cleanup=True, run_keep="last")
+    (one,) = unit(seg, L("▁we", "?"))
+    (two,) = unit(seg, L("▁", "."))
+    assert (one.text, two.text) == ("we?", "we .")
+    (final,) = unit(seg, L("▁go"), eou=True)
+    assert final.text == "we . go"
+
+
+# @spec SESS-SEG-010, SESS-WORD-001, SESS-WORD-005
+@pytest.mark.parametrize(
+    "keep, text, word, mean",
+    [
+        # The ``▁`` before ``▁go`` is a word of its own, empty, so dropped.
+        ("first", "we?  go", "we?", (0.2 + 0.9) / 2),
+        ("last", "we . go", "we.", (0.2 + 0.0 + 0.4) / 3),
+    ],
+)
+def test_a_run_survivor_carries_its_own_frame_and_confidence(keep, text, word, mean):
+    """The run ``? ▁ <tag> .`` keeps one mark, the ``▁`` and the tag: the
+    removed mark leaves text, words, times and the mean, whichever mark
+    survives."""
+    seg = segmenter(cleanup=True, run_keep=keep, words=True)
+    unit(
+        seg,
+        [
+            ("▁we", 1, 0.2),
+            ("?", 2, 0.9),
+            ("▁", 3, 0.0),
+            (LOCALE_TAG, 4, 0.0),
+            (".", 5, 0.4),
+            ("▁go", 6, 0.6),
+        ],
+    )
+    final = seg.terminal()
+    assert final.text == text
+    first, second = final.words
+    assert (first.word, first.start_ms, first.end_ms) == (word, 1 * D, 1 * D)
+    assert first.confidence == pytest.approx(mean)
+    assert (second.word, second.start_ms) == ("go", 6 * D)
+    assert second.confidence == pytest.approx(0.6)
+    check_words(final)
+
+
+# @spec SESS-SEG-010, SESS-WORD-003
+def test_under_last_the_words_follow_the_replaced_mark():
+    """``▁we . ▁ <tag> , ▁go`` under ``last``: the ``,`` replaces the ``.``
+    two text labels back, and the words read ``we,`` and ``go``."""
+    seg = segmenter(cleanup=True, run_keep="last", words=True)
+    unit(seg, L("▁we", ".", "▁", LOCALE_TAG, ",", "▁go"))
+    final = seg.terminal()
+    assert final.text == "we , go"
+    assert [w.word for w in final.words] == ["we,", "go"]
+    check_words(final)
+
+
 # @spec SESS-SEG-010, SESS-WORD-005
 def test_a_removed_label_is_absent_from_text_times_and_the_mean():
     seg = segmenter(cleanup=True, words=True)
@@ -452,6 +578,105 @@ def test_a_removed_label_is_absent_from_text_times_and_the_mean():
     assert first.word == "we." and first.end_ms == 1 * D
     assert first.confidence == pytest.approx((0.2 + 0.0) / 2)
     assert second.word == "go"
+
+
+# ---------------------------------------------------------------- strip
+
+
+def synthetic_only():
+    if is_served():
+        pytest.skip("uses the synthetic vocabulary's upper-case pieces")
+
+
+# @spec SESS-SEG-015
+def test_strip_removes_every_mark_and_lowercases_text_and_words():
+    synthetic_only()
+    seg = segmenter(strip=True, cleanup=True, words=True)
+    (interim,) = unit(seg, L(".", "▁ΟΣ", ".", "▁go", "?", "¿"))
+    assert interim.text == "ος go"
+    final = seg.terminal()
+    assert final.text == "ος go"
+    assert [w.word for w in final.words] == ["ος", "go"]
+
+
+# @spec SESS-SEG-002, SESS-SEG-015
+def test_strip_lowercases_the_whole_string_so_an_interim_may_change():
+    """A12: ``ΟΣ`` reads ``ος`` (final sigma), then ``ΟΣΑ`` reads ``οσα``."""
+    synthetic_only()
+    seg = segmenter(strip=True, words=True)
+    (one,) = unit(seg, L("▁ΟΣ"))
+    (two,) = unit(seg, L("Α"))
+    assert (one.text, two.text) == ("ος", "οσα")
+    final = seg.terminal()
+    assert final.text == "οσα"
+    assert [w.word for w in final.words] == ["οσα"], "the word is lowered whole"
+
+
+# @spec SESS-SEG-015, SESS-WORD-005
+def test_a_stripped_spaced_mark_leaves_a_separator_with_the_next_labels_frame():
+    seg = segmenter(strip=True, words=True)
+    unit(seg, [("▁we", 1, 0.2), ("▁.", 3, 0.9), ("2", 5, 0.4)])
+    final = seg.terminal()
+    assert final.text == "we 2"
+    assert [(w.word, w.start_ms, w.end_ms) for w in final.words] == [
+        ("we", 1 * D, 1 * D),
+        ("2", 5 * D, 5 * D),
+    ]
+    assert final.words[1].confidence == pytest.approx(0.4), "no confidence"
+
+
+# @spec SESS-SEG-015
+@pytest.mark.parametrize(
+    "script, text",
+    [
+        # The next kept label begins with ``▁``: no separator.
+        ([L("▁we", "▁.", "▁go")], "we go"),
+        # A ``▁`` label already ends the kept text: no flag, no double space.
+        ([L("▁we", "▁", "▁.", "2")], "we 2"),
+        # A mark without ``▁`` leaves no separator.
+        ([L("▁we", ".", "ing")], "weing"),
+        # ... and does not clear one already pending.
+        ([L("▁we", "▁.", ",", "ing")], "we ing"),
+        # The flag waits across reports of the segment; a locale tag does not
+        # take it.
+        ([L("▁we", "▁,"), L(LOCALE_TAG), L("ing")], "we ing"),
+    ],
+)
+def test_the_separator_rule(script, text):
+    seg = segmenter(strip=True)
+    for labels in script:
+        unit(seg, labels)
+    assert seg.terminal().text == text
+
+
+# @spec SESS-SEG-015
+def test_a_boundary_clears_the_pending_separator():
+    seg = segmenter(strip=True)
+    (first,) = unit(seg, L("▁we", "▁."), eou=True)
+    (second,) = unit(seg, L("ing"), eou=True)
+    assert (first.text, second.text) == ("we", "ing")
+
+
+# @spec SESS-SEG-015
+@pytest.mark.parametrize("seed", range(10))
+def test_strip_leaves_no_mark_and_no_double_space_from_a_separator(seed):
+    rng = random.Random(seed)
+    _, vocab = served()
+    seg = segmenter(strip=True, cleanup=True, words=True)
+    finals = []
+    for _ in range(40):
+        labels = [
+            (rng.choice(PROPERTY_PIECES), 0, 0.5) for _ in range(rng.randrange(6))
+        ]
+        finals += [
+            r for r in unit(seg, labels, eou=rng.random() < 0.2, n_u=1) if r.reason
+        ]
+        stored = [t for t in seg._segment.ids if vocab.kind(t) != SPECIAL]
+        assert all(vocab.kind(t) != PUNCT for t in stored)
+    finals.append(seg.terminal())
+    for report in finals:
+        check_words(report)
+        assert report.text == report.text.lower()
 
 
 # ----------------------------------------------------------- frame move
@@ -501,7 +726,7 @@ def test_a_run_that_opens_a_later_segment_takes_the_last_non_space_frame():
     seg = segmenter(words=True)
     (first,) = unit(seg, at(("▁we", 2), ("▁go", 4), ("▁", 6)), eou=True)
     assert first.words[-1].end_ms == 4 * D
-    seg.origin = 20
+    seg.processed_samples = 20 * 1280
     unit(seg, at((".", 1), ("▁to", 3)))
     final = seg.terminal()
     assert [(w.word, w.start_ms, w.end_ms) for w in final.words] == [
@@ -516,7 +741,7 @@ def test_a_run_that_opens_a_later_segment_takes_the_last_non_space_frame():
 # @spec SESS-WORD-003, SESS-WORD-004
 def test_word_times_are_first_and_last_label_frames_times_d():
     seg = segmenter(words=True)
-    seg.origin = 7
+    seg.processed_samples = 7 * 1280
     unit(seg, at(("▁to", 0), ("▁work", 2), ("ing", 5), (".", 9), ("▁it", 11)))
     final = seg.terminal()
     assert [(w.word, w.start_ms, w.end_ms) for w in final.words] == [
@@ -583,12 +808,15 @@ PROPERTY_PIECES = [
 
 
 # @spec SESS-WORD-003, SESS-WORD-004, SESS-WORD-005, SESS-SEG-009, SESS-SEG-010
-@pytest.mark.parametrize("cleanup", [False, True])
+@pytest.mark.parametrize("cleanup", [None, "first", "last"])
 @pytest.mark.parametrize("seed", range(20))
 def test_word_properties_hold_on_every_final(seed, cleanup):
-    """T10 on random scripted streams."""
+    """T10 on random scripted streams, with cleanup off and under each
+    ``PUNCT_RUN_KEEP``."""
     rng = random.Random(seed)
-    seg = segmenter(words=True, cleanup=cleanup)
+    seg = segmenter(
+        words=True, cleanup=cleanup is not None, run_keep=cleanup or "first"
+    )
     finals = []
     n_u = 4
     for _ in range(60):
@@ -604,7 +832,7 @@ def test_word_properties_hold_on_every_final(seed, cleanup):
         if rng.random() < 0.1:
             finals.append(seg.force())
     finals.append(seg.terminal())
-    audio_ms = seg.origin * D
+    audio_ms = seg.processed_samples // 1280 * D
     for report in finals:
         check_words(report, audio_ms=audio_ms)
         if cleanup and report.text:
@@ -613,24 +841,34 @@ def test_word_properties_hold_on_every_final(seed, cleanup):
     assert ends == sorted(ends)
 
 
-# @spec SESS-SEG-010
+# @spec SESS-SEG-009, SESS-SEG-010
+@pytest.mark.parametrize("keep", ["first", "last"])
 @pytest.mark.parametrize("seed", range(10))
-def test_cleanup_leaves_no_run_of_two_marks(seed):
+def test_cleanup_leaves_at_most_one_mark_per_run(seed, keep):
+    """N7: between two content labels, counting across ``▁`` labels, at most
+    one mark is stored, and before the first content label none; the text
+    positions always name exactly the stored text labels."""
     rng = random.Random(seed)
     _, vocab = served()
-    seg = segmenter(cleanup=True, words=True)
+    seg = segmenter(cleanup=True, words=True, run_keep=keep)
     for _ in range(40):
         labels = [
             (rng.choice(PROPERTY_PIECES), 0, 0.5) for _ in range(rng.randrange(6))
         ]
         unit(seg, labels, eou=rng.random() < 0.2, n_u=1)
-        stored = [t for t in seg._segment.ids if vocab.kind(t) != SPECIAL]
-        for a, b in zip(stored, stored[1:]):
-            assert not (
-                vocab.kind(a) == PUNCT
-                and vocab.kind(b) == PUNCT
-                and not vocab.starts_with_space(b)
-            ), (vocab.pieces[a], vocab.pieces[b])
+        segment = seg._segment
+        stored = [t for t in segment.ids if vocab.kind(t) != SPECIAL]
+        assert [segment.ids[p] for p in segment.text_positions] == stored
+        assert segment.pieces == [vocab.follow[t] for t in stored]
+        assert segment.text_bytes == sum(vocab.follow_bytes[t] for t in stored)
+        marks, seen_content = 0, False
+        for token in stored:
+            kind = vocab.kind(token)
+            if kind == PUNCT:
+                marks += 1
+                assert seen_content and marks <= 1, [vocab.pieces[t] for t in stored]
+            elif kind != SPACE:
+                marks, seen_content = 0, True
 
 
 # ------------------------------------------------------- bounded memory

@@ -49,7 +49,7 @@ from vllm_nemotron_asr_streaming.lookahead import geometry_index, served_lookahe
 from .errors import SessionFailed, SessionRefused
 from .options import (
     parse_default_stop_history,
-    resolve_stop_history,
+    resolve_window,
     stream_extra_args,
 )
 from .packer import Packer, Unit, wall_clock_ms
@@ -697,6 +697,9 @@ class StreamingSessionFactory:
     ) -> None:
         self._engine = engine_client
         self._vocabulary = vocabulary
+        #: Strip inserts a bare ``▁`` separator, so it needs one in the
+        #: vocabulary (SESS-SEG-015).
+        self.supports_strip_punctuation: bool = vocabulary.space_id is not None
         missing = [name for name in VALUE_COLUMNS if name not in value_columns]
         if missing:
             raise TypeError(
@@ -718,16 +721,14 @@ class StreamingSessionFactory:
                 f"the session vocabulary has {vocabulary.blank} labels; the "
                 f"served blank_token_id is {hf_config.blank_token_id}"
             )
-        frame_ms = self._frames.frame_ms
-        default = parse_default_stop_history(
+        #: The server's detector window ``T`` in frames, from its
+        #: ``stop_history``, or ``None``: endpointing disabled unless a
+        #: stream sets one.
+        self.default_window_frames: int | None = parse_default_stop_history(
             default_stop_history_ms
             if default_stop_history_ms is not None
-            else getattr(hf_config, DEFAULT_STOP_HISTORY_KEY, None)
-        )
-        #: The server's ``stop_history`` in ms, rounded up to whole frames, or
-        #: ``None``: endpointing disabled unless a stream sets one.
-        self.default_stop_history_ms: int | None = (
-            None if default is None else -(-default // frame_ms) * frame_ms
+            else getattr(hf_config, DEFAULT_STOP_HISTORY_KEY, None),
+            frame_ms=self._frames.frame_ms,
         )
         self.locales: frozenset[str] = frozenset(self._locale_table)
         self.default_locale: str | None = default_locale(self._locale_table)
@@ -748,6 +749,8 @@ class StreamingSessionFactory:
         endpointing: Any = None,
         word_time_offsets: bool = False,
         punctuation_cleanup: bool = False,
+        strip_punctuation: bool = False,
+        leading_space: bool = True,
     ) -> SessionLease:
         # Python binds the arguments before this body runs: a call with any
         # other argument, or without ``locale``, raises ``TypeError`` first.
@@ -762,16 +765,19 @@ class StreamingSessionFactory:
         if locale not in self._locale_table:
             raise SessionRefused("locale", f"locale {locale!r} is not served")
         frame_ms = self._frames.frame_ms
-        stop_history_ms = resolve_stop_history(
-            endpointing, default_ms=self.default_stop_history_ms, frame_ms=frame_ms
+        window = resolve_window(
+            endpointing, default_frames=self.default_window_frames, frame_ms=frame_ms
         )
         words = bool(word_time_offsets)
         segmenter = Segmenter(
             self._vocabulary,
             eou_id=self._eou_token_id,
             frame_ms=frame_ms,
+            frame_samples=self._frames.frame_samples,
             words=words,
             cleanup=bool(punctuation_cleanup),
+            strip=bool(strip_punctuation),
+            leading_space=bool(leading_space),
             run_keep=self._punct_run_keep,
             confidence_column=self._confidence_column,
             frame_column=self._frame_column,
@@ -790,11 +796,7 @@ class StreamingSessionFactory:
             locale,
             segmenter,
             TimeBase(self._frames),
-            stream_extra_args(
-                stop_history_ms=stop_history_ms,
-                frame_ms=frame_ms,
-                word_time_offsets=words,
-            ),
+            stream_extra_args(window=window, word_time_offsets=words),
         )
         self.sessions[caller_id] = lease
         task = asyncio.ensure_future(lease._run())
@@ -844,15 +846,19 @@ class StreamingSessionFactory:
         endpointing: Any = None,
         word_time_offsets: bool = False,
         punctuation_cleanup: bool = False,
+        strip_punctuation: bool = False,
     ) -> FileTranscript:
         """Transcribe a complete file as one stream, unpaced: its units, then
-        the final tail, through the same lease calls as a realtime stream."""
+        the final tail, through the same lease calls as a realtime stream.
+        The stream keeps leading spaces, so its finals concatenate into the
+        transcript."""
         _check_samples(samples)
         lease = await self.open(
             locale=locale,
             endpointing=endpointing,
             word_time_offsets=word_time_offsets,
             punctuation_cleanup=punctuation_cleanup,
+            strip_punctuation=strip_punctuation,
         )
         finals: list[SegmentReport] = []
         try:

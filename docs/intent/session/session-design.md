@@ -57,6 +57,7 @@ class SessionFactory(Protocol):
     supports_endpointing: bool              # True
     supports_word_time_offsets: bool        # True
     supports_punctuation_cleanup: bool      # True
+    supports_strip_punctuation: bool        # True: the vocabulary has a bare ▁
     supports_transcribe_file: bool          # True (File transcription)
 
     async def open(
@@ -66,6 +67,8 @@ class SessionFactory(Protocol):
         endpointing: EndpointingOptions | None = None,
         word_time_offsets: bool = False,
         punctuation_cleanup: bool = False,
+        strip_punctuation: bool = False,
+        leading_space: bool = True,
     ) -> SessionLease: ...
     async def transcribe_file(
         self,
@@ -75,6 +78,7 @@ class SessionFactory(Protocol):
         endpointing: EndpointingOptions | None = None,
         word_time_offsets: bool = False,
         punctuation_cleanup: bool = False,
+        strip_punctuation: bool = False,
     ) -> FileTranscript: ...
     async def drain(self, deadline: float) -> list[BaseException]: ...
     def teardown_all(self) -> set[asyncio.Task]: ...
@@ -99,10 +103,9 @@ class SessionLease(Protocol):
 @dataclass(frozen=True)
 class SegmentReport:
     generation: int                 # 0-based segment index in the stream
-    text: str                       # tokenizer decoding of the segment's kept labels
+    text: str                       # decoding of the segment's kept labels; leading space per leading_space
     reason: Literal["model", "forced", "terminal"] | None   # None: the segment is open
-    processed_samples: int          # real samples of all completed units; padding excluded
-    joins_previous: bool = False    # the first text label does not begin with ▁
+    processed_samples: int          # the sample origin O: real samples of completed units
     words: tuple[WordTiming, ...] | None = None   # closed reports, when requested
 
 
@@ -119,8 +122,9 @@ This is the session protocol of the notes utterance finals design
 3.3), which owns the frontend mapping. `EndpointingOptions` restates Riva's `EndpointingConfig`
 in milliseconds and fractions; a frontend may pass any object with its six attributes.
 
-The bound method `open` takes four keyword-only arguments: `locale`, with no default, and the
-stream options `endpointing`, `word_time_offsets` and `punctuation_cleanup`. Python binds
+The bound method `open` takes six keyword-only arguments: `locale`, with no default, and the
+stream options `endpointing`, `word_time_offsets`, `punctuation_cleanup`, `strip_punctuation` and
+`leading_space`. Python binds
 the arguments before the method's body runs, so a call that passes any other argument, such as
 `cadence`, or omits `locale` raises `TypeError` before every check the body makes, the
 closed-factory check included: it calls no engine method, inserts no session record and starts no
@@ -521,8 +525,8 @@ one `error` event with code `processing_error` and no `transcription.done` (PSTA
 ## File transcription
 
 `transcribe_file(samples, *, locale, endpointing=None, word_time_offsets=False,
-punctuation_cleanup=False)` transcribes a complete file as one input-driven stream. It is the
-interim file path on cores whose transcription route cannot split a file at exact sample
+punctuation_cleanup=False, strip_punctuation=False)` transcribes a complete file as one
+input-driven stream. It is the interim file path on cores whose transcription route cannot split a file at exact sample
 positions: core's route chunks a file with its own splitter and calls the model's
 `get_generation_prompt` once per chunk, and that hook cannot tell which chunk is the last, so the
 route cannot send a final tail. The model therefore refuses core's `/v1/audio/transcriptions`,
@@ -535,9 +539,9 @@ pieces bound the rows the session packs and queues at once, whatever the file's 
 input credits bound its read-ahead. Each `feed` returns after its piece's reports, so the
 stream's input queue empties once per piece. The final tail is always sent, so a file whose length is a
 multiple of the unit still flushes the encoder's lookahead. Open reports are dropped; the result
-keeps the closed reports with text (`finals`), their texts joined (`join_finals`: a space before
-each final after the first unless it continues the previous word or a space already separates
-them), their words in stream time, and the file's length in samples. When a `feed` or the `flush`
+keeps the closed reports with text (`finals`), their texts concatenated (`join_finals`; the call
+opens its stream with `leading_space=True`, so each final after the first with text carries its own
+leading space), their words in stream time, and the file's length in samples. When a `feed` or the `flush`
 raises, including through the cancellation of the call, the call requests the `generate()`
 task's cancellation once (a lease failure may have requested it already, and a second request
 could interrupt the abort `generate()` is sending), hands the session to the factory's cleanup
@@ -562,7 +566,13 @@ encoder frame whose step emitted it. A control token's row is `(0.0, -1)`. The f
 both columns (SESS-FAC-009), so the session needs a core with `token_values`.
 
 A segment's text is the served tokenizer's decoding of its kept text labels; spacing is the
-tokenizer's (a space before a `▁`-initial mark stays in the text; words drop it). The session
+tokenizer's (a space before a `▁`-initial mark stays in the text; words drop it). The leading
+space follows the stream's `leading_space` option, `True` by default: a report keeps the U+0020
+of its first label's `▁`, except while the stream has returned no closed report with text, so the
+stream's first final and its interims begin without it and the finals concatenate into the
+stream's transcript (SESS-SEG-012). With `False` every report loses all its leading spaces, and the
+finals no longer concatenate. A later segment that begins with a continuation piece, a Han
+character or a piece left by C-LEAD has no leading space. The session
 reads the tokenizer once at startup and classes each label (SESS-TOK-001): special (locale tags,
 `<unk>`), `▁`, punctuation (NeMo's model set: every Unicode P character except the apostrophe) or
 content, with CJK pieces marked. A tokenizer with byte-fallback pieces is refused, since one label
@@ -571,9 +581,14 @@ would not decode alone. Each segment holds at most 1 MiB of text and 1,048,576 l
 
 ## Segments
 
-**Time base.** A label sits at stream frame `origin + frame`. The session alone counts real audio:
-`origin` starts at 0 and advances by the unit's encoder frame count `n_u` after an unpadded unit
-and by `b = ceil(m / 1280)` after a padded unit of `m` real samples. `n_u` follows the model's
+**Time base.** The session keeps the stream's sample origin `O`, which is the reports'
+`processed_samples`, and places a label at stream frame `floor(O / s) + frame` (`s` = 1,280). The
+session alone counts real audio: `O` starts at 0 and advances by each unit's real samples: `n_u · s`
+after a regular unpadded unit, `n_u` being the unit's encoder frame count, the `m` real samples of
+a padded unit, never its padding, and the final tail's valid samples, so the terminal report's
+`processed_samples` is all the real audio. A label kept from a padded unit has
+`frame < b = ceil(m / s)`, so after any number of forced EOUs a word time lags its position in the
+real audio by less than one frame and never leads it. `n_u` follows the model's
 front end at the server's geometry: the first unit commits `C − 7` feature frames, later units
 `C = 8(r + 1)`, and three causal stride-2 convolutions with the model's mel tail and pre-encode
 drop give `r + 1` encoder frames per regular unit; the final tail commits its remaining frames
@@ -591,10 +606,26 @@ requires (Realtime still sends its terminal completion). A `feed` that fails rai
 its failure and returns no report, so a `model` final that an earlier unit of the same `feed`
 closed is not delivered; the lease, and its stream, fail as a whole.
 
+**Reports.** After every unit but the final tail, `feed` returns an open report whenever the open
+segment's text is not whitespace only, whether or not it changed, so `processed_samples` advances on
+every interim; a closed report follows the unit that closes the segment. An interim's text may
+differ from the previous interim's in any character (lowercasing under strip, a later mark under
+`PUNCT_RUN_KEEP = last`); a final is never revised. `flush` returns exactly one terminal report,
+whose text may be empty.
+
+**Strip.** With `strip_punctuation` (Riva's `enable_automatic_punctuation` false), the session
+removes every punctuation label as it arrives, before cleanup and words, and lowercases each
+report's text and each word with `str.lower`. A removed `▁`-initial mark leaves a pending
+separator, unless a `▁` label already ends the kept text; when the segment's next kept text label
+does not begin with `▁`, the session stores a `▁` label before it, with that label's frame and no
+confidence, so a word boundary survives, no space doubles and no time moves. A boundary clears the
+separator.
+
 **Cleanup (provisional, pending T6).** With `punctuation_cleanup`, no report begins with
-punctuation (C-LEAD) and a run of adjacent marks keeps one label (C-RUN, the first unless
-`PUNCT_RUN_KEEP` says last), within the open segment only, so a final is never revised and interims
-stay prefix-stable. The black-box NIM run (T6 of the utterance finals design) settles the targets.
+punctuation (C-LEAD), and a run, a mark and the marks and `▁` labels directly after it up to the
+next content label, keeps one mark (C-RUN, the first unless `PUNCT_RUN_KEEP` says last) and all its
+`▁` labels, within the open segment only, so `, ▁ ¿ cómo` reads `, cómo` and a final is never
+revised. The black-box NIM run (T6 of the utterance finals design) settles the targets.
 
 ## Words
 
@@ -603,7 +634,8 @@ to the segment's labels with special-token labels present (a run of `▁`, marks
 takes the frame before it, or the stream's last non-`▁` text frame, or 0), then discards special
 tokens and groups: a `▁`-initial label starts a word, a mark joins the current or previous word,
 and a CJK label is its own word. A word's times are its first and last label's frame times `d`
-(80 ms), with no shift or clip; its confidence is the mean of its labels' confidences, clamped to
+(80 ms), with no shift or clip; its confidence is the mean of the confidences its labels carry (a
+strip separator carries none), clamped to
 `[1.17549435e-38, 1.0]`. A stream that requests words also asks the model for label confidences
 (`extra_args["label_confidence"]`).
 
@@ -611,15 +643,16 @@ and a CJK label is its own word. A word's times are its first and last label's f
 
 The model's endpoint detector runs only when a request carries an endpoint policy in its sampling
 `extra_args` (`registration`, REG-STATE-020). The session binds
-`{"mode": "greedy_blank", "threshold_frames": stop_history_ms / d, "residue_frames": 2}` on every
-stream at the stream's `stop_history` or, when it sets none, the server default: 800 ms unless the
-served configuration's `endpoint_stop_history_ms` names another value (rounded up to whole frames)
-or `"disabled"`. Of Riva's `EndpointingConfig`, only `stop_history` selects anything; it must be a
-positive multiple of 80 ms. `stop_threshold`, `start_history` and `start_threshold` are accepted
-only at their build defaults (0.98, 300 ms, 0.2), and the two-pass fields `stop_history_eou` and
-`stop_threshold_eou` only at 0; any other value refuses the `open` with reason `endpointing`,
-naming the Riva field (SESS-OPEN-009). `buffer_realtime_audio` and the file prompt set no policy,
-so core `/v1/realtime` and core's transcription route run with endpointing disabled.
+`{"mode": "window", "window_frames": T}` on every stream, with `T` the detector window in frames,
+from the stream's `stop_history` or, when it sets none or 0, the server default: 800 ms unless the
+served configuration's `endpoint_stop_history_ms` names another value below 5160 ms, or
+`"disabled"`. `T = max(1, floor((stop_history + d / 2) / d))`, the nearest whole frame with halves
+rounded up: 100 ms gives 1, 800 ms 10 and 4500 ms 56. The model's detector holds at most 64 frames,
+so a `stop_history` from 5160 ms refuses the `open` with `unsupported_capability`, and a negative
+one with `invalid_config_field`, both with reason `endpointing` and the Riva field
+(SESS-OPEN-009). The other five `EndpointingConfig` fields are accepted and ignored whatever
+their value, as the NIM ignores them; the blank fraction is the model's constant 0.98.
+`buffer_realtime_audio` and the file prompt set no policy, so core `/v1/realtime` and core's transcription route run with endpointing disabled.
 
 **Forced EOU (Pete, 2026-12-13).** A Riva `StreamingRecognizeRequest` carries `force_eou`
 (`"true"`) in its `runtime_config` (`nvidia-riva/common`), and the public Riva realtime client
@@ -730,11 +763,15 @@ deferred utterance finals are under Open Questions & Future Decisions.
    Shape: a frontend protocol release in which `feed` returns once its units are queued and the
    lease delivers snapshots as they resolve.
 5. **Cleanup and two-pass end of utterance.** Cleanup is a per-stream option, off by default and
-   provisional; `early_stop_*` are refused. Trigger: the black-box NIM run (T6) of the utterance
-   finals design, and the model's two-pass detector. Shape: cleanup rules and `PUNCT_RUN_KEEP` set
-   to the measured behaviour; the two-pass fields mapped into the endpoint policy.
+   provisional; `early_stop_*` are accepted and ignored. Trigger: the black-box NIM run (T6) of
+   the utterance finals design, and the NIM shown to act on `stop_history_eou` for this model.
+   Shape: cleanup rules and `PUNCT_RUN_KEEP` set to the measured behaviour; the two-pass fields
+   mapped into the endpoint policy.
 6. **File transcription on core's route.** Files are served through `transcribe_file`, one
    input-driven stream per file, because core's transcription route cannot split a file at exact
    sample positions or mark its final tail. Trigger: core's route gains an exact-sample split
    that sends a file's units and final tail as one input-driven stream. Shape: the model stops
    refusing core's route, frontends send files there, and `transcribe_file` is retired.
+7. **A window above 64 frames.** The model's detector holds 64 frames, so a `stop_history` from
+   5160 ms is refused. Trigger: a client needs a longer window, or the NIM is shown to serve one.
+   Shape: the model's second 64-bit mask word; the session's limit rises with it.
