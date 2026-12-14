@@ -14,8 +14,8 @@ capture hooks are called through ``support.core_order.CoreOrder``.
 
 Execution arms (``ARMS``), each at one server geometry: the eager arms
 (``eager`` encoder, ``dense-eager`` decoder, the reference), ``compiled-static``,
-a graphed decoder alone (``dense-graphed``), the card's default arms
-(``eager-graphed`` encoder and ``dense-graphed`` decoder) and the compiled
+a graphed decoder alone (``dense-graphed``), the card's default arms before
+v0.2.0rc2 (``eager-graphed`` encoder and ``dense-graphed`` decoder) and the compiled
 graphed encoder (``dense-graphed`` encoder and decoder). CPU cannot capture
 graphs, so graphed arms run with
 ``FakeGraphRuntime``: core's forward context and batch descriptors, and a
@@ -93,7 +93,7 @@ ARMS = {
         6,
         2,
     ),
-    # The card's default arms (REG-CARD-008) at the card's default geometry,
+    # The card's default arms before v0.2.0rc2 at the card's default geometry,
     # given explicitly so these tests do not depend on translation or on the
     # no-override resolution (tested in test_card_parser and
     # test_lookahead_validation).

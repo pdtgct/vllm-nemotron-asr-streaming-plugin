@@ -189,7 +189,7 @@ Translation of a card:
   card's encoder configuration and `--hf-overrides` choose the geometry; the copy of the default
   in `processor_config.json` is not read;
 - declares the default segment arms (Segment arms, below): `encoder_execution_arm =
-  "eager-graphed"` and `decode_dispatch_arm = "dense-graphed"`.
+  "dense-graphed"` and `decode_dispatch_arm = "dense-graphed"`.
 
 Every component (the session, the packer, the chunk prompts and the model) takes control-token
 IDs from the served configuration, never from constants. The row bound, the most tokens one row
@@ -648,9 +648,10 @@ geometries, the derivation of `--max-model-len` above, and that, under `--enforc
 graph memory grows faster than linearly with `--max-num-seqs` (core's split limit in the profiling
 step), while under the serve command retained memory grows about linearly and startup time faster
 than linearly; the
-`--hf-overrides` that select the eager arms and the `--enforce-eager` they need; the override
-that selects the compiled encoder (`encoder_execution_arm` `dense-graphed`) under the serve
-command, and that it compiles a singleton frame and one batch-dynamic frame at startup; and that a fixed
+`--hf-overrides` that select the eager arms and the `--enforce-eager` they need; that the
+default compiled encoder (`dense-graphed`) runs under the serve command and compiles a singleton
+frame and one batch-dynamic frame at startup, and the override that selects the uncompiled
+graphed encoder (`encoder_execution_arm` `eager-graphed`); and that a fixed
 `--kv-cache-memory-bytes` must leave room for the segment graphs. The transaction-graph section of
 the user manual belongs to that component. The README carries the overview, the build definitions, this serve
 command and a performance summary; acceptance claims and their figures are in `docs/evidence.md` (REG-DOC-002, REG-DOC-004).
@@ -669,8 +670,8 @@ and `decode_dispatch_arm` in the served configuration:
 - decoder: `dense-eager` and `dense-graphed` (captured at padded population tiers), and the
   `compact-eager` dispatch.
 
-Translation declares the default arms, `eager-graphed` and `dense-graphed`, the fastest pair
-measured with equal transcripts (HLD, Approach section 5). Core applies `--hf-overrides` after the
+Translation declares the default arms, the compiled `dense-graphed` encoder and the
+`dense-graphed` decoder: the pair measured fastest with equal transcripts (HLD, Approach section 5). Core applies `--hf-overrides` after the
 parser, so an override of either key selects another arm, and validation keeps it. The eager arms
 (`eager` and `dense-eager`) are the reference the graphed arms are tested against; they capture
 nothing and so need `--enforce-eager` (Engine settings). An already-translated configuration is
@@ -1827,7 +1828,7 @@ adding it here and to the import-time check.
 | Context ceiling | Translation sets `max_position_embeddings` to 2^24 | Requiring `VLLM_ALLOW_LONG_MAX_MODEL_LEN` | The model has no positional limit; the value only lifts core's derived ceiling, and the operator's `max_model_len` is the effective bound |
 | Where model execution memory is prepared | Long-lived working memory in `prepare_execution_memory`; the profile transaction on core's first profiling dummy step (classified in `prepare_inputs`); segment graphs on that step under `--enforce-eager` and in `capture_cudagraphs` under the hook configuration | `initialize_kv_cache` or first serving step: graphs created after core sized the KV cache, so their memory is unbudgeted. Capturing in `prepare_execution_memory`: the hook's contract forbids capture there. Capturing on the profiling step under the hook configuration too: core's estimate would not see those graphs as graph memory, and the profiling and serving captures would differ | Each stage runs where #67583 budgets it. A failed preparation ends worker startup and the engine is restarted: partial preparation is not safely retryable in the worker, and no serving state outlives the failure |
 | Served geometry | One per server, fixed at startup: `num_lookahead_tokens` when given, else the card's `default_num_lookahead_tokens`; any of the five implemented lookaheads; `supported_num_lookahead_tokens` refused | A served set with a default (every geometry warmed and captured, multiplying graph memory and startup time); requiring the override (ignores what the checkpoint declares); ignoring `supported_num_lookahead_tokens` silently (an old serve command would start at a geometry its operator did not choose); only the card's four lookaheads (drops the tested 160 ms geometry) | One geometry keeps graph memory and capture time to one set of segment graphs, and matches how a Hugging Face Transformers model fixes its lookahead |
-| Default segment arms | `eager-graphed` encoder and `dense-graphed` decoder, declared at translation; overrides kept | The eager arms by default; the compiled `dense-graphed` encoder | The pair measured fastest with equal transcripts (HLD, Key Design Decisions); the eager arms stay selectable as the reference |
+| Default segment arms | Compiled `dense-graphed` encoder and `dense-graphed` decoder, declared at translation; overrides kept | The eager arms by default; the `eager-graphed` encoder (the default before v0.2.0rc2) | The pair measured fastest with equal transcripts (HLD, Key Design Decisions); the eager arms stay selectable as the reference |
 | Arms under the hook configuration | Every graphed arm: the `eager-graphed` and compiled `dense-graphed` encoders and the `dense-graphed` decoder (and transaction graphs), each captured through the hook | Refuse the compiled encoder there; capture it on the profiling step | The compiled encoder compiles in `prepare_execution_memory`, before core profiles or captures, so its hook capture stages and captures already compiled frames by the same procedure as `eager-graphed`, with the same memory accounting; the HLD forbids profiling-step capture in the hook configuration. An A40 round under `--enforce-eager` (Future roadmap 4) gave transcripts equal to `eager-graphed` |
 | Compiled encoder frames | One singleton frame per geometry, plus one batch-dynamic frame (population axes dynamic from 2 to `max_num_seqs`) when `max_num_seqs` is at least 2, with batch-invariant mode on or off; a further frame fails warm-up and another inventory fails sealing | One static specialization per encoder capture size outside batch-invariant mode; a dynamic frame without the singleton | Two frames bound the number of compilations at any `max_num_seqs`, where one specialization per size compiles once per listed size (the first compiled server of the 2026-11-30 round started in 811.9 s against 55.8 s for `eager-graphed`; how much of that was compilation is unmeasured); batch-invariant mode already compiled this way. Dynamo specializes a size-1 axis, so the singleton needs its own frame. The startup check compares every captured graph with the frame it captures at its size |
 | `chunk_bucket_graph_populations` | Retired: a non-empty value refused, naming transaction graphs; an empty value accepted | Keep the binding under `--enforce-eager`; refuse an empty value too | Transaction graphs capture the whole CHUNK transaction through the hook; the binding covered three exact counts at 160 ms, needed `"exact"` and never ran under the hook configuration. An empty value selects nothing, so accepting it costs nothing and keeps configurations written for the old remedy text valid |
@@ -1915,19 +1916,12 @@ Each item names what is deferred, the trigger that reopens it and the shape of t
    capture's own transient peak, and no record isolates the larger profiling KV cache (more temporary
    state pages) when a graphed mode reduces to NONE. Trigger: a measurement that records them. Shape: the user manual's
    Serving configurations cites it.
-4. **Compiled encoder as the default.** The compiled `dense-graphed` encoder is captured through
-   core's hook (Segment arms, Compiled encoder frames). It was measured against `eager-graphed`
-   on 2026-11-30 (one A40, 320 ms, 64 rows, both under `--enforce-eager --async-scheduling`, two
-   servers per arm, with one static specialization per encoder capture size;
-   `pdtgct/nemotron-omni-port` `experiments/2026-11-30-plugin-compiled-encoder-ab-9503e3b878/`,
-   results `73f05ca`, claim check `bfe7146`): transcripts equal; final latency p50 lower at 32
-   sessions, but at 64 sessions within the spread between the two `eager-graphed` servers; final
-   p90 lower at both session counts; the first server's startup 811.9 s against 55.8 s, 295 MiB
-   more segment-graph memory and 0.43 GiB less KV cache. Pete decided that it becomes the default
-   arm after an A40 check. Trigger: an A40 round of the two-frame compile under the README's serve
-   command that shows transcripts equal to `eager-graphed`, its startup time and its segment-graph
-   memory and KV cache. Shape: card translation declares `dense-graphed` as the default encoder
-   arm (REG-CARD-008), and the README, user manual and evidence follow.
+4. **Compiled encoder as the default.** Done in v0.2.0rc2: card translation declares
+   `dense-graphed` (REG-CARD-008) after an A40 round under the README's serve command showed
+   transcripts equal to `eager-graphed` at every chunk size and no higher p95 or p99 latency beyond
+   run-to-run variation (`docs/evidence.md`, Default encoder arm on an A40). The earlier 2026-11-30 comparison under
+   `--enforce-eager` (`pdtgct/nemotron-omni-port`
+   `experiments/2026-11-30-plugin-compiled-encoder-ab-9503e3b878/`) is superseded.
 5. **Runner piecewise graphs through breakable CUDA graphs.** Core capturing the dense work
    between the model's stateful operations, with the model's graphs replayed inside core's eager
    breaks. Trigger: a bounded prototype shows a step-time gain over the model's own graphs at a

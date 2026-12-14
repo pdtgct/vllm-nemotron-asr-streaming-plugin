@@ -723,7 +723,8 @@ def test_model_construction_accepts_every_chunked_prefill_setting(
 # REG-ENG-021 to REG-ENG-026)
 # --------------------------------------------------------------------------
 
-#: The default segment arms (REG-CARD-008).
+#: The card's default segment arms before v0.2.0rc2, given explicitly, so
+#: these tests do not depend on the card default.
 DEFAULT_ARMS = {
     "encoder_execution_arm": "eager-graphed",
     "decode_dispatch_arm": "dense-graphed",

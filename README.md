@@ -128,12 +128,14 @@ vllm serve nvidia/nemotron-3.5-asr-streaming-0.6b \
   not a default: it runs the model's own capture path, and the
   [user manual's Serving configurations](docs/manual.md#serving-configurations) says how to select
   it.
-- Tier 2's serving checks pass for this command on one A40 at FP32 on the target core (`pdtgct/vllm`
-  @ `9503e3b878`, plugin `4dbbc2c`) at 80, 160, 320, 560 and 1120 ms with `--max-num-seqs 64`: every
+- Tier 2's serving checks pass for this command with the `eager-graphed` encoder (the default
+  before v0.2.0rc2; the tiers are not yet rerun with the compiled default) on one A40 at FP32 on the
+  target core (`pdtgct/vllm` @ `9503e3b878`, plugin `4dbbc2c`) at 80, 160, 320, 560 and 1120 ms with `--max-num-seqs 64`: every
   final transcript of 200 utterances equals that of the `--enforce-eager --no-async-scheduling`
   server of the same chunk size, with chunked prefill on
   ([evidence](docs/evidence.md#second-round-split-limit-and-plain-default)). At 320 ms and 64 rows,
-  with the default encoder capture sizes (plugin `3998510`), it is ready in 35.5 s, retains 962 MiB
+  with the `eager-graphed` encoder (the default before v0.2.0rc2) at the default encoder capture
+  sizes (plugin `3998510`), it is ready in 35.5 s, retains 962 MiB
   of segment graphs, leaves 40.70 GiB of available KV cache and gives the same transcripts as the
   encoder captured at every count
   ([evidence](docs/evidence.md#encoder-capture-sizes-on-the-target-core)); the `--enforce-eager`
@@ -172,7 +174,9 @@ vllm serve nvidia/nemotron-3.5-asr-streaming-0.6b \
 - Transaction graphs are opt-in. They start under this command's runner and scheduling settings at
   80 or 160 ms. Under these settings on one A40, their served transcripts equalled those of the same
   server without them at 32 and 64 sessions, with no fallback
-  ([evidence](docs/evidence.md#the-transaction-graph-option-under-the-plain-serve-command)). The
+  ([evidence](docs/evidence.md#the-transaction-graph-option-under-the-plain-serve-command)). Those
+  runs used the `eager-graphed` encoder; transaction graphs with the default compiled encoder are
+  accepted but not yet measured on a GPU. The
   [manual's Transaction graphs section](docs/manual.md#transaction-graphs-opt-in) gives their serve
   command and limits.
 
@@ -208,14 +212,18 @@ unmeasured.
   grows faster than linearly with it under `--enforce-eager`, where an unpublished A40 measurement put
   the capture peak at 18.3 GiB for 64 and 44.4 GiB of the card's 45 GiB for 128
   ([evidence](docs/evidence.md#unpublished-measurement-under---enforce-eager)). Under the serve
-  command at 320 ms on one A40 on the target core, retained segment-graph memory grows about
+  command with the `eager-graphed` encoder (the default before v0.2.0rc2) at 320 ms on one A40 on
+  the target core, retained segment-graph memory grows about
   linearly, from 962 MiB at 64 rows to 6,232 MiB at 512, and the server is ready in 35.5, 45.6,
   92.2 and 183.4 s at 64, 128, 256 and 512 rows
   ([evidence](docs/evidence.md#encoder-capture-sizes-on-the-target-core)). With the encoder
   captured at every count (`encoder_capture_sizes` `"exact"`,
   [manual](docs/manual.md#encoder-capture-sizes)) it retained 1,544 to 11,170 MiB and was ready in
   76.0 to 1,938.4 s ([evidence](docs/evidence.md#second-round-split-limit-and-plain-default)). The
-  startup log reports each capture's retained memory and capture time.
+  startup log reports each capture's retained memory and capture time. The default compiled
+  `dense-graphed` encoder adds the expected compile time: at `--max-num-seqs 64` on one A40 it was
+  ready in 183 to 192 s against 15 to 23 s for `eager-graphed`
+  ([evidence](docs/evidence.md#default-encoder-arm-on-an-a40)).
 - Mixed load: whole files slow concurrent streams on the same server. On the target core at
   320 ms, with chunked prefill off, one 304.5 s file in flight changed the p95 final latency of 32
   paced streams by a factor of 1.02 to 1.11 per block; tier 4 (mixed load) is not met

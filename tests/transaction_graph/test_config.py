@@ -482,11 +482,12 @@ def test_native_burst_is_refused():
         ),
         ("eager", "dense-graphed", [("encoder_execution_arm", "eager")]),
         (
+            "compiled-static",
             "dense-graphed",
-            "dense-graphed",
-            [("encoder_execution_arm", "dense-graphed")],
+            [("encoder_execution_arm", "compiled-static")],
         ),
         ("eager-graphed", "dense-eager", [("decode_dispatch_arm", "dense-eager")]),
+        ("dense-graphed", "dense-eager", [("decode_dispatch_arm", "dense-eager")]),
         ("eager-graphed", "compact-eager", [("decode_dispatch_arm", "compact-eager")]),
         (
             "eager",
@@ -498,7 +499,7 @@ def test_native_burst_is_refused():
         ),
     ],
 )
-def test_segment_arms_other_than_the_defaults_are_refused(encoder, decoder, names):
+def test_segment_arms_other_than_the_graphed_arms_are_refused(encoder, decoder, names):
     from support.txg_fakes import _ABSENT
 
     error = only(
@@ -508,9 +509,19 @@ def test_segment_arms_other_than_the_defaults_are_refused(encoder, decoder, name
         )
     )
     for arm, value in names:
-        assert arm in error and value in error, (arm, value, error)
-    # the remedy: the default arms
+        assert f"{arm} resolves to {value!r}" in error, (arm, value, error)
+    named = {arm for arm, _ in names}
+    for arm in ("encoder_execution_arm", "decode_dispatch_arm"):
+        if arm not in named:
+            assert f"{arm} resolves to" not in error, (arm, error)
+    # the remedy: a graphed encoder and the dense-graphed decoder
     assert "eager-graphed" in error and "dense-graphed" in error, error
+
+
+# @spec TXG-CFG-008
+@pytest.mark.parametrize("encoder", ["dense-graphed", "eager-graphed"])
+def test_both_graphed_encoders_are_accepted(encoder):
+    assert errors_for(encoder_arm=encoder, decoder_arm="dense-graphed") == []
 
 
 # @spec TXG-CFG-008

@@ -674,12 +674,16 @@ def test_manual_names_the_eager_arm_overrides_and_their_runner(manual):
 
 
 # @spec REG-ENG-010
-def test_manual_names_the_compiled_encoder_override_under_the_serve_command(manual):
-    """The override that selects the compiled encoder, said to run under the
-    serve command (no ``--enforce-eager`` needed), and its startup compile of
-    a singleton frame and one batch-dynamic frame."""
-    found = find(manual, '{"encoder_execution_arm": "dense-graphed"}')
-    assert found, "the manual gives no override selecting the compiled encoder"
+def test_manual_names_the_compiled_default_encoder_and_the_uncompiled_override(manual):
+    """The compiled default encoder, said to run under the serve command (no
+    ``--enforce-eager`` needed), its startup compile of a singleton frame and
+    one batch-dynamic frame, and the override that selects the uncompiled
+    graphed encoder."""
+    found = find(manual, '{"encoder_execution_arm": "eager-graphed"}')
+    assert found, "the manual gives no override selecting the uncompiled encoder"
+    assert find_re(manual, r"default encoder", r"dense-graphed", r"compiles"), (
+        "no passage says the default encoder is the compiled dense-graphed"
+    )
     assert find_re(manual, r"compiled", r"serve command", r"--enforce-eager"), (
         "no passage says the compiled encoder runs under the serve command"
     )

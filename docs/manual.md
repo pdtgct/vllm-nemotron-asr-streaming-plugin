@@ -13,13 +13,16 @@ On the target core, tier 2 (the installed-engine cycle) is met at all five chunk
 `--enforce-eager` and the hook configuration, both with `--no-async-scheduling` and chunked prefill
 off ([evidence](evidence.md#tier-2-on-the-target-core)). Tier 2's serving checks pass at all five
 chunk sizes for the serve command (no runner flag, asynchronous scheduling, chunked prefill on) at
-`--max-num-seqs 64`
+`--max-num-seqs 64` with the `eager-graphed` encoder, the default before v0.2.0rc2
 ([evidence](evidence.md#second-round-split-limit-and-plain-default)). Tier 2 is also met for batch invariance (`VLLM_BATCH_INVARIANT=1`, `--async-scheduling`, no
 runner flag). The hook configuration, no
 runner flag and asynchronous scheduling with or without `--enforce-eager` gave served transcripts
 equal to `--enforce-eager --no-async-scheduling` at every chunk size, and under batch invariance a
 session's transcript did not depend on how many sessions shared its batches
-([evidence](evidence.md#runner-mode-matrix-on-the-target-core)). The previous release, `v0.1.0b2`, ran
+([evidence](evidence.md#runner-mode-matrix-on-the-target-core)). These tier results were measured
+with the `eager-graphed` encoder; with the compiled default, transcripts equal `eager-graphed`'s at
+every chunk size ([evidence](evidence.md#default-encoder-arm-on-an-a40)), and the tiers are not yet
+rerun. The previous release, `v0.1.0b2`, ran
 on the earlier state-pool build (`hook-build-20261114b`), where it partly met tier 2 (the installed-engine
 cycle) at 320 ms in the hook configuration and did not meet tier 5 (transaction graphs), on one
 NVIDIA A40 at FP32. Those runs are a historical record for this plugin until they are repeated on
@@ -252,7 +255,7 @@ that:
 | Graph memory charged by | core's graph-memory estimate | the profiled budget |
 | Transaction graphs | accepted (opt-in) | refused |
 | Eager arms | refused (no graph to capture) | accepted |
-| Measured | on the target core, tier 2 met at every chunk size with `--max-num-seqs 64`, and transcripts equal `--enforce-eager`'s | on the target core, tier 2 met at every chunk size with `--max-num-seqs 64` |
+| Measured | on the target core, with the `eager-graphed` encoder (the default before v0.2.0rc2), tier 2 met at every chunk size with `--max-num-seqs 64`, and transcripts equal `--enforce-eager`'s | on the target core, tier 2 met at every chunk size with `--max-num-seqs 64` |
 
 The hook configuration requires at least one graph that the hook captures: a graphed encoder
 (`eager-graphed` or the compiled `dense-graphed`), the `dense-graphed` decoder or transaction
@@ -403,9 +406,10 @@ which those cores turned on for the model by default.
 streams and actively scheduled files; `--max-num-active-seqs`, when set, lowers the number core
 admits. Each running request holds one state page, and core refuses to start when the KV cache
 holds fewer pages than requests that can be active. `--max-num-seqs` also sets the size of the
-segment graphs. The default `eager-graphed` encoder is
-captured at its capture sizes up to `max_num_seqs` ([Encoder capture sizes](#encoder-capture-sizes)).
-Under the serve command at the default capture sizes, retained memory grows about linearly (962,
+segment graphs. Both graphed encoders, the default `dense-graphed` and `eager-graphed`, are
+captured at their capture sizes up to `max_num_seqs` ([Encoder capture sizes](#encoder-capture-sizes)).
+Under the serve command with the `eager-graphed` encoder (the default before v0.2.0rc2) at the
+default capture sizes, retained memory grows about linearly (962,
 1,756, 3,346 and 6,232 MiB at 64, 128, 256 and 512 rows at 320 ms, one A40, chunked prefill on), and
 startup takes 35.5, 45.6, 92.2 and 183.4 s
 ([evidence](evidence.md#encoder-capture-sizes-on-the-target-core)). With one encoder graph per
@@ -462,11 +466,13 @@ The graphed encoder captures one graph per size of a list that `encoder_capture_
   each below `--max-num-seqs`, then `--max-num-seqs` itself, the pattern of core's default CUDA
   graph capture sizes. At `--max-num-seqs` 64, 128, 256 and 512 the list has 11, 19, 35 and 51
   sizes. A step's CHUNK rows replay the graph of the smallest size that holds them; the idle rows
-  are masked and reach no state page or output. Transcripts equal the eager arm's; the encoder's
-  outputs equal the eager arm's bit for bit only under `VLLM_BATCH_INVARIANT=1`.
-- `"exact"`: one graph at every count from 1 to `--max-num-seqs`, bitwise equal to the eager arm at
-  each step's own count. Startup takes longer, about quadratically in `--max-num-seqs`: at 320 ms
-  on one A40, 76.0 s at 64 rows and 1,938.4 s at 512, against 35.5 s and 183.4 s with `"vllm"`, with
+  are masked and reach no state page or output. Transcripts equal the eager arm's. With
+  `eager-graphed`, the encoder's outputs equal the eager arm's bit for bit only under
+  `VLLM_BATCH_INVARIANT=1`; the compiled default's graphs equal its compiled frames, which are not
+  bitwise equal to the eager arm.
+- `"exact"`: one graph at every count from 1 to `--max-num-seqs`; with `eager-graphed`, each is
+  bitwise equal to the eager arm at the step's own count. Startup takes longer, about quadratically
+  in `--max-num-seqs`: with `eager-graphed` at 320 ms on one A40, 76.0 s at 64 rows and 1,938.4 s at 512, against 35.5 s and 183.4 s with `"vllm"`, with
   the same transcripts ([evidence](evidence.md#encoder-capture-sizes-on-the-target-core)).
 
 ```bash
@@ -479,8 +485,9 @@ Transaction graphs run with either value. Any other value, and the retired key
 ### The eager arms
 
 A segment arm is one execution variant of the encoder (`encoder_execution_arm`) or the RNN-T
-decoder (`decode_dispatch_arm`). The default arms are the `eager-graphed` encoder, captured at its
-capture sizes ([Encoder capture sizes](#encoder-capture-sizes)), and the `dense-graphed` decoder,
+decoder (`decode_dispatch_arm`). The default arms are the compiled `dense-graphed` encoder
+([The compiled encoder](#the-compiled-encoder)), captured at its capture sizes
+([Encoder capture sizes](#encoder-capture-sizes)), and the `dense-graphed` decoder,
 captured at padded population tiers. Card translation declares both. Their graphs, the segment graphs, are captured for the
 server's one lookahead only. The eager arms capture nothing. The tests use them as the reference for the graphed arms:
 
@@ -495,13 +502,13 @@ another lookahead, put all the keys in one `--hf-overrides` object.
 
 ### The compiled encoder
 
-The compiled `dense-graphed` encoder compiles the encoder transition with `torch.compile` and
-captures it at the encoder capture sizes, as the default `eager-graphed` encoder captures the
-uncompiled transition. It runs under the serve command above, with no runner flag, and under
-`--enforce-eager`:
+The default encoder, `dense-graphed`, compiles the encoder transition with `torch.compile` and
+captures it at the encoder capture sizes, as the `eager-graphed` encoder captures the uncompiled
+transition. It runs under the serve command above, with no runner flag, and under
+`--enforce-eager`. To run the uncompiled transition instead:
 
 ```bash
---hf-overrides '{"encoder_execution_arm": "dense-graphed"}'
+--hf-overrides '{"encoder_execution_arm": "eager-graphed"}'
 ```
 
 At startup, before core profiles memory, it compiles a singleton frame and one batch-dynamic frame
@@ -509,8 +516,14 @@ for the server's lookahead: one for a single row and one for every row count fro
 `--max-num-seqs` (with `--max-num-seqs 1`, the singleton frame alone). It then captures every
 encoder capture size from those frames, and checks each captured graph against the frame it
 captures. No step compiles; a startup that would compile a further frame, or that runs with
-`torch.compile` disabled, fails. Its transcripts and latency on the target core under the serve command are
-not yet in the [evidence](evidence.md). Transaction graphs refuse it.
+`torch.compile` disabled, fails. On one A40 with `--max-num-seqs 64`, startup took 183 to 192 s
+with it and 15 to 23 s with `eager-graphed`, and it retained 108 to 356 MiB more segment-graph
+memory at 80 to 560 ms and 130 MiB less at 1120 ms (chunked prefill on), which a fixed `--kv-cache-memory-bytes` must
+leave room for. Its transcripts equal `eager-graphed`'s at every chunk
+size from 80 to 1120 ms, and its p95 and p99 latencies are no higher beyond run-to-run variation
+([evidence](evidence.md#default-encoder-arm-on-an-a40)). The difference, about 190 s of startup
+against about 20 s, is the expected compile time. Transaction graphs accept it; that pairing is not yet measured
+on a GPU.
 
 `chunk_bucket_graph_populations` is retired: a non-empty value is refused, naming transaction
 graphs ([Transaction graphs (opt-in)](#transaction-graphs-opt-in)) as the replacement.
@@ -597,20 +610,21 @@ vllm serve nvidia/nemotron-3.5-asr-streaming-0.6b \
     --max-num-seqs 64 \
     --num-gpu-blocks-override 65 \
     --max-model-len 82513 \
-    --hf-overrides '{"num_lookahead_tokens": 0, "transaction_graph_populations": [63]}'
+    --hf-overrides '{"num_lookahead_tokens": 0, "transaction_graph_populations": [63], "encoder_execution_arm": "eager-graphed"}'
 ```
 
 The command runs the hook configuration (no `--enforce-eager`) at 80 ms (lookahead 0), with the
-default segment arms at the default encoder capture sizes
+`eager-graphed` encoder and the `dense-graphed` decoder at the default encoder capture sizes
 ([Encoder capture sizes](#encoder-capture-sizes)) and native burst off. `--max-model-len 82513`
 holds a 600 s file at 80 ms. For 160 ms, set `num_lookahead_tokens` to 1 and `--max-model-len` to
 at least 78,773.
 
 The command sets no runner flag and no scheduling flag, as the README's serve command does: core
 resolves asynchronous scheduling and reduces its default runner mode to NONE for this model.
-Transaction graphs need only the card's default segment arms, `eager-graphed` encoder and
-`dense-graphed` decoder, which the command keeps; the compiled `dense-graphed` encoder is refused
-with them. The option accepts every scheduling setting and every runner mode the hook
+Transaction graphs need a graphed encoder (the card's default `dense-graphed` or `eager-graphed`)
+and the `dense-graphed` decoder. The command selects the `eager-graphed` encoder, the arm the
+measurements in this section ran with. Transaction graphs with the compiled `dense-graphed`
+encoder are accepted but not yet measured on a GPU. The option accepts every scheduling setting and every runner mode the hook
 configuration accepts, so `--no-async-scheduling` and `-cc.cudagraph_mode none -cc.mode none` are
 optional. Earlier releases required those flags with transaction graphs on. On the stage 1 build
 (core `9503e3b878`, plugin `695a7ce`), one A40 ran this command without
@@ -726,8 +740,9 @@ each capture took about 70 to 74 s. If startup exceeds `VLLM_ENGINE_READY_TIMEOU
 - `--enforce-eager` with `transaction_graph_populations` is refused, because core runs no capture
   hook under `--enforce-eager`.
 - Native burst is refused on the target core, with or without transaction graphs.
-- Segment arms other than the defaults (`eager-graphed` encoder, `dense-graphed` decoder) are
-  refused, the compiled `dense-graphed` encoder included.
+- Segment arms other than a graphed encoder (`dense-graphed` or `eager-graphed`) and the
+  `dense-graphed` decoder are refused. The compiled `dense-graphed` encoder with transaction graphs
+  is accepted but not yet measured on a GPU.
 - On a core whose `ModelState` lacks the state-group layout accessor `state_group_layouts`, the
   option is refused.
 - No frontend serving with the option is qualified: the stage 2 round ran with the option off.
@@ -1002,7 +1017,7 @@ plugin logs one INFO line with replays, covered steps and fallbacks by reason.
 The target core has no `/ready` route; RFC 2 adds it. `/health` stays unauthenticated under
 `--api-key`, so use it for a liveness probe that cannot send a token.
 
-Startup takes a minute or more, because core profiles memory and the model captures its graphs.
+Startup takes about 3 minutes at `--max-num-seqs 64` with the default compiled encoder (under a minute with `eager-graphed`), because the encoder compiles, core profiles memory and the model captures its graphs.
 [`--max-num-seqs` and graph memory](#--max-num-seqs-and-graph-memory) gives measured startup times.
 
 ### Core's audio file caps
@@ -1063,7 +1078,8 @@ failed start names every problem. The message begins with one of these prefixes:
 | `the serving capture retains more graph memory than the profiling capture core charged to the budget` | the hook configuration's serving capture exceeded its charge | the remedies the message lists |
 | `transaction_graph_populations is refused under --enforce-eager` | core runs no capture hook there | remove `--enforce-eager` (hook configuration) or remove the key |
 | `transaction_graph_populations is refused at the server's lookahead <r>` | transaction graphs need lookahead 0 or 1 | set `num_lookahead_tokens` 0 or 1, or remove the key |
-| `transaction_graph_populations needs the default segment arms` | a non-default arm with transaction graphs | remove the arm override |
+| `dense-graphed encoder warm-up compiled frames ... expected ...` | `torch.compile` disabled (`TORCHDYNAMO_DISABLE` or `TORCH_COMPILE_DISABLE`) with the default compiled encoder | enable `torch.compile`, or set `encoder_execution_arm` `eager-graphed` in `--hf-overrides` |
+| `transaction_graph_populations needs a graphed encoder and the dense-graphed decoder` | an eager or `compiled-static` encoder, or a decoder other than `dense-graphed`, with transaction graphs | remove the arm override |
 | `transaction_graph_populations cannot be combined with experimental_native_burst` | both are set | remove `experimental_native_burst`, which the target core refuses in any case |
 | `transaction_graph_populations ... is refused: ...` | a malformed population list (not an int, duplicate, out of range) | correct the list |
 

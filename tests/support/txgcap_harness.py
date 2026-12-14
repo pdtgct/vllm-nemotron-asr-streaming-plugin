@@ -63,7 +63,8 @@ from support.txg_api import Sizing, sizing_settings
 
 OPTION = "transaction_graph_populations"
 LOOKAHEADS = (0, 1, 3, 6, 13)
-#: The default segment arms, which transaction graphs require (TXG-CFG-008),
+#: The segment arms transaction graphs were measured with (TXG-CFG-008 also
+#: accepts the dense-graphed encoder),
 #: at the default encoder capture sizes (no ``encoder_capture_sizes`` key).
 DEFAULT_ARMS = {
     "encoder_execution_arm": "eager-graphed",

@@ -155,7 +155,7 @@ that core reduces to NONE and the geometry are not conditions of the option.
 | Populations | A list of `int` values (not `bool`), distinct, each in `1 … min(max_num_seqs, max_num_batched_tokens)`. A limit core has not yet resolved when the configuration hook runs bounds nothing there; model-state construction applies the full bound. |
 | Admission limit | Every entry is at most the number of requests core's scheduler admits into RUNNING: `max_num_active_seqs` when set, otherwise `max_num_seqs` (`vllm/v1/core/sched/scheduler.py:154-161`). A larger entry declares a population that can never run. Remedies: a largest population of at most the limit, or a larger `--max-num-active-seqs` (at most `max_num_seqs`) or none. |
 | Block count | Under `num_gpu_blocks_override`, `override − 1` (the non-null pages) is at least the admission limit. Core's scheduler refuses to start when the cache holds fewer state pages than requests that can be active, with "Lower max_num_seqs or enlarge the cache." (`scheduler.py:168-179`), but core builds it after both captures. Under every other KV-cache sizing the serving capture's pool-access check makes the comparison with the layout's page count (Rules of the capture call). |
-| Segment arms | The encoder arm is graphed (`eager-graphed`, the default, or `dense-graphed`, the compiled arm) and the decoder arm is `dense-graphed`, configured or written by card translation (REG-CARD-008). An unset key resolves to an eager arm and is refused, as is every other arm. |
+| Segment arms | The encoder arm is graphed (`dense-graphed`, the compiled arm and the default from v0.2.0rc2, or `eager-graphed`) and the decoder arm is `dense-graphed`, configured or written by card translation (REG-CARD-008). An unset key resolves to an eager arm and is refused, as is every other arm. |
 | Runner | `enforce_eager` off. The hook configuration's `cudagraph_mode`, compilation-mode and platform conditions are `registration`'s (REG-ENG-005, REG-ENG-006); this function does not repeat them. |
 | State layer | The running core's `ModelState` defines `state_group_layouts`. Refused on a core without it (remedy: remove `transaction_graph_populations`). |
 
@@ -1337,8 +1337,8 @@ judged by net effect.
   kernels.
 - **M4: RNN-T greedy decode as one kernel.** Trigger: the decoder's share of device time after M3.
   Shape: a fused decode kernel; it changes numerics and needs a precision review.
-- **M5: the compiled encoder by default.** Trigger: the compiled arm's transcripts pass Pete's
-  transcript rule. Shape: a default change of the encoder arm, already captured through the hook.
+- **M5: the compiled encoder by default.** Done in v0.2.0rc2 for the segment arms; transaction
+  graphs accept it, and their measurement with it is owed before the release tag.
 - **M6: a persistent decoder kernel, then a step megakernel.** Trigger: launch gaps dominate after
   M5. Shape: one persistent kernel per step, measured on the A40 and on Hopper-class devices.
 - **Default-on per geometry.** Trigger: that geometry meets tier 5 in full and tier 4 with the

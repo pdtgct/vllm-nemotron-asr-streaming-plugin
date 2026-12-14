@@ -48,6 +48,7 @@ the record states; the README's current serve command sets neither flag.
 - [Tier 1 on plugin `v0.2.0rc1` with frontend `v0.5.0rc1`](#tier-1-on-plugin-v020rc1-with-frontend-v050rc1)
 - [Tier 1 and the stage 2 `Recognize` round on plugin `5f1ca15`](#tier-1-and-the-stage-2-recognize-round-on-plugin-5f1ca15)
 - [cuDNN FP32 precision and repeatability on an A40](#cudnn-fp32-precision-and-repeatability-on-an-a40)
+- [Default encoder arm on an A40](#default-encoder-arm-on-an-a40)
 - [Owed](#owed)
 - [Historical entries](#historical-entries)
 - [Future roadmap](#future-roadmap)
@@ -1109,8 +1110,54 @@ different batch compositions.
 Evidence: `pdtgct/nemotron-omni-port` branch `lab/plugin-d4-a40-20261213` at `9e14833` (driver
 `d4_driver.py`); the round's packet and analysis are not yet published.
 
+## Default encoder arm on an A40
+
+Recorded 2026-12-14 for v0.2.0rc2. One A40 (Secure Cloud) ran plugin `5b582ed` on core
+`fab1cba8362a36f888c1fccd2c4e9f6c5b881782`, float32, with cuDNN convolutions and RNNs in IEEE FP32
+(set through a pre-release configuration value that v0.2.0rc2 removes; served runs keep PyTorch's
+TF32 default), under the README serve command (`--max-num-seqs 64`, `--max-model-len 77000`, no runner flag, asynchronous
+scheduling), one server per encoder arm and chunk size. Each server played the 200-utterance
+LibriSpeech test-clean set twice through 31 paced lanes (400 streams, each input at its real-time
+arrival, endpointing off), measured in the driver on `AsyncLLM`, without a profiler.
+
+- **Transcripts.** `dense-graphed` and `eager-graphed` gave equal label ids per input, text and
+  end-of-utterance positions on 400 of 400 streams at 80, 160, 320, 560 and 1120 ms. WER was 3.24,
+  2.78, 2.70, 2.61 and 2.57 % with either arm. At 160 ms, the eager reference
+  (`--enforce-eager --no-async-scheduling`, `eager` encoder) gave the same transcripts.
+- **Latency.** `dense-graphed` minus `eager-graphed`, in ms (TTFS p95 / TTFS p99 / final p95 /
+  final p99): 80 ms -19.9 / -3.2 / -11.7 / -20.5; 160 ms -11.3 / -15.3 / -10.1 / -173.5; 320 ms
+  +0.1 / -5.6 / -7.6 / -9.7; 560 ms -2.0 / +0.3 / -7.9 / -13.8; 1120 ms +5.8 / -5.6 / -8.3 / -8.4.
+  Every positive difference is below that chunk size's largest difference, for the same percentile,
+  between a server's two passes, over every server at that chunk size, the servers with cuDNN TF32 included (56.3, 8.0
+  and 27.5 ms for the three). At 80 to 560 ms most runs paused once while streams ran, for about 0.45 to 0.5 s (no such pause
+  fell while streams ran at 1120 ms); the pause was a full
+  garbage collection in the measuring driver's process, which a later driver avoids by freezing
+  its startup heap. It set final p99 in both arms at 80 ms and produced the -173.5 ms difference
+  at 160 ms.
+- **With PyTorch's default cuDNN TF32, at 160 ms.** The two arms' label sequences were equal on
+  400 of 400 streams (on 398 every label was in the same input), and `dense-graphed` was lower at
+  every percentile: TTFS p95 / p99 1,371.3 / 1,674.1 against 1,385.8 / 1,679.8 ms, final p95 / p99
+  104.8 / 123.4 against 116.9 / 127.4 ms. The other chunk sizes ran only `dense-graphed` with TF32.
+- **Startup and memory.** Startup took 183 to 192 s with `dense-graphed` (compilation) and 15 to
+  23 s with `eager-graphed`. Retained segment-graph memory, `eager-graphed` to `dense-graphed`, was
+  740 to 1,096, 822 to 1,132, 994 to 1,204, 1,242 to 1,350 and 1,828 to 1,698 MiB at 80, 160,
+  320, 560 and 1120 ms: higher with `dense-graphed` except at 1120 ms. Peak GPU memory during the
+  run was 110 to 690 MiB lower with `dense-graphed`.
+- **Not covered.** Transaction graphs were off. Latency was not measured through the realtime
+  endpoint. Each server ran two passes, so the run-to-run variation may be larger than measured.
+
+Evidence: `pdtgct/nemotron-omni-port` branch `lab/plugin-d4-a40-20261213` at `9e14833` (driver
+`d4_driver.py`); the round's packet and analysis are not yet published.
+
 ## Owed
 
+- The compiled `dense-graphed` encoder became the default in v0.2.0rc2. Every tier result above,
+  met or not, was measured with the `eager-graphed` encoder; none is yet rerun with the compiled
+  default
+  ([Default encoder arm on an A40](#default-encoder-arm-on-an-a40)). Transaction graphs with the
+  compiled encoder are accepted but not yet measured on a GPU; an A40 check (transcripts equal to
+  the server without transaction graphs, and a latency check at one or two chunk sizes) is owed
+  before the v0.2.0rc2 tag.
 - Tier 4 at 320 ms is not met with
   chunked prefill off ([Tier 4 at 320 ms on the target core](#tier-4-at-320-ms-on-the-target-core)).
   Tier 2 is met for `--enforce-eager --no-async-scheduling` and the hook configuration with chunked

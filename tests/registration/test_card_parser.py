@@ -342,7 +342,7 @@ def test_card_facts_recorded_and_card_defaults_dropped():
     # The encoder configuration's default, not the top-level copy.
     assert result["card_default_num_lookahead_tokens"] == 3
     assert result["max_position_embeddings"] == 2**24
-    assert result["encoder_execution_arm"] == "eager-graphed"
+    assert result["encoder_execution_arm"] == "dense-graphed"
     assert result["decode_dispatch_arm"] == "dense-graphed"
     for key in (
         "model_type",
@@ -375,7 +375,7 @@ def test_translated_configuration_object_has_no_default_lookahead_or_window(
     assert getattr(config, "num_lookahead_tokens", None) is None
     assert getattr(config, "supported_num_lookahead_tokens", None) is None
     assert config.card_default_num_lookahead_tokens == 3
-    assert config.encoder_execution_arm == "eager-graphed"
+    assert config.encoder_execution_arm == "dense-graphed"
     assert config.decode_dispatch_arm == "dense-graphed"
 
 
@@ -774,7 +774,7 @@ def test_published_card_translates(real_card_dir, parse_card, control_fields):
         result["card_default_num_lookahead_tokens"]
         == raw["encoder_config"]["default_num_lookahead_tokens"]
     )
-    assert result["encoder_execution_arm"] == "eager-graphed"
+    assert result["encoder_execution_arm"] == "dense-graphed"
     assert result["decode_dispatch_arm"] == "dense-graphed"
     assert result["att_context_left"] == raw["encoder_config"]["sliding_window"] - 1
     assert config.hidden_size == 17927

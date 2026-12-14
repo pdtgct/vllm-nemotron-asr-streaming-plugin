@@ -35,8 +35,10 @@ KEY = "transaction_graph_populations"
 #: 160 ms.
 TRANSACTION_GRAPH_LOOKAHEADS: tuple[int, ...] = (0, 1)
 
-#: The segment arms the option runs with (the card's default arms).
-REQUIRED_ENCODER_ARM = "eager-graphed"
+#: The segment arms the option runs with: either graphed encoder (the card's
+#: default ``dense-graphed`` or ``eager-graphed``) and the ``dense-graphed``
+#: decoder.
+ACCEPTED_ENCODER_ARMS: tuple[str, ...] = ("dense-graphed", "eager-graphed")
 REQUIRED_DECODER_ARM = "dense-graphed"
 
 #: The arm the model runs when a key is unset.
@@ -218,16 +220,18 @@ def _arm_condition(hf_config: Any) -> str | None:
     encoder = UNSET_ENCODER_ARM if encoder is None else encoder
     decoder = UNSET_DECODER_ARM if decoder is None else decoder
     wrong = []
-    if encoder != REQUIRED_ENCODER_ARM:
+    if encoder not in ACCEPTED_ENCODER_ARMS:
         wrong.append(f"encoder_execution_arm resolves to {encoder!r}")
     if decoder != REQUIRED_DECODER_ARM:
         wrong.append(f"decode_dispatch_arm resolves to {decoder!r}")
     if not wrong:
         return None
     return (
-        f"{KEY} needs the default segment arms, here " + " and ".join(wrong) + " "
-        f"(set encoder_execution_arm {REQUIRED_ENCODER_ARM} and "
-        f"decode_dispatch_arm {REQUIRED_DECODER_ARM}, or leave both to the card)"
+        f"{KEY} needs a graphed encoder and the dense-graphed decoder, here "
+        + " and ".join(wrong)
+        + " (set encoder_execution_arm "
+        + " or ".join(ACCEPTED_ENCODER_ARMS)
+        + f" and decode_dispatch_arm {REQUIRED_DECODER_ARM}, or leave both to the card)"
     )
 
 

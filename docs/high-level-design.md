@@ -127,9 +127,12 @@ requirement TXG's mandatory bitwise equivalence. Success Metrics, tier 5, gives 
 
 ### 5. Graphed segments by default
 
-By default the model runs the fastest segment execution measured on the earlier in-tree copy of
-this model: the `eager-graphed` encoder and the `dense-graphed` RNN-T decoder, both captured at
-padded row counts. The encoder captures the uncompiled encoder transition at 1, 2, 4, the
+By default the model runs the compiled `dense-graphed` encoder and the `dense-graphed` RNN-T
+decoder, both captured at padded row counts. Until v0.2.0rc2 the default encoder was
+`eager-graphed`, the fastest arm measured on the earlier in-tree copy of this model; the compiled
+encoder replaced it after an A40 round
+([evidence](evidence.md#default-encoder-arm-on-an-a40)). The `eager-graphed` encoder captures the
+uncompiled encoder transition, and the compiled encoder captures its compiled frames, at 1, 2, 4, the
 multiples of 8 below 256 and the multiples of 16 from 256, each below `max_num_seqs`, and at
 `max_num_seqs` itself: the pattern of core's default CUDA graph capture sizes
 (`_set_cudagraph_sizes` in `vllm/config/vllm.py`), truncated at `max_num_seqs`. For
@@ -141,16 +144,20 @@ and reach no state page and no output. The decoder is captured at powers of two 
 `max_num_seqs`. The encoder's first pointwise convolution runs with batch and frames folded into
 one axis (`_stream_conv` in `vllm_nemotron_asr_streaming/nemotron_asr/encoder.py`) in every arm.
 
-Each captured graph equals the eager transition at its own row count bit for bit, which startup
-checks. Padding changes the batch dimension of the encoder's matrix products, and outside
+Each `eager-graphed` graph equals the eager transition at its own row count bit for bit, and each
+compiled-encoder graph equals the compiled frame it captures; startup checks both. The compiled
+frames are not bitwise equal to the eager transition; the compiled encoder's transcripts equal
+`eager-graphed`'s on the A40 round above. Padding changes the batch dimension of the encoder's matrix products, and outside
 batch-invariant mode their results depend on it: on the earlier copy, padded and unpadded eager
-encoder outputs differed by at most 4.29e-6, with every final transcript equal. The default
-encoder is therefore transcript-equal to the eager arm, the standard the decoder's tiers already
-meet (equal decisions, not bitwise equal state). Under batch-invariant mode the earlier copy's
+encoder outputs differed by at most 4.29e-6, with every final transcript equal. The
+`eager-graphed` encoder is therefore transcript-equal to the eager arm; the compiled default rests
+on measurement instead, its transcripts equal to `eager-graphed`'s at every chunk size on the A40
+round above. Both meet the decoder's standard: equal decisions, not bitwise equal state. Under batch-invariant mode the earlier copy's
 `eager-graphed` arm was bitwise invariant from 2 to 128 rows, padded or not, and the plugin checks
 padded against unpadded rows bit for bit there. `encoder_capture_sizes` `"exact"` in
-`--hf-overrides` selects one graph at every CHUNK count from 1 to `max_num_seqs`, bitwise equal to
-the eager arm at each step's own count, at a startup cost quadratic in `max_num_seqs` with a
+`--hf-overrides` selects one graph at every CHUNK count from 1 to `max_num_seqs`, with `eager-graphed` bitwise equal
+to the eager arm at each step's own count (a compiled-encoder graph equals its compiled frame), at a
+startup cost quadratic in `max_num_seqs` with a
 larger coefficient. Transaction graphs run with either list and pad as the segment graphs do, so a
 covered step still equals the option-off step bit for bit (section 4; Tenets). In a light A40 check of
 this plugin under `--enforce-eager` at 320 ms and 64 rows, the graphed arms' transcripts equalled the eager arms' on 200
@@ -163,8 +170,8 @@ The cost is graph memory and startup time. The encoder is captured once per list
 work grows with the sum of the listed sizes, still quadratically in `max_num_seqs` but with a
 coefficient about twelve times smaller than exact counts' at 512 rows, and retained memory about
 linearly with `max_num_seqs`. Under `--enforce-eager` the graphs' memory grows faster than linearly. The figures that follow were
-measured with one encoder graph per CHUNK count, the behaviour of `"exact"`. On an A40 at the 320 ms geometry under `--enforce-eager`, the default arms
-retained about 1.1, 2.3 and 17.4 GiB of graph memory at `max_num_seqs` 32, 64 and 128, of which
+measured with one encoder graph per CHUNK count, the behaviour of `"exact"`. On an A40 at the 320 ms geometry under `--enforce-eager`, the `eager-graphed` encoder and
+`dense-graphed` decoder (the default arms then) retained about 1.1, 2.3 and 17.4 GiB of graph memory at `max_num_seqs` 32, 64 and 128, of which
 the decoder's tiers were about 0.17 GiB at 64. During capture the device's memory in use, weights
 included, peaked at 7.0, 18.3 and 44.4 GiB of the card's 45 GiB, so 128 leaves no headroom. Startup took about 41, 78 and 182 s,
 against about 25 s for the eager arms. At 64 rows the 160 ms and 80 ms geometries retained 1.8
@@ -501,12 +508,12 @@ docstrings; the leaf designs cite them where they depend on them.
 | Frontend coupling | Structural protocol plus an entry-point group owned by the frontend; neither package imports the other | A shared interface package: a third release to coordinate for a small protocol |
 | Whole-step graph replay | A `transaction-graph` component in this repository, designed against #67583's model-state capture hook; an unpublished whole-transaction prototype on an earlier in-tree copy of the model is its measured evidence base, not its source | Import the prototype's modules from a vLLM build: they are in no core proposal, and core would carry model code. Transplant the prototype's patches: they target an in-tree copy of the model that has diverged from this one, and they carry a model-owned memory admission that the hook makes unnecessary |
 | Graph-memory accounting | Core's own accounting, through the capture hook: its graph-memory estimate (the profiling capture over core's minimal profiling KV cache, then the serving capture into core's graph pool) when it runs, or, under the extensible KV cache, its reading of free memory after the serving capture, from which it sizes the KV cache | A model-owned admission inventory and graph pool, retained through the profiling window and checked against the serving capture: core's estimate, or its reading after capture, already measures the same graphs before it sizes the state pages, and the inventory needs its own fit rule and release check. Extrapolating from one captured cell: unsound, because cells do not share memory predictably |
-| Served geometry | One per server, any of the five implemented geometries, fixed at startup; the checkpoint's default lookahead unless `num_lookahead_tokens` overrides it | A served set with a cadence chosen per stream: every geometry is warmed and captured, multiplying graph memory and startup time (the default segment graphs retain about 2.3 GiB at 64 rows at 320 ms, and capture takes about a minute), and a model loaded in Hugging Face Transformers already fixes its lookahead the same way. Only the card's four lookaheads: drops the tested 160 ms geometry. A fixed plugin default such as 160 ms: overrides what the checkpoint declares |
+| Served geometry | One per server, any of the five implemented geometries, fixed at startup; the checkpoint's default lookahead unless `num_lookahead_tokens` overrides it | A served set with a cadence chosen per stream: every geometry is warmed and captured, multiplying graph memory and startup time (the `eager-graphed` encoder's and `dense-graphed` decoder's segment graphs, the default arms then, retained about 2.3 GiB at 64 rows at 320 ms, and capture takes about a minute), and a model loaded in Hugging Face Transformers already fixes its lookahead the same way. Only the card's four lookaheads: drops the tested 160 ms geometry. A fixed plugin default such as 160 ms: overrides what the checkpoint declares |
 | Transaction graphs by geometry | The server's one geometry, any of the five; cells keyed by the encoder capture size at that geometry (the `transaction-graph` design) | Only the 80 and 160 ms geometries: the published checkpoint's default is 320 ms, so the option would be off for a default server |
 | Transaction graphs on the target core | Offered under the serve command's scheduling and runner settings, under every KV-cache sizing, with each step's outputs in its own output ring slot (the `registration` design, Input-driven streams) | Require synchronous scheduling: the output ring keeps in-flight steps apart, so asynchronous scheduling needs no restriction. Require an explicit block count or budget: core's capture rule makes the default sizing safe |
 | Transaction-graph acceptance | Served final latency and time to first transcript, graphs on against graphs off at 32 and 64 sessions, judged on net effect, with the exactness, fallback, memory, refusal and TLA+ clauses of tier 5 (Pete, 2026-12-12) | A step-time rule with a 5 ms threshold and a calibrated per-stream step cost: it can pass while served latency, which a user sees, worsens. Clauses for echo cells, feed-to-park admission demand, label drain, the end step, split steps and other-row counts: input-driven streams have only CHUNK rows, so these clauses have nothing to test. A clause limiting graphs to the 80 and 160 ms geometries: graphs capture at any of the five |
-| Default segment execution | `eager-graphed` encoder at the capture-size grid, padded, and `dense-graphed` decoder at padded tiers: the fastest pair measured, with equal transcripts (in this plugin on A40 at 320 ms and 64 rows, median final latency about 416 → 163 ms and p95 789 → 243 ms in one light run; on the in-tree copy, on A100 at 160 ms and 64 streams under overload, encoder graphs with the batch-folded convolution cut regular service time about 52 %, without per-component attribution; the decoder graphs cut median final latency 58 % on A100 with 4 streams at 160 ms and the eager encoder, and 2 to 5 times on A40 with 32 streams at 560 and 1120 ms); bounded by `max_num_seqs`, which the serve command sets | The eager arms: the slowest measured pair, kept as the reference. The compiled `dense-graphed` encoder: lower host time per call, but its serving result was mixed (median response time rose). The `compact-eager` decoder: beaten by `dense-graphed` |
-| Encoder capture sizes | Core's default grid pattern below `max_num_seqs`, plus `max_num_seqs`; a bucket pads to the next size; transcript-equal outside batch-invariant mode, bitwise inside it; exact counts selectable; measured on an A40 at 320 ms: ready 35.5 s at 64 rows and 183.4 s at 512, with the same transcripts as exact counts | Every count from 1 to `max_num_seqs`: bitwise per step, but startup measured 76 s at 64 rows and 1,938 s at 512 on an A40 at 320 ms. Powers of two: 10 graphs at 512, but a 257-row bucket replays 512 rows. A capture cap with split replays or eager above it: bounds memory, but adds replays or an eager serving path per step, and leaves transaction-graph cells above the cap without encoder storage. The grid is arm-independent, so the compiled `dense-graphed` encoder's capture through core's hook (Future roadmap) uses it with fewer compiled shapes |
+| Default segment execution | The compiled `dense-graphed` encoder at the capture-size grid, padded, and the `dense-graphed` decoder at padded tiers. From v0.2.0rc2 the compiled encoder replaces `eager-graphed`: on an A40 at every chunk size from 80 to 1120 ms, transcripts were equal and p95 and p99 latencies no higher beyond run-to-run variation, at the cost of a startup of about 3 minutes, most of it compilation ([evidence](evidence.md#default-encoder-arm-on-an-a40)). The graphed pair was the fastest measured, with equal transcripts (in this plugin on A40 at 320 ms and 64 rows, median final latency about 416 → 163 ms and p95 789 → 243 ms in one light run; on the in-tree copy, on A100 at 160 ms and 64 streams under overload, encoder graphs with the batch-folded convolution cut regular service time about 52 %, without per-component attribution; the decoder graphs cut median final latency 58 % on A100 with 4 streams at 160 ms and the eager encoder, and 2 to 5 times on A40 with 32 streams at 560 and 1120 ms); bounded by `max_num_seqs`, which the serve command sets | The eager arms: the slowest measured pair, kept as the reference. The `eager-graphed` encoder: the default before v0.2.0rc2; no startup compilation, but final p95 and p99 latency higher at every chunk size on the target core, some differences within run-to-run variation (the 160 ms final p99 difference came from a pause in the measuring driver). An earlier serving result for the compiled encoder, on an older core, was mixed (median response time rose). The `compact-eager` decoder: beaten by `dense-graphed` |
+| Encoder capture sizes | Core's default grid pattern below `max_num_seqs`, plus `max_num_seqs`; a bucket pads to the next size; transcript-equal outside batch-invariant mode, bitwise inside it with `eager-graphed` (a compiled-encoder graph equals its compiled frame); exact counts selectable; measured on an A40 at 320 ms: with the `eager-graphed` encoder, ready 35.5 s at 64 rows and 183.4 s at 512, with the same transcripts as exact counts | Every count from 1 to `max_num_seqs`: bitwise per step with `eager-graphed`, but startup measured 76 s at 64 rows and 1,938 s at 512 on an A40 at 320 ms. Powers of two: 10 graphs at 512, but a 257-row bucket replays 512 rows. A capture cap with split replays or eager above it: bounds memory, but adds replays or an eager serving path per step, and leaves transaction-graph cells above the cap without encoder storage. The grid is arm-independent, so the compiled `dense-graphed` encoder's capture through core's hook uses it with fewer compiled shapes |
 | Graph memory that core neither estimates nor measures | Allowed: with the extensible KV cache off and either a fixed budget or the estimate disabled, the budget must leave room, the model logs the uncharged graph memory, and an allocation failure in the serving capture fails startup with the figures; under the extensible KV cache, which measures after the captures, the model logs the graph memory as measured | Refuse the option under a fixed budget: a default-on option would then break every deployment that fixes its budget |
 
 ### Same model, two implementations
@@ -656,8 +663,8 @@ memory than that profiling capture.
 - **M2, core FULL_DECODE_ONLY.** One launch per step. Trigger: the transaction-graph chain
   qualified at a geometry. Shape: the model state reports `UNIFORM_SINGLE_TOKEN_DECODE` with
   capture-capable `prepare_dummy_inputs` and `prepare_attn`.
-- **M3 to M6, toward megakernels.** Fused glue kernels; RNN-T greedy decode as one kernel; the
-  compiled encoder by default; a persistent decoder kernel, then a step megakernel. Trigger for
+- **M3 to M6, toward megakernels.** Fused glue kernels; RNN-T greedy decode as one kernel; a
+  persistent decoder kernel, then a step megakernel. Trigger for
   each: the measured kernel count or device-time share after the step before.
 - **Transaction graphs default-on per geometry.** Trigger: that geometry qualified under tier 5
   and Pete's approval. Shape: a default change under LID light.
