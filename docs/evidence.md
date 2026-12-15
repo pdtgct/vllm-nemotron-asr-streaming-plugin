@@ -1103,7 +1103,8 @@ suite.
   open streams. The Realtime WebSocket's stage 2 record is
   [v0.2.0rc2 on an A40](#v020rc2-on-an-a40).
 - Not met by this record: tier 4 on stage 2 (`bd06e77e05`). Tier 4 was deferred until input-driven
-  streams landed; they have, in the release core, where tier 4 awaits measurement.
+  streams landed; they have, in the release core, where five blocks left tier 4 inconclusive
+  ([Acceptance tiers on v0.2.0rc2 and the release core](#acceptance-tiers-on-v020rc2-and-the-release-core)).
   The record claims no stage 2 latency figure.
 - Build: `pdtgct/vllm` `stage2-build-20261208` @ `bd06e77e05`, precompiled wheel `842f74fa8d`
   (cu132); plugin `feat/core-graphs-20261123` @ `5f1ca15`; frontend `v0.4.0b4` (runtime
@@ -1469,9 +1470,12 @@ Owed lists the records due on the release core now. These records wait on a trig
 - **Tier 4 (mixed load).** On the release core at 320 ms, five blocks gave a pooled p95 ratio of
   1.057 with an upper bound of 1.069, but the rule needs ten. Trigger: a tier 4 round of at least
   ten blocks on the release core. Shape: one tier 4 entry per transaction-graph setting at 320 ms.
-- **Stage 2 routes without a record.** gRPC `Recognize` through `transcribe_file`, the frontend's
-  file route, mixed concurrent traffic and shutdown with open streams have no stage 2 record (the Riva Realtime WebSocket has one from
-  [v0.2.0rc2 on an A40](#v020rc2-on-an-a40)). Trigger: a stage
+- **Stage 2 routes without a record.** gRPC `Recognize` through `transcribe_file` and shutdown with
+  open streams have no stage 2 record (the Riva Realtime WebSocket has one from
+  [v0.2.0rc2 on an A40](#v020rc2-on-an-a40), and the frontend's file route and mixed concurrent
+  traffic one from
+  [Acceptance tiers on v0.2.0rc2 and the release core](#acceptance-tiers-on-v020rc2-and-the-release-core)).
+  Trigger: a stage
   2 round that covers them. Shape: an entry for that round on a recorded stage 2 commit.
 - **Stage 2 records beyond 320 ms.** The historical stage 2 qualification round ran at 320 ms; the
   v0.2.0rc2 round ran probes at 160 ms only. Trigger: a deployment serves

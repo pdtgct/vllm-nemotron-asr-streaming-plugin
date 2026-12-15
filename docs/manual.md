@@ -75,9 +75,10 @@ same model serves:
   refuses every file on every core ([Limits](#limits-and-the-support-boundary)).
 
 A frontend's streaming routes use the session factory (Riva gRPC `StreamingRecognize` uses it).
-Tier 1 (CPU) qualified it for v0.2.0rc1 with v0.5.0rc1 and is not rerun for v0.2.0rc2; one A40
-round ran v0.2.0rc2's code with v0.5.0rc1 ([evidence](evidence.md#v020rc2-on-an-a40)); the A40
-stage 2 round of 2026-12-08 is historical.
+Tier 1 (CPU) qualified it for v0.2.0rc1 with v0.5.0rc1 and passed again for v0.2.0rc2 on the
+release core; two A40 rounds ran v0.2.0rc2 with v0.5.0rc1
+([evidence](evidence.md#v020rc2-on-an-a40); [evidence](evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)); the A40 stage 2 round of 2026-12-08
+is historical.
 [The session factory](#the-session-factory) states the coverage.
 
 The distribution `vllm-nemotron-asr-streaming` (import package `vllm_nemotron_asr_streaming`) has
@@ -137,9 +138,9 @@ Stage 1 carries neither vllm#67144 nor #67151. The model refuses core's transcri
 every core, so their limits do not apply to this release
 ([Limits](#limits-and-the-support-boundary)). Stage 1 changes no compiled code, so it installs over vLLM's precompiled wheel of its upstream base. Stage 2 installs over the same wheel
 (`842f74fa8d`, `cu132`) and carries neither vllm#67144 nor #67151. The frontend's streaming routes
-use the session factory. Tier 1 (CPU) qualified it for v0.2.0rc1 with v0.5.0rc1 and is not rerun
-for v0.2.0rc2; one A40 round ran v0.2.0rc2's code with v0.5.0rc1; the A40 stage 2 round of
-2026-12-08 is historical ([The session factory](#the-session-factory)).
+use the session factory. Tier 1 (CPU) qualified it for v0.2.0rc1 with v0.5.0rc1 and passed again
+for v0.2.0rc2 on the release core; two A40 rounds ran v0.2.0rc2 with v0.5.0rc1; the A40 stage 2
+round of 2026-12-08 is historical ([The session factory](#the-session-factory)).
 
 ### The session factory
 
@@ -345,7 +346,8 @@ different transcripts for the same audio. On the target core (historical), tier 
 five lookaheads ([evidence](evidence.md#tier-2-on-the-target-core)); the earlier state-pool
 measurement covered only 320 ms. On the release core, the v0.2.0rc2 round's frontend probes and
 transaction-graph comparison ran at 160 ms only; its label comparisons against NeMo ran at all
-five lookaheads, and its paced latency at 160 and 560 ms.
+five lookaheads, and its paced latency at 160 and 560 ms. The later tiers round ran tier 2's
+serving checks at 80, 160 and 320 ms and transaction graphs at 80 and 160 ms ([evidence](evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)).
 
 ### Sizing `--max-model-len`
 
@@ -818,7 +820,7 @@ each capture took about 70 to 74 s. If startup exceeds `VLLM_ENGINE_READY_TIMEOU
 - Native burst is refused on the state layer, with or without transaction graphs.
 - Segment arms other than a graphed encoder (`dense-graphed` or `eager-graphed`) and the
   `dense-graphed` decoder are refused. The compiled `dense-graphed` encoder with transaction graphs
-  is measured at 160 ms only; at 80 ms the measured arm is `eager-graphed`.
+  is measured at 80 and 160 ms ([evidence](evidence.md#v020rc2-on-an-a40); [evidence](evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)).
 - On a core whose `ModelState` lacks the state-group layout accessor `state_group_layouts`, the
   option is refused.
 - No frontend serving with the option is qualified: the stage 2 round ran with the option off.
@@ -1389,7 +1391,3 @@ Each item names a limit this manual states, the trigger that lifts it and what c
   inverse text normalisation is put in scope after v0.2.0rc2. Change: the stack applies NeMo text
   processing to each final's text when the field asks for it, with a rule that maps word strings
   and times to the normalised text, and Transcript differences from the Speech NIM drops the item.
-- **Transaction graphs with the compiled encoder at 80 ms.** The `dense-graphed` encoder with
-  transaction graphs is measured at 160 ms only. Trigger: an A40 run at 80 ms (lookahead 0) with
-  the card's arms, transcripts against the same server without transaction graphs and a latency
-  check. Change: Transaction graphs drops the `eager-graphed` override for 80 ms and cites that run.

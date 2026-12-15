@@ -644,9 +644,11 @@ endpoint) need stage 2.
    served comparison at 80 and 160 ms, with their other clauses at their own qualification; and
    transcript checks with graphs on at 560 and 1120 ms.
 
-The port of this design onto input-driven streams has no tier record. The v0.2.0rc2 round served
-31 paced sessions on one A40 at 160 ms outside any tier; qualification at 32, 64 and 512 streams
-remains outstanding.
+On input-driven streams (the release core), tier 1 is met, tier 2's serving checks passed at 80,
+160 and 320 ms, tier 3 is not met at 320 ms, tier 4 at 320 ms is inconclusive with five of the ten
+blocks its rule needs, and tier 5's served comparison passed at 80 and 160 ms at 32 and 64
+sessions (`docs/evidence.md`, "Acceptance tiers on v0.2.0rc2 and the release core"); qualification
+at 512 streams remains outstanding.
 
 Falsification signals: any whole-file transcript that differs from streaming under matched
 conditions; any session factory session or core transcription request reported complete without

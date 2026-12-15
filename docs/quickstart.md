@@ -28,7 +28,8 @@ On the target core, tier 2's serving checks passed for this page's serve command
 size with `--max-num-seqs 64` on one A40 at FP32
 ([evidence](evidence.md#second-round-split-limit-and-plain-default)), with the `eager-graphed`
 encoder (the default before v0.2.0rc2) and chunked prefill on; this install selects the
-`dense-graphed` encoder, and the release configuration has had no acceptance-tier run. Those runs, and every record in the evidence
+`dense-graphed` encoder, whose release-core records are
+[Acceptance tiers on v0.2.0rc2 and the release core](evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core). Those runs, and every record in the evidence
 document that names the target core, were measured on the earlier stage 1 build `9503e3b878` with
 earlier development revisions of the plugin (the split-limit round, for example, ran `4dbbc2c`), not on the release build; each record in the
 [evidence document](evidence.md) names its own plugin revision, and none of these GPU measurements ran

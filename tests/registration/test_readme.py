@@ -100,9 +100,18 @@ STALE_CLAIMS: dict[str, tuple[str, str | None]] = {
         r"|no GPU round of the acceptance tiers has run",
         None,
     ),
-    "tier 1 not rerun for rc2": (r"tier 1 is not rerun for v0\.2\.0rc2", None),
+    "tier 1 not rerun for rc2": (
+        r"(?:tier 1 is|and is) not rerun\s+for v0\.2\.0rc2|not rerun for v0\.2\.0rc2",
+        None,
+    ),
     "transaction graphs unmeasured at 80 ms": (
-        r"not yet at 80 ms|`dense-graphed` encoder with transaction graphs is not yet measured",
+        r"not yet at 80 ms|`dense-graphed` encoder with transaction graphs is not yet measured"
+        r"|transaction graphs\s+is measured at 160 ms only|transaction graphs is measured at 160 ms only",
+        None,
+    ),
+    "no tier record on input-driven streams": (
+        r"onto input-driven streams has no tier record|had no acceptance-tier run"
+        r"|tier 4 awaits measurement",
         None,
     ),
 }
@@ -1259,6 +1268,7 @@ STALE_DOCUMENTS = (
     "docs/manual.md",
     "docs/evidence.md",
     "docs/compatibility.md",
+    "docs/high-level-design.md",
 )
 
 
@@ -1293,6 +1303,9 @@ STALE_MUTATIONS = {
     "tier 1 not rerun for rc2": "Tier 1 is not rerun for v0.2.0rc2.",
     "transaction graphs unmeasured at 80 ms": (
         "Transaction graphs are measured at 160 ms and not yet at 80 ms."
+    ),
+    "no tier record on input-driven streams": (
+        "The release configuration had no acceptance-tier run."
     ),
 }
 
