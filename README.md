@@ -57,7 +57,9 @@ installs over the same precompiled wheel. The previous release, v0.1.0b2, paired
 v0.4.0b3 and ran on the state-pool build. The stage 1 and stage 2 builds below are the earlier
 builds that most recorded measurements ran on; the evidence document marks each record with its
 build. One A40 round ran v0.2.0rc2's code on the release core
-([evidence](docs/evidence.md#v020rc2-on-an-a40)); the acceptance tiers are not yet rerun there.
+([evidence](docs/evidence.md#v020rc2-on-an-a40)), and a later A40 round ran the acceptance tiers there:
+tier 1 is achieved, tiers 2 and 5 are partly achieved, tier 3 is not met and tier 4 is
+inconclusive ([evidence](docs/evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)).
 Earlier pre-release plugin builds also ran on it: `5b582ed` for the default encoder arm
 ([evidence](docs/evidence.md#default-encoder-arm-on-an-a40)) and the cuDNN precision round
 ([evidence](docs/evidence.md#cudnn-fp32-precision-and-repeatability-on-an-a40)), and `83a24c9` for the
@@ -85,9 +87,11 @@ The session factory, through which a frontend serves streams, runs each session 
 is paired with `vllm-riva-frontend` v0.5.0rc1 (`6cd0a5c`), the current compatibility pin. Tier 1,
 the CPU run of the frontend's seam conformance suite, qualified the factory for plugin v0.2.0rc1
 with that frontend
-([evidence](docs/evidence.md#tier-1-on-plugin-v020rc1-with-frontend-v050rc1)). Tier 1 is not
-rerun for v0.2.0rc2, and no acceptance tier has run on the release core. One A40 round ran
-v0.2.0rc2's code with v0.5.0rc1 ([evidence](docs/evidence.md#v020rc2-on-an-a40)). The
+([evidence](docs/evidence.md#tier-1-on-plugin-v020rc1-with-frontend-v050rc1)), and tier 1 passed
+again for v0.2.0rc2 with that frontend on the release core, with nothing skipped
+([evidence](docs/evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)). Two A40 rounds ran v0.2.0rc2 with v0.5.0rc1: the first replayed the NIM probes
+([evidence](docs/evidence.md#v020rc2-on-an-a40)), the second ran the GPU tiers
+([evidence](docs/evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)). The
 qualification before these, a tier 1 run against v0.4.0b4 and an A40 stage 2 round, both of
 2026-12-08, for plugin `5f1ca15` on the stage 2 build, is historical, as are its GPU rounds
 ([evidence](docs/evidence.md#tier-1-and-the-stage-2-recognize-round-on-plugin-5f1ca15)).
@@ -97,9 +101,10 @@ factory, and gRPC `Recognize`, which then ran through the frontend's file path t
 transcription service. `Recognize` now runs through the session factory's `transcribe_file`. The
 v0.2.0rc2 round replayed the Speech NIM 1.5.1 probes over gRPC `StreamingRecognize` (143 runs) and
 the Riva Realtime WebSocket (155 runs) at 160 ms, each run ending OK
-([evidence](docs/evidence.md#v020rc2-on-an-a40)). gRPC `Recognize` through `transcribe_file`, the
-frontend's file route, mixed concurrent traffic and shutdown with open streams have no stage 2
-record.
+([evidence](docs/evidence.md#v020rc2-on-an-a40)). The tiers round exercised the frontend's file route
+and mixed concurrent traffic (streams beside a file request) at 320 ms
+([evidence](docs/evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)). gRPC `Recognize` through `transcribe_file` and shutdown with open streams have
+no stage 2 record.
 
 The [user manual](docs/manual.md#builds-and-compatibility) gives the stage 1 and stage 2 commits and how to
 install them.
@@ -149,9 +154,11 @@ vllm serve nvidia/nemotron-3.5-asr-streaming-0.6b \
   not a default: it runs the model's own capture path, and the
   [user manual's Serving configurations](docs/manual.md#serving-configurations) says how to select
   it.
-- No acceptance tier has run on the release core, where this command runs the compiled
-  `dense-graphed` encoder with chunked prefill off; the v0.2.0rc2 round ran its engine arguments at
-  160 ms ([evidence](docs/evidence.md#v020rc2-on-an-a40)). The tier records are historical, from
+- On the release core, where this command runs the compiled `dense-graphed` encoder with chunked
+  prefill off, tier 2's serving checks passed at 80, 160 and 320 ms, and tier 4 (mixed load) at
+  320 ms is inconclusive with five of the ten blocks its rule needs
+  ([evidence](docs/evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)); the v0.2.0rc2 round ran its engine arguments at 160 ms
+  ([evidence](docs/evidence.md#v020rc2-on-an-a40)). The other tier records are historical, from
   the target core (stage 1, `pdtgct/vllm` @ `9503e3b878`) with earlier plugin revisions, the
   `eager-graphed` encoder (the default before v0.2.0rc2) and chunked prefill on, which the release
   core refuses: tier 2's serving checks passed for this command (plugin `4dbbc2c`) at 80, 160, 320,
@@ -200,26 +207,32 @@ vllm serve nvidia/nemotron-3.5-asr-streaming-0.6b \
   server without them at 32 and 64 sessions, with no fallback
   ([evidence](docs/evidence.md#the-transaction-graph-option-under-the-plain-serve-command)). Those
   runs used the `eager-graphed` encoder. With the default compiled encoder, transaction graphs are
-  measured at 160 ms ([evidence](docs/evidence.md#v020rc2-on-an-a40)) and not yet at 80 ms. The
+  measured at 160 ms ([evidence](docs/evidence.md#v020rc2-on-an-a40)) and at 80 ms, where their
+  served transcripts equalled those without them at 32 and 64 sessions ([evidence](docs/evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)). The
   [manual's Transaction graphs section](docs/manual.md#transaction-graphs-opt-in) gives their serve
   command and limits.
 
 ## Expected performance
 
-No acceptance tier has run on the release core. Historically, on the target core, tier 2 was met
+On the release core, under the serve command above, tier 2's serving checks passed at 80, 160 and
+320 ms, and tier 4 (mixed load) at 320 ms is inconclusive with five of the ten blocks its rule needs
+([evidence](docs/evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)). With 32 paced `/v1/realtime` sessions at 320 ms on one
+A40, final latency p50 was 79.0 to 83.4 ms and p95 104.9 to 108.8 ms over five passes, and TTFS p95
+1,087.2 to 1,101.7 ms; one whole-file request in flight through the frontend raised the pooled p95
+final latency by a factor of 1.057 (upper bound 1.069) ([evidence](docs/evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)). Historically, on the target core, tier 2 was met
 at every chunk size for `--enforce-eager` and the hook configuration with chunked prefill off
 ([evidence](docs/evidence.md#tier-2-on-the-target-core)), and for the serve command above with
 chunked prefill on and the `eager-graphed` encoder, tier 2's serving checks passed at every chunk
 size at `--max-num-seqs 64`
-([evidence](docs/evidence.md#second-round-split-limit-and-plain-default)). No latency tier is met
-for any configuration. The v0.2.0rc2 round measured paced latency on the release core at 160 ms
-outside any tier ([evidence](docs/evidence.md#v020rc2-on-an-a40)).
+([evidence](docs/evidence.md#second-round-split-limit-and-plain-default)). The v0.2.0rc2 round
+measured paced latency on the release core at 160 ms outside any tier
+([evidence](docs/evidence.md#v020rc2-on-an-a40)).
 All figures below come from one serving run of the previous release, `v0.1.0b2`, on the earlier state-pool build (`hook-build-20261114b`, which carried
 the state pool and stream admission of vllm#67374 and #67375), on one NVIDIA A40 at FP32, at
 320 ms, in the hook configuration with `--max-num-seqs 64` and the default segment arms, with
 chunked prefill on, which that build's core turned on for the model
 ([evidence](docs/evidence.md#tier-2-on-the-state-pool-build)). They are a historical record for this
-plugin until tier 4 is met on the release core. Other GPUs and other lookaheads are unmeasured;
+plugin; the release-core figures above are newer for latency at 320 ms. Other GPUs are unmeasured;
 the v0.2.0rc2 round measured frontend traffic on the release core at 160 ms
 ([evidence](docs/evidence.md#v020rc2-on-an-a40)).
 
@@ -250,19 +263,25 @@ the v0.2.0rc2 round measured frontend traffic on the release core at 160 ms
   ready in 183 to 192 s against 15 to 23 s for `eager-graphed`
   ([evidence](docs/evidence.md#default-encoder-arm-on-an-a40)).
 - Mixed load: a file decodes one unit per engine step, and its steps can raise the final latency
-  of concurrent streams on the same server; on the release core this is not yet measured. On the
+  of concurrent streams on the same server. On the release core at 320 ms, one 304.5 s file in
+  flight through the frontend's file route raised the p95 final latency of 32 paced streams by a
+  factor of 1.045 to 1.085 per block; tier 4 is inconclusive, with five of the ten blocks its rule
+  needs ([evidence](docs/evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)). Other chunk sizes are
+  unmeasured. On the
   target core (historical, core's file route) at 320 ms, with chunked prefill off, one 304.5 s file
   in flight changed the p95 final latency of 32 paced streams by a factor of 1.02 to 1.11 per
   block; tier 4 (mixed load) was not met
   ([evidence](docs/evidence.md#tier-4-at-320-ms-on-the-target-core)). On an earlier build, one
   293 s file in flight raised the p95 final latency of eight streams from 0.55 s to 3.64 s
-  ([evidence](docs/evidence.md#historical-entries)). Until tier 4 is met, serve file traffic from a
-  separate server, or keep files short.
+  ([evidence](docs/evidence.md#historical-entries)).
 - Transaction graphs, at 80 or 160 ms, are opt-in. They did not meet tier 5 on the state-pool
   build. On the target core (historical), 32 served sessions with the option on gave transcripts
-  equal to the option off at 80 and at 160 ms. On the release core, the v0.2.0rc2 round compared
-  them at 160 ms ([evidence](docs/evidence.md#v020rc2-on-an-a40)); tier 5 has not been run there
-  ([evidence](docs/evidence.md#runner-mode-matrix-on-the-target-core)).
+  equal to the option off at 80 and at 160 ms. On the release core, under the serve command with
+  the compiled encoder, their transcripts equalled the option off at 80 and 160 ms over 32 and 64
+  sessions, and final latency p50 at 32 sessions was 75.2 against 113.3 ms at 80 ms and 58.2
+  against 86.7 ms at 160 ms. That is tier 5's served comparison at those chunk sizes, with
+  batch-invariant mode off; tier 5's other clauses and the batch-invariant mode were not run
+  ([evidence](docs/evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)).
 
 ## Documentation
 
@@ -321,17 +340,22 @@ expected to fail.
 The [high-level design's Future roadmap](docs/high-level-design.md#future-roadmap) gives the
 deferred items it carries with their trigger and shape. The items that change this README:
 
-- **Measured figures on the release core.** Expected performance cites only the state-pool build.
-  Trigger: tiers 4 and 5 met on the release core. Shape: Expected performance cites those
-  records.
-- **Stage 2 routes without a record.** gRPC `Recognize` through `transcribe_file`, the frontend's
-  file route, mixed concurrent traffic and shutdown with open streams have no stage 2 record (the
-  Riva Realtime WebSocket has one from the v0.2.0rc2 round). Trigger: a stage
-  2 round that covers them. Shape: the evidence records the round, and What you can serve cites it.
-- **Tier 4 on the release core.** D4 (input-driven streams) has landed in the release core, and
-  tier 4 (mixed load) awaits measurement there. The historical stage 2 qualification ran at
-  320 ms; the v0.2.0rc2 round ran probes at 160 ms. Trigger: a tier 4 round on the release core.
-  Shape: the evidence records it, and What you can serve cites it.
+- **Measured figures with transaction graphs.** Expected performance cites release-core latency
+  without transaction graphs and their served comparison. Trigger: tier 5 met on the release core.
+  Shape: Expected performance cites that record.
+- **Stage 2 routes without a record.** gRPC `Recognize` through `transcribe_file` and shutdown with
+  open streams have no stage 2 record (the Riva Realtime WebSocket has one from the v0.2.0rc2
+  round, and the frontend's file route and mixed concurrent traffic one from the tiers round).
+  Trigger: a stage 2 round that covers them. Shape: the evidence records the round, and What you
+  can serve cites it.
+- **Tier 4 on the release core.** Five blocks at 320 ms gave a pooled p95 ratio of 1.057 (upper
+  bound 1.069), and the rule needs ten. Trigger: a tier 4 round of at least ten blocks. Shape: the
+  evidence records it, and Expected performance cites it.
+- **Tier 3 on the release core.** The frontend file route's transcripts differ from the streamed
+  transcripts on three of eight clips, in whitespace and punctuation at utterance boundaries.
+  Trigger: a change to how `transcribe_file` joins finals, or a tier 3 rule that compares against
+  the frontend's streaming transcript. Shape: the evidence records a tier 3 round, and What you
+  can serve cites it.
 - **`register()` refuses stage 1 and stage 2 cores by name.** Trigger: the next plugin release.
   Shape: a check in `engine_flags.CORE_CHECK_DEPENDENCIES` for `persistent_state_stream_mode`,
   with a test.

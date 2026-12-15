@@ -8,14 +8,22 @@ shortest path to a running server, use the [quick start](quickstart.md). The mea
 cites were taken on the builds named where each is cited: mostly earlier builds, the stage 1 build,
 RFC 1's state layer (`pdtgct/vllm` at `9503e3b878`, called the target core below), the stage 2
 build `bd06e77e05` and the state-pool build. One A40 round ran v0.2.0rc2's code on the release core
-([evidence](evidence.md#v020rc2-on-an-a40)); the acceptance tiers are not yet rerun there.
+([evidence](evidence.md#v020rc2-on-an-a40)), and a later A40 round ran the acceptance tiers there:
+tier 1 is achieved, tiers 2 and 5 are partly achieved, tier 3 is not met and tier 4 is
+inconclusive ([evidence](evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)).
 Earlier pre-release plugin builds also ran on it: `5b582ed` for the default encoder arm
 ([evidence](evidence.md#default-encoder-arm-on-an-a40)) and the cuDNN precision round
 ([evidence](evidence.md#cudnn-fp32-precision-and-repeatability-on-an-a40)), and `83a24c9` for the
 IEEE FP32 label and confidence comparison
 ([evidence](evidence.md#labels-against-nemos-cache-aware-inference-pipeline)).
 
-No acceptance tier has run on the release core. The tier records below are historical: they ran on
+On the release core, for v0.2.0rc2 with frontend v0.5.0rc1, tier 1 is achieved. Under the
+README's serve command, tier 2's serving checks passed at 80, 160 and 320 ms (560 and 1120 ms and
+the synchronous runs were not run); tier 3 is not met at 320 ms (the frontend file route's
+transcripts differ from the streamed ones in whitespace and punctuation at utterance boundaries
+on three of eight clips); tier 4 (mixed load) at 320 ms is inconclusive, with five of the ten
+blocks its rule needs; and tier 5's served comparison passed at 80 and 160 ms with batch-invariant
+mode off ([evidence](evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)). The other tier records below are historical: they ran on
 the target core, stage 1 (`9503e3b878`), which v0.2.0rc2 does not support, with earlier plugin
 revisions. There, tier 2 (the installed-engine cycle) was met at all five chunk sizes for
 `--enforce-eager` and the hook configuration, both with `--no-async-scheduling` and chunked prefill
@@ -30,12 +38,12 @@ equal to `--enforce-eager --no-async-scheduling` at every chunk size, and under 
 session's transcript did not depend on how many sessions shared its batches
 ([evidence](evidence.md#runner-mode-matrix-on-the-target-core)). These tier results were measured
 with the `eager-graphed` encoder. The compiled default's transcripts equalled `eager-graphed`'s at
-every chunk size with cuDNN in IEEE FP32 on pre-release plugin `5b582ed`; under PyTorch's TF32 default, which v0.2.0rc2 serves, the two arms were compared at 160 ms only, with label sequences equal on 400 of 400 streams ([evidence](evidence.md#default-encoder-arm-on-an-a40)). The tiers are not
-yet rerun. The previous release, `v0.1.0b2`, ran
+every chunk size with cuDNN in IEEE FP32 on pre-release plugin `5b582ed`; under PyTorch's TF32 default, which v0.2.0rc2 serves, the two arms were compared at 160 ms only, with label sequences equal on 400 of 400 streams ([evidence](evidence.md#default-encoder-arm-on-an-a40)). With the compiled
+default, the tiers ran on the release core as summarized above
+([evidence](evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)). The previous release, `v0.1.0b2`, ran
 on the earlier state-pool build (`hook-build-20261114b`), where it partly met tier 2 (the installed-engine
 cycle) at 320 ms in the hook configuration and did not meet tier 5 (transaction graphs), on one
-NVIDIA A40 at FP32. Those runs are a historical record for this plugin until they are repeated on
-the release core. The [evidence document](evidence.md) defines the tiers and lists the revisions of
+NVIDIA A40 at FP32. Those runs are a historical record for this plugin. The [evidence document](evidence.md) defines the tiers and lists the revisions of
 each run. A command in this manual has been run as written only if the evidence document records
 it.
 
@@ -67,9 +75,10 @@ same model serves:
   refuses every file on every core ([Limits](#limits-and-the-support-boundary)).
 
 A frontend's streaming routes use the session factory (Riva gRPC `StreamingRecognize` uses it).
-Tier 1 (CPU) qualified it for v0.2.0rc1 with v0.5.0rc1 and is not rerun for v0.2.0rc2; one A40
-round ran v0.2.0rc2's code with v0.5.0rc1 ([evidence](evidence.md#v020rc2-on-an-a40)); the A40
-stage 2 round of 2026-12-08 is historical.
+Tier 1 (CPU) qualified it for v0.2.0rc1 with v0.5.0rc1 and passed again for v0.2.0rc2 on the
+release core; two A40 rounds ran v0.2.0rc2 with v0.5.0rc1
+([evidence](evidence.md#v020rc2-on-an-a40); [evidence](evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)); the A40 stage 2 round of 2026-12-08
+is historical.
 [The session factory](#the-session-factory) states the coverage.
 
 The distribution `vllm-nemotron-asr-streaming` (import package `vllm_nemotron_asr_streaming`) has
@@ -129,9 +138,9 @@ Stage 1 carries neither vllm#67144 nor #67151. The model refuses core's transcri
 every core, so their limits do not apply to this release
 ([Limits](#limits-and-the-support-boundary)). Stage 1 changes no compiled code, so it installs over vLLM's precompiled wheel of its upstream base. Stage 2 installs over the same wheel
 (`842f74fa8d`, `cu132`) and carries neither vllm#67144 nor #67151. The frontend's streaming routes
-use the session factory. Tier 1 (CPU) qualified it for v0.2.0rc1 with v0.5.0rc1 and is not rerun
-for v0.2.0rc2; one A40 round ran v0.2.0rc2's code with v0.5.0rc1; the A40 stage 2 round of
-2026-12-08 is historical ([The session factory](#the-session-factory)).
+use the session factory. Tier 1 (CPU) qualified it for v0.2.0rc1 with v0.5.0rc1 and passed again
+for v0.2.0rc2 on the release core; two A40 rounds ran v0.2.0rc2 with v0.5.0rc1; the A40 stage 2
+round of 2026-12-08 is historical ([The session factory](#the-session-factory)).
 
 ### The session factory
 
@@ -149,9 +158,10 @@ the session design (the factory determines retirement from how the generation ta
 does not establish retirement records a cleanup fault and closes admission) and states the utterance
 finals protocol. It is the current compatibility pin (`6cd0a5c`). The factory is qualified for the
 pair `v0.2.0rc1` with `v0.5.0rc1` by tier 1 on CPU, with nothing skipped
-([evidence](evidence.md#tier-1-on-plugin-v020rc1-with-frontend-v050rc1)); tier 1 is not rerun for
-v0.2.0rc2, and no GPU round of the acceptance tiers has run the pair. One A40 round ran
-v0.2.0rc2's code with `v0.5.0rc1` ([evidence](evidence.md#v020rc2-on-an-a40)). The historical
+([evidence](evidence.md#tier-1-on-plugin-v020rc1-with-frontend-v050rc1)), and tier 1 passed again
+for v0.2.0rc2 with `v0.5.0rc1` on the release core, with nothing skipped ([evidence](evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)). Two A40
+rounds ran v0.2.0rc2 with `v0.5.0rc1`: one replayed the NIM probes
+([evidence](evidence.md#v020rc2-on-an-a40)), the other ran the GPU tiers ([evidence](evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)). The historical
 qualification record is a tier 1 run against v0.4.0b4 and an A40 stage 2 round, both of
 2026-12-08, for plugin `5f1ca15`
 ([evidence](evidence.md#tier-1-and-the-stage-2-recognize-round-on-plugin-5f1ca15);
@@ -162,9 +172,9 @@ factory's `transcribe_file` ([Limits](#limits-and-the-support-boundary)). The hi
 exercised gRPC `Recognize` and `StreamingRecognize` only. The v0.2.0rc2 round on an A40 replayed
 the Speech NIM 1.5.1 probes over gRPC `StreamingRecognize` (143 runs) and the Riva Realtime
 WebSocket (155 runs) at 160 ms, every run ending OK, response structure passing on each, and the
-two routes agreeing on 140 of 140 ([evidence](evidence.md#v020rc2-on-an-a40)). gRPC `Recognize`
-through `transcribe_file`, the frontend's file route, mixed concurrent traffic and shutdown with
-open streams have no stage 2 record.
+two routes agreeing on 140 of 140 ([evidence](evidence.md#v020rc2-on-an-a40)). The tiers round
+exercised the frontend's file route and mixed concurrent traffic at 320 ms ([evidence](evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)). gRPC
+`Recognize` through `transcribe_file` and shutdown with open streams have no stage 2 record.
 
 The factory's `open` takes a locale only. The plugin and the frontend are released and qualified
 as a pair, because their protocol has no version negotiation
@@ -235,9 +245,10 @@ vllm serve nvidia/nemotron-3.5-asr-streaming-0.6b \
     --max-model-len 77000
 ```
 
-The command sets no runner flag and no scheduling flag. No acceptance tier has run for it on the
-release core, where chunked prefill is off and the encoder is the compiled `dense-graphed`; the
-v0.2.0rc2 round ran its engine arguments at 160 ms
+The command sets no runner flag and no scheduling flag. On the release core, where chunked prefill
+is off and the encoder is the compiled `dense-graphed`, tier 2's serving checks passed for it at
+80, 160 and 320 ms, and tier 4 at 320 ms is inconclusive with five of the ten blocks its rule needs
+([evidence](evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)); the v0.2.0rc2 round ran its engine arguments at 160 ms
 ([evidence](evidence.md#v020rc2-on-an-a40)). On the target core (stage 1, `9503e3b878`, historical),
 tier 2's serving checks passed for it on one A40 at FP32 at every chunk size at
 `--max-num-seqs 64`, with chunked prefill on and the `eager-graphed` encoder: every final
@@ -249,8 +260,9 @@ before the plugin declared chunked-prefill support
 off, with `--enforce-eager --no-async-scheduling` added to the command, gave the same transcripts and
 finish reasons for 200 streams and for a 304.5 s and a 589.6 s file
 ([evidence](evidence.md#chunked-prefill-on-and-off-on-the-target-core)); see
-[Chunked prefill and the token budget](#chunked-prefill-and-the-token-budget). No latency tier is met
-for this command. The v0.2.0rc2 round measured its paced latency at 160 ms outside any tier
+[Chunked prefill and the token budget](#chunked-prefill-and-the-token-budget). No latency tier is
+met for this command: tier 4 (mixed load) at 320 ms on the release core is inconclusive with five
+of the ten blocks its rule needs ([evidence](evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)). The v0.2.0rc2 round measured its paced latency at 160 ms outside any tier
 ([evidence](evidence.md#v020rc2-on-an-a40)).
 
 `--config-format nemotron_asr_streaming` and `--tokenizer-mode nemotron_asr_streaming` are required.
@@ -271,8 +283,9 @@ a step sets a host flag and reaches core through `take_failed_requests`, with no
 (historical), asynchronous scheduling with no runner flag or with `--enforce-eager` gave served
 transcripts equal to `--enforce-eager --no-async-scheduling` at every chunk size
 ([evidence](evidence.md#runner-mode-matrix-on-the-target-core)). The serve command leaves the option
-unset, which means asynchronous scheduling on the release core, as the v0.2.0rc2 round ran it; no latency tier has been met with
-asynchronous scheduling. Add `--no-async-scheduling` to run synchronously, as the reference
+unset, which means asynchronous scheduling on the release core, as the v0.2.0rc2 round ran it; no latency tier has
+been met with asynchronous scheduling (tier 4 at 320 ms on the release core is inconclusive,
+[evidence](evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)). Add `--no-async-scheduling` to run synchronously, as the reference
 configuration does. With transaction graphs on, asynchronous scheduling gave served transcripts
 equal to the same server's with them off at 80 and 160 ms
 ([Transaction graphs](#transaction-graphs-opt-in)).
@@ -289,7 +302,7 @@ that:
 | Graph memory charged by | core's graph-memory estimate | the profiled budget |
 | Transaction graphs | accepted (opt-in) | refused |
 | Eager arms | refused (no graph to capture) | accepted |
-| Measured | historical, on the target core, with the `eager-graphed` encoder (the default before v0.2.0rc2): tier 2 met at every chunk size with `--max-num-seqs 64`, and transcripts equal `--enforce-eager`'s; on the release core, the v0.2.0rc2 round at 160 ms, outside any tier | historical, on the target core: tier 2 met at every chunk size with `--max-num-seqs 64` |
+| Measured | historical, on the target core, with the `eager-graphed` encoder (the default before v0.2.0rc2): tier 2 met at every chunk size with `--max-num-seqs 64`, and transcripts equal `--enforce-eager`'s; on the release core, the v0.2.0rc2 round at 160 ms, outside any tier, and the tiers round's serving checks at 80, 160 and 320 ms (tier 2 partly achieved; [evidence](evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)) | historical, on the target core: tier 2 met at every chunk size with `--max-num-seqs 64` |
 
 The hook configuration requires at least one graph that the hook captures: a graphed encoder
 (`eager-graphed` or the compiled `dense-graphed`), the `dense-graphed` decoder or transaction
@@ -333,7 +346,8 @@ different transcripts for the same audio. On the target core (historical), tier 
 five lookaheads ([evidence](evidence.md#tier-2-on-the-target-core)); the earlier state-pool
 measurement covered only 320 ms. On the release core, the v0.2.0rc2 round's frontend probes and
 transaction-graph comparison ran at 160 ms only; its label comparisons against NeMo ran at all
-five lookaheads, and its paced latency at 160 and 560 ms.
+five lookaheads, and its paced latency at 160 and 560 ms. The later tiers round ran tier 2's
+serving checks at 80, 160 and 320 ms and transaction graphs at 80 and 160 ms ([evidence](evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)).
 
 ### Sizing `--max-model-len`
 
@@ -575,7 +589,8 @@ leave room for. Its transcripts equalled `eager-graphed`'s at every chunk size f
 and its p95 and p99 latencies were no higher beyond run-to-run variation, measured with cuDNN in IEEE FP32 on pre-release plugin `5b582ed`; under PyTorch's TF32 default, which v0.2.0rc2 serves, the two arms were compared at 160 ms only, with label sequences equal on 400 of 400 streams and
 `dense-graphed` latency lower at every percentile ([evidence](evidence.md#default-encoder-arm-on-an-a40)). The difference, about 190 s of startup
 against about 20 s, is the expected compile time. Transaction graphs accept it; that pairing is
-measured at 160 ms ([evidence](evidence.md#v020rc2-on-an-a40)) and not yet at 80 ms.
+measured at 160 ms ([evidence](evidence.md#v020rc2-on-an-a40)) and at 80 ms
+([evidence](evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)).
 
 `chunk_bucket_graph_populations` is retired: a non-empty value is refused, naming transaction
 graphs ([Transaction graphs (opt-in)](#transaction-graphs-opt-in)) as the replacement.
@@ -670,9 +685,13 @@ card's segment arms, the compiled `dense-graphed` encoder and the `dense-graphed
 default encoder capture sizes ([Encoder capture sizes](#encoder-capture-sizes)) and native burst
 off. `--max-model-len 78773` sized a 600 s file at 160 ms under the historical file route; on the
 release core it does not bound a file's length ([Sizing `--max-model-len`](#sizing---max-model-len)).
-For 80 ms, set `num_lookahead_tokens` to 0, and add `"encoder_execution_arm": "eager-graphed"`
-to `--hf-overrides`: that is the arm measured with transaction graphs at 80 ms, and the
-`dense-graphed` encoder with transaction graphs is not yet measured there.
+For 80 ms, set `num_lookahead_tokens` to 0 and `--max-model-len` to 82513. With the card's
+`dense-graphed` encoder and chunked prefill off, on the release core, this command's engine
+arguments at 80 ms captured 63 cells (1,404 MiB in
+the serving capture, 428 MiB of it transaction graphs), replayed every step of 31 paced sessions
+with no fallback, gave the same text and end-of-utterance positions as without the option on 200
+of 200 streams, and lowered final latency p50 / p95 from 104.2 / 150.2 ms to 81.2 / 111.7 ms
+([evidence](evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)).
 
 The command sets no runner flag and no scheduling flag, as the README's serve command does: core
 resolves asynchronous scheduling and reduces its default runner mode to NONE for this model.
@@ -801,7 +820,7 @@ each capture took about 70 to 74 s. If startup exceeds `VLLM_ENGINE_READY_TIMEOU
 - Native burst is refused on the state layer, with or without transaction graphs.
 - Segment arms other than a graphed encoder (`dense-graphed` or `eager-graphed`) and the
   `dense-graphed` decoder are refused. The compiled `dense-graphed` encoder with transaction graphs
-  is measured at 160 ms only; at 80 ms the measured arm is `eager-graphed`.
+  is measured at 80 and 160 ms ([evidence](evidence.md#v020rc2-on-an-a40); [evidence](evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)).
 - On a core whose `ModelState` lacks the state-group layout accessor `state_group_layouts`, the
   option is refused.
 - No frontend serving with the option is qualified: the stage 2 round ran with the option off.
@@ -1214,9 +1233,10 @@ which only a client that bypasses the plugin's packer and processor can send.
 - The historical stage 2 round of the session factory (plugin `5f1ca15`, v0.4.0b4) ran at 320 ms with the plain serve command, and its
   qualification states no stage 2 latency figure. The round exercised gRPC `Recognize` and
   `StreamingRecognize` only. The Riva Realtime WebSocket has a stage 2 record from the v0.2.0rc2
-  round at 160 ms (155 runs ending OK; [evidence](evidence.md#v020rc2-on-an-a40)). gRPC
-  `Recognize` through `transcribe_file`, the frontend's file route, mixed concurrent traffic and
-  shutdown with open streams have no stage 2 record.
+  round at 160 ms (155 runs ending OK; [evidence](evidence.md#v020rc2-on-an-a40)), and the
+  frontend's file route and mixed concurrent traffic one from the tiers round at 320 ms
+  ([evidence](evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)). gRPC `Recognize` through `transcribe_file` and shutdown with open streams
+  have no stage 2 record.
 - A direct engine client's prompt or streaming input of more than one token fails its request;
   every unit the plugin packs is one token.
 - Core's `/v1/audio/transcriptions` refuses file transcription for this model on every core. The
@@ -1232,13 +1252,18 @@ which only a client that bypasses the plugin's packer and processor can send.
   `transcribe_file`, which sends the decoded file, unpaced, as one input-driven stream of the
   model's units and a final tail, and joins the stream's finals into one transcript. Word offsets
   come from the finals' words, in stream time. A file transcript's equality with the transcript
-  of the same audio streamed in real time, or with an offline transcript, is not guaranteed, and
-  on the `transcribe_file` path it is not yet measured; the equality records on core's file route
+  of the same audio streamed in real time, or with an offline transcript, is not guaranteed. On
+  the release core at 320 ms, five of eight AMI clips (20 to 428 s) gave the same transcript
+  through the frontend's file route as through `/v1/realtime`; one differed in whitespace and two
+  lacked a punctuation mark at an utterance boundary that the stream had, every word equal, so
+  tier 3 is not met ([evidence](evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)); the equality records on core's file route
   are historical ([compatibility, Model output](compatibility.md#model-output-nemo-speech-and-hugging-face-transformers)).
 - A file decodes one unit per engine step, about `duration / chunk` steps (some 540 steps for
   300 s of audio at 560 ms), so its latency grows with its length. Its steps share the engine with
-  realtime streams and can raise their final latency. Not yet measured: a file's RTFx alone and
-  beside live streams, and the live streams' final latency beside it.
+  realtime streams and can raise their final latency. On the release core at 320 ms, a 304.5 s
+  file through the frontend's file route took 26.4 to 33.0 s beside 32 paced streams, and it
+  raised their pooled p95 final latency by a factor of 1.057 (upper bound 1.069); tier 4 is
+  inconclusive there, with five of the ten blocks its rule needs ([evidence](evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)). Not yet measured: a file's RTFx alone, and mixed load at other chunk sizes.
 - Under plugin releases before v0.2.0rc1, on cores before input-driven streams, core's
   `/v1/audio/transcriptions` served files directly, with no frontend. These items describe that
   historical route:
@@ -1256,6 +1281,9 @@ which only a client that bypasses the plugin's packer and processor can send.
   - The target core and the stage 2 build carried neither vllm#67144 nor vllm#67151, so every
     limit in the three items above applied to them.
 - Whole-file requests slowed concurrent streams on the same server on the historical core route.
+  On the release core at 320 ms, through the frontend's file route, one file in flight raised
+  the pooled p95 final latency of 32 streams by a factor of 1.057, and tier 4 is inconclusive with
+  five of the ten blocks its rule needs ([evidence](evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)); the records below are historical.
   On the target core at 320 ms, with chunked prefill off, one 304.5 s file in flight changed the
   p95 final latency of 32 paced streams by a factor of 1.02 to 1.11 per block, and tier 4 (mixed
   load) was not met
@@ -1332,22 +1360,26 @@ Each item names a limit this manual states, the trigger that lifts it and what c
 [high-level design's Future roadmap](high-level-design.md#future-roadmap) owns the design of the items it carries; the
 [session design](intent/session/session-design.md#compatibility-with-frontends) owns the factory's qualification.
 
-- **A latency tier for the serve command.** The serve command leaves scheduling at core's default,
-  asynchronous, and no latency tier is met with it. Trigger: a served latency run with repeats on
-  the release core (`registration`, REG-ENG-007, REG-ENG-014). Change: Serving configurations cites
-  that record.
-- **Frontend streaming at tier 4.** D4 (input-driven streams) has landed in the release core, and
-  tier 4 (mixed load) awaits measurement there. Trigger: a tier 4 round on the release core.
-  Change: Limits cites that record.
+- **A latency tier for the serve command.** The serve command leaves scheduling at core's
+  default, asynchronous, and no latency tier is met with it; tier 4 at 320 ms on the release core
+  is inconclusive with five of the ten blocks its rule needs ([evidence](evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)). Trigger: a served latency run with repeats at another chunk size
+  (`registration`, REG-ENG-007, REG-ENG-014). Change: Serving configurations cites that record.
+- **Tier 4 on the release core.** Five blocks at 320 ms gave a pooled p95 ratio of 1.057 (upper
+  bound 1.069), and the rule needs ten. Trigger: a tier 4 round of at least ten blocks. Change:
+  Limits cites that record.
+- **File and stream equality on `transcribe_file`.** Tier 3 is not met through the frontend's file
+  route. Trigger: a change to how `transcribe_file` joins finals, or a tier 3 rule that compares
+  against the frontend's streaming transcript. Change: Limits cites the new record.
 - **`register()` refuses stage 1 and stage 2 by name.** Stage 1 and stage 2 carry no
   input-driven streams, and `register()` does not refuse them by name. Trigger: the next plugin
   release. Change: Mismatched vLLM builds names the refusal; `engine_flags.CORE_CHECK_DEPENDENCIES`
   gains a check of `persistent_state_stream_mode`, with a test.
 - **Frontend client examples.** Clients gives no example for the frontend's routes. Trigger: a run
   of the stage 2 client examples. Change: Clients gains an example for each route that run covers.
-- **Stage 2 routes without a record.** gRPC `Recognize` through `transcribe_file`, the frontend's
-  file route, mixed concurrent traffic and shutdown with open streams have no stage 2 record (the Riva Realtime WebSocket has one from the
-  v0.2.0rc2 round). Trigger: a stage
+- **Stage 2 routes without a record.** gRPC `Recognize` through `transcribe_file` and shutdown with
+  open streams have no stage 2 record (the Riva Realtime WebSocket has one from the v0.2.0rc2
+  round, and the frontend's file route and mixed concurrent traffic one from the tiers round).
+  Trigger: a stage
   2 round that covers them. Change: Limits drops the statement and cites the round.
 - **File transcription on core's route.** The model refuses core's route on every core, and the
   frontend serves files through the session's streaming path. Trigger: core route change for exact-sample split
@@ -1359,7 +1391,3 @@ Each item names a limit this manual states, the trigger that lifts it and what c
   inverse text normalisation is put in scope after v0.2.0rc2. Change: the stack applies NeMo text
   processing to each final's text when the field asks for it, with a rule that maps word strings
   and times to the normalised text, and Transcript differences from the Speech NIM drops the item.
-- **Transaction graphs with the compiled encoder at 80 ms.** The `dense-graphed` encoder with
-  transaction graphs is measured at 160 ms only. Trigger: an A40 run at 80 ms (lookahead 0) with
-  the card's arms, transcripts against the same server without transaction graphs and a latency
-  check. Change: Transaction graphs drops the `eager-graphed` override for 80 ms and cites that run.

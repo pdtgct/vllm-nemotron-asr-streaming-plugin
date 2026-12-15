@@ -93,6 +93,28 @@ STALE_CLAIMS: dict[str, tuple[str, str | None]] = {
         None,
     ),
     "stage 1 serves the release": (r"\bstage 1 serves the model\b", None),
+    # The 2026-12-15 tiers round ran tiers 1 to 5 on the release core and
+    # transaction graphs with the compiled encoder at 80 ms.
+    "no tier on the release core": (
+        r"no acceptance tier has run (?:on the release core|for it on the release core)"
+        r"|no GPU round of the acceptance tiers has run",
+        None,
+    ),
+    "tier 1 not rerun for rc2": (
+        r"(?:tier 1 is|and is) not rerun\s+for v0\.2\.0rc2|not rerun for v0\.2\.0rc2",
+        None,
+    ),
+    "transaction graphs unmeasured at 80 ms": (
+        r"not yet at 80 ms|`dense-graphed` encoder with transaction graphs is not yet measured"
+        r"|transaction graphs\s+is measured at 160 ms only|transaction graphs is measured at 160 ms only",
+        None,
+    ),
+    "no tier record on input-driven streams": (
+        r"onto input-driven streams has no tier record|had no acceptance-tier run"
+        r"|tier 4 awaits measurement",
+        None,
+    ),
+    "tiers not yet rerun": (r"tiers are not\s+yet rerun", None),
 }
 
 
@@ -183,7 +205,8 @@ def test_readme_defines_stage_2_with_its_commit(readme):
 def test_readme_separates_pin_historical_record_and_current_qualification(readme):
     """Kept apart: the current pin (v0.5.0rc1 at 6cd0a5c), the historical
     record (5f1ca15 with v0.4.0b4, 2026-12-08), the v0.2.0rc1 tier 1
-    qualification, not rerun for v0.2.0rc2, and the v0.2.0rc2 A40 round."""
+    qualification, tier 1 passed again for v0.2.0rc2 in the tiers round on
+    the release core, and the v0.2.0rc2 A40 round."""
     assert find(
         readme,
         "factory",
@@ -191,8 +214,8 @@ def test_readme_separates_pin_historical_record_and_current_qualification(readme
         "6cd0a5c",
         "current compatibility pin",
         "qualified the factory for plugin v0.2.0rc1",
-        "not rerun for v0.2.0rc2",
-        "no acceptance tier has run on the release core",
+        "passed again for v0.2.0rc2",
+        "#acceptance-tiers-on-v020rc2-and-the-release-core",
         "#v020rc2-on-an-a40",
         "v0.4.0b4",
         "5f1ca15",
@@ -460,7 +483,8 @@ def test_manual_builds_section_separates_pin_historical_record_and_qualification
         "current compatibility pin",
         "qualified for the pair `v0.2.0rc1`",
         "tier 1 on CPU",
-        "not rerun for v0.2.0rc2",
+        "passed again for v0.2.0rc2",
+        "#acceptance-tiers-on-v020rc2-and-the-release-core",
         "#v020rc2-on-an-a40",
         "historical qualification record",
         "v0.4.0b4",
@@ -1245,6 +1269,7 @@ STALE_DOCUMENTS = (
     "docs/manual.md",
     "docs/evidence.md",
     "docs/compatibility.md",
+    "docs/high-level-design.md",
 )
 
 
@@ -1275,6 +1300,15 @@ STALE_MUTATIONS = {
         "Core sends `transcription.done` whatever the finish reason."
     ),
     "stage 1 serves the release": "Stage 1 serves the model alone.",
+    "no tier on the release core": "No acceptance tier has run on the release core.",
+    "tier 1 not rerun for rc2": "Tier 1 is not rerun for v0.2.0rc2.",
+    "transaction graphs unmeasured at 80 ms": (
+        "Transaction graphs are measured at 160 ms and not yet at 80 ms."
+    ),
+    "no tier record on input-driven streams": (
+        "The release configuration had no acceptance-tier run."
+    ),
+    "tiers not yet rerun": "The tiers are not yet rerun.",
 }
 
 
