@@ -302,7 +302,7 @@ that:
 | Graph memory charged by | core's graph-memory estimate | the profiled budget |
 | Transaction graphs | accepted (opt-in) | refused |
 | Eager arms | refused (no graph to capture) | accepted |
-| Measured | historical, on the target core, with the `eager-graphed` encoder (the default before v0.2.0rc2): tier 2 met at every chunk size with `--max-num-seqs 64`, and transcripts equal `--enforce-eager`'s; on the release core, the v0.2.0rc2 round at 160 ms, outside any tier | historical, on the target core: tier 2 met at every chunk size with `--max-num-seqs 64` |
+| Measured | historical, on the target core, with the `eager-graphed` encoder (the default before v0.2.0rc2): tier 2 met at every chunk size with `--max-num-seqs 64`, and transcripts equal `--enforce-eager`'s; on the release core, the v0.2.0rc2 round at 160 ms, outside any tier, and the tiers round's serving checks at 80, 160 and 320 ms (tier 2 partly achieved; [evidence](evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)) | historical, on the target core: tier 2 met at every chunk size with `--max-num-seqs 64` |
 
 The hook configuration requires at least one graph that the hook captures: a graphed encoder
 (`eager-graphed` or the compiled `dense-graphed`), the `dense-graphed` decoder or transaction
