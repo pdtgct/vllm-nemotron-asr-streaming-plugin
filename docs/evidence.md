@@ -17,8 +17,8 @@ The [high-level design](high-level-design.md) (Success Metrics) defines the five
    at 80 ms and at 160 ms, on the A40 at FP32, on the build the release supports (the release core
    for v0.2.0rc2; the records below that ran on stage 1 are historical).
 
-The raw evidence is in the public harness repository `pdtgct/nemotron-omni-port`, under the
-experiment directories named below. The [README](../README.md#expected-performance) summarizes the
+The raw evidence is in the project's private harness repository `pdtgct/nemotron-omni-port`,
+under the experiment directories named below. The [README](../README.md#expected-performance) summarizes the
 figures, and the [user manual](manual.md) explains the settings they depend on.
 
 Before 2026-11-29 the README's serve command carried `--enforce-eager --no-async-scheduling`. Records
@@ -52,6 +52,7 @@ the record states; the README's current serve command sets neither flag.
 - [Default encoder arm on an A40](#default-encoder-arm-on-an-a40)
 - [v0.2.0rc2 on an A40](#v020rc2-on-an-a40)
 - [Labels against NeMo's cache-aware inference pipeline](#labels-against-nemos-cache-aware-inference-pipeline)
+- [Acceptance tiers on v0.2.0rc2 and the release core](#acceptance-tiers-on-v020rc2-and-the-release-core)
 - [Owed](#owed)
 - [Historical entries](#historical-entries)
 - [Future roadmap](#future-roadmap)
@@ -68,7 +69,9 @@ the record states; the README's current serve command sets neither flag.
   [cuDNN FP32 precision and repeatability on an A40](#cudnn-fp32-precision-and-repeatability-on-an-a40),
   [Default encoder arm on an A40](#default-encoder-arm-on-an-a40) and
   [Labels against NeMo's cache-aware inference pipeline](#labels-against-nemos-cache-aware-inference-pipeline)
-  (whose TF32 leg ran v0.2.0rc2's code). No acceptance tier has run on it.
+  (whose TF32 leg ran v0.2.0rc2's code). Its acceptance records are
+  [Acceptance tiers on v0.2.0rc2 and the release core](#acceptance-tiers-on-v020rc2-and-the-release-core):
+  tier 1 achieved, tiers 2 and 5 partly achieved, tier 3 not met and tier 4 inconclusive.
 - Stage 2 (historical): `pdtgct/vllm` `stage2-build-20261208` @ `bd06e77e058fc7baf019087e119d9a5b37551423`
   (`bd06e77e05`), stage 1 (`9503e3b878`) plus RFC 2 applied without moving the upstream base:
   vllm#65546 as merged upstream (`33d6db79bc`) and vllm#67294's own changes (its head `59a263c92b`
@@ -1224,7 +1227,9 @@ graphs and asynchronous scheduling, no `--enforce-eager`.
   without transaction graphs on 200 of 200 (on one stream two labels came one input later). TTFS
   p50 / p95 / p99 1,012.4 / 1,338.0 / 1,657.1 ms against 1,029.7 / 1,365.5 / 1,672.9 ms; final
   latency 57.0 / 75.4 / 81.3 ms against 79.4 / 108.0 / 124.0 ms; startup 279 s against 214 s. At
-  560 ms the server refuses transaction graphs (lookahead 0 and 1 only); 80 ms was not run.
+  560 ms the server refuses transaction graphs (lookahead 0 and 1 only); 80 ms was not run in this
+  round and ran in the next
+  ([Acceptance tiers on v0.2.0rc2 and the release core](#acceptance-tiers-on-v020rc2-and-the-release-core)).
 - **Labels against NeMo's inference pipeline.** See
   [Labels against NeMo's cache-aware inference pipeline](#labels-against-nemos-cache-aware-inference-pipeline).
 - **Paced latency.** Measured in the D4 driver on `AsyncLLM` (startup heap frozen), 31 paced
@@ -1232,7 +1237,9 @@ graphs and asynchronous scheduling, no `--enforce-eager`.
   p99 86.9 / 114.0 / 128.0 ms at 160 ms; 1,800.4 ms and 100.5 / 130.7 / 139.2 ms at 560 ms. The driver recorded no generation-2 garbage collection.
 - **Not covered.** One server per configuration. Transaction graphs with the `dense-graphed`
   encoder at 80 ms. gRPC `Recognize` through `transcribe_file`, the frontend's file route, mixed
-  concurrent traffic and shutdown with open streams. Tiers 1 to 5 were not rerun.
+  concurrent traffic and shutdown with open streams. Tiers 1 to 5 were not run in this round; the
+  next round ran them
+  ([Acceptance tiers on v0.2.0rc2 and the release core](#acceptance-tiers-on-v020rc2-and-the-release-core)).
 
 Evidence: `pdtgct/nemotron-omni-port` branch `lab/plugin-rc2-final-20261214` at `d650e65`
 (`experiments/2026-12-14-plugin-rc2-r2/final/`); the round's packet is not yet published.
@@ -1278,62 +1285,141 @@ Evidence: `pdtgct/nemotron-omni-port` branch `lab/plugin-rc2-r1-pod1-20261214` a
 references) and branch `lab/plugin-rc2-final-20261214` at `d650e65`
 (`experiments/2026-12-14-plugin-rc2-r2/final/`); the rounds' packets are not yet published.
 
+## Acceptance tiers on v0.2.0rc2 and the release core
+
+Recorded 2026-12-15. Tier 1 ran on macOS without a GPU. The GPU tiers ran in one round on one A40
+(Secure Cloud): plugin `v0.2.0rc2` (`712fcf8a9829f9f56bc9a6859dc582f1c00a0350`), core
+`fab1cba8362a36f888c1fccd2c4e9f6c5b881782` over precompiled wheel `842f74fa8d` (cu132) and frontend
+`v0.5.0rc1` (`6cd0a5c9e22971b560363959ed207922e72bcd7b`), float32, with the card's segment arms (the
+compiled `dense-graphed` encoder and the `dense-graphed` decoder), cuDNN at PyTorch's default,
+chunked prefill off. Every server ran the README's serve command at its chunk size's lookahead: no
+runner flag, no scheduling flag (core resolves asynchronous scheduling), no `--enforce-eager`,
+`--max-num-seqs 64`, the manual's `--max-model-len` (82,513 at 80 ms, 78,773 at 160 ms, 77,000 at
+320 ms) and core's default KV-cache sizing. Latency figures are client-observed on unprofiled
+serving runs, nearest-rank percentiles. The round fixed its procedures before launch; the
+verdicts below apply the tier definitions of the high-level design (Success Metrics). The round
+ran five tier 4 blocks, where that definition needs at least ten.
+
+- **Achieved, tier 1 (CPU conformance, SESS-FAC-007), on plugin `v0.2.0rc2`**
+  (`712fcf8a9829f9f56bc9a6859dc582f1c00a0350`), with the release core (stage 2 plus D4 and
+  `token_values`), `pdtgct/vllm` `fab1cba8362a36f888c1fccd2c4e9f6c5b881782`, from its source tree on
+  `PYTHONPATH`, on macOS arm64 with Python 3.12.10, against non-editable VCS installs of both
+  frontend distributions at the pinned commit `6cd0a5c` (`uv pip install --no-deps --target`; both
+  `direct_url.json` records name that commit). The acceptance command
+  (`NEMOTRON_CONFORMANCE_ACCEPTANCE=1`, `NEMOTRON_SEAM_SUITE_SRC` at the installed distributions,
+  `tests/session/test_frontend_conformance.py` and `tests/session/test_conformance_pin.py`)
+  reported 94 passed (86 and 8), with none skipped, failed or expected to fail. The full suite
+  collected 4,944 tests and reported 4,618 passed, 324 skipped, 2 xfailed and none failed. It ran
+  as ten parallel pytest partitions of the test files, not one process. In the first run two tests
+  of `tests/transaction_graph/test_qualification_driver.py` failed because their child process
+  could not import the plugin (the worktree was not on `PYTHONPATH`); with it added, that file
+  reported 28 passed.
+
+- **Partly achieved, tier 2 (installed-engine cycle): its serving checks passed at 80, 160 and
+  320 ms under the README's serve command, on plugin `v0.2.0rc2` with the release core (stage 2 plus
+  D4 and `token_values`), `pdtgct/vllm` `fab1cba836`.** At each chunk size one server ran 32 paced
+  `/v1/realtime` sessions over 200 LibriSpeech test-clean utterances, then one session over the
+  first 20. Every utterance finalized with a non-empty transcript, no finished request had finish
+  reason `length`, `vllm:kv_cache_usage_perc` read 0 before the first pass and after each pass, and
+  the server log had no plugin fault or `retirement_failed` line. The 80 and 160 ms servers then ran
+  64, 32 and 64 sessions over the 200 utterances and passed the same checks; each later pass gave
+  the first pass's transcripts. Ready after 51.8 s (80 ms), 48.7 s (160 ms) and 192.6 s (320 ms);
+  the serving capture retained 1,094, 1,128 and 1,210 MiB of segment graphs in 4.3, 4.8 and 5.7 s.
+  Not met by this record: 560 and 1120 ms, and the five synchronous runs that precede the
+  asynchronous arm (PSTATE-ACC-009).
+- **Not met, tier 3 (equivalence), at 320 ms, on plugin `v0.2.0rc2` with the release core (stage 2
+  plus D4 and `token_values`), `pdtgct/vllm` `fab1cba836`, through the frontend's file route.**
+  For each of eight public AMI clips of 20.16 to 427.84 s, one `POST
+  /plugins/riva/v1/audio/transcriptions` request (the frontend's file route, which runs the file
+  through the session factory's `transcribe_file`) returned HTTP 200, and the clip streamed as a
+  `/v1/realtime` session on the same server finished. Five transcripts were equal by exact string
+  equality, the 293.44 s and 427.84 s clips among them. One (30 s) differed in whitespace only: the
+  stream ends with a space. Two lacked, in the file transcript, a punctuation mark that the stream
+  has at the same place: `original trendy,` against `original, trendy,` (49.28 s) and
+  `administrator Okay.` against `administrator.  Okay.` (89.6 s). Every word was equal. The
+  streamed transcript is core's `/v1/realtime` text, in which an utterance boundary after a
+  sentence end shows as two spaces; `transcribe_file` joins the utterance finals with one space,
+  and both missing marks sit at such a boundary. The comparison with the frontend's own streaming
+  transcript and with the offline plugin was not run.
+- **Not met, tier 4 (mixed load), at 320 ms, on plugin `v0.2.0rc2` with the release core (stage 2
+  plus D4 and `token_values`), `pdtgct/vllm` `fab1cba836`, under the README's serve command plus the
+  frontend: inconclusive, with five complete blocks where the high-level design's rule needs at
+  least ten.** After a warm-up pass, five blocks each ran 32 paced `/v1/realtime` sessions over the
+  200 utterances without a file (A), then again beside one whole-file request of a 304.5 s
+  LibriSpeech test-other file kept in flight from 10 s through the frontend's file route (B). Under
+  the rule's statistic, pooled p95 final latency over the 1,000 B sessions over that over the 1,000
+  A sessions was 1.057, and the 95 % upper bound by paired-block bootstrap (10,000 resamples) was
+  1.069, below the bound of 1.10. Every B pass gave the same 200 transcripts as every A pass, and no
+  session failed. Per block, p95 B over p95 A was 1.045 to 1.085, and the A passes' p95 spread was
+  1.037. Without the file, final latency p50 was 79.0 to 83.4 ms and p95 104.9 to 108.8 ms; with
+  it, 88.8 to 92.0 ms and 110.8 to 115.2 ms. TTFS p95 was 1,087.2 to 1,101.7 ms without the file and
+  1,086.9 to 1,096.2 ms with it. Each B pass ran three file requests in turn (26.4 to 33.0 s each,
+  HTTP 200, word-error rate 3.61 %); no request was preempted. Transaction graphs were off.
+- **Partly achieved, tier 5 (transaction graphs): the served comparison at 80 and 160 ms, FP32
+  with batch-invariant mode off, on plugin `v0.2.0rc2` with the release core (stage 2 plus D4 and
+  `token_values`), `pdtgct/vllm` `fab1cba836`.** At each chunk size two servers ran the README's
+  serve command with and without `transaction_graph_populations` `[63]`, with the card's
+  `dense-graphed` encoder, over the five passes of the tier 2 servers above (32, 1, 64, 32 and 64
+  sessions). Transcripts with transaction graphs equalled those without on every pass (820
+  utterances at each chunk size), and neither server logged a fallback. Final latency p50 / p90
+  with against without: at 80 ms, 75.2 / 93.0 and 74.2 / 89.8 against 113.3 / 136.5 and
+  106.6 / 128.6 ms in the two passes of 32 sessions, 229.1 / 347.0 and 173.3 / 216.8 against
+  250.7 / 394.4 and 217.8 / 277.0 ms in the two of 64; at 160 ms, 58.2 / 73.3 and 55.9 / 74.1
+  against 86.7 / 107.7 and 82.3 / 98.8 ms at 32, 85.4 / 124.2 and 84.7 / 123.0 against 116.1 /
+  151.4 and 112.5 / 166.1 ms at 64. TTFS p50 differed by at most 3.2 % either way. TTFS p90
+  with transaction graphs was 10.6 % higher in one 80 ms pass of 32 sessions (1,364.3 against
+  1,233.5 ms) and from 6.4 % lower to 3.7 % higher in the other passes. Ready after 238.2 s against 51.8 s (80 ms) and 215.9 s against 48.7 s
+  (160 ms); KV blocks 3,685 against 3,958 and 3,734 against 4,065; the serving capture's
+  transaction graphs took 1,666 MiB (80 ms) and 1,988 MiB (160 ms) by the plugin's startup line.
+  Not met by this record: the batch-invariant mode, and clauses 1 to 6 of tier 5, which the
+  high-level design leaves to each geometry's own qualification.
+- **Transaction graphs with the `dense-graphed` encoder at 80 ms (information, the procedure of
+  [v0.2.0rc2 on an A40](#v020rc2-on-an-a40)).** The D4 driver on `AsyncLLM` ran the manual's
+  transaction-graph command's engine arguments at 80 ms (`--max-num-seqs 64`,
+  `--num-gpu-blocks-override 65`, populations `[63]`, `--max-model-len` 82,513) and the same
+  without the option, one pass of 31 paced sessions over the 200 utterances each. The engine
+  captured 63 cells (profiling capture 2,822 MiB in all with a transient peak of 2,602 MiB, 25.2 s;
+  serving capture 1,404 MiB in all, 428 MiB of it the transaction graphs, 26.3 s), and 3,760 cell
+  replays covered 3,760 steps with no fallback. Text and end-of-utterance positions equalled the
+  server without transaction graphs on 200 of 200 streams; label ids per input on 199 (on one
+  stream labels came at a different input with the same text). TTFS p50 / p95 / p99 974.5 /
+  1,366.1 / 1,598.5 ms against 1,005.6 / 1,398.6 / 1,631.7 ms; final latency 81.2 / 111.7 / 116.2 ms
+  against 104.2 / 150.2 / 161.3 ms; GPU time per engine iteration p50 21.7 against 32.7 ms; startup
+  274 s against 228 s; word-error rate 3.24 % both.
+- **Not covered.** One server per configuration. gRPC `Recognize` and `StreamingRecognize`, and
+  shutdown with open streams. Tier 3's comparison with the offline plugin and at chunk sizes other
+  than 320 ms; tier 4 at chunk sizes other than 320 ms.
+
+Evidence: `pdtgct/nemotron-omni-port` branch `lab/plugin-rc2-tiers-20261215` at `fcda214`
+(`experiments/2026-12-15-plugin-rc2-tiers-fab1cba836/`; prepared at `c566111`, results recorded at
+`c3f07d4`; tier 1's logs in `cpu-tier1/`).
+
 ## Owed
 
-No acceptance tier has run on the release core. The tier results below ran on the target core
-(stage 1, `9503e3b878`), which v0.2.0rc2 does not support, with earlier plugin revisions; they are
-historical, and each is owed again on the release core.
+On the release core, tier 1 is achieved, tiers 2 and 5 are partly achieved, tier 3 is not met and
+tier 4 is inconclusive
+([Acceptance tiers on v0.2.0rc2 and the release core](#acceptance-tiers-on-v020rc2-and-the-release-core)).
+The tier results of earlier sections ran on the target core (stage 1, `9503e3b878`) or stage 2,
+which v0.2.0rc2 does not support, with earlier plugin revisions; they are historical.
 
-- The compiled `dense-graphed` encoder became the default in v0.2.0rc2. Every tier result above,
-  met or not, was measured with the `eager-graphed` encoder; none is yet rerun with the compiled
-  default
-  ([Default encoder arm on an A40](#default-encoder-arm-on-an-a40)). Transaction graphs with the
-  compiled encoder are measured at 160 ms only ([v0.2.0rc2 on an A40](#v020rc2-on-an-a40)); an
-  80 ms run is owed (manual Future roadmap).
-- Tier 4 at 320 ms is not met with
-  chunked prefill off ([Tier 4 at 320 ms on the target core](#tier-4-at-320-ms-on-the-target-core)).
-  Tier 2 is met for `--enforce-eager --no-async-scheduling` and the hook configuration with chunked
-  prefill off ([Tier 2 on the target core](#tier-2-on-the-target-core)). For the README's serve
-  command since 2026-11-29 (no runner flag, asynchronous scheduling, chunked prefill on, outside the
-  batch-invariant configuration), tier 2's serving checks passed at every chunk size
-  ([Second round: split limit and plain default](#second-round-split-limit-and-plain-default)).
-  `--enforce-eager --no-async-scheduling` with chunked prefill on meets tier 2 at 320 ms only; the
-  other chunk sizes are not rerun
-  ([Tiers 1 to 4 on plugin `61ffe98`](#tiers-1-to-4-on-plugin-61ffe98)). Tier 3's core-route
-  file and stream equivalence leg is met at all five chunk sizes and the comparison with the
-  offline plugin at lookahead 3
-  ([Tier 3 with the offline plugin](#tier-3-with-the-offline-plugin-on-plugin-964867d)), and the
-  `Recognize` leg on stage 2 at 320 ms. Tier 4 at 320 ms with chunked prefill on stayed
-  inconclusive with five blocks: per-block p95 of 200 sessions varies more between repeats than
-  the rule's 10 % bound, so a claim needs a rule with lower variance, fixed before the round.
-  Tier 4 was deferred on 2026-12-06 until input-driven streams landed; they have, and tier 4
-  awaits measurement on the release core (Future roadmap).
-  The same comparison (chunked prefill unset against `--no-enable-chunked-prefill`, streams and two
-  files) for the plain command as written passed on 2026-11-30
-  ([Encoder capture sizes on the target core](#encoder-capture-sizes-on-the-target-core)). Served transcript
-  equality across runner modes, scheduling and batch invariance is measured
-  ([Runner-mode matrix on the target core](#runner-mode-matrix-on-the-target-core)).
-- Served latency on the release core, with repeats, at chunk sizes other than 320 ms (Served
-  accuracy on the target core gives one unprofiled run per chunk size; 320 ms has five repeats on
-  one server in [Tiers 1 to 4 on plugin `61ffe98`](#tiers-1-to-4-on-plugin-61ffe98)).
-- Tier 5 for transaction graphs at 80 and 160 ms on the release core (the v0.2.0rc2 round compared
-  them at 160 ms outside any tier, [v0.2.0rc2 on an A40](#v020rc2-on-an-a40)), under the plain serve
-  command's scheduling and runner settings, which the plugin accepts with transaction graphs on
-  since 2026-12-01 (TXG-CFG-018, REG-MS-007). Under the plain command, the round of 2026-12-01
-  ([The transaction-graph option under the plain serve command](#the-transaction-graph-option-under-the-plain-serve-command))
-  passed the served stream comparison at 32 and 64 sessions with no fallback, TXG-QUAL-028, the
-  refusals (TXG-QUAL-023), TXG-QUAL-021 and TXG-QUAL-022, the qualification adapter's checks of
-  TXG-QUAL-007 and TXG-QUAL-024, one `U_api` leg per arm, and the transaction-graph arms of REG-ENG-032 and
-  REG-STATE-019 (their option-off arms keep the explicit NONE modes and synchronous scheduling). Still owed under the plain command: TXG-QUAL-008 in full, TXG-QUAL-024's served half (a
-  fault with a second step queued), the `U_api` gain (TXG-QUAL-016's five brackets and
-  TXG-QUAL-017), TXG-QUAL-019's and TXG-QUAL-020's figures and TXG-QUAL-029. Every other
-  transaction-graph record ran with `-cc.cudagraph_mode none -cc.mode none
-  --no-async-scheduling`. The revised served comparison (TXG-QUAL-008) passed only on the
-  state-pool build `9c40a6ffd6` at `N` = 63
-  ([Transaction graphs, tier 5](#transaction-graphs-tier-5)), where the step rule (TXG-QUAL-010 to
-  TXG-QUAL-014) and `U_api` failed. On the target core, one stream or one file at a time was served
-  at `N` = 8
-  ([Block-0 capture under every KV-cache sizing](#block-0-capture-under-every-kv-cache-sizing)).
+- Tier 4 at 320 ms: five more blocks (at least ten complete blocks in one run, under the
+  high-level design's rule), with transaction graphs off and, separately, on.
+- Tier 2 at 560 and 1120 ms, and the synchronous runs that precede the asynchronous arm.
+- Tier 3 at 320 ms: the frontend file route's transcripts differ from core's `/v1/realtime`
+  transcripts on three of eight clips, in whitespace at an utterance boundary and in two
+  punctuation marks at such boundaries. A claim needs either equal transcripts or a comparison
+  against the transcript the frontend's own streaming routes deliver (the joined utterance finals),
+  fixed before the round. Tier 3 at other chunk sizes and against the offline plugin is not rerun
+  on the release core.
+- Tier 5 at 80 and 160 ms: the served comparison passed in FP32 with batch-invariant mode off,
+  with the compiled `dense-graphed` encoder under the README's serve command; the batch-invariant
+  mode, and the transaction-level driver's clauses 1 to 6
+  (among them TXG-QUAL-008 in full, the step rule, `U_api`, TXG-QUAL-019, TXG-QUAL-020 and
+  TXG-QUAL-029), are not run on the release core. The earlier
+  partial records ran on the target core and the state-pool build
+  ([The transaction-graph option under the plain serve command](#the-transaction-graph-option-under-the-plain-serve-command),
+  [Transaction graphs, tier 5](#transaction-graphs-tier-5)).
+- Served latency with repeats on more than one server per configuration.
 
 ## Historical entries
 
@@ -1380,14 +1466,9 @@ about the current plugin on the target core or on stage 2.
 
 Owed lists the records due on the release core now. These records wait on a trigger:
 
-- **Tier 4 (mixed load).** Deferred on 2026-12-06 until input-driven streams landed, because
-  they change how each step is scheduled. They have landed: the release core carries them and
-  v0.2.0rc2 runs on them, and tier 4 awaits measurement there. Besides a tier 4 claim itself,
-  only latency parity with NVIDIA's NIM below waits on tier 4. Trigger: a tier 4 round on the
-  release core. Shape: one tier 4 round at 320 ms under a lower-variance rule fixed before
-  the round, for example the upper bound of a block-bootstrap interval for the pooled p95 ratio
-  at most 1.10, with more blocks than the five of
-  [Tiers 1 to 4 on plugin `61ffe98`](#tiers-1-to-4-on-plugin-61ffe98).
+- **Tier 4 (mixed load).** On the release core at 320 ms, five blocks gave a pooled p95 ratio of
+  1.057 with an upper bound of 1.069, but the rule needs ten. Trigger: a tier 4 round of at least
+  ten blocks on the release core. Shape: one tier 4 entry per transaction-graph setting at 320 ms.
 - **Stage 2 routes without a record.** gRPC `Recognize` through `transcribe_file`, the frontend's
   file route, mixed concurrent traffic and shutdown with open streams have no stage 2 record (the Riva Realtime WebSocket has one from
   [v0.2.0rc2 on an A40](#v020rc2-on-an-a40)). Trigger: a stage
@@ -1411,6 +1492,7 @@ Owed lists the records due on the release core now. These records wait on a trig
   segment graphs grow under `VLLM_BATCH_INVARIANT=1` and by how much.
 - **Warmup peak at 512 rows.** Trigger: a deployment at 512 rows needs more than 3,659 KV blocks.
   Shape: an entry that attributes the 7.91 GiB transient peak the extensible KV cache keeps free.
-- **Fallback counts of served transaction-graph runs.** Trigger: a served transaction-graph run whose
-  claim needs its fallback count. Shape: the count, read from the server log or the plugin's
-  counters, in that run's entry.
+- **Fallback counts of served transaction-graph runs.** The served runs log fallback lines but no
+  shutdown count of cell replays (the D4 driver's runs log one). Trigger: a served
+  transaction-graph run whose claim needs its fallback count. Shape: the count, read from the
+  server log or the plugin's counters, in that run's entry.

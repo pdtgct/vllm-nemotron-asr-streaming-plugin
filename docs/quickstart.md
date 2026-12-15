@@ -9,9 +9,10 @@ refuses core's `POST /v1/audio/transcriptions` on every core
 
 The release pairs with the Riva frontend v0.5.0rc1, whose streaming routes use this plugin's
 session factory. The factory is qualified for v0.2.0rc1 with that frontend by tier 1 (CPU)
-([evidence](evidence.md#tier-1-on-plugin-v020rc1-with-frontend-v050rc1)); tier 1 is not rerun for
-v0.2.0rc2. One A40 round ran v0.2.0rc2's code with that frontend on the release core
-([evidence](evidence.md#v020rc2-on-an-a40)). The earlier qualification's GPU round is the
+([evidence](evidence.md#tier-1-on-plugin-v020rc1-with-frontend-v050rc1)), and tier 1 passed again
+for v0.2.0rc2 with that frontend on the release core ([evidence](evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)). Two A40 rounds ran
+v0.2.0rc2 with that frontend on the release core
+([evidence](evidence.md#v020rc2-on-an-a40); [evidence](evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)). The earlier qualification's GPU round is the
 historical one, of plugin `5f1ca15` with v0.4.0b4 on stage 2 build `bd06e77e05` through gRPC
 `StreamingRecognize`. That round also exercised gRPC `Recognize`, which then used the frontend's
 file path to core's transcription service; `Recognize` now runs through the session factory's
@@ -111,8 +112,9 @@ asynchronous scheduling. On the earlier target core `9503e3b878`, tier 2's servi
 for this command with `--max-num-seqs 64` on one A40 at every chunk size, with the
 `eager-graphed` encoder (the default before v0.2.0rc2) and chunked prefill on
 ([evidence](evidence.md#second-round-split-limit-and-plain-default)). On the release core this
-command selects the `dense-graphed` encoder and chunked prefill is off; no acceptance tier has run
-on that configuration, and no latency tier has qualified. The command serves the checkpoint's default lookahead: 3 (320 ms) on the
+command selects the `dense-graphed` encoder and chunked prefill is off; on that configuration
+tier 2's serving checks passed at 80, 160 and 320 ms, and tier 4 (mixed load) at 320 ms is
+inconclusive with five of the ten blocks its rule needs ([evidence](evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)). The command serves the checkpoint's default lookahead: 3 (320 ms) on the
 published card.
 
 To run the reference configuration instead, add `--enforce-eager --no-async-scheduling`. The model

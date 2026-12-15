@@ -24,10 +24,12 @@ below states otherwise in the present tense, this list describes the release.
   3 (Constraints). The README's serve command runs at `--max-model-len 77000`, not 3.
 - **`register()`.** It checks the state layer and #67583's hooks. It checks neither
   `persistent_state_stream_mode` nor `SpeechToTextConfig.stream_chunk_samples`.
-- **Acceptance.** No acceptance tier has run on the release core. Tier 1 qualified the session
-  factory for v0.2.0rc1 with frontend v0.5.0rc1 and is not rerun for v0.2.0rc2. One A40 round ran
-  v0.2.0rc2's code on the release core at 160 ms (`docs/evidence.md`, "v0.2.0rc2 on an A40"); the
-  tier records on stage 1 and stage 2 are historical.
+- **Acceptance.** On the release core, v0.2.0rc2 with frontend v0.5.0rc1 meets tier 1; tier 2's
+  serving checks passed at 80, 160 and 320 ms; tier 3 is not met at 320 ms; tier 4 at 320 ms is
+  inconclusive with five of the ten blocks its rule needs; tier 5's served comparison passed at 80
+  and 160 ms with batch-invariant mode off
+  (`docs/evidence.md`, "Acceptance tiers on v0.2.0rc2 and the release core"). The tier records on
+  stage 1 and stage 2 are historical.
 
 ## Problem
 
@@ -689,7 +691,8 @@ memory than that profiling capture.
   uncaptured transition; the transaction-graph cells' nesting is specified with it.
 - **Latency tier for the plain default.** The README's serve command leaves scheduling at core's
   default, asynchronous, and no latency tier is met for it or for any other configuration on the
-  target core. In same-pod pairs with transaction graphs off on 2026-11-30, the final latency
+  target core; on the release core tier 4 at 320 ms is inconclusive with five of the ten blocks
+  its rule needs. In same-pod pairs with transaction graphs off on 2026-11-30, the final latency
   median under asynchronous scheduling was 16.6 times (80 ms) and 8.5 times (160 ms) that under
   synchronous scheduling; the pairs also differed in the runner and compilation modes and a
   read-only worker extension, and the cause is not measured (`docs/evidence.md`, The
