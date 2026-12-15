@@ -38,12 +38,12 @@ equal to `--enforce-eager --no-async-scheduling` at every chunk size, and under 
 session's transcript did not depend on how many sessions shared its batches
 ([evidence](evidence.md#runner-mode-matrix-on-the-target-core)). These tier results were measured
 with the `eager-graphed` encoder. The compiled default's transcripts equalled `eager-graphed`'s at
-every chunk size with cuDNN in IEEE FP32 on pre-release plugin `5b582ed`; under PyTorch's TF32 default, which v0.2.0rc2 serves, the two arms were compared at 160 ms only, with label sequences equal on 400 of 400 streams ([evidence](evidence.md#default-encoder-arm-on-an-a40)). The tiers are not
-yet rerun. The previous release, `v0.1.0b2`, ran
+every chunk size with cuDNN in IEEE FP32 on pre-release plugin `5b582ed`; under PyTorch's TF32 default, which v0.2.0rc2 serves, the two arms were compared at 160 ms only, with label sequences equal on 400 of 400 streams ([evidence](evidence.md#default-encoder-arm-on-an-a40)). With the compiled
+default, the tiers ran on the release core as summarized above
+([evidence](evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)). The previous release, `v0.1.0b2`, ran
 on the earlier state-pool build (`hook-build-20261114b`), where it partly met tier 2 (the installed-engine
 cycle) at 320 ms in the hook configuration and did not meet tier 5 (transaction graphs), on one
-NVIDIA A40 at FP32. Those runs are a historical record for this plugin until they are repeated on
-the release core. The [evidence document](evidence.md) defines the tiers and lists the revisions of
+NVIDIA A40 at FP32. Those runs are a historical record for this plugin. The [evidence document](evidence.md) defines the tiers and lists the revisions of
 each run. A command in this manual has been run as written only if the evidence document records
 it.
 

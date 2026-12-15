@@ -114,6 +114,7 @@ STALE_CLAIMS: dict[str, tuple[str, str | None]] = {
         r"|tier 4 awaits measurement",
         None,
     ),
+    "tiers not yet rerun": (r"tiers are not\s+yet rerun", None),
 }
 
 
@@ -1307,6 +1308,7 @@ STALE_MUTATIONS = {
     "no tier record on input-driven streams": (
         "The release configuration had no acceptance-tier run."
     ),
+    "tiers not yet rerun": "The tiers are not yet rerun.",
 }
 
 
