@@ -29,12 +29,12 @@ size with `--max-num-seqs 64` on one A40 at FP32
 ([evidence](evidence.md#second-round-split-limit-and-plain-default)), with the `eager-graphed`
 encoder (the default before v0.2.0rc2) and chunked prefill on; this install selects the
 `dense-graphed` encoder, whose release-core records are
-[Acceptance tiers on v0.2.0rc2 and the release core](evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core). Those runs, and every record in the evidence
-document that names the target core, were measured on the earlier stage 1 build `9503e3b878` with
+[Acceptance tiers on v0.2.0rc2 and the release core](evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core). The historical target-core runs above, and every record in the
+evidence document that names the target core, were measured on the earlier stage 1 build `9503e3b878` with
 earlier development revisions of the plugin (the split-limit round, for example, ran `4dbbc2c`), not on the release build; each record in the
 [evidence document](evidence.md) names its own plugin revision, and none of these GPU measurements ran
-v0.2.0rc2. One A40 round ran v0.2.0rc2's code on the release core
-([evidence](evidence.md#v020rc2-on-an-a40)). Tier 1 for v0.2.0rc1 with frontend `v0.5.0rc1` is a CPU
+v0.2.0rc2. Two A40 rounds ran v0.2.0rc2's code on the release core
+([evidence](evidence.md#v020rc2-on-an-a40); [evidence](evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)). Tier 1 for v0.2.0rc1 with frontend `v0.5.0rc1` is a CPU
 record in the same document.
 The previous release, `v0.1.0b2`, ran on the
 earlier state-pool build, where it partly met tier 2, the installed-engine acceptance tier, on one

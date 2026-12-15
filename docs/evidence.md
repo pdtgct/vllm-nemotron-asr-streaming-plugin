@@ -1414,9 +1414,11 @@ which v0.2.0rc2 does not support, with earlier plugin revisions; they are histor
   on the release core.
 - Tier 5 at 80 and 160 ms: the served comparison passed in FP32 with batch-invariant mode off,
   with the compiled `dense-graphed` encoder under the README's serve command; the batch-invariant
-  mode, and the transaction-level driver's clauses 1 to 6
-  (among them TXG-QUAL-008 in full, the step rule, `U_api`, TXG-QUAL-019, TXG-QUAL-020 and
-  TXG-QUAL-029), are not run on the release core. The earlier
+  mode, and tier 5's clauses 1 to 6 in each numerical mode (bit-equal step outputs and resident
+  state on the qualification workload and on a mixed workload with files in flight, the expected
+  fallbacks of uncovered steps, the graph memory and installed-engine checks, the refusal list,
+  and the TLA+ models of the asynchronous chain), are not run on the release core; the high-level
+  design leaves them to each geometry's own qualification. The earlier
   partial records ran on the target core and the state-pool build
   ([The transaction-graph option under the plain serve command](#the-transaction-graph-option-under-the-plain-serve-command),
   [Transaction graphs, tier 5](#transaction-graphs-tier-5)).
