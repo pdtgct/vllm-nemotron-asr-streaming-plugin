@@ -8,8 +8,8 @@ The server runs at 160 ms (``num_lookahead_tokens`` 1), with transaction graphs
 off (``--enforce-eager``) and on (the hook configuration with
 ``transaction_graph_populations`` under the plain serve command's scheduling
 and runner settings, TXG-CFG-018: no scheduling and no runner setting, at
-core's default KV-cache sizing; TXG-CFG-006 serves
-them only at 80 and 160 ms). Every stream is an input-driven stream: the
+core's default KV-cache sizing; TXG-CFG-021 serves
+them at every geometry). Every stream is an input-driven stream: the
 target core admits it when ``AsyncLLM.generate`` is given an input generator
 (there is no admission argument), delivers each yielded unit to the stream's
 one live request as a new input (one unit per stream per step, in order), and

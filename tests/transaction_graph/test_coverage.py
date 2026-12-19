@@ -52,7 +52,7 @@ def interleaved(k: int, e: int, seed: int = 0) -> str:
 
 # @spec TXG-CELL-001
 @pytest.mark.parametrize("n", [1, 4, 63])
-@pytest.mark.parametrize("geometry", [0, 1])
+@pytest.mark.parametrize("geometry", [0, 1, 2, 3, 4])
 def test_inventory_is_one_chunk_cell_per_count(n, geometry):
     keys = api.cell_keys(n, geometry)
     assert len(keys) == n == len(set(keys))
@@ -61,11 +61,12 @@ def test_inventory_is_one_chunk_cell_per_count(n, geometry):
 
 
 # @spec TXG-CELL-001
-def test_geometry_index_is_the_lookahead_at_80_and_160_ms():
-    assert api.GEOMETRY_BY_LOOKAHEAD == {0: 0, 1: 1}
+def test_geometry_index_covers_every_geometry():
+    expected = {0: 0, 1: 1, 3: 2, 6: 3, 13: 4}
+    assert api.GEOMETRY_BY_LOOKAHEAD == expected
     from vllm_nemotron_asr_streaming.lookahead import geometry_index
 
-    assert geometry_index(0) == 0 and geometry_index(1) == 1
+    assert {right: geometry_index(right) for right in expected} == expected
 
 
 # @spec TXG-CELL-002

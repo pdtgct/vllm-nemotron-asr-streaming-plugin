@@ -642,8 +642,7 @@ each refused setting. The refused settings are:
   (`max_tokens`) from the checkpoint's generation configuration or `--override-generation-config`;
   pass `--generation-config vllm`;
 - with transaction graphs on, the conditions of
-  [Transaction graphs](#transaction-graphs-opt-in) (geometry, segment arms, populations and block
-  count).
+  [Transaction graphs](#transaction-graphs-opt-in) (segment arms, populations and block count).
 
 ### Transaction graphs (opt-in)
 

@@ -216,7 +216,7 @@ def _arm_condition(hf_config: Any) -> str | None:
     )
 
 
-# @spec TXG-CFG-003, TXG-CFG-004, TXG-CFG-005, TXG-CFG-006, TXG-CFG-007
+# @spec TXG-CFG-003, TXG-CFG-004, TXG-CFG-005, TXG-CFG-007, TXG-CFG-021
 # @spec TXG-CFG-008, TXG-CFG-009, TXG-CFG-010, TXG-CFG-011, TXG-CFG-012
 # @spec TXG-CFG-013, TXG-CFG-015, TXG-CFG-016, TXG-CFG-018, TXG-CFG-020
 def transaction_graph_config_errors(

@@ -70,10 +70,10 @@ def test_the_record_checks_name_what_is_missing():
         "margin_charge": 1,
         "absorbed_rounding": 0,
     }
-    runs = {(g, n): run for g in (0, 1) for n in (16, 32, 64)}
+    runs = {(3, n): run for n in (32, 64)}
     assert q.missing_first_run_figures(runs) == []
-    del runs[(1, 64)]
-    assert q.missing_first_run_figures(runs) == ["run lookahead=1 N=64"]
+    del runs[(3, 64)]
+    assert q.missing_first_run_figures(runs) == ["run lookahead=3 N=64"]
 
 
 # @spec TXG-QUAL-020
@@ -97,11 +97,11 @@ def test_the_first_a40_run_is_under_a_fixed_override_with_the_estimate():
         "margin_charge": 1,
         "absorbed_rounding": 0,
     }
-    runs = {(g, n): dict(run) for g in (0, 1) for n in (16, 32, 64)}
-    runs[(0, 16)]["kv_cache_sizing"] = Sizing.EXTENSIBLE
-    runs[(1, 32)]["estimate_enabled"] = False
+    runs = {(3, n): dict(run) for n in (32, 64)}
+    runs[(3, 32)]["kv_cache_sizing"] = Sizing.EXTENSIBLE
+    runs[(3, 64)]["estimate_enabled"] = False
     missing = q.missing_first_run_figures(runs)
     assert missing == [
-        "run lookahead=0 N=16: a fixed --num-gpu-blocks-override",
-        "run lookahead=1 N=32: core's graph-memory estimate",
+        "run lookahead=3 N=32: a fixed --num-gpu-blocks-override",
+        "run lookahead=3 N=64: core's graph-memory estimate",
     ], missing

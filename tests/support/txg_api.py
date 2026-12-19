@@ -287,8 +287,10 @@ CAPTURE_ONLY_KEYWORD = "capture_only"
 #: The model attribute holding the transaction-graph binding.
 BINDING_ATTRIBUTE = "_transaction_graph_binding"
 
-#: Geometry index by served lookahead (TXG-CELL-001).
-GEOMETRY_BY_LOOKAHEAD = {0: 0, 1: 1}
+#: Geometry index by served lookahead (TXG-CELL-001), for every geometry
+#: the plugin implements (TXG-CFG-021); ``test_coverage`` checks it against
+#: ``lookahead.geometry_index``.
+GEOMETRY_BY_LOOKAHEAD = {0: 0, 1: 1, 3: 2, 6: 3, 13: 4}
 
 
 def config_module() -> ModuleType:

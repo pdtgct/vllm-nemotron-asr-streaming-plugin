@@ -481,12 +481,12 @@ def missing_capture_figures(record: Mapping[str, Any]) -> list[str]:
 def missing_first_run_figures(
     runs: Mapping[tuple[int, int], Mapping[str, Any]],
 ) -> list[str]:
-    """TXG-QUAL-020: for 80 and 160 ms (lookahead 0, 1) and N = 16, 32, 64
-    at max_num_seqs 64, both captures' totals, peak and time, and m, r and
+    """TXG-QUAL-020: at 320 ms (lookahead 3) and N = 32, 64 at
+    max_num_seqs 64, both captures' totals, peak and time, and m, r and
     the absorbed rounding."""
     missing = []
-    for lookahead in (0, 1):
-        for n in (16, 32, 64):
+    for lookahead in (3,):
+        for n in (32, 64):
             run = runs.get((lookahead, n))
             if run is None:
                 missing.append(f"run lookahead={lookahead} N={n}")

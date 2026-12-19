@@ -436,8 +436,7 @@ def test_a_raising_served_lookahead_is_left_to_registration(monkeypatch):
 def test_an_invalid_lookahead_neither_raises_nor_adds_a_condition(lookahead):
     """``served_lookahead`` (REG-LA-001) raises for these values; the
     option's checks leave them to registration."""
-    errors = errors_for(lookahead=lookahead)
-    assert mentioning(errors, KEY, "num_lookahead_tokens") == [], errors
+    assert errors_for(lookahead=lookahead) == []
 
 
 # @spec TXG-CFG-007, TXG-CFG-003
