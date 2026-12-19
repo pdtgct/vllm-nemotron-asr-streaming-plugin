@@ -274,7 +274,7 @@ the v0.2.0rc2 round measured frontend traffic on the release core at 160 ms
   ([evidence](docs/evidence.md#tier-4-at-320-ms-on-the-target-core)). On an earlier build, one
   293 s file in flight raised the p95 final latency of eight streams from 0.55 s to 3.64 s
   ([evidence](docs/evidence.md#historical-entries)).
-- Transaction graphs, at 80 or 160 ms, are opt-in. They did not meet tier 5 on the state-pool
+- Transaction graphs are opt-in at every chunk size; they are measured at 80 and 160 ms only. They did not meet tier 5 on the state-pool
   build. On the target core (historical), 32 served sessions with the option on gave transcripts
   equal to the option off at 80 and at 160 ms. On the release core, under the serve command with
   the compiled encoder, their transcripts equalled the option off at 80 and 160 ms over 32 and 64

@@ -574,9 +574,9 @@ def _engine_refusal(make_model_config, make_vllm_config, card_dir, **kwargs) -> 
 def test_transaction_graph_conditions_are_included_at_startup(
     make_model_config, make_vllm_config, card_dir
 ):
-    """At the card default (3, 320 ms) under ``--enforce-eager``: the geometry
-    condition (resolved by model validation) and the ``--enforce-eager``
-    condition, both naming the option, in one error."""
+    """At the card default (3, 320 ms) under ``--enforce-eager``: the
+    ``--enforce-eager`` condition names the option, and the geometry adds no
+    condition (TXG-CFG-021)."""
     message = _engine_refusal(
         make_model_config,
         make_vllm_config,
@@ -586,8 +586,7 @@ def test_transaction_graph_conditions_are_included_at_startup(
     )
     assert "transaction_graph_populations" in message
     assert "--enforce-eager" in message
-    assert re.search(r"\b3\b", message), "the resolved lookahead is not named"
-    assert "num_lookahead_tokens" in message, "no geometry remedy"
+    assert "num_lookahead_tokens" not in message, "a geometry condition remains"
 
 
 # @spec REG-VAL-008

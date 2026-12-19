@@ -795,9 +795,10 @@ each capture took about 70 to 74 s. If startup exceeds `VLLM_ENGINE_READY_TIMEOU
 
 #### Limits
 
-- One geometry (lookahead and chunk duration) per server. Transaction graphs need 80 or 160 ms
-  (lookahead 0 or 1). The published card's default, 320 ms, and 560 and 1120 ms are refused, with
-  the remedy `num_lookahead_tokens` 0 or 1.
+- One geometry (lookahead and chunk duration) per server, fixed at startup. Transaction graphs
+  capture at that geometry, whichever of 80, 160, 320, 560 and 1120 ms it is (TXG-CFG-021). They
+  are measured at 80 and 160 ms only; 320, 560 and 1120 ms have no qualification record yet
+  ([evidence](evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)).
 - `N` is bounded by `max_num_seqs`, by `max_num_batched_tokens` and by core's admission limit
   (`--max-num-active-seqs`). A fixed block count or budget, when set, must hold at least the
   admission limit plus one state pages.
@@ -1170,7 +1171,6 @@ failed start names every problem. The message begins with one of these prefixes:
 | `Nemotron segment-graph capture failed (...)` | a segment-graph capture could not allocate; the message names the graph, the memory retained so far, the budget setting and remedies | a smaller `--max-num-seqs`; the eager arms with `--enforce-eager`; with a fixed budget, a smaller `--kv-cache-memory-bytes`; in the serving capture, a lower `--gpu-memory-utilization` |
 | `the serving capture retains more graph memory than the profiling capture core charged to the budget` | the hook configuration's serving capture exceeded its charge | the remedies the message lists |
 | `transaction_graph_populations is refused under --enforce-eager` | core runs no capture hook there | remove `--enforce-eager` (hook configuration) or remove the key |
-| `transaction_graph_populations is refused at the server's lookahead <r>` | transaction graphs need lookahead 0 or 1 | set `num_lookahead_tokens` 0 or 1, or remove the key |
 | `dense-graphed encoder warm-up compiled frames ... expected ...` | `torch.compile` disabled (`TORCHDYNAMO_DISABLE` or `TORCH_COMPILE_DISABLE`) with the default compiled encoder | enable `torch.compile`, or set `encoder_execution_arm` `eager-graphed` in `--hf-overrides` |
 | `transaction_graph_populations needs a graphed encoder and the dense-graphed decoder` | an eager or `compiled-static` encoder, or a decoder other than `dense-graphed`, with transaction graphs | remove the arm override |
 | `transaction_graph_populations cannot be combined with experimental_native_burst` | both are set | remove `experimental_native_burst`, which the state layer refuses in any case |

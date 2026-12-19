@@ -408,53 +408,36 @@ def test_a_set_max_num_active_seqs_is_a_known_admission_limit():
 # Geometry, native burst, segment arms, enforce_eager
 
 
-# @spec TXG-CFG-006
-@pytest.mark.parametrize("lookahead", [0, 1])
-def test_80_and_160_ms_are_accepted(lookahead):
+# @spec TXG-CFG-021
+@pytest.mark.parametrize(
+    "lookahead", [0, 1, 3, 6, 13, None], ids=["0", "1", "3", "6", "13", "card-default-3"]
+)
+def test_every_geometry_is_accepted(lookahead):
+    """80, 160, 320, 560 and 1120 ms, and the card's default (320 ms)."""
     assert errors_for(lookahead=lookahead) == []
 
 
-# @spec TXG-CFG-006, TXG-CFG-003
-@pytest.mark.parametrize(
-    "lookahead", [3, 6, 13, None], ids=["3", "6", "13", "card-default-3"]
-)
-def test_other_geometries_are_refused_with_the_remedy(lookahead):
-    error = only(errors_for(lookahead=lookahead))
-    assert mentioning([error], KEY, "num_lookahead_tokens", "--hf-overrides"), error
-    shown = 3 if lookahead is None else lookahead
-    assert str(shown) in error, error
-    assert "0" in error and "1" in error, error
-
-
-# @spec TXG-CFG-006
-def test_a_raising_served_lookahead_becomes_the_geometry_condition(monkeypatch):
+# @spec TXG-CFG-021
+def test_a_raising_served_lookahead_is_left_to_registration(monkeypatch):
+    """When ``served_lookahead`` raises, the option neither raises nor
+    returns a condition for the lookahead; registration reports it
+    (REG-LA-001)."""
     message = "num_lookahead_tokens must be one of 0, 1, 3, 6, 13 (sentinel)"
 
     def raising(hf):
         raise ValueError(message)
 
     patch_served_lookahead(monkeypatch, raising)
-    errors = errors_for()
-    assert mentioning(errors, KEY, "sentinel"), errors
+    assert errors_for() == []
 
 
-# @spec TXG-CFG-006
+# @spec TXG-CFG-021
 @pytest.mark.parametrize("lookahead", [2, True, "0"], ids=["2", "true", "string"])
-def test_an_invalid_lookahead_does_not_raise(lookahead):
-    """``served_lookahead`` (REG-LA-001) raises for these values; the check
-    returns the geometry condition instead."""
+def test_an_invalid_lookahead_neither_raises_nor_adds_a_condition(lookahead):
+    """``served_lookahead`` (REG-LA-001) raises for these values; the
+    option's checks leave them to registration."""
     errors = errors_for(lookahead=lookahead)
-    assert mentioning(errors, KEY, "num_lookahead_tokens"), errors
-
-
-# @spec TXG-CFG-006
-def test_geometry_comes_from_served_lookahead(monkeypatch):
-    """The served lookahead decides, not the configuration key the check
-    could read itself."""
-    patch_served_lookahead(monkeypatch, lambda hf: 3)
-    assert mentioning(errors_for(lookahead=0), KEY, "num_lookahead_tokens")
-    patch_served_lookahead(monkeypatch, lambda hf: 1)
-    assert errors_for(lookahead=6) == []
+    assert mentioning(errors, KEY, "num_lookahead_tokens") == [], errors
 
 
 # @spec TXG-CFG-007, TXG-CFG-003
@@ -683,7 +666,7 @@ def test_the_state_layer_condition_is_its_own_entry():
 # @spec TXG-CFG-003, TXG-CFG-011
 def test_every_violated_condition_is_returned():
     """Each violated condition is its own entry, naming the option: here
-    every condition but the block count's (no block count is fixed), seven
+    every condition but the block count's (no block count is fixed), six
     in all, none of them a KV-cache sizing, a scheduling value or a runner
     mode."""
     from support.txg_fakes import _ABSENT
@@ -700,7 +683,7 @@ def test_every_violated_condition_is_returned():
         cudagraph_mode=None,
         compilation_mode=None,
     )
-    assert len(errors) == 7, errors
+    assert len(errors) == 6, errors
     for error in errors:
         assert KEY in error, error
     for check in (cond.is_state_layer_condition, cond.is_admission_condition):
@@ -708,7 +691,6 @@ def test_every_violated_condition_is_returned():
     assert not [e for e in errors if cond.is_sizing_condition(e)], errors
     for needle in (
         "[0, 70]",
-        "num_lookahead_tokens",
         "experimental_native_burst",
         "encoder_execution_arm",
         "--enforce-eager",

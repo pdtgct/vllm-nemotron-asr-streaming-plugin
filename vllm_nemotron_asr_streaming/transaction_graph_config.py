@@ -8,7 +8,7 @@ value is on and is validated before ``N``, its largest entry, is computed.
 
 ``transaction_graphs_on`` is the one implementation of that predicate, and
 ``transaction_graph_config_errors`` the one implementation of the option's
-own conditions: populations, admission limit, block count, geometry, native
+own conditions: populations, admission limit, block count, native
 burst, segment arms, ``--enforce-eager`` and the state-group layout accessor.
 Startup validation (``streaming_config``, through ``engine_flags``) and model
 and model-state construction call it. The option accepts every
@@ -26,14 +26,12 @@ from __future__ import annotations
 from collections import Counter
 from typing import Any
 
-from .lookahead import served_lookahead
-
 #: The served-configuration key of the option.
 KEY = "transaction_graph_populations"
 
-#: The lookaheads (right contexts) whose cells this release specifies: 80 and
-#: 160 ms.
-TRANSACTION_GRAPH_LOOKAHEADS: tuple[int, ...] = (0, 1)
+# Transaction graphs capture at the server's one geometry, whichever of the
+# five ``served_lookahead`` resolves (80, 160, 320, 560 or 1120 ms); the
+# option sets no condition on the lookahead (TXG-CFG-021).
 
 #: The segment arms the option runs with: either graphed encoder (the card's
 #: default ``dense-graphed`` or ``eager-graphed``) and the ``dense-graphed``
@@ -197,23 +195,6 @@ def _block_count_condition(vllm_config: Any, value: object) -> str | None:
     )
 
 
-def _geometry_condition(hf_config: Any) -> str | None:
-    remedy = "set num_lookahead_tokens 0 or 1 (80 or 160 ms) in --hf-overrides"
-    try:
-        lookahead = served_lookahead(hf_config)
-    except ValueError as exc:
-        return (
-            f"{KEY} needs the server's lookahead to be 0 or 1, and it cannot "
-            f"be resolved ({exc}): {remedy}"
-        )
-    if lookahead in TRANSACTION_GRAPH_LOOKAHEADS:
-        return None
-    return (
-        f"{KEY} is refused at the server's lookahead {lookahead}: this release "
-        f"captures transaction graphs only at lookahead 0 or 1 ({remedy})"
-    )
-
-
 def _arm_condition(hf_config: Any) -> str | None:
     encoder = getattr(hf_config, "encoder_execution_arm", None)
     decoder = getattr(hf_config, "decode_dispatch_arm", None)
@@ -269,7 +250,6 @@ def transaction_graph_config_errors(
     errors.append(_populations_condition(vllm_config, value))
     errors.append(_admission_condition(vllm_config, value))
     errors.append(_block_count_condition(vllm_config, value))
-    errors.append(_geometry_condition(hf_config))
     native_burst = getattr(hf_config, "experimental_native_burst", False)
     if native_burst:
         errors.append(
