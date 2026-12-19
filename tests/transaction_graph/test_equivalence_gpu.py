@@ -77,7 +77,7 @@ def mixed_scenario(env, driver, *, silent_phase: bool = True):
 
 
 # @spec TXG-EQ-001, TXG-EXEC-008, TXG-COV-008, TXG-CELL-005
-@pytest.mark.parametrize("lookahead", [0, 1], ids=["80ms", "160ms"])
+@pytest.mark.parametrize("lookahead", [0, 1, 3], ids=["80ms", "160ms", "320ms"])
 def test_every_covered_step_equals_the_option_off_transaction(on_cuda, lookahead):
     env = on_cuda(startup=True, lookahead=lookahead, n=N)
     records = env.compare()

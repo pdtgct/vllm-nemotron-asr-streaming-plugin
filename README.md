@@ -203,8 +203,8 @@ vllm serve nvidia/nemotron-3.5-asr-streaming-0.6b \
   flag, other lookaheads, `--max-model-len` sizing, the memory cost of `--max-num-seqs`, the eager
   arms and the refused settings.
 - Transaction graphs are opt-in. They start under this command's runner and scheduling settings at
-  80 or 160 ms. Under these settings on one A40, their served transcripts equalled those of the same
-  server without them at 32 and 64 sessions, with no fallback
+  any of the five chunk sizes, and are measured at 80 and 160 ms only. Under these settings on one
+  A40, their served transcripts equalled those of the same server without them at 32 and 64 sessions, with no fallback
   ([evidence](docs/evidence.md#the-transaction-graph-option-under-the-plain-serve-command)). Those
   runs used the `eager-graphed` encoder. With the default compiled encoder, transaction graphs are
   measured at 160 ms ([evidence](docs/evidence.md#v020rc2-on-an-a40)) and at 80 ms, where their
@@ -274,7 +274,7 @@ the v0.2.0rc2 round measured frontend traffic on the release core at 160 ms
   ([evidence](docs/evidence.md#tier-4-at-320-ms-on-the-target-core)). On an earlier build, one
   293 s file in flight raised the p95 final latency of eight streams from 0.55 s to 3.64 s
   ([evidence](docs/evidence.md#historical-entries)).
-- Transaction graphs, at 80 or 160 ms, are opt-in. They did not meet tier 5 on the state-pool
+- Transaction graphs are opt-in at every chunk size; they are measured at 80 and 160 ms only. They did not meet tier 5 on the state-pool
   build. On the target core (historical), 32 served sessions with the option on gave transcripts
   equal to the option off at 80 and at 160 ms. On the release core, under the serve command with
   the compiled encoder, their transcripts equalled the option off at 80 and 160 ms over 32 and 64

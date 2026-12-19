@@ -454,7 +454,7 @@ def foreign_unit(env: GpuEnv, req_id: str):
     planning (a bound non-CHUNK row with its planned-rejection bit set)."""
     row = envelope(
         env.config,
-        geometry=1 - env.geometry,
+        geometry=0 if env.geometry != 0 else 1,
         lookahead=env.lookahead,
         sequence=0,
     )

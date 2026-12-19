@@ -1157,8 +1157,9 @@ def test_the_state_layer_condition_is_returned_with_the_other_violations():
     )
     condition = _assert_the_state_layer_condition(errors, [4])
     others = [e for e in errors if e != condition]
-    assert [e for e in others if "lookahead" in e.lower()], errors
     assert [e for e in others if "--enforce-eager" in e], errors
+    # 320 ms adds no condition (TXG-CFG-021).
+    assert not [e for e in others if "lookahead" in e.lower()], errors
 
 
 @pytest.mark.parametrize("accessor", [True, False], ids=["target-core", "no-accessor"])

@@ -129,7 +129,6 @@ EAGER = re.compile(r"--enforce-eager")
 #: case -> (settings, the remedy patterns its refusal names).
 REFUSALS: dict[str, tuple[dict[str, Any], tuple[re.Pattern[str], ...]]] = {
     "enforce-eager": (dict(enforce_eager=True), (EAGER, c.REMOVAL)),
-    "320-ms": (dict(hf={"num_lookahead_tokens": 3}), (c.LOOKAHEAD,)),
     # At lookahead 1, where native burst is otherwise valid: at lookahead 0
     # the model configuration hook refuses native burst first (REG-LA-007),
     # before the configuration hook evaluates the transaction-graph checks
@@ -279,6 +278,18 @@ def test_piecewise_under_breakable_graphs_is_refused_with_the_option_on(monkeypa
     assert re.search(r"(?i)PIECEWISE", message), message
     assert not c.found(c.NO_ASYNC_SCHEDULING, message), message
     assert not c.found(c.RUNNER_MODES_NONE, message), message
+
+
+@pytest.mark.card
+@pytest.mark.parametrize(
+    "lookahead", [0, 1, 3, 6, 13, ...], ids=["80ms", "160ms", "320ms", "560ms", "1120ms", "card-default"]
+)
+# @spec TXG-CFG-021
+def test_startup_configuration_accepts_every_geometry(lookahead):
+    """Transaction graphs add no condition on the server's geometry; ``...``
+    leaves the card's default (320 ms)."""
+    error = h.call_with(create_config, engine_args(hf={"num_lookahead_tokens": lookahead}))
+    assert error is None, t.text(error)
 
 
 @pytest.mark.card
