@@ -203,8 +203,8 @@ vllm serve nvidia/nemotron-3.5-asr-streaming-0.6b \
   flag, other lookaheads, `--max-model-len` sizing, the memory cost of `--max-num-seqs`, the eager
   arms and the refused settings.
 - Transaction graphs are opt-in. They start under this command's runner and scheduling settings at
-  any of the five chunk sizes; they are measured at 80 and 160 ms only. Under these settings on one A40, their served transcripts equalled those of the same
-  server without them at 32 and 64 sessions, with no fallback
+  any of the five chunk sizes, and are measured at 80 and 160 ms only. Under these settings on one
+  A40, their served transcripts equalled those of the same server without them at 32 and 64 sessions, with no fallback
   ([evidence](docs/evidence.md#the-transaction-graph-option-under-the-plain-serve-command)). Those
   runs used the `eager-graphed` encoder. With the default compiled encoder, transaction graphs are
   measured at 160 ms ([evidence](docs/evidence.md#v020rc2-on-an-a40)) and at 80 ms, where their

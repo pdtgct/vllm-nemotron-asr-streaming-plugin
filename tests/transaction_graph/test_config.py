@@ -179,7 +179,7 @@ def test_no_condition_while_off(value, state_group_layouts):
 def test_only_the_largest_entry_fixes_the_inventory():
     single, several = hf_config([63]), hf_config([1, 31, 63])
     assert api.largest_population(single) == api.largest_population(several) == 63
-    for g in (0, 1):
+    for g in api.GEOMETRY_BY_LOOKAHEAD.values():
         assert api.cell_keys(api.largest_population(single), g) == api.cell_keys(
             api.largest_population(several), g
         )
