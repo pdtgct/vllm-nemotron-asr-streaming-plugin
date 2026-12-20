@@ -460,19 +460,41 @@ CALIBRATION_FIELDS = (
 )
 
 
-def _missing_cell_growth(prefix: str, figures: Mapping[str, Any]) -> list[str]:
+def _measured(value: Any) -> bool:
+    """Whether ``value`` is a recorded integer: not ``None`` and not a
+    ``bool``. A growth may be negative when the allocator returns memory
+    during a capture."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _missing_cell_growth(
+    prefix: str, figures: Mapping[str, Any], n: int | None = None
+) -> list[str]:
     """Each cell's growth (TXG-QUAL-019, TXG-QUAL-020). A capture that
-    records ``cells`` must record at least one cell, and every cell must
-    carry its ``growth``; an absent ``cells`` key is reported by the caller's
-    figure list."""
+    records ``cells`` must record at least one cell, each a mapping whose
+    ``growth`` is a measured byte count (``None`` marks an unavailable
+    reading, ``graph_memory.retained``). Where the population's ``n`` is
+    known, the cells' counts must be exactly 1 to ``n``, each once, as the
+    capture records them. An absent ``cells`` key is reported by the
+    caller's figure list."""
     if "cells" not in figures:
         return []
     cells = figures["cells"]
     if not cells:
         return [f"{prefix}.cells (none recorded)"]
-    if any("growth" not in cell for cell in cells):
-        return [f"{prefix}.cells[].growth"]
-    return []
+    missing = []
+    if any(
+        not isinstance(cell, Mapping) or not _measured(cell.get("growth"))
+        for cell in cells
+    ):
+        missing.append(f"{prefix}.cells[].growth")
+    if n is not None:
+        counts = [cell.get("count") for cell in cells if isinstance(cell, Mapping)]
+        if not all(_measured(c) for c in counts) or sorted(counts) != list(
+            range(1, n + 1)
+        ):
+            missing.append(f"{prefix}.cells (counts 1 to {n}, each once)")
+    return missing
 
 
 def missing_capture_figures(record: Mapping[str, Any]) -> list[str]:
@@ -523,7 +545,7 @@ def missing_first_run_figures(
                     if k not in figures
                 ]
                 missing += _missing_cell_growth(
-                    f"lookahead={lookahead} N={n} {capture}", figures
+                    f"lookahead={lookahead} N={n} {capture}", figures, n
                 )
             missing += [
                 f"lookahead={lookahead} N={n} {k}"
