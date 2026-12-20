@@ -420,6 +420,7 @@ FIRST_RUN_FIGURES = (
     "call_total",
     "transaction_total",
     "kind_totals",
+    "cells",
     "transient_peak",
     "capture_seconds",
 )
@@ -459,6 +460,21 @@ CALIBRATION_FIELDS = (
 )
 
 
+def _missing_cell_growth(prefix: str, figures: Mapping[str, Any]) -> list[str]:
+    """Each cell's growth (TXG-QUAL-019, TXG-QUAL-020). A capture that
+    records ``cells`` must record at least one cell, and every cell must
+    carry its ``growth``; an absent ``cells`` key is reported by the caller's
+    figure list."""
+    if "cells" not in figures:
+        return []
+    cells = figures["cells"]
+    if not cells:
+        return [f"{prefix}.cells (none recorded)"]
+    if any("growth" not in cell for cell in cells):
+        return [f"{prefix}.cells[].growth"]
+    return []
+
+
 def missing_capture_figures(record: Mapping[str, Any]) -> list[str]:
     """TXG-QUAL-019: each capture's call, transaction, per-kind and per-cell
     figures and transient peak. Under core's default KV-cache sizing no
@@ -471,10 +487,7 @@ def missing_capture_figures(record: Mapping[str, Any]) -> list[str]:
             continue
         figures = figures or {}
         missing += [f"{capture}.{k}" for k in CAPTURE_FIGURES if k not in figures]
-        for cell in figures.get("cells", ()):
-            if "growth" not in cell:
-                missing.append(f"{capture}.cells[].growth")
-                break
+        missing += _missing_cell_growth(capture, figures)
     return missing
 
 
@@ -482,8 +495,8 @@ def missing_first_run_figures(
     runs: Mapping[tuple[int, int], Mapping[str, Any]],
 ) -> list[str]:
     """TXG-QUAL-020: at 320 ms (lookahead 3) and N = 32, 64 at
-    max_num_seqs 64, both captures' totals, peak and time, and m, r and
-    the absorbed rounding."""
+    max_num_seqs 64, both captures' totals, each cell's growth, peak and
+    time, and m, r and the absorbed rounding."""
     missing = []
     for lookahead in (3,):
         for n in (32, 64):
@@ -509,6 +522,9 @@ def missing_first_run_figures(
                     for k in FIRST_RUN_FIGURES
                     if k not in figures
                 ]
+                missing += _missing_cell_growth(
+                    f"lookahead={lookahead} N={n} {capture}", figures
+                )
             missing += [
                 f"lookahead={lookahead} N={n} {k}"
                 for k in FIRST_RUN_TOP

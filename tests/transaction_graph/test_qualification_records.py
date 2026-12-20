@@ -84,6 +84,7 @@ def test_the_first_a40_run_is_under_a_fixed_override_with_the_estimate():
         "call_total": 1,
         "transaction_total": 1,
         "kind_totals": {"chunk": 1},
+        "cells": [{"growth": 1}],
         "transient_peak": 1,
         "capture_seconds": 1.0,
     }
@@ -105,3 +106,44 @@ def test_the_first_a40_run_is_under_a_fixed_override_with_the_estimate():
         "run lookahead=3 N=32: a fixed --num-gpu-blocks-override",
         "run lookahead=3 N=64: core's graph-memory estimate",
     ], missing
+
+
+# @spec TXG-QUAL-019, TXG-QUAL-020
+def test_the_record_checks_require_each_cells_growth():
+    """Both checks report a capture whose cells are absent, empty, or lack a
+    growth figure (CPU)."""
+    figures = {
+        "call_total": 1,
+        "transaction_total": 1,
+        "kind_totals": {"chunk": 1},
+        "cells": [{"growth": 1}, {"growth": 2}],
+        "transient_peak": 1,
+        "capture_seconds": 1.0,
+    }
+    run = {
+        "max_num_seqs": 64,
+        "kv_cache_sizing": Sizing.BLOCK_COUNT,
+        "estimate_enabled": True,
+        "profiling": figures,
+        "serving": figures,
+        "margin_bytes": 1,
+        "margin_charge": 1,
+        "absorbed_rounding": 0,
+    }
+    runs = {(3, n): dict(run) for n in (32, 64)}
+    assert q.missing_first_run_figures(runs) == []
+
+    no_cells = {k: v for k, v in figures.items() if k != "cells"}
+    empty = dict(figures, cells=[])
+    partial = dict(figures, cells=[{"growth": 1}, {"call": 2}])
+    runs[(3, 32)] = dict(run, profiling=no_cells)
+    runs[(3, 64)] = dict(run, serving=empty, profiling=partial)
+    assert q.missing_first_run_figures(runs) == [
+        "lookahead=3 N=32 profiling.cells",
+        "lookahead=3 N=64 profiling.cells[].growth",
+        "lookahead=3 N=64 serving.cells (none recorded)",
+    ]
+    assert q.missing_capture_figures({"profiling": empty, "serving": partial}) == [
+        "profiling.cells (none recorded)",
+        "serving.cells[].growth",
+    ]
