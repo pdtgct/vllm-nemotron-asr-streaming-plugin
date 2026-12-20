@@ -17,6 +17,7 @@ reference the fused/batched implementation is held to by tests).
 """
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
@@ -544,6 +545,20 @@ def decode_dense_masked_frames(
         token_confidence=token_confidence,
         token_frames=token_frames,
     )
+
+
+def compiled_dense_masked_frames() -> Callable[..., FrameAlignedDecode]:
+    """:func:`decode_dense_masked_frames` compiled by ``torch.compile``.
+
+    Experimental, opt-in (``experimental_decode_compile``). Inductor fuses
+    each trip's pointwise, scatter and gather work into fewer kernels; the
+    matrix products stay library calls. The compiled function returns the
+    same labels as the eager one; the predictor state agrees to rounding.
+    ``dynamic=None`` lets Dynamo make the population dimension symbolic
+    after the second population it sees, so the captured tiers share a few
+    compiled entries rather than one each.
+    """
+    return torch.compile(decode_dense_masked_frames, fullgraph=True, dynamic=None)
 
 
 # ---- engine-tier decode seams (α3 tests-first; PORT-DEC-002/003/007/008) -----

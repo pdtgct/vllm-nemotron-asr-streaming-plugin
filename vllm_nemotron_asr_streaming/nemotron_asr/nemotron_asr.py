@@ -609,9 +609,21 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
                 execution_tiers,
             )
 
+            decode_fn = decode_dense_masked_frames
+            # Experimental, opt-in: fuse the trip body with torch.compile.
+            # Batch-invariant mode keeps the eager decode.
+            if (
+                getattr(hf_config, "experimental_decode_compile", False)
+                and not self.core.batch_invariant_mode.enabled
+            ):
+                from vllm_nemotron_asr_streaming.nemotron_asr.rnnt import (
+                    compiled_dense_masked_frames,
+                )
+
+                decode_fn = compiled_dense_masked_frames()
             self._decode_graph_binding = DenseGraphBinding(
                 batch_invariant_mode=self.core.batch_invariant_mode,
-                decode_fn=decode_dense_masked_frames,
+                decode_fn=decode_fn,
                 predictor=self.core.predictor,
                 joint=self.core.joint,
                 vllm_config=vllm_config,
