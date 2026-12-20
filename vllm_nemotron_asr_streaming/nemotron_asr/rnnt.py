@@ -557,6 +557,12 @@ def compiled_dense_masked_frames() -> Callable[..., FrameAlignedDecode]:
     ``dynamic=None`` lets Dynamo make the population dimension symbolic
     after the second population it sees, so the captured tiers share a few
     compiled entries rather than one each.
+
+    The binding runs every entry uncaptured before capturing it, so the
+    compile happens outside capture. A call whose Dynamo guards miss (for
+    example under another grad mode) would recompile; inside a graph capture
+    that compile fails. The trips unroll with the frame count (``t_pad``
+    times ``max_symbols``), so the compile takes longer at longer chunks.
     """
     return torch.compile(decode_dense_masked_frames, fullgraph=True, dynamic=None)
 
