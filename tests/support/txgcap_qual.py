@@ -420,6 +420,7 @@ FIRST_RUN_FIGURES = (
     "call_total",
     "transaction_total",
     "kind_totals",
+    "cells",
     "transient_peak",
     "capture_seconds",
 )
@@ -459,22 +460,75 @@ CALIBRATION_FIELDS = (
 )
 
 
+def _measured(value: Any) -> bool:
+    """Whether ``value`` is a recorded integer: not ``None`` and not a
+    ``bool``. A growth may be negative when the allocator returns memory
+    during a capture."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _missing_cell_growth(
+    prefix: str, figures: Mapping[str, Any], n: int | None = None
+) -> list[str]:
+    """Each cell's growth (TXG-QUAL-019, TXG-QUAL-020). A capture that
+    records ``cells`` must record at least one cell, each a mapping whose
+    ``growth`` is a measured byte count (``None`` marks an unavailable
+    reading, ``graph_memory.retained``). Where the population's ``n`` is
+    known, the cells' counts must be exactly 1 to ``n``, each once, as the
+    capture records them. An absent ``cells`` key is reported by the
+    caller's figure list."""
+    if "cells" not in figures:
+        return []
+    cells = figures["cells"]
+    if not isinstance(cells, Sequence) or isinstance(cells, (str, bytes)):
+        return [f"{prefix}.cells (not a list)"]
+    if not cells:
+        return [f"{prefix}.cells (none recorded)"]
+    missing = []
+    if any(
+        not isinstance(cell, Mapping) or not _measured(cell.get("growth"))
+        for cell in cells
+    ):
+        missing.append(f"{prefix}.cells[].growth")
+    if n is not None:
+        counts = [cell.get("count") for cell in cells if isinstance(cell, Mapping)]
+        if not all(_measured(c) for c in counts) or sorted(counts) != list(
+            range(1, n + 1)
+        ):
+            missing.append(f"{prefix}.cells (counts 1 to {n}, each once)")
+    return missing
+
+
+def _population(record: Mapping[str, Any]) -> int | None:
+    """``N``, the largest entry of the record's
+    ``transaction_graph_populations`` (TXG-CFG-002), or ``None`` when the
+    record's configuration identity does not carry it."""
+    identity = record.get("configuration_identity")
+    if not isinstance(identity, Mapping):
+        return None
+    populations = identity.get("transaction_graph_populations")
+    if not populations or not all(_measured(p) for p in populations):
+        return None
+    return max(populations)
+
+
 def missing_capture_figures(record: Mapping[str, Any]) -> list[str]:
     """TXG-QUAL-019: each capture's call, transaction, per-kind and per-cell
-    figures and transient peak. Under core's default KV-cache sizing no
+    figures and transient peak, with one cell per count 1 to ``N``.
+    Under core's default KV-cache sizing no
     profiling capture runs and the record marks its figures not applicable
     (TXG-MEM-006, TXG-QUAL-001); the serving capture always runs."""
+    n = _population(record)
     missing = []
+    if n is None:
+        missing.append("configuration_identity.transaction_graph_populations")
     for capture in ("profiling", "serving"):
         figures = record.get(capture)
         if capture == "profiling" and figures == NOT_APPLICABLE:
             continue
         figures = figures or {}
         missing += [f"{capture}.{k}" for k in CAPTURE_FIGURES if k not in figures]
-        for cell in figures.get("cells", ()):
-            if "growth" not in cell:
-                missing.append(f"{capture}.cells[].growth")
-                break
+        missing += _missing_cell_growth(capture, figures, n)
     return missing
 
 
@@ -482,8 +536,8 @@ def missing_first_run_figures(
     runs: Mapping[tuple[int, int], Mapping[str, Any]],
 ) -> list[str]:
     """TXG-QUAL-020: at 320 ms (lookahead 3) and N = 32, 64 at
-    max_num_seqs 64, both captures' totals, peak and time, and m, r and
-    the absorbed rounding."""
+    max_num_seqs 64, both captures' totals, each cell's growth, peak and
+    time, and m, r and the absorbed rounding."""
     missing = []
     for lookahead in (3,):
         for n in (32, 64):
@@ -509,6 +563,9 @@ def missing_first_run_figures(
                     for k in FIRST_RUN_FIGURES
                     if k not in figures
                 ]
+                missing += _missing_cell_growth(
+                    f"lookahead={lookahead} N={n} {capture}", figures, n
+                )
             missing += [
                 f"lookahead={lookahead} N={n} {k}"
                 for k in FIRST_RUN_TOP
