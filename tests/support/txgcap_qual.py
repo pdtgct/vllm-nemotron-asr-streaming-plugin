@@ -480,6 +480,8 @@ def _missing_cell_growth(
     if "cells" not in figures:
         return []
     cells = figures["cells"]
+    if not isinstance(cells, Sequence) or isinstance(cells, (str, bytes)):
+        return [f"{prefix}.cells (not a list)"]
     if not cells:
         return [f"{prefix}.cells (none recorded)"]
     missing = []
@@ -497,19 +499,36 @@ def _missing_cell_growth(
     return missing
 
 
+def _population(record: Mapping[str, Any]) -> int | None:
+    """``N``, the largest entry of the record's
+    ``transaction_graph_populations`` (TXG-CFG-002), or ``None`` when the
+    record's configuration identity does not carry it."""
+    identity = record.get("configuration_identity")
+    if not isinstance(identity, Mapping):
+        return None
+    populations = identity.get("transaction_graph_populations")
+    if not populations or not all(_measured(p) for p in populations):
+        return None
+    return max(populations)
+
+
 def missing_capture_figures(record: Mapping[str, Any]) -> list[str]:
     """TXG-QUAL-019: each capture's call, transaction, per-kind and per-cell
-    figures and transient peak. Under core's default KV-cache sizing no
+    figures and transient peak, with one cell per count 1 to ``N``.
+    Under core's default KV-cache sizing no
     profiling capture runs and the record marks its figures not applicable
     (TXG-MEM-006, TXG-QUAL-001); the serving capture always runs."""
+    n = _population(record)
     missing = []
+    if n is None:
+        missing.append("configuration_identity.transaction_graph_populations")
     for capture in ("profiling", "serving"):
         figures = record.get(capture)
         if capture == "profiling" and figures == NOT_APPLICABLE:
             continue
         figures = figures or {}
         missing += [f"{capture}.{k}" for k in CAPTURE_FIGURES if k not in figures]
-        missing += _missing_cell_growth(capture, figures)
+        missing += _missing_cell_growth(capture, figures, n)
     return missing
 
 

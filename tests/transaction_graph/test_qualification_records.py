@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pytest
 from support import txgcap_qual as q
-from support.txg_api import Sizing
+from support.txg_api import NOT_APPLICABLE, Sizing
 
 
 @pytest.fixture
@@ -54,11 +54,21 @@ def test_the_record_checks_name_what_is_missing():
         "call_total": 1,
         "transaction_total": 1,
         "kind_totals": {"chunk": 1},
-        "cells": [{"growth": 1}],
+        "cells": [{"count": 1, "growth": 1}],
         "transient_peak": 1,
         "capture_seconds": 1.0,
     }
-    assert q.missing_capture_figures({"profiling": figures, "serving": figures}) == []
+    identity = {"transaction_graph_populations": [1]}
+    assert (
+        q.missing_capture_figures(
+            {
+                "configuration_identity": identity,
+                "profiling": figures,
+                "serving": figures,
+            }
+        )
+        == []
+    )
     assert q.missing_capture_figures({"profiling": figures}) != []
     run = {
         "max_num_seqs": 64,
@@ -177,17 +187,69 @@ def test_the_record_checks_require_each_cells_growth():
         "lookahead=3 N=64 serving.cells (counts 1 to 64, each once)",
     ]
 
+    identity = {"configuration_identity": {"transaction_graph_populations": [1]}}
     empty = dict(figures, cells=[])
-    partial = dict(figures, cells=[{"growth": 1}, {"call": 2}])
-    null = dict(figures, cells=[{"growth": None}])
+    partial = dict(figures, cells=[{"count": 1, "growth": 1}, {"call": 2}])
+    null = dict(figures, cells=[{"count": 1, "growth": None}])
+    boolean = dict(figures, cells=[{"count": 1, "growth": True}])
     not_mapping = dict(figures, cells=["growth"])
-    assert q.missing_capture_figures({"profiling": empty, "serving": partial}) == [
+    not_list = dict(figures, cells=5)
+    assert q.missing_capture_figures(
+        {**identity, "profiling": empty, "serving": partial}
+    ) == [
         "profiling.cells (none recorded)",
         "serving.cells[].growth",
+        "serving.cells (counts 1 to 1, each once)",
     ]
-    assert q.missing_capture_figures({"profiling": null, "serving": not_mapping}) == [
+    assert q.missing_capture_figures(
+        {**identity, "profiling": null, "serving": not_mapping}
+    ) == [
         "profiling.cells[].growth",
         "serving.cells[].growth",
+        "serving.cells (counts 1 to 1, each once)",
     ]
-    negative = dict(figures, cells=[{"growth": -4096}, {"growth": 0}])
-    assert q.missing_capture_figures({"profiling": negative, "serving": negative}) == []
+    assert q.missing_capture_figures(
+        {**identity, "profiling": boolean, "serving": not_list}
+    ) == ["profiling.cells[].growth", "serving.cells (not a list)"]
+    negative = dict(
+        figures, cells=[{"count": 2, "growth": -4096}, {"count": 1, "growth": 0}]
+    )
+    two = {"configuration_identity": {"transaction_graph_populations": [1, 2]}}
+    assert (
+        q.missing_capture_figures({**two, "profiling": negative, "serving": negative})
+        == []
+    )
+
+
+# @spec TXG-QUAL-019
+def test_the_tier5_check_requires_one_cell_per_count_to_n():
+    """The tier 5 check reads N from the record's configuration identity and
+    reports omitted, duplicate or non-integer counts, and a record without
+    the identity (CPU)."""
+    figures = {
+        "call_total": 1,
+        "transaction_total": 1,
+        "kind_totals": {"chunk": 1},
+        "transient_peak": 1,
+    }
+    identity = {"configuration_identity": {"transaction_graph_populations": [32, 63]}}
+    full = dict(figures, cells=_cells(63))
+    one = dict(figures, cells=[{"count": 63, "growth": 1}])
+    duplicate = dict(figures, cells=_cells(63)[:-1] + [{"count": 5, "growth": 1}])
+    text_count = dict(figures, cells=_cells(62) + [{"count": "1", "growth": 1}])
+    assert (
+        q.missing_capture_figures({**identity, "profiling": full, "serving": full})
+        == []
+    )
+    assert q.missing_capture_figures(
+        {**identity, "profiling": one, "serving": duplicate}
+    ) == [
+        "profiling.cells (counts 1 to 63, each once)",
+        "serving.cells (counts 1 to 63, each once)",
+    ]
+    assert q.missing_capture_figures(
+        {**identity, "profiling": NOT_APPLICABLE, "serving": text_count}
+    ) == ["serving.cells (counts 1 to 63, each once)"]
+    assert q.missing_capture_figures({"profiling": full, "serving": full}) == [
+        "configuration_identity.transaction_graph_populations"
+    ]

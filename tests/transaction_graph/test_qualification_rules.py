@@ -879,10 +879,15 @@ def test_the_capture_figures_check_accepts_a_capture_that_did_not_run():
         "call_total": 1,
         "transaction_total": 1,
         "kind_totals": {"chunk": 1},
-        "cells": [{"growth": 1}],
+        "cells": [{"count": 2, "growth": 1}, {"count": 1, "growth": 1}],
         "transient_peak": 1,
     }
-    record = {"profiling": NOT_APPLICABLE, "serving": figures}
+    identity = {"transaction_graph_populations": [2]}
+    record = {
+        "configuration_identity": identity,
+        "profiling": NOT_APPLICABLE,
+        "serving": figures,
+    }
     assert q.missing_capture_figures(record) == []
     assert q.missing_capture_figures({"profiling": NOT_APPLICABLE}) != []
 
