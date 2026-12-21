@@ -111,3 +111,39 @@ def test_gated_decode_replays_match_eager(blank_shift: float):
             with torch.no_grad():
                 want = decode_dense_masked_frames(enc, lengths, predictor, joint, state)
             _assert_same(out, want)
+
+
+@pytest.mark.gpu
+def test_gated_decode_capture_memory_is_bounded():
+    """Capturing the gated decode holds at most twice the eager decode's memory.
+
+    The transaction graphs capture one decode per cell, so a capture that
+    multiplies its temporaries (for example one conditional body per trip)
+    runs out of memory at startup.
+    """
+    device = torch.device("cuda")
+    predictor, joint = _model(2, device, 0.0)
+    rows, frames, captures = 64, 2, 4
+    enc, lengths, h, c, last = (x.to(device) for x in _inputs(rows, frames, 5))
+    state = DecodeState(h=h, c=c, last_label=last)
+
+    def held(fn) -> int:
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.no_grad(), torch.cuda.stream(stream):
+            fn(enc, lengths, predictor, joint, state)
+        torch.cuda.current_stream().wait_stream(stream)
+        torch.cuda.synchronize()
+        before = torch.cuda.memory_reserved()
+        graphs = []
+        for _ in range(captures):
+            graph = torch.cuda.CUDAGraph()
+            with torch.no_grad(), torch.cuda.graph(graph):
+                fn(enc, lengths, predictor, joint, state)
+            graphs.append(graph)
+        torch.cuda.synchronize()
+        return torch.cuda.memory_reserved() - before
+
+    eager = held(decode_dense_masked_frames)
+    gated = held(decode_dense_masked_frames_gated)
+    assert gated <= 2 * eager + (32 << 20), (gated, eager)

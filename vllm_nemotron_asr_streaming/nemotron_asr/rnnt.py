@@ -17,8 +17,7 @@ reference the fused/batched implementation is held to by tests).
 """
 
 import math
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
@@ -568,25 +567,34 @@ def compiled_dense_masked_frames() -> Callable[..., FrameAlignedDecode]:
     return torch.compile(decode_dense_masked_frames, fullgraph=True, dynamic=None)
 
 
-@contextmanager
-def _device_if(pred: torch.Tensor) -> Iterator[None]:
-    """Run the body on the device only when ``pred`` is true, under capture.
+def _device_while(
+    pred_fn: Callable[[], torch.Tensor],
+    body: Callable[[], None],
+    trips: int,
+    *,
+    on_cuda: bool,
+) -> None:
+    """Run ``body`` while ``pred_fn()`` is true, on the device under capture.
 
-    Inside a ``torch.cuda.graph`` capture the body is captured into a CUDA
-    graph conditional (IF) node that the device evaluates from ``pred`` (a
-    0-dim bool CUDA tensor) at replay. Outside capture the body always runs.
-    The body must write only to tensors allocated before it, because a
-    skipped body leaves its own allocations unwritten.
+    Inside a ``torch.cuda.graph`` capture the body is captured once into a
+    CUDA graph conditional WHILE node that the device repeats while
+    ``pred_fn()`` (a 0-dim bool CUDA tensor, re-evaluated after each pass)
+    is true; ``pred_fn`` must turn false within ``trips`` passes. Outside
+    capture the body runs ``trips`` times. Either way the body must write
+    only to tensors allocated before it, and a pass in which ``pred_fn()``
+    would be false must change none of them.
     """
     graph = None
-    if pred.is_cuda and torch.cuda.is_current_stream_capturing():
+    if on_cuda and torch.cuda.is_current_stream_capturing():
         graph = torch.cuda.CUDAGraph.get_currently_capturing_graph()
     if graph is None:
-        yield
+        for _ in range(trips):
+            body()
         return
-    graph.begin_capture_to_if_node(pred)
+    graph.begin_capture_to_while_node(pred_fn())
     try:
-        yield
+        body()
+        graph.set_conditional_handle_for_current_node(pred_fn())
     finally:
         graph.end_capture_to_conditional_node()
 
@@ -603,14 +611,16 @@ def decode_dense_masked_frames_gated(
     """:func:`decode_dense_masked_frames` with dead label trips skipped.
 
     Experimental, opt-in (``experimental_decode_gate``). Within a frame, a
-    label trip after one in which no row emitted changes no output and no
-    state: every row is inactive, so every write keeps its value. Under a
-    CUDA graph capture this function nests each trip's predictor step and
-    the frame's later trips in a conditional node on "some row emitted", so
-    the device skips them at replay. The trips that run are the same
-    operations in the same order as in the eager decode, so the outputs are
-    bit-identical; outside capture every trip runs. All carried values are
-    updated in place in tensors allocated before the first conditional node.
+    label trip in which no row is active (every row's previous trip emitted
+    blank, or the frame is past every row's length) changes no output and
+    no state. Under a CUDA graph capture this function captures one trip per
+    frame into a conditional WHILE node that the device repeats while some
+    row is active, up to ``max_symbols`` trips, so the device skips the dead
+    trips at replay. The trips that run are the eager decode's operations in
+    the same order, so the outputs are bit-identical; outside capture every
+    trip runs. Carried values are updated in place in tensors allocated
+    before the loop, and the trip body is captured once per frame, so its
+    temporaries are not multiplied by ``max_symbols``.
     """
     batch, t_pad, _ = enc_frames.shape
     device = enc_frames.device
@@ -635,16 +645,18 @@ def decode_dense_masked_frames_gated(
         (batch, t_pad), blank, dtype=torch.int32, device=device
     )
     active = torch.zeros(batch, dtype=torch.bool, device=device)
+    trips_run = torch.zeros((), dtype=torch.int32, device=device)
     first_out, (first_h, first_c) = predictor.step(last_label, (h, c))
     pred_out = first_out.clone()
     pred_h = first_h.clone()
     pred_c = first_c.clone()
 
-    def trip(
-        t: int, k: int, frame: torch.Tensor, projected: torch.Tensor | None
-    ) -> None:
+    def more_trips() -> torch.Tensor:
+        return active.any() & (trips_run < max_symbols)
+
+    def trip(t: int, projected: torch.Tensor | None) -> None:
         if projected is None:
-            logits = joint.logits(frame, pred_out)
+            logits = joint.logits(enc_frames[:, t], pred_out)
         else:
             logits = joint.joint_net(
                 projected + joint.pred(pred_out.to(joint.enc.weight.dtype))
@@ -689,27 +701,27 @@ def decode_dense_masked_frames_gated(
         last_label.copy_(torch.where(emit, labels, last_label))
         h.copy_(torch.where(gate, pred_h, h))
         c.copy_(torch.where(gate, pred_c, c))
+        new_out, (new_h, new_c) = predictor.step(last_label, (h, c))
+        pred_out.copy_(torch.where(emit.unsqueeze(-1), new_out, pred_out))
+        pred_h.copy_(torch.where(gate, new_h, pred_h))
+        pred_c.copy_(torch.where(gate, new_c, pred_c))
         active.copy_(emit)
-        # With no row emitting, the predictor update below and every later
-        # trip of this frame keep every value: skip them on the device.
-        with _device_if(emit.any()):
-            new_out, (new_h, new_c) = predictor.step(last_label, (h, c))
-            pred_out.copy_(torch.where(emit.unsqueeze(-1), new_out, pred_out))
-            pred_h.copy_(torch.where(gate, new_h, pred_h))
-            pred_c.copy_(torch.where(gate, new_c, pred_c))
-            if k + 1 < max_symbols:
-                trip(t, k + 1, frame, projected)
+        trips_run.add_(1)
 
     for t in range(t_pad):
-        frame = enc_frames[:, t]
         projected_frame = (
-            joint.enc(frame.to(joint.enc.weight.dtype))
+            joint.enc(enc_frames[:, t].to(joint.enc.weight.dtype))
             if type(joint) is Joint and max_symbols > 0
             else None
         )
         active.copy_(t < enc_lengths)
-        if max_symbols > 0:
-            trip(t, 0, frame, projected_frame)
+        trips_run.zero_()
+        _device_while(
+            more_trips,
+            lambda t=t, projected=projected_frame: trip(t, projected),
+            max_symbols,
+            on_cuda=enc_frames.is_cuda,
+        )
     return FrameAlignedDecode(
         token_ids=token_ids,
         token_lengths=token_lengths.to(torch.int32),
