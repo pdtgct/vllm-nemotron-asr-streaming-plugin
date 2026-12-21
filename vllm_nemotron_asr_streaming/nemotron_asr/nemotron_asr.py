@@ -621,6 +621,21 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
                 )
 
                 decode_fn = compiled_dense_masked_frames()
+            # Experimental, opt-in: skip dead label trips on the device.
+            if (
+                getattr(hf_config, "experimental_decode_gate", False)
+                and not self.core.batch_invariant_mode.enabled
+            ):
+                if decode_fn is not decode_dense_masked_frames:
+                    raise ValueError(
+                        "experimental_decode_gate and experimental_decode_compile "
+                        "cannot both be set"
+                    )
+                from vllm_nemotron_asr_streaming.nemotron_asr.rnnt import (
+                    decode_dense_masked_frames_gated,
+                )
+
+                decode_fn = decode_dense_masked_frames_gated
             self._decode_graph_binding = DenseGraphBinding(
                 batch_invariant_mode=self.core.batch_invariant_mode,
                 decode_fn=decode_fn,
