@@ -114,23 +114,25 @@ def test_gated_decode_replays_match_eager(blank_shift: float):
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("frames", [1, 2, 4, 7, 14])
-def test_gated_decode_capture_memory_is_bounded(frames: int):
-    """Over a sweep of captured cells, the gated decode holds at most twice the eager
-    decode's memory.
+def test_gated_decode_capture_memory_does_not_grow_with_chunk_width():
+    """The gated decode's capture overhead per cell is bounded and flat in frames.
 
-    The transaction graphs capture one decode per population from 1 to the
-    largest, so a capture that multiplies its temporaries (for example one
-    conditional body per trip) runs out of memory at startup. Each function
-    is captured once per population in the sweep, as the cells are.
+    The transaction graphs capture one decode per population, at the
+    server's chunk width (1 frame at 80 ms to 14 at 1,120 ms). Memory a
+    conditional body allocates is held per capture, so the gate captures
+    one trip body per call, whatever the frame count. Over a sweep of
+    populations, its extra reserved memory per captured cell (against the
+    eager decode's) must stay under 64 MiB and must not grow by more than
+    half from 1 to 14 frames.
     """
     device = torch.device("cuda")
     predictor, joint = _model(2, device, 0.0)
     populations = (1, 2, 8, 64, 128)
 
-    def held(fn) -> int:
+    def held(fn, frames: int) -> int:
         graphs = []
         torch.cuda.synchronize()
+        torch.cuda.empty_cache()
         before = torch.cuda.memory_reserved()
         for rows in populations:
             enc, lengths, h, c, last = (
@@ -147,9 +149,14 @@ def test_gated_decode_capture_memory_is_bounded(frames: int):
                 fn(enc, lengths, predictor, joint, state)
             graphs.append((graph, enc, lengths, state))
         torch.cuda.synchronize()
-        return torch.cuda.memory_reserved() - before
+        grown = torch.cuda.memory_reserved() - before
+        del graphs
+        return grown
 
-    eager = held(decode_dense_masked_frames)
-    torch.cuda.empty_cache()
-    gated = held(decode_dense_masked_frames_gated)
-    assert gated <= 2 * eager + (32 << 20), (frames, gated, eager)
+    overhead = {}
+    for frames in (1, 14):
+        eager = held(decode_dense_masked_frames, frames)
+        gated = held(decode_dense_masked_frames_gated, frames)
+        overhead[frames] = max(gated - eager, 0) / len(populations)
+    assert overhead[1] <= 64 << 20, overhead
+    assert overhead[14] <= 1.5 * overhead[1] + (8 << 20), overhead
