@@ -318,10 +318,13 @@ def test_select_dense_decode():
 
 
 def test_select_dense_decode_gate_needs_conditional_nodes(monkeypatch):
+    class _OldCUDAGraph:
+        """A ``CUDAGraph`` without conditional nodes, as before PyTorch 2.14."""
+
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.delattr(
-        torch.cuda.CUDAGraph, "begin_capture_to_while_node", raising=False
-    )
+    # The method is inherited from the C++ base class, so replace the class
+    # rather than delete the attribute.
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", _OldCUDAGraph)
     with pytest.raises(RuntimeError, match="PyTorch 2.14"):
         select_dense_decode(compile_decode=False, gate_decode=True)
 
