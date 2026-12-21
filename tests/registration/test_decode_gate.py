@@ -25,15 +25,38 @@ from vllm_nemotron_asr_streaming.nemotron_asr.rnnt import (
 
 V, ENC, PRED, JOINT, LAYERS = 64, 32, 24, 48, 2
 CASES = ((1, 1), (1, 2), (2, 2), (4, 2), (8, 2), (3, 5), (16, 2), (5, 14))
+#: (blank shift, predictor projection scale); the last gives every emission
+#: count from 0 to the cap across CASES.
+MODELS = ((-1.5, 1.0), (0.0, 1.0), (3.0, 1.0), (4.0, 40.0))
+MIXED = MODELS[-1]
 
 
-def _model(seed: int, device: torch.device, blank_shift: float):
+def _emission_counts(out: FrameAlignedDecode, lengths: torch.Tensor) -> set[int]:
+    return {
+        int(out.frame_emission_counts[r, t])
+        for r in range(lengths.numel())
+        for t in range(int(lengths[r]))
+    }
+
+
+def _assert_mixed(seen: set[int], cap: int = 10) -> None:
+    """Frames that blank before the cap, at several counts, and at the cap."""
+    assert 0 in seen and cap in seen, seen
+    assert len(seen & set(range(1, cap))) >= 3, seen
+
+
+def _model(
+    seed: int, device: torch.device, blank_shift: float, pred_scale: float = 1.0
+):
     torch.manual_seed(seed)
     predictor = Predictor(vocab_size=V, pred_hidden=PRED, pred_rnn_layers=LAYERS)
     joint = Joint(enc_hidden=ENC, pred_hidden=PRED, joint_hidden=JOINT, vocab_size=V)
     with torch.no_grad():
-        # Shift blank so that frames emit no label, one, or several.
+        # Shift blank so that most frames emit no label or the cap; a strong
+        # predictor projection with blank shifted up (MIXED) makes rows blank
+        # after different emission counts, so frames end before the cap.
         joint.joint_net[1].bias[V] += blank_shift
+        joint.pred.weight.mul_(pred_scale)
     return predictor.to(device).eval(), joint.to(device).eval()
 
 
@@ -61,11 +84,13 @@ def _assert_same(got: FrameAlignedDecode, want: FrameAlignedDecode) -> None:
         assert torch.equal(getattr(got.state, name), getattr(want.state, name)), name
 
 
-@pytest.mark.parametrize("blank_shift", [-1.5, 0.0, 3.0])
-def test_gated_decode_matches_eager_uncaptured(blank_shift: float):
+@pytest.mark.parametrize("model", MODELS)
+def test_gated_decode_matches_eager_uncaptured(model: tuple[float, float]):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    predictor, joint = _model(0, device, blank_shift)
+    blank_shift, pred_scale = model
+    predictor, joint = _model(0, device, blank_shift, pred_scale)
     emitted = 0
+    seen: set[int] = set()
     for rows, frames in CASES:
         enc, lengths, h, c, last = (
             x.to(device) for x in _inputs(rows, frames, rows * 100 + frames)
@@ -78,15 +103,19 @@ def test_gated_decode_matches_eager_uncaptured(blank_shift: float):
             )
         _assert_same(got, want)
         emitted += int(want.token_lengths.sum())
+        seen |= _emission_counts(want, lengths)
     assert emitted > 0 or blank_shift > 0
+    if model == MIXED:
+        _assert_mixed(seen)
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("blank_shift", [-1.5, 0.0, 3.0])
-def test_gated_decode_replays_match_eager(blank_shift: float):
+@pytest.mark.parametrize("model", MODELS)
+def test_gated_decode_replays_match_eager(model: tuple[float, float]):
     """Capture once per shape, replay on several inputs, compare each replay."""
     device = torch.device("cuda")
-    predictor, joint = _model(1, device, blank_shift)
+    predictor, joint = _model(0, device, *model)
+    seen: set[int] = set()
     for rows, frames in CASES:
         enc, lengths, h, c, last = (
             x.to(device) for x in _inputs(rows, frames, 7 * rows + frames)
@@ -112,6 +141,9 @@ def test_gated_decode_replays_match_eager(blank_shift: float):
             with torch.no_grad():
                 want = decode_dense_masked_frames(enc, lengths, predictor, joint, state)
             _assert_same(out, want)
+            seen |= _emission_counts(want, lengths)
+    if model == MIXED:
+        _assert_mixed(seen)
 
 
 @pytest.mark.gpu
@@ -123,8 +155,8 @@ def test_gated_decode_capture_memory_does_not_grow_with_chunk_width():
     conditional body allocates is held per capture, so the gate captures
     one trip body per call, whatever the frame count. Over a sweep of
     populations, its extra reserved memory per captured cell (against the
-    eager decode's) must stay under 64 MiB and must not grow by more than
-    half from 1 to 14 frames.
+    eager decode's) must stay under 64 MiB at both widths and must not grow
+    by more than half (plus 8 MiB) from 1 to 14 frames.
     """
     device = torch.device("cuda")
     predictor, joint = _model(2, device, 0.0)
@@ -160,6 +192,7 @@ def test_gated_decode_capture_memory_does_not_grow_with_chunk_width():
         gated = held(decode_dense_masked_frames_gated, frames)
         overhead[frames] = max(gated - eager, 0) / len(populations)
     assert overhead[1] <= 64 << 20, overhead
+    assert overhead[14] <= 64 << 20, overhead
     assert overhead[14] <= 1.5 * overhead[1] + (8 << 20), overhead
 
 
@@ -173,7 +206,7 @@ def test_gated_decode_shared_pool_replays_match_eager(frames: int):
     replays. Each replay, in mixed order, must equal the eager decode.
     """
     device = torch.device("cuda")
-    predictor, joint = _model(3, device, -1.5)
+    predictor, joint = _model(3, device, *MIXED)
     pool = torch.cuda.graph_pool_handle()
     cells = []
     for rows in (1, 2, 4, 8, 16, 32, 64, 128):
