@@ -18,6 +18,7 @@ from vllm_nemotron_asr_streaming.nemotron_asr.rnnt import (
     FrameAlignedDecode,
     Joint,
     Predictor,
+    compiled_gated_trip,
     decode_dense_masked_frames,
     decode_dense_masked_frames_gated,
 )
@@ -58,6 +59,24 @@ def _assert_same(got: FrameAlignedDecode, want: FrameAlignedDecode) -> None:
         assert torch.equal(getattr(got, name), getattr(want, name)), name
     for name in ("h", "c", "last_label"):
         assert torch.equal(getattr(got.state, name), getattr(want.state, name)), name
+
+
+def _assert_close(got: FrameAlignedDecode, want: FrameAlignedDecode) -> None:
+    """The compiled trip's contract: labels exact, values to rounding."""
+    for name in (
+        "token_ids",
+        "token_lengths",
+        "frame_emission_counts",
+        "frame_final_labels",
+        "token_frames",
+    ):
+        assert torch.equal(getattr(got, name), getattr(want, name)), name
+    assert torch.equal(got.state.last_label, want.state.last_label)
+    torch.testing.assert_close(got.state.h, want.state.h, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(got.state.c, want.state.c, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(
+        got.token_confidence, want.token_confidence, atol=1e-5, rtol=0
+    )
 
 
 @pytest.mark.parametrize("blank_shift", [-1.5, 0.0, 3.0])
@@ -206,3 +225,88 @@ def test_gated_decode_shared_pool_replays_match_eager(frames: int):
             want = decode_dense_masked_frames(enc, lengths, predictor, joint, state)
         _assert_same(out, want)
     del clutter
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("blank_shift", [-1.5, 0.0, 3.0])
+def test_gated_compiled_trip_replays_match_eager(blank_shift: float):
+    """The gate with the compiled trip: uncaptured and replayed, as the eager decode.
+
+    One compiled trip serves every shape (``dynamic=None``); each shape runs
+    uncaptured before its capture, as the binding does, so no compile
+    happens inside a capture.
+    """
+    device = torch.device("cuda")
+    predictor, joint = _model(4, device, blank_shift)
+    trip = compiled_gated_trip()
+    for rows, frames in CASES:
+        enc, lengths, h, c, last = (
+            x.to(device) for x in _inputs(rows, frames, 11 * rows + frames)
+        )
+        state = DecodeState(h=h, c=c, last_label=last)
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.no_grad(), torch.cuda.stream(stream):
+            got = decode_dense_masked_frames_gated(
+                enc, lengths, predictor, joint, state, trip=trip
+            )
+            want = decode_dense_masked_frames(enc, lengths, predictor, joint, state)
+            _assert_close(got, want)
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.no_grad(), torch.cuda.graph(graph):
+            out = decode_dense_masked_frames_gated(
+                enc, lengths, predictor, joint, state, trip=trip
+            )
+        for seed in range(3):
+            new = _inputs(rows, frames, 1000 * seed + rows * 13 + frames)
+            for static, value in zip((enc, lengths, h, c, last), new, strict=True):
+                static.copy_(value)
+            graph.replay()
+            torch.cuda.synchronize()
+            with torch.no_grad():
+                want = decode_dense_masked_frames(enc, lengths, predictor, joint, state)
+            _assert_close(out, want)
+
+
+@pytest.mark.gpu
+def test_gated_compiled_trip_capture_memory_is_flat_in_frames():
+    """The compiled trip keeps the gate's capture overhead per cell bounded and flat."""
+    device = torch.device("cuda")
+    predictor, joint = _model(5, device, 0.0)
+    trip = compiled_gated_trip()
+    populations = (1, 2, 8, 64, 128)
+
+    def held(frames: int, **kwargs) -> int:
+        graphs = []
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        before = torch.cuda.memory_reserved()
+        for rows in populations:
+            enc, lengths, h, c, last = (
+                x.to(device) for x in _inputs(rows, frames, rows + frames)
+            )
+            state = DecodeState(h=h, c=c, last_label=last)
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.no_grad(), torch.cuda.stream(stream):
+                decode_dense_masked_frames_gated(
+                    enc, lengths, predictor, joint, state, **kwargs
+                )
+            torch.cuda.current_stream().wait_stream(stream)
+            graph = torch.cuda.CUDAGraph()
+            with torch.no_grad(), torch.cuda.graph(graph):
+                decode_dense_masked_frames_gated(
+                    enc, lengths, predictor, joint, state, **kwargs
+                )
+            graphs.append((graph, enc, lengths, state))
+        torch.cuda.synchronize()
+        grown = torch.cuda.memory_reserved() - before
+        del graphs
+        return grown
+
+    per_cell = {
+        frames: held(frames, trip=trip) / len(populations) for frames in (1, 14)
+    }
+    assert per_cell[1] <= 64 << 20, per_cell
+    assert per_cell[14] <= 1.5 * per_cell[1] + (8 << 20), per_cell

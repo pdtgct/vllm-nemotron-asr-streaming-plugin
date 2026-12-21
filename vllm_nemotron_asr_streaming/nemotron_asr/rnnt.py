@@ -599,6 +599,107 @@ def _device_while(
         graph.end_capture_to_conditional_node()
 
 
+def _gated_trip(
+    enc_frames: torch.Tensor,
+    projected_frames: torch.Tensor | None,
+    enc_lengths: torch.Tensor,
+    predictor: Predictor,
+    joint: Joint,
+    frame_index: torch.Tensor,
+    trips_in_frame: torch.Tensor,
+    active: torch.Tensor,
+    token_ids: torch.Tensor,
+    token_lengths: torch.Tensor,
+    token_confidence: torch.Tensor,
+    token_frames: torch.Tensor,
+    frame_emission_counts: torch.Tensor,
+    frame_final_labels: torch.Tensor,
+    h: torch.Tensor,
+    c: torch.Tensor,
+    last_label: torch.Tensor,
+    pred_out: torch.Tensor,
+    pred_h: torch.Tensor,
+    pred_c: torch.Tensor,
+    *,
+    max_symbols: int,
+) -> None:
+    """One label trip of :func:`decode_dense_masked_frames_gated`.
+
+    Updates every carried tensor in place, so that one capture of it inside a
+    conditional WHILE node, eager or compiled, repeats on the same storage.
+    """
+    batch, t_pad, _ = enc_frames.shape
+    blank = predictor.blank_id
+    capacity = max(t_pad * max_symbols, 1)
+    index = frame_index.clamp(max=t_pad - 1)
+    if projected_frames is None:
+        frame = enc_frames.index_select(1, index).squeeze(1)
+        logits = joint.logits(frame, pred_out)
+    else:
+        projected = projected_frames.index_select(0, index).squeeze(0)
+        logits = joint.joint_net(
+            projected + joint.pred(pred_out.to(joint.enc.weight.dtype))
+        )
+    labels = logits.argmax(dim=-1)
+    confidence = entropy_confidence(logits, CONFIDENCE_ALPHA)
+    emit = active & (labels != blank)
+    idx = token_lengths.clamp(max=capacity - 1).unsqueeze(1)
+    token_confidence.scatter_(
+        1,
+        idx,
+        torch.where(
+            emit.unsqueeze(1),
+            confidence.unsqueeze(1),
+            token_confidence.gather(1, idx),
+        ),
+    )
+    token_frames.scatter_(
+        1,
+        idx,
+        torch.where(
+            emit.unsqueeze(1),
+            index.to(torch.int32).expand_as(idx),
+            token_frames.gather(1, idx),
+        ),
+    )
+    token_ids.scatter_(
+        1,
+        idx,
+        torch.where(
+            emit.unsqueeze(1),
+            labels.unsqueeze(1).to(torch.int32),
+            token_ids.gather(1, idx),
+        ),
+    )
+    token_lengths.add_(emit.long())
+    column = index.expand(batch).unsqueeze(1)
+    frame_emission_counts.scatter_add_(1, column, emit.to(torch.int32).unsqueeze(1))
+    frame_final_labels.scatter_(
+        1,
+        column,
+        torch.where(
+            emit.unsqueeze(1),
+            labels.to(torch.int32).unsqueeze(1),
+            frame_final_labels.gather(1, column),
+        ),
+    )
+    gate = emit.view(1, -1, 1)
+    last_label.copy_(torch.where(emit, labels, last_label))
+    h.copy_(torch.where(gate, pred_h, h))
+    c.copy_(torch.where(gate, pred_c, c))
+    new_out, (new_h, new_c) = predictor.step(last_label, (h, c))
+    pred_out.copy_(torch.where(emit.unsqueeze(-1), new_out, pred_out))
+    pred_h.copy_(torch.where(gate, new_h, pred_h))
+    pred_c.copy_(torch.where(gate, new_c, pred_c))
+    # The frame is done after a trip in which no row emitted, or after
+    # max_symbols trips; the next frame's rows start active by length.
+    trips_in_frame.add_(1)
+    advance = ~emit.any() | (trips_in_frame >= max_symbols)
+    frame_index.add_(advance.long())
+    trips_in_frame.mul_((~advance).to(torch.int32))
+    active.copy_(torch.where(advance, frame_index < enc_lengths, emit))
+
+
 def decode_dense_masked_frames_gated(
     enc_frames: torch.Tensor,
     enc_lengths: torch.Tensor,
@@ -607,6 +708,7 @@ def decode_dense_masked_frames_gated(
     state: DecodeState,
     *,
     max_symbols: int = MAX_SYMBOLS_PER_STEP,
+    trip: Callable[..., None] | None = None,
 ) -> FrameAlignedDecode:
     """:func:`decode_dense_masked_frames` with dead label trips skipped.
 
@@ -622,6 +724,9 @@ def decode_dense_masked_frames_gated(
     and its encoder projection are selected by index), so the outputs are
     bit-identical. Outside capture the trip runs ``t_pad * max_symbols``
     times; the passes after the last frame change nothing.
+
+    ``trip`` replaces :func:`_gated_trip`, the one label trip, for example
+    with :func:`compiled_gated_trip`.
     """
     batch, t_pad, _ = enc_frames.shape
     device = enc_frames.device
@@ -630,7 +735,6 @@ def decode_dense_masked_frames_gated(
     h = state.h.clone()
     c = state.c.clone()
     last_label = state.last_label.clone()
-    capacity = max(t_pad * max_symbols, 1)
     token_ids = torch.zeros(
         batch, t_pad * max_symbols, dtype=torch.int32, device=device
     )
@@ -676,76 +780,36 @@ def decode_dense_masked_frames_gated(
     def more_frames() -> torch.Tensor:
         return (frame_index < t_pad).squeeze(0)
 
-    def trip() -> None:
-        index = frame_index.clamp(max=t_pad - 1)
-        if projected_frames is None:
-            frame = enc_frames.index_select(1, index).squeeze(1)
-            logits = joint.logits(frame, pred_out)
-        else:
-            projected = projected_frames.index_select(0, index).squeeze(0)
-            logits = joint.joint_net(
-                projected + joint.pred(pred_out.to(joint.enc.weight.dtype))
-            )
-        labels = logits.argmax(dim=-1)
-        confidence = entropy_confidence(logits, CONFIDENCE_ALPHA)
-        emit = active & (labels != blank)
-        idx = token_lengths.clamp(max=capacity - 1).unsqueeze(1)
-        token_confidence.scatter_(
-            1,
-            idx,
-            torch.where(
-                emit.unsqueeze(1),
-                confidence.unsqueeze(1),
-                token_confidence.gather(1, idx),
-            ),
-        )
-        token_frames.scatter_(
-            1,
-            idx,
-            torch.where(
-                emit.unsqueeze(1),
-                index.to(torch.int32).expand_as(idx),
-                token_frames.gather(1, idx),
-            ),
-        )
-        token_ids.scatter_(
-            1,
-            idx,
-            torch.where(
-                emit.unsqueeze(1),
-                labels.unsqueeze(1).to(torch.int32),
-                token_ids.gather(1, idx),
-            ),
-        )
-        token_lengths.add_(emit.long())
-        column = index.expand(batch).unsqueeze(1)
-        frame_emission_counts.scatter_add_(1, column, emit.to(torch.int32).unsqueeze(1))
-        frame_final_labels.scatter_(
-            1,
-            column,
-            torch.where(
-                emit.unsqueeze(1),
-                labels.to(torch.int32).unsqueeze(1),
-                frame_final_labels.gather(1, column),
-            ),
-        )
-        gate = emit.view(1, -1, 1)
-        last_label.copy_(torch.where(emit, labels, last_label))
-        h.copy_(torch.where(gate, pred_h, h))
-        c.copy_(torch.where(gate, pred_c, c))
-        new_out, (new_h, new_c) = predictor.step(last_label, (h, c))
-        pred_out.copy_(torch.where(emit.unsqueeze(-1), new_out, pred_out))
-        pred_h.copy_(torch.where(gate, new_h, pred_h))
-        pred_c.copy_(torch.where(gate, new_c, pred_c))
-        # The frame is done after a trip in which no row emitted, or after
-        # max_symbols trips; the next frame's rows start active by length.
-        trips_in_frame.add_(1)
-        advance = ~emit.any() | (trips_in_frame >= max_symbols)
-        frame_index.add_(advance.long())
-        trips_in_frame.mul_((~advance).to(torch.int32))
-        active.copy_(torch.where(advance, frame_index < enc_lengths, emit))
+    trip_fn = _gated_trip if trip is None else trip
 
-    _device_while(more_frames, trip, t_pad * max_symbols, on_cuda=enc_frames.is_cuda)
+    def one_trip() -> None:
+        trip_fn(
+            enc_frames,
+            projected_frames,
+            enc_lengths,
+            predictor,
+            joint,
+            frame_index,
+            trips_in_frame,
+            active,
+            token_ids,
+            token_lengths,
+            token_confidence,
+            token_frames,
+            frame_emission_counts,
+            frame_final_labels,
+            h,
+            c,
+            last_label,
+            pred_out,
+            pred_h,
+            pred_c,
+            max_symbols=max_symbols,
+        )
+
+    _device_while(
+        more_frames, one_trip, t_pad * max_symbols, on_cuda=enc_frames.is_cuda
+    )
     return FrameAlignedDecode(
         token_ids=token_ids,
         token_lengths=token_lengths.to(torch.int32),
@@ -755,6 +819,22 @@ def decode_dense_masked_frames_gated(
         token_confidence=token_confidence,
         token_frames=token_frames,
     )
+
+
+def compiled_gated_trip() -> Callable[..., None]:
+    """:func:`_gated_trip` compiled by ``torch.compile``.
+
+    Experimental, opt-in (``experimental_decode_gate`` with
+    ``experimental_decode_compile``). Inductor fuses the trip's pointwise,
+    scatter and gather work into fewer kernels; the gated decode then
+    captures the compiled trip once into its WHILE node. Unlike
+    :func:`compiled_dense_masked_frames`, the compiled graph is one trip
+    whatever the chunk width, so the compile does not grow with ``t_pad``.
+    As there, labels equal the eager trip's and the predictor state agrees
+    to rounding, and the binding runs every entry uncaptured first, so the
+    compile happens outside capture.
+    """
+    return torch.compile(_gated_trip, fullgraph=True, dynamic=None)
 
 
 # ---- engine-tier decode seams (α3 tests-first; PORT-DEC-002/003/007/008) -----

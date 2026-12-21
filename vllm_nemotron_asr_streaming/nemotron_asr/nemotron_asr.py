@@ -16,6 +16,7 @@ unit's labels.
 """
 
 import dataclasses
+import functools
 import json
 import time
 from collections.abc import Mapping
@@ -610,32 +611,33 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
             )
 
             decode_fn = decode_dense_masked_frames
-            # Experimental, opt-in: fuse the trip body with torch.compile.
-            # Batch-invariant mode keeps the eager decode.
-            if (
-                getattr(hf_config, "experimental_decode_compile", False)
-                and not self.core.batch_invariant_mode.enabled
-            ):
-                from vllm_nemotron_asr_streaming.nemotron_asr.rnnt import (
-                    compiled_dense_masked_frames,
+            # Experimental, opt-in: fuse the trip body with torch.compile, and
+            # skip dead label trips on the device. With both set, the gated
+            # decode captures the compiled trip. Batch-invariant mode keeps
+            # the eager decode.
+            if not self.core.batch_invariant_mode.enabled:
+                compile_decode = getattr(
+                    hf_config, "experimental_decode_compile", False
                 )
-
-                decode_fn = compiled_dense_masked_frames()
-            # Experimental, opt-in: skip dead label trips on the device.
-            if (
-                getattr(hf_config, "experimental_decode_gate", False)
-                and not self.core.batch_invariant_mode.enabled
-            ):
-                if decode_fn is not decode_dense_masked_frames:
-                    raise ValueError(
-                        "experimental_decode_gate and experimental_decode_compile "
-                        "cannot both be set"
+                gate_decode = getattr(hf_config, "experimental_decode_gate", False)
+                if gate_decode:
+                    from vllm_nemotron_asr_streaming.nemotron_asr.rnnt import (
+                        compiled_gated_trip,
+                        decode_dense_masked_frames_gated,
                     )
-                from vllm_nemotron_asr_streaming.nemotron_asr.rnnt import (
-                    decode_dense_masked_frames_gated,
-                )
 
-                decode_fn = decode_dense_masked_frames_gated
+                    decode_fn = decode_dense_masked_frames_gated
+                    if compile_decode:
+                        decode_fn = functools.partial(
+                            decode_dense_masked_frames_gated,
+                            trip=compiled_gated_trip(),
+                        )
+                elif compile_decode:
+                    from vllm_nemotron_asr_streaming.nemotron_asr.rnnt import (
+                        compiled_dense_masked_frames,
+                    )
+
+                    decode_fn = compiled_dense_masked_frames()
             self._decode_graph_binding = DenseGraphBinding(
                 batch_invariant_mode=self.core.batch_invariant_mode,
                 decode_fn=decode_fn,
