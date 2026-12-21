@@ -160,3 +160,49 @@ def test_gated_decode_capture_memory_does_not_grow_with_chunk_width():
         overhead[frames] = max(gated - eager, 0) / len(populations)
     assert overhead[1] <= 64 << 20, overhead
     assert overhead[14] <= 1.5 * overhead[1] + (8 << 20), overhead
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("frames", [2, 14])
+def test_gated_decode_shared_pool_replays_match_eager(frames: int):
+    """Many captures in one shared pool replay correctly, as the cells do.
+
+    The transaction graphs capture every cell into one graph pool, release
+    the allocator's cache and allocate other tensors between captures and
+    replays. Each replay, in mixed order, must equal the eager decode.
+    """
+    device = torch.device("cuda")
+    predictor, joint = _model(3, device, -1.5)
+    pool = torch.cuda.graph_pool_handle()
+    cells = []
+    for rows in (1, 2, 4, 8, 16, 32, 64, 128):
+        enc, lengths, h, c, last = (
+            x.to(device) for x in _inputs(rows, frames, 3 * rows + frames)
+        )
+        state = DecodeState(h=h, c=c, last_label=last)
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.no_grad(), torch.cuda.stream(stream):
+            decode_dense_masked_frames_gated(enc, lengths, predictor, joint, state)
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.no_grad(), torch.cuda.graph(graph, pool=pool):
+            out = decode_dense_masked_frames_gated(
+                enc, lengths, predictor, joint, state
+            )
+        cells.append((rows, graph, out, enc, lengths, h, c, last, state))
+        torch.cuda.empty_cache()
+    clutter = [torch.randn(1 << 20, device=device) for _ in range(8)]
+    torch.cuda.empty_cache()
+    order = [5, 0, 7, 2, 6, 1, 3, 4] * 3
+    for n, i in enumerate(order):
+        rows, graph, out, enc, lengths, h, c, last, state = cells[i]
+        new = _inputs(rows, frames, 7919 * n + rows)
+        for static, value in zip((enc, lengths, h, c, last), new, strict=True):
+            static.copy_(value)
+        graph.replay()
+        torch.cuda.synchronize()
+        with torch.no_grad():
+            want = decode_dense_masked_frames(enc, lengths, predictor, joint, state)
+        _assert_same(out, want)
+    del clutter
