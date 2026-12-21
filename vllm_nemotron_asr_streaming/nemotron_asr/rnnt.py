@@ -757,6 +757,39 @@ def decode_dense_masked_frames_gated(
     )
 
 
+def select_dense_decode(
+    *, compile_decode: bool, gate_decode: bool
+) -> Callable[..., FrameAlignedDecode]:
+    """The dense decode for the experimental opt-ins.
+
+    ``experimental_decode_compile`` selects :func:`compiled_dense_masked_frames`
+    and ``experimental_decode_gate`` selects
+    :func:`decode_dense_masked_frames_gated`; the two cannot both be set.
+    The gate needs CUDA graph conditional WHILE nodes
+    (``torch.cuda.CUDAGraph.begin_capture_to_while_node``, PyTorch 2.14 and
+    later); with CUDA present and without them, this raises here rather than
+    in the middle of a graph capture.
+    """
+    if gate_decode:
+        if compile_decode:
+            raise ValueError(
+                "experimental_decode_gate and experimental_decode_compile "
+                "cannot both be set"
+            )
+        if torch.cuda.is_available() and not hasattr(
+            torch.cuda.CUDAGraph, "begin_capture_to_while_node"
+        ):
+            raise RuntimeError(
+                "experimental_decode_gate needs CUDA graph conditional nodes "
+                "(torch.cuda.CUDAGraph.begin_capture_to_while_node, "
+                "PyTorch 2.14 or later)"
+            )
+        return decode_dense_masked_frames_gated
+    if compile_decode:
+        return compiled_dense_masked_frames()
+    return decode_dense_masked_frames
+
+
 # ---- engine-tier decode seams (α3 tests-first; PORT-DEC-002/003/007/008) -----
 
 #: Slot indices in the replay-queue page's SEVEN-slot session book
