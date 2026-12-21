@@ -2769,9 +2769,14 @@ def prepare_model_rows(
         raise ValueError("the book pool must use int32")
     if resident.frontend_counter.dtype != torch.int64:
         raise ValueError("frontend counters must use int64")
+    policy = getattr(core, "policy", None)
+    channel_dtype = (
+        torch.float32 if policy is None else policy.dtype_for("attention_cache")
+    )
+    time_dtype = torch.float32 if policy is None else policy.dtype_for("conv_state")
     if (
-        any(pool.dtype != torch.float32 for pool in resident.channel)
-        or any(pool.dtype != torch.float32 for pool in resident.time)
+        any(pool.dtype != channel_dtype for pool in resident.channel)
+        or any(pool.dtype != time_dtype for pool in resident.time)
         or any(pool.dtype != torch.int32 for pool in resident.length)
         or resident.h.dtype != torch.float32
         or resident.c.dtype != torch.float32
