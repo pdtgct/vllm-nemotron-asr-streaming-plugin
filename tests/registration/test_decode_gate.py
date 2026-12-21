@@ -23,7 +23,7 @@ from vllm_nemotron_asr_streaming.nemotron_asr.rnnt import (
 )
 
 V, ENC, PRED, JOINT, LAYERS = 64, 32, 24, 48, 2
-CASES = ((1, 2), (2, 2), (4, 2), (8, 2), (3, 5), (16, 2))
+CASES = ((1, 1), (1, 2), (2, 2), (4, 2), (8, 2), (3, 5), (16, 2), (5, 14))
 
 
 def _model(seed: int, device: torch.device, blank_shift: float):
@@ -114,7 +114,7 @@ def test_gated_decode_replays_match_eager(blank_shift: float):
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("frames", [1, 2, 5])
+@pytest.mark.parametrize("frames", [1, 2, 4, 7, 14])
 def test_gated_decode_capture_memory_is_bounded(frames: int):
     """Over a sweep of captured cells, the gated decode holds at most twice the eager
     decode's memory.
