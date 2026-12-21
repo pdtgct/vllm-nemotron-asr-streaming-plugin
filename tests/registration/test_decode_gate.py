@@ -246,7 +246,7 @@ class _CustomJoint(Joint):
     """A joint subclass: the decodes take its ``logits`` path, not the projection."""
 
 
-def _greedy_model(device: torch.device, max_symbols: int):
+def _greedy_model(device: torch.device):
     """Blank strongly suppressed, so that frames reach ``max_symbols`` emissions."""
     return _model(6, device, -50.0)
 
@@ -255,7 +255,7 @@ def _greedy_model(device: torch.device, max_symbols: int):
 def test_gated_decode_matches_eager_at_the_emission_cap(max_symbols: int):
     """Frames that emit on every trip stop at ``max_symbols``, as eager ones do."""
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    predictor, joint = _greedy_model(device, max_symbols)
+    predictor, joint = _greedy_model(device)
     for rows, frames in CASES:
         enc, lengths, h, c, last = (
             x.to(device) for x in _inputs(rows, frames, 17 * rows + frames)
@@ -269,7 +269,7 @@ def test_gated_decode_matches_eager_at_the_emission_cap(max_symbols: int):
                 enc, lengths, predictor, joint, state, max_symbols=max_symbols
             )
         _assert_same(got, want)
-        if max_symbols and int(lengths.max()) > 0:
+        if int(lengths.max()) > 0:
             assert int(want.frame_emission_counts.max()) == max_symbols
 
 
@@ -339,7 +339,7 @@ def test_select_dense_decode_gate_without_cuda(monkeypatch):
 def test_gated_decode_replays_match_eager_at_the_emission_cap(max_symbols: int):
     """Captured, the device's trip counter stops each frame at ``max_symbols``."""
     device = torch.device("cuda")
-    predictor, joint = _greedy_model(device, max_symbols)
+    predictor, joint = _greedy_model(device)
     for rows, frames in CASES:
         enc, lengths, h, c, last = (
             x.to(device) for x in _inputs(rows, frames, 23 * rows + frames)
