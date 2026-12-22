@@ -1812,13 +1812,23 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
                 .to(dtype=torch.float32)
             )
             # Screening fails a request whose envelope breaks this rule
-            # before core's encoder path runs (REG-STATE-015).
-            fault = envelope_width_fault(int(envelope.shape[0]), carrier_width=hidden)
+            # before core's encoder path runs (REG-STATE-015). The check must
+            # precede the pad below, which crops silently when the pad is
+            # negative.
+            width = int(envelope.shape[0])
+            fault = envelope_width_fault(width, carrier_width=hidden)
             if fault is not None:
                 raise ValueError(f"audio {fault}")
-            row = torch.zeros(hidden, dtype=torch.float32)
-            row[: envelope.shape[0]] = envelope
-            rows.append(row.to(device).unsqueeze(0))
+            # Core's encoder path has already moved the envelope to the
+            # model's device, so the row is padded where the envelope is and
+            # never passes through host memory: a copy to the host waits for
+            # the work already queued on the device, and a copy from pageable
+            # host memory may, either of which ends the overlap of host and
+            # device steps. Each
+            # row stays its own tensor, so core's encoder cache holds and frees
+            # it alone.
+            row = torch.nn.functional.pad(envelope, (0, hidden - width))
+            rows.append(row.to(device, non_blocking=True).unsqueeze(0))
         return rows
 
     def embed_input_ids(
