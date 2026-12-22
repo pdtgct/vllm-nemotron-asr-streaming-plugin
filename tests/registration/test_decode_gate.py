@@ -109,6 +109,7 @@ def test_gated_decode_matches_eager_uncaptured(model: tuple[float, float]):
         _assert_mixed(seen)
 
 
+# @spec REG-VAL-011
 @pytest.mark.gpu
 @pytest.mark.parametrize("model", MODELS)
 def test_gated_decode_replays_match_eager(model: tuple[float, float]):
@@ -251,6 +252,7 @@ def _greedy_model(device: torch.device):
     return _model(6, device, -50.0)
 
 
+# @spec REG-VAL-011
 @pytest.mark.parametrize("max_symbols", [0, 1, 2, 3])
 def test_gated_decode_matches_eager_at_the_emission_cap(max_symbols: int):
     """Frames that emit on every trip stop at ``max_symbols``, as eager ones do."""
@@ -305,6 +307,7 @@ def test_gated_decode_matches_eager_with_a_custom_joint():
         _assert_same(got, want)
 
 
+# @spec REG-VAL-011
 def test_select_dense_decode():
     assert (
         select_dense_decode(compile_decode=False, gate_decode=False)
