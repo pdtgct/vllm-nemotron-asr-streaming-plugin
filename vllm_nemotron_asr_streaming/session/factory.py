@@ -52,7 +52,7 @@ from .options import (
     resolve_window,
     stream_extra_args,
 )
-from .packer import Packer, Unit, wall_clock_ms
+from .packer import Packer, Unit, narrow_rows, wall_clock_ms
 from .segments import (
     PUNCT_RUN_KEEP,
     FileTranscript,
@@ -714,6 +714,7 @@ class StreamingSessionFactory:
         self._carrier_token_id: int = hf_config.audio_chunk_token_id
         # The server's geometry, read once: every session packs at it.
         self._right_context: int = served_lookahead(hf_config)
+        self._narrow_rows: bool = narrow_rows(hf_config)
         self._geometry_index: int = geometry_index(self._right_context)
         self._frames = _frame_geometry(self._right_context)
         if vocabulary.blank != int(hf_config.blank_token_id):
@@ -792,6 +793,7 @@ class StreamingSessionFactory:
                 locale_row=self._locale_table[locale],
                 carrier_token_id=self._carrier_token_id,
                 clock_ms=wall_clock_ms,
+                narrow_rows=self._narrow_rows,
             ),
             locale,
             segmenter,

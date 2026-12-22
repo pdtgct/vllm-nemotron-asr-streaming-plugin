@@ -1098,12 +1098,21 @@ def _validate_prompt(prompt: Any) -> None:
     row = mm["audio"]
     if hasattr(row, "detach"):
         row = row.detach().cpu().numpy()
+    # The full carrier width, or (``experimental_narrow_rows``) the 7-value
+    # header plus one regular unit of 1280 * (r + 1) samples.
     if (
         not isinstance(row, np.ndarray)
         or row.dtype != np.float32
-        or row.shape != (ROW_WIDTH,)
+        or row.ndim != 1
+        or not (
+            row.shape[0] == ROW_WIDTH
+            or (7 < row.shape[0] < ROW_WIDTH and (row.shape[0] - 7) % 1280 == 0)
+        )
     ):
-        bad(f"audio must be one float32 row of width {ROW_WIDTH}")
+        bad(
+            f"audio must be one float32 row of width {ROW_WIDTH}, or 7 plus a "
+            "multiple of 1280"
+        )
 
 
 def unit_of(streaming_input: Any) -> SimpleNamespace:

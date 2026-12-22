@@ -219,3 +219,46 @@ def test_header_values_are_nonnegative_integers_below_2_24():
         assert (header >= 0).all() and (header < (1 << 24)).all()
         assert (header == np.floor(header)).all()
         assert header.astype(np.int64).astype(np.float32).tolist() == header.tolist()
+
+
+# ------------------------------------------------- experimental_narrow_rows
+
+
+@pytest.mark.parametrize("r,g", GEOMS)
+def test_narrow_rows_hold_the_header_and_one_unit_of_samples(r, g):
+    """Narrow rows carry the same header and samples as the full-width row,
+    without the zero padding after the geometry's unit."""
+    wide = make_packer(r, g, row=5)
+    narrow = make_packer(r, g, row=5, narrow_rows=True)
+    audio = ramp(seg(r) + 100)
+    (w,) = wide.append(audio)
+    (n,) = narrow.append(audio)
+    assert narrow.row_width == 7 + seg(r) and wide.row_width == WIDTH
+    assert n.row.dtype == np.float32 and n.row.shape == (7 + seg(r),)
+    np.testing.assert_array_equal(n.row, w.row[: 7 + seg(r)])
+    assert not w.row[7 + seg(r) :].any()
+
+
+@pytest.mark.parametrize("r,g", GEOMS)
+def test_narrow_rows_pad_and_final_tail_keep_the_width(r, g):
+    packer = make_packer(r, g, narrow_rows=True)
+    packer.append(ramp(seg(r) // 2))
+    padded = packer.pad()
+    packer.append(ramp(10))
+    tail = packer.close()
+    assert padded.row.shape == tail.row.shape == (7 + seg(r),)
+    assert int(padded.row[1]) == seg(r) and int(tail.row[1]) == 10
+    assert int(tail.row[3]) == 1
+
+
+def test_narrow_rows_option_reads_true_false_or_absent():
+    from types import SimpleNamespace
+
+    from vllm_nemotron_asr_streaming.session.packer import narrow_rows
+
+    assert narrow_rows(SimpleNamespace()) is False
+    assert narrow_rows(SimpleNamespace(experimental_narrow_rows=True)) is True
+    assert narrow_rows(SimpleNamespace(experimental_narrow_rows=False)) is False
+    for value in ("true", 1, None):
+        with pytest.raises(ValueError, match="experimental_narrow_rows"):
+            narrow_rows(SimpleNamespace(experimental_narrow_rows=value))
