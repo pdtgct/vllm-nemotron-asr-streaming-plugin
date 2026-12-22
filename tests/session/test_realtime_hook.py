@@ -265,3 +265,14 @@ def test_model_class_bound_is_the_manifest_definition():
         model_class().persistent_state_max_row_output_tokens
         == SESSION_LIMITS["queue_capacity"]
     )
+
+
+def test_pack_realtime_packs_narrow_rows_when_the_option_is_set():
+    """``experimental_narrow_rows`` reaches core's realtime route too."""
+    hf = make_hf_config(locales={"auto": 9, "en-US": 0}, lookahead=1)
+    hf.experimental_narrow_rows = True
+    prompts = run(run_packer([ramp(2560 + 10)], hf, locale=None))
+    assert [p["multi_modal_data"]["audio"].shape for p in prompts] == [
+        (7 + 2560,),
+        (7 + 2560,),
+    ]
