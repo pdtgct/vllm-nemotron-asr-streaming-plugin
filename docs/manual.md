@@ -1208,7 +1208,9 @@ clocks with the host's own mechanism, set by the operator for the whole server:
    file back to confirm it, and read `scaling_cur_freq` under load to confirm that the clock rose.
 
 Neither mechanism is set by the plugin or by vLLM. Both raise the host's power draw while the
-server is idle. Apply them only to the server's CPUs or cgroup, not to the whole host.
+server is idle. Apply them only to the server's CPUs or cgroup, not to the whole host. A
+utilization clamp minimum can also raise the clock of other tasks that share a CPU with a clamped
+task; the measurements below recorded no such cost, but did not test for it.
 
 **Where the operator cannot control the clocks**, as on a rented container without access to the
 governor or the cgroup, run the mp executor (`--distributed-executor-backend mp`) and pin every
