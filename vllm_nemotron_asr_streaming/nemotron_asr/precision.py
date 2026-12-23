@@ -146,7 +146,7 @@ FP32_BRINGUP: Final = PrecisionPolicy({"*": "fp32"})
 FP16_ENCODER_EXPERIMENT: Final = PrecisionPolicy(
     {"*": "fp32", "encoder_compute": "fp16"}
 )
-"""Unqualified encoder-only experiment; frontend, decoder and state stay FP32."""
+"""The served default (REG-VAL-012); frontend, decoder and state stay FP32."""
 
 FP16_ENCODER_STATE_EXPERIMENT: Final = PrecisionPolicy(
     {

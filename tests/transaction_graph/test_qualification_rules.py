@@ -377,6 +377,24 @@ def _spec(**overrides):
     } | overrides
 
 
+# @spec TXG-QUAL-001
+def test_the_driver_computes_the_encoder_at_fp32():
+    """Tier 5 covers FP32 only, while the served default is FP16: both arms
+    set the encoder's precision, and a spec that names another is refused."""
+    from support import txg_qual_driver as d
+
+    key = q.ENCODER_COMPUTE_DTYPE
+    on = _spec(mode="qm")
+    off = on | {"hf_overrides": {"num_lookahead_tokens": 0}}
+    named = on | {"hf_overrides": {**on["hf_overrides"], key: "float32"}}
+    for spec in (on, off, named):
+        assert d.engine_settings(spec)["hf_overrides"][key] == "float32", spec
+    for other in ("float16", None):
+        spec = on | {"hf_overrides": {**on["hf_overrides"], key: other}}
+        with pytest.raises(ValueError, match=key):
+            d.engine_settings(spec)
+
+
 # @spec TXG-QUAL-001, TXG-QUAL-010
 def test_the_driver_runs_b_hook_with_the_same_settings_and_the_estimate():
     """``B_hook`` differs from the option-on run only by the absent key: the

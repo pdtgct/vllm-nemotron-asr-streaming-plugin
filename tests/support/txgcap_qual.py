@@ -55,6 +55,24 @@ def plain_startup() -> dict[str, Any]:
     return {"enable_prefix_caching": False}
 
 
+#: The plugin's encoder precision key, which TXG-QUAL-001 pins to FP32.
+ENCODER_COMPUTE_DTYPE = "experimental_encoder_compute_dtype"
+
+
+def fp32_overrides(overrides: Mapping[str, Any]) -> dict[str, Any]:
+    """``overrides`` (``--hf-overrides`` keys) with the encoder's compute
+    precision set to FP32, the only one tier 5 covers (TXG-QUAL-001). The
+    served default is FP16 (REG-VAL-012), so an absent key is set, and any
+    other value is refused."""
+    given = overrides.get(ENCODER_COMPUTE_DTYPE, "float32")
+    if given != "float32":
+        raise ValueError(
+            f"tier 5 runs compute the encoder at FP32: {ENCODER_COMPUTE_DTYPE} "
+            f"is {given!r} (TXG-QUAL-001)"
+        )
+    return {**overrides, ENCODER_COMPUTE_DTYPE: "float32"}
+
+
 def kv_cache_sizing(
     sizing: str = Sizing.EXTENSIBLE,
     *,
