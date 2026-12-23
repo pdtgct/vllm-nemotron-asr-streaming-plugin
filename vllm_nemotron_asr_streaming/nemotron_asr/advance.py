@@ -48,6 +48,10 @@ from typing import TYPE_CHECKING, Any, ClassVar, Protocol
 
 import torch
 
+# ``PRE_ENCODE_DROP`` (the configured pre-encode outputs dropped from every
+# chunk's encoder output, the first chunk included) is defined in ``encoder``,
+# whose projected-window count clamp needs it, and re-exported here.
+from vllm_nemotron_asr_streaming.nemotron_asr.encoder import PRE_ENCODE_DROP
 from vllm_nemotron_asr_streaming.nemotron_asr.endpointing import (
     ENDPOINT_BOOK_FIELDS,
     valid_policy_columns,
@@ -59,8 +63,11 @@ from vllm_nemotron_asr_streaming.nemotron_asr.output_ring import (
 from vllm_nemotron_asr_streaming.nemotron_asr.profiling import phase
 from vllm_nemotron_asr_streaming.nemotron_asr.state_scatter import (
     execute_masked_page_scatter_,
+    execute_masked_slot_scatter_,
     validate_masked_page_scatter,
+    validate_masked_slot_scatter,
     warmup_masked_page_scatter,
+    warmup_masked_slot_scatter,
 )
 
 logger = logging.getLogger(__name__)
@@ -253,6 +260,23 @@ class SessionStateBatch:
       ``h`` / ``c``: each ``(B, pred_layers, pred_hidden)`` LSTM state;
       ``last_label``: ``(B,)`` long, the predictor's most recent label
       (the RNN-T loop's continuation across chunks).
+
+    Projected window (``experimental_encoder_window_state``
+    ``"projections"``; every field ``None`` and ``channel`` populated
+    otherwise, ``channel`` empty under it):
+      ``key`` / ``value``: each ``(B, window, d_model)``, the window's
+      stored projections staged in logical order, dead columns zero;
+      ``new_key`` / ``new_value``: each ``(B, F, d_model)`` scratch the
+      encoder writes with the step's first F new projections;
+      ``count``: ``(B,)`` int64, each row's count of new valid frames, which
+      the encoder writes;
+      ``head``: one ``(B,)`` int32 tensor, the rows' pre-step ring head
+      (layer 0's, shared by every layer).
+
+    Shift layout (``experimental_encoder_window_layout`` ``"shift"``):
+    ``key`` / ``value`` are the logical-order planes the encoder advances in
+    place, as it does ``channel``; ``new_key``, ``new_value``, ``count`` and
+    ``head`` are ``None``.
     """
 
     raw_tail: torch.Tensor
@@ -264,6 +288,16 @@ class SessionStateBatch:
     h: torch.Tensor
     c: torch.Tensor
     last_label: torch.Tensor
+    key: list[torch.Tensor] | None = None
+    value: list[torch.Tensor] | None = None
+    new_key: list[torch.Tensor] | None = None
+    new_value: list[torch.Tensor] | None = None
+    count: torch.Tensor | None = None
+    head: list[torch.Tensor] | None = None
+
+    def window_plane(self) -> torch.Tensor:
+        """Layer 0's staged window plane (``channel`` or ``key``)."""
+        return self.channel[0] if self.key is None else self.key[0]
 
 
 @dataclass(frozen=True)
@@ -1217,13 +1251,6 @@ def advance_session(
     )
 
 
-#: The configured pre-encode outputs dropped from every chunk's encoder
-#: output, the first chunk included (NeMo's ``drop_extra_pre_encoded`` of 2
-#: on every step of the cache-aware inference pipeline; a value, never
-#: derived per row).
-PRE_ENCODE_DROP = 2
-
-
 class _StackedRows:
     """Per-layer gathered views behind stacked-tensor indexing:
     ``stream_step`` reads ``caches.channel.shape[2]`` and does
@@ -1253,13 +1280,33 @@ class _GatheredCaches:
     """``StreamingCaches``' surface over a gathered
     :class:`SessionStateBatch` (channel/time/valid/left_context) —
     ``stream_step`` advances the gathered views directly, so the
-    golden-proven advance IS the scratch write."""
+    golden-proven advance IS the scratch write.
+
+    Under the projected window (``experimental_encoder_window_state``
+    ``"projections"``) ``channel`` is ``None`` and the adapter carries the
+    staged ``key``/``value`` planes, the ``new_key``/``new_value`` scratch
+    and the ``count`` vector ``stream_step`` writes; every one of those is
+    ``None`` otherwise."""
 
     def __init__(self, state: SessionStateBatch) -> None:
-        self.channel = _StackedRows(state.channel)
+        projected = state.key is not None
+        self.channel = None if projected else _StackedRows(state.channel)
         self.time = _StackedRows(state.time)
         self._window_valid = state.window_valid
-        self.left_context = state.channel[0].shape[1]
+        self.left_context = state.window_plane().shape[1]
+        self.key = self.value = self.new_key = self.new_value = None
+        self.count: torch.Tensor | None = None
+        if projected:
+            assert state.value is not None
+            self.key = _StackedRows(state.key)
+            self.value = _StackedRows(state.value)
+            if state.new_key is not None:
+                # The ring layout; under the shift layout the planes are
+                # advanced in place and there is no scratch or count.
+                assert state.new_value is not None and state.count is not None
+                self.new_key = _StackedRows(state.new_key)
+                self.new_value = _StackedRows(state.new_value)
+                self.count = state.count
 
     @classmethod
     def _from_tensors(
@@ -1269,13 +1316,38 @@ class _GatheredCaches:
         time: tuple[torch.Tensor, ...],
         valid: tuple[torch.Tensor, ...],
         left_context: int,
+        key: tuple[torch.Tensor, ...] = (),
+        value: tuple[torch.Tensor, ...] = (),
+        new_key: tuple[torch.Tensor, ...] = (),
+        new_value: tuple[torch.Tensor, ...] = (),
+        count: tuple[torch.Tensor, ...] = (),
     ) -> _GatheredCaches:
         adapter = cls.__new__(cls)
-        adapter.channel = _StackedRows(list(channel))
+        projected = bool(key)
+        adapter.channel = None if projected else _StackedRows(list(channel))
         adapter.time = _StackedRows(list(time))
         adapter._window_valid = list(valid)
         adapter.left_context = int(left_context)
+        adapter.key = _StackedRows(list(key)) if projected else None
+        adapter.value = _StackedRows(list(value)) if projected else None
+        adapter.new_key = _StackedRows(list(new_key)) if new_key else None
+        adapter.new_value = _StackedRows(list(new_value)) if new_key else None
+        adapter.count = count[0] if count else None
         return adapter
+
+    @classmethod
+    def _from_storage(cls, storage: Any, left_context: int) -> _GatheredCaches:
+        return cls._from_tensors(
+            channel=storage.channel,
+            time=storage.time,
+            valid=storage.valid,
+            left_context=left_context,
+            key=storage.key,
+            value=storage.value,
+            new_key=storage.new_key,
+            new_value=storage.new_value,
+            count=storage.count,
+        )
 
     @property
     def valid(self) -> torch.Tensor:
@@ -1292,31 +1364,100 @@ class _GatheredCaches:
             EncoderCacheStorage,
         )
 
+        if self.key is None:
+            assert self.channel is not None
+            return EncoderCacheStorage(
+                channel=self.channel.tensors,
+                time=self.time.tensors,
+                valid=tuple(self._window_valid),
+            )
+        assert self.value is not None
+        if self.new_key is None:
+            # The shift layout: the planes the encoder advances in place.
+            return EncoderCacheStorage(
+                channel=(),
+                time=self.time.tensors,
+                valid=tuple(self._window_valid),
+                key=self.key.tensors,
+                value=self.value.tensors,
+            )
+        assert self.count is not None and self.new_value is not None
         return EncoderCacheStorage(
-            channel=self.channel.tensors,
+            channel=(),
             time=self.time.tensors,
             valid=tuple(self._window_valid),
+            key=self.key.tensors,
+            value=self.value.tensors,
+            new_key=self.new_key.tensors,
+            new_value=self.new_value.tensors,
+            count=(self.count,),
         )
 
     def empty_like(self) -> _GatheredCaches:
         """Clone this adapter's exact Python layout over fresh storage."""
         storage = self.graph_storage()
-        return type(self)._from_tensors(
-            channel=tuple(torch.empty_like(tensor) for tensor in storage.channel),
-            time=tuple(torch.empty_like(tensor) for tensor in storage.time),
-            valid=tuple(torch.empty_like(tensor) for tensor in storage.valid),
-            left_context=self.left_context,
+        return type(self)._from_storage(
+            type(storage)(
+                *(
+                    tuple(torch.empty_like(tensor) for tensor in family)
+                    for family in storage
+                )
+            ),
+            self.left_context,
         )
 
     def narrow_rows(self, rows: int) -> _GatheredCaches:
         """Clone this adapter's layout over a leading-row view of its storage."""
         storage = self.graph_storage()
-        return type(self)._from_tensors(
-            channel=tuple(tensor.narrow(0, 0, rows) for tensor in storage.channel),
-            time=tuple(tensor.narrow(0, 0, rows) for tensor in storage.time),
-            valid=tuple(tensor.narrow(0, 0, rows) for tensor in storage.valid),
-            left_context=self.left_context,
+        return type(self)._from_storage(
+            type(storage)(
+                *(tuple(tensor.narrow(0, 0, rows) for tensor in family) for family in storage)
+            ),
+            self.left_context,
         )
+
+
+# @spec TXG-MASK-001
+def _window_ring_index(
+    head: torch.Tensor, valid: torch.Tensor, capacity: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The projected window's logical order over its ring.
+
+    ``head`` and ``valid`` are each row's pre-step ring head and valid
+    count (any integer dtype, ``B`` entries). Returns ``slot`` ``(B, C)``
+    int64, the ring slot that logical column ``j`` (0 = oldest) reads,
+    ``(head - C + j) mod C``, and ``live`` ``(B, C)`` bool, whether column
+    ``j`` holds one of the row's ``valid`` newest frames (``j >= C -
+    valid``). Fixed shapes, device arithmetic only; the ``mod`` keeps every
+    slot in range whatever a page holds."""
+    column = torch.arange(capacity, device=head.device)
+    slot = (head.reshape(-1, 1).to(torch.int64) - capacity + column).remainder(
+        capacity
+    )
+    live = column >= capacity - valid.reshape(-1, 1).to(torch.int64)
+    return slot, live
+
+
+def _gather_window_plane(
+    pool: torch.Tensor,
+    pages: torch.Tensor,
+    slot: torch.Tensor,
+    live: torch.Tensor,
+) -> torch.Tensor:
+    """One projected-window plane ``(B, C, d)`` in logical order: row ``b``,
+    column ``j`` reads ``pool[pages[b], slot[b, j]]`` when ``live[b, j]``,
+    and is zero otherwise, so a dead column is zero whatever stale slot a
+    reused page holds."""
+    rows = pool[pages.reshape(-1, 1), slot]
+    return rows.masked_fill_(~live.unsqueeze(-1), 0)
+
+
+def window_frame_counts() -> tuple[int, ...]:
+    """Every admitted geometry's F, the most valid frames one step appends
+    (``right_context + 1``): the slot scatter's scratch frame counts."""
+    from vllm_nemotron_asr_streaming.nemotron_asr.manifests import CADENCES
+
+    return tuple(sorted({right + 1 for _, right in CADENCES.values()}))
 
 
 #: Whether a transaction-graph flat capture is in progress in this context:
@@ -2266,9 +2407,9 @@ def advance_chunk_bucket(
             (
                 int(env.shape[0]),
                 capture_geometry.out_width,
-                int(state.channel[0].shape[2]),
+                int(state.window_plane().shape[2]),
             ),
-            state.channel[0].dtype,
+            state.window_plane().dtype,
         )
         if capture_geometry is not None
         else None,
@@ -2320,6 +2461,73 @@ class _ScatterDescriptor:
     row_status: torch.Tensor
 
 
+@dataclass(frozen=True)
+class _SlotScatterDescriptor:
+    """One projected-window plane's commit: row ``r``'s first ``count[r]``
+    frames of ``scratch`` go to slots ``head[r]..`` (mod C) of its block,
+    for clean rows only (:func:`~.state_scatter.masked_slot_scatter_`)."""
+
+    pool: torch.Tensor
+    scratch: torch.Tensor
+    blocks: torch.Tensor
+    head: torch.Tensor
+    count: torch.Tensor
+    row_status: torch.Tensor
+
+
+#: The scatter kinds of :func:`tagged_resident_pool_sequence`.
+PAGE_SCATTER = "page"
+SLOT_SCATTER = "slot"
+
+
+def tagged_resident_pool_sequence(
+    *,
+    channel_pools: Sequence[torch.Tensor],
+    time_pools: Sequence[torch.Tensor],
+    len_pools: Sequence[torch.Tensor],
+    h_pool: torch.Tensor,
+    c_pool: torch.Tensor,
+    book_pool: torch.Tensor,
+    frontend_raw_pool: torch.Tensor,
+    frontend_mel_pool: torch.Tensor,
+    frontend_counter_pool: torch.Tensor,
+    endpoint_book_pool: torch.Tensor | None = None,
+    queue_pool: torch.Tensor | None = None,
+    key_pools: Sequence[torch.Tensor] = (),
+    value_pools: Sequence[torch.Tensor] = (),
+    head_pools: Sequence[torch.Tensor] = (),
+) -> tuple[tuple[torch.Tensor, str], ...]:
+    """:func:`resident_pool_sequence` with each pool's scatter kind:
+    :data:`SLOT_SCATTER` for the projected window's key and value pools
+    (``experimental_encoder_window_state`` ``"projections"``), whose commit
+    is the slot scatter, and :data:`PAGE_SCATTER` for every other pool,
+    including the key and value pools of the shift layout (no head pools:
+    ``experimental_encoder_window_layout`` ``"shift"``), whose planes are in
+    logical order and are committed whole."""
+    slot = (
+        {id(pool) for pool in (*key_pools, *value_pools)} if head_pools else set()
+    )
+    return tuple(
+        (pool, SLOT_SCATTER if id(pool) in slot else PAGE_SCATTER)
+        for pool in resident_pool_sequence(
+            channel_pools=channel_pools,
+            time_pools=time_pools,
+            len_pools=len_pools,
+            h_pool=h_pool,
+            c_pool=c_pool,
+            book_pool=book_pool,
+            frontend_raw_pool=frontend_raw_pool,
+            frontend_mel_pool=frontend_mel_pool,
+            frontend_counter_pool=frontend_counter_pool,
+            endpoint_book_pool=endpoint_book_pool,
+            queue_pool=queue_pool,
+            key_pools=key_pools,
+            value_pools=value_pools,
+            head_pools=head_pools,
+        )
+    )
+
+
 def resident_pool_sequence(
     *,
     channel_pools: Sequence[torch.Tensor],
@@ -2333,12 +2541,21 @@ def resident_pool_sequence(
     frontend_counter_pool: torch.Tensor,
     endpoint_book_pool: torch.Tensor | None = None,
     queue_pool: torch.Tensor | None = None,
+    key_pools: Sequence[torch.Tensor] = (),
+    value_pools: Sequence[torch.Tensor] = (),
+    head_pools: Sequence[torch.Tensor] = (),
 ) -> tuple[torch.Tensor, ...]:
     """Return the complete resident-pool inventory in commit order. The
     replay queue (``queue_pool``) is a pool only of the transaction graphs'
-    layout; an input-driven step neither reads nor writes it."""
+    layout; an input-driven step neither reads nor writes it. The projected
+    window's key, value and head pools (empty unless
+    ``experimental_encoder_window_state`` is ``"projections"``, when
+    ``channel_pools`` is empty) take the channel pools' place."""
     pools: tuple[torch.Tensor, ...] = (
         *channel_pools,
+        *key_pools,
+        *value_pools,
+        *head_pools,
         *time_pools,
         *len_pools,
         h_pool,
@@ -2368,6 +2585,9 @@ def warmup_advance_model_rows_scatter(
     frontend_counter_pool: torch.Tensor,
     endpoint_book_pool: torch.Tensor | None = None,
     queue_pool: torch.Tensor | None = None,
+    key_pools: Sequence[torch.Tensor] = (),
+    value_pools: Sequence[torch.Tensor] = (),
+    head_pools: Sequence[torch.Tensor] = (),
 ) -> None:
     """Warm every fixed-shape commit specialization before admission.
 
@@ -2376,8 +2596,11 @@ def warmup_advance_model_rows_scatter(
     so each one-row scratch below reproduces the runtime source stride while
     preserving the destination pool's actual (possibly padded) block stride.
     Runtime validation then fails closed if a later pool/layout was omitted.
+    The projected window's key and value pools warm the slot scatter, once
+    for every admitted geometry's frame count; every other pool warms the
+    page scatter.
     """
-    pools = resident_pool_sequence(
+    pools = tagged_resident_pool_sequence(
         channel_pools=channel_pools,
         time_pools=time_pools,
         len_pools=len_pools,
@@ -2389,10 +2612,17 @@ def warmup_advance_model_rows_scatter(
         frontend_mel_pool=frontend_mel_pool,
         frontend_counter_pool=frontend_counter_pool,
         endpoint_book_pool=endpoint_book_pool,
+        key_pools=key_pools,
+        value_pools=value_pools,
+        head_pools=head_pools,
     )
-    for pool in pools:
+    for pool, kind in pools:
         if pool.dim() < 1:
             raise ValueError("every resident pool must have a block dimension")
+        if kind == SLOT_SCATTER:
+            for frames in window_frame_counts():
+                warmup_masked_slot_scatter(pool, frames)
+            continue
         scratch = torch.empty(
             (1, *pool.shape[1:]),
             dtype=pool.dtype,
@@ -2481,11 +2711,17 @@ class ResidentLayout:
     frontend_mel: PoolLayout
     frontend_counter: PoolLayout
     endpoint_book: PoolLayout | None = None
+    key: tuple[PoolLayout, ...] = ()
+    value: tuple[PoolLayout, ...] = ()
+    head: tuple[PoolLayout, ...] = ()
 
     def sequence(self) -> tuple[PoolLayout, ...]:
         """Every present pool's layout in commit order."""
         layouts: tuple[PoolLayout, ...] = (
             *self.channel,
+            *self.key,
+            *self.value,
+            *self.head,
             *self.time,
             *self.length,
             self.h,
@@ -2514,6 +2750,9 @@ def resident_layout(
     frontend_counter_pool: torch.Tensor,
     endpoint_book_pool: torch.Tensor | None = None,
     queue_pool: torch.Tensor | None = None,
+    key_pools: Sequence[torch.Tensor] = (),
+    value_pools: Sequence[torch.Tensor] = (),
+    head_pools: Sequence[torch.Tensor] = (),
 ) -> ResidentLayout:
     """The host metadata of the resident pools (no tensor is retained)."""
     return ResidentLayout(
@@ -2530,6 +2769,9 @@ def resident_layout(
         endpoint_book=(
             None if endpoint_book_pool is None else PoolLayout.of(endpoint_book_pool)
         ),
+        key=tuple(PoolLayout.of(pool) for pool in key_pools),
+        value=tuple(PoolLayout.of(pool) for pool in value_pools),
+        head=tuple(PoolLayout.of(pool) for pool in head_pools),
     )
 
 
@@ -2611,13 +2853,16 @@ class BodyResult:
     position: the row status (``int32``), the labels (``int64`` ``[P,
     row bound]``, zero past the count), the per-label values (``float32``
     ``[P, row bound, 2]``, :data:`TOKEN_VALUE_NAMES`), the label count
-    (``int32``, 0 for a failed row), and the validated scatter plan."""
+    (``int32``, 0 for a failed row), and the validated scatter plan: the
+    page scatters, then the projected window's slot scatters (empty unless
+    ``experimental_encoder_window_state`` is ``"projections"``)."""
 
     status: torch.Tensor
     labels: torch.Tensor
     values: torch.Tensor
     counts: torch.Tensor
     scatters: tuple[_ScatterDescriptor, ...]
+    slot_scatters: tuple[_SlotScatterDescriptor, ...] = ()
 
 
 # @spec TXG-TXN-001, TXG-CAP-017
@@ -2776,6 +3021,9 @@ def prepare_model_rows(
     time_dtype = torch.float32 if policy is None else policy.dtype_for("conv_state")
     if (
         any(pool.dtype != channel_dtype for pool in resident.channel)
+        or any(pool.dtype != channel_dtype for pool in resident.key)
+        or any(pool.dtype != channel_dtype for pool in resident.value)
+        or any(pool.dtype != torch.int32 for pool in resident.head)
         or any(pool.dtype != time_dtype for pool in resident.time)
         or any(pool.dtype != torch.int32 for pool in resident.length)
         or resident.h.dtype != torch.float32
@@ -2796,19 +3044,44 @@ def prepare_model_rows(
     ):
         raise ValueError("frontend/predictor resident pool geometry is invalid")
     layer_count = len(core.encoder.layers)
-    if not (
-        len(resident.channel)
+    # One window family: the channel pools, or the projected window's key,
+    # value and head pools (``experimental_encoder_window_state``).
+    projected = bool(resident.key)
+    window_pools = resident.key if projected else resident.channel
+    if (projected and resident.channel) or not (
+        len(window_pools)
         == len(resident.time)
         == len(resident.length)
         == layer_count
+    ) or (
+        projected
+        and not (
+            len(resident.key) == len(resident.value)
+            and len(resident.head) in (0, len(resident.key))
+        )
     ):
         raise ValueError("encoder state pool counts disagree with model layers")
     if (
         any(pool.dim != 3 for pool in resident.channel)
+        or any(pool.dim != 3 for pool in resident.key)
+        or any(pool.dim != 3 for pool in resident.value)
+        or any(pool.dim != 2 or pool.shape[1] != 1 for pool in resident.head)
         or any(pool.dim != 3 for pool in resident.time)
         or any(pool.dim != 2 or pool.shape[1] != 1 for pool in resident.length)
     ):
         raise ValueError("encoder resident pool geometry is invalid")
+    if projected:
+        capacity = int(resident.key[0].shape[1])
+        if any(
+            pool.shape[1:] != resident.key[0].shape[1:]
+            for pool in (*resident.key, *resident.value)
+        ):
+            raise ValueError("projected window pools disagree in geometry")
+        if max(window_frame_counts()) > capacity:
+            raise ValueError(
+                "the projected window requires every geometry's valid frame "
+                f"count to be at most its {capacity} slots"
+            )
 
     # Resolve ALL buckets from CPU authority before the first resident read.
     unresolved: list[tuple[int, torch.Tensor, int, int]] = []
@@ -2971,6 +3244,9 @@ def model_rows_body(
     eou_token_id: int | None = None,
     encoder_transition: EncoderTransition | None = None,
     placeholder_id: int,
+    key_pools: Sequence[torch.Tensor] = (),
+    value_pools: Sequence[torch.Tensor] = (),
+    head_pools: Sequence[torch.Tensor] = (),
 ) -> BodyResult:
     """Phase 2 of :func:`advance_model_rows` (device only).
 
@@ -2995,6 +3271,12 @@ def model_rows_body(
     writes its status into its page's failure mark, never into block 0, so
     every later row of its stream fails here too (Input-driven streams,
     Failure).
+
+    Projected window (``key_pools`` etc. nonempty): each row's staged keys
+    and values are its ring read in logical order from the page it gathers
+    (the null page for a fresh row), dead columns zero; its commit stores
+    only its new valid frames (the slot scatter), its advanced head and its
+    valid count, all under the same row status as every other descriptor.
     """
     from vllm_nemotron_asr_streaming.nemotron_asr.manifests import (
         CADENCES,
@@ -3120,16 +3402,57 @@ def model_rows_body(
         env = inputs_embeds.index_select(0, rows_dev)
         adm_prompt_b = admitted_prompt_dev.index_select(0, rows_dev)
         incoming = status.index_select(0, rows_dev)
+        window_valid = [pool.index_select(0, gather_bucket) for pool in len_pools]
+        projected_window: dict[str, Any] = {}
+        if key_pools and not head_pools:
+            # The shift layout: the planes are in logical order on the page
+            # (a fresh row gathers the null page: zeros) and no permutation
+            # or scratch is needed.
+            projected_window = dict(
+                key=[pool.index_select(0, gather_bucket) for pool in key_pools],
+                value=[pool.index_select(0, gather_bucket) for pool in value_pools],
+            )
+        elif key_pools:
+            # The projected window: layer 0's pre-step head and valid count
+            # index every layer's ring (one advance for all layers).
+            rows_b = int(rows_dev.shape[0])
+            capacity = int(key_pools[0].shape[1])
+            stored = lookaheads[g] + 1
+            head0 = head_pools[0].index_select(0, gather_bucket).reshape(-1)
+            slot, live = _window_ring_index(head0, window_valid[0], capacity)
+
+            def scratch(pool: torch.Tensor) -> torch.Tensor:
+                return torch.empty(
+                    (rows_b, stored, int(pool.shape[2])),
+                    dtype=pool.dtype,
+                    device=device,
+                )
+
+            projected_window = dict(
+                key=[
+                    _gather_window_plane(pool, gather_bucket, slot, live)
+                    for pool in key_pools
+                ],
+                value=[
+                    _gather_window_plane(pool, gather_bucket, slot, live)
+                    for pool in value_pools
+                ],
+                new_key=[scratch(pool) for pool in key_pools],
+                new_value=[scratch(pool) for pool in value_pools],
+                count=torch.zeros(rows_b, dtype=torch.int64, device=device),
+                head=[head0],
+            )
         state = SessionStateBatch(
             raw_tail=frontend_raw_pool.index_select(0, gather_bucket),
             mel_tail=frontend_mel_pool.index_select(0, gather_bucket),
             frontend_counters=counters_small.index_select(0, rows_dev),
             channel=[pool.index_select(0, gather_bucket) for pool in channel_pools],
-            window_valid=[pool.index_select(0, gather_bucket) for pool in len_pools],
+            window_valid=window_valid,
             time=[pool.index_select(0, gather_bucket) for pool in time_pools],
             h=h_pool.index_select(0, gather_bucket),
             c=c_pool.index_select(0, gather_bucket),
             last_label=safe_last.index_select(0, rows_dev),
+            **projected_window,
         )
         bucket = prepared_bucket.transition(
             core,
@@ -3273,6 +3596,7 @@ def model_rows_body(
 
     # ---- the scatter plan ----
     scatter_ops: list[_ScatterDescriptor] = []
+    slot_ops: list[_SlotScatterDescriptor] = []
     for ex in executed:
         rows_dev = ex["rows_dev"]
         blocks = ex["blocks_dev"]
@@ -3286,6 +3610,38 @@ def model_rows_body(
             (c_pool, st.c),
         ]
         pairs += list(zip(channel_pools, st.channel, strict=True))
+        if st.key is not None and st.new_key is None:
+            # The shift layout: the advanced planes, committed whole.
+            assert st.value is not None
+            pairs += list(zip(key_pools, st.key, strict=True))
+            pairs += list(zip(value_pools, st.value, strict=True))
+        elif st.key is not None:
+            assert st.value is not None and st.count is not None
+            assert st.new_key is not None and st.new_value is not None
+            assert st.head is not None
+            # The ring advance (I1): every layer stores the same next head,
+            # computed from layer 0's pre-step head and the encoder's count.
+            head0 = st.head[0]
+            capacity = int(key_pools[0].shape[1])
+            # The count is at most the frames the step stored; the clamp keeps
+            # a violation from advancing the head past them (device only).
+            count32 = st.count.to(torch.int32).clamp(
+                min=0, max=int(st.new_key[0].shape[1])
+            )
+            head_next = (
+                ((head0 + count32) % capacity).to(torch.int32).reshape(-1, 1)
+            )
+            pairs += [(pool, head_next) for pool in head_pools]
+            for pools_, planes in (
+                (key_pools, st.new_key),
+                (value_pools, st.new_value),
+            ):
+                for pool, plane in zip(pools_, planes, strict=True):
+                    slot_ops.append(
+                        _SlotScatterDescriptor(
+                            pool, plane, blocks, head0, count32, bucket_status
+                        )
+                    )
         pairs += list(zip(time_pools, st.time, strict=True))
         pairs += list(zip(len_pools, st.window_valid, strict=True))
         for pool, scratch in pairs:
@@ -3327,13 +3683,39 @@ def model_rows_body(
     # descriptor is known good.
     for op in scatter_ops:
         validate_masked_page_scatter(op.pool, op.scratch, op.blocks, op.row_status)
+    for slot_op in slot_ops:
+        validate_masked_slot_scatter(
+            slot_op.pool,
+            slot_op.scratch,
+            slot_op.blocks,
+            slot_op.head,
+            slot_op.count,
+            slot_op.row_status,
+        )
     return BodyResult(
         status=status,
         labels=out_labels,
         values=out_values,
         counts=out_counts,
         scatters=tuple(scatter_ops),
+        slot_scatters=tuple(slot_ops),
     )
+
+
+def execute_body_scatters(body: BodyResult) -> None:
+    """The body's prevalidated commit: its page scatters, then its slot
+    scatters, each with its own executor (both commit loops call this)."""
+    for op in body.scatters:
+        execute_masked_page_scatter_(op.pool, op.scratch, op.blocks, op.row_status)
+    for slot_op in body.slot_scatters:
+        execute_masked_slot_scatter_(
+            slot_op.pool,
+            slot_op.scratch,
+            slot_op.blocks,
+            slot_op.head,
+            slot_op.count,
+            slot_op.row_status,
+        )
 
 
 # @spec TXG-TXN-008, REG-RING-004
@@ -3343,8 +3725,7 @@ def commit_model_rows(body: BodyResult, *, output: RingSlot | None = None) -> No
     slot, at the rows' step positions (``None`` writes no slot: the memory
     profile)."""
     with phase("port.scatter"):
-        for op in body.scatters:
-            execute_masked_page_scatter_(op.pool, op.scratch, op.blocks, op.row_status)
+        execute_body_scatters(body)
     if output is None:
         return
     rows = int(body.status.shape[0])
@@ -3403,6 +3784,9 @@ def advance_model_rows(
     memory_profile: bool = False,
     staging: HostStaging | None = None,
     geometry_order: Sequence[int] | None = None,
+    key_pools: Sequence[torch.Tensor] = (),
+    value_pools: Sequence[torch.Tensor] = (),
+    head_pools: Sequence[torch.Tensor] = (),
 ) -> BodyResult:
     """The one shared outer transaction (PORT-ADV-003) of an input-driven
     step: every row applies one unit.
@@ -3440,6 +3824,9 @@ def advance_model_rows(
             frontend_mel_pool=frontend_mel_pool,
             frontend_counter_pool=frontend_counter_pool,
             endpoint_book_pool=endpoint_book_pool,
+            key_pools=key_pools,
+            value_pools=value_pools,
+            head_pools=head_pools,
         ),
         decode_resolver=decode_resolver,
         eou_token_id=eou_token_id,
@@ -3526,6 +3913,9 @@ def advance_model_rows(
         eou_token_id=eou_token_id,
         encoder_transition=encoder_transition,
         placeholder_id=placeholder_id,
+        key_pools=key_pools,
+        value_pools=value_pools,
+        head_pools=head_pools,
     )
     commit_model_rows(body, output=output)
     return body

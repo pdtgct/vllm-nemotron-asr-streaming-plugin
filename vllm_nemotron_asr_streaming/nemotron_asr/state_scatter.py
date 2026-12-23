@@ -52,6 +52,9 @@ _WARMED_SPECIALIZATIONS: set[
 ] = set()
 #: The pointer alignment Triton specializes a tensor argument on.
 _POINTER_ALIGNMENT: Final = 16
+_SLOT_OP_NAME: Final = "nemotron_asr_masked_slot_scatter_"
+_SLOT_OP_REGISTERED = False
+_WARMED_SLOT_SPECIALIZATIONS: set[tuple[object, ...]] = set()
 
 
 if triton is not None and tl is not None:
@@ -81,6 +84,45 @@ if triton is not None and tl is not None:
         )
         tl.store(
             pool + block * pool_stride_0 + offsets,
+            source,
+            mask=mask,
+        )
+
+    @triton.jit  # type: ignore[untyped-decorator]
+    def _masked_slot_scatter_kernel(  # type: ignore[no-untyped-def]
+        pool,
+        scratch,
+        block_ids,
+        head,
+        count,
+        row_status,
+        width: tl.constexpr,
+        capacity: tl.constexpr,
+        pool_stride_0: tl.constexpr,
+        pool_stride_1: tl.constexpr,
+        scratch_stride_0: tl.constexpr,
+        scratch_stride_1: tl.constexpr,
+        block_size: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        frame = tl.program_id(1)
+        tile = tl.program_id(2).to(tl.int64)
+        status = tl.load(row_status + row)
+        if status != 0:
+            return
+        if frame >= tl.load(count + row):
+            return
+        block = tl.load(block_ids + row).to(tl.int64)
+        slot = ((tl.load(head + row) + frame) % capacity).to(tl.int64)
+        offsets = tile * block_size + tl.arange(0, block_size).to(tl.int64)
+        mask = offsets < width
+        source = tl.load(
+            scratch + row * scratch_stride_0 + frame.to(tl.int64) * scratch_stride_1
+            + offsets,
+            mask=mask,
+        )
+        tl.store(
+            pool + block * pool_stride_0 + slot * pool_stride_1 + offsets,
             source,
             mask=mask,
         )
@@ -404,3 +446,323 @@ def masked_page_scatter_(
     """
     validate_masked_page_scatter(pool, scratch, block_ids, row_status)
     execute_masked_page_scatter_(pool, scratch, block_ids, row_status)
+
+
+# ---- the masked slot scatter -------------------------------------------
+#
+# The projected attention window (``experimental_encoder_window_state``
+# ``"projections"``) keeps each layer's keys and values in a ring of C slots
+# per page, ``pool[block, slot, :]``. A step stores only its new valid
+# frames: row ``r``'s frame ``j < count[r]`` goes to slot ``(head[r] + j) mod
+# C`` of its block. A row with a nonzero status, and every frame at or past
+# the row's count, issues no store and reads no block ID, exactly as the page
+# scatter's status predicate does, so nothing ever stores to the null page.
+# One row's stores go to distinct slots (``count <= F <= C``), and rows that
+# store hold distinct live pages, so no two programs share a destination.
+
+
+def _slot_launch_config(width: int) -> tuple[int, int]:
+    return _launch_config(width)
+
+
+# @spec TXG-CAP-013
+def _cuda_slot_specialization(
+    pool: torch.Tensor,
+    scratch: torch.Tensor,
+) -> tuple[object, ...]:
+    """Every value that can select a distinct slot-scatter binary, as
+    :func:`_cuda_specialization` for the page scatter."""
+    major, minor = torch.cuda.get_device_capability(pool.device)
+    width = int(pool.shape[2])
+    block_size, num_warps = _slot_launch_config(width)
+    return (
+        pool.get_device(),
+        major,
+        minor,
+        pool.dtype,
+        width,
+        int(pool.shape[1]),
+        int(scratch.shape[1]),
+        pool.stride(0),
+        pool.stride(1),
+        scratch.stride(0),
+        scratch.stride(1),
+        block_size,
+        num_warps,
+        _pointer_aligned(pool),
+        _pointer_aligned(scratch),
+    )
+
+
+def _validate_masked_slot_scatter(
+    pool: torch.Tensor,
+    scratch: torch.Tensor,
+    block_ids: torch.Tensor,
+    head: torch.Tensor,
+    count: torch.Tensor,
+    row_status: torch.Tensor,
+    *,
+    require_cuda_warmup: bool,
+) -> None:
+    """Validate slot-scatter descriptor metadata without reading values."""
+    if pool.dim() != 3 or scratch.dim() != 3:
+        raise ValueError("slot scatter pool and scratch must be rank three")
+    capacity, width = int(pool.shape[1]), int(pool.shape[2])
+    frames = int(scratch.shape[1])
+    if int(scratch.shape[2]) != width:
+        raise ValueError("slot scatter scratch rows differ from the pool's rows")
+    if capacity <= 0 or width <= 0:
+        raise ValueError("resident slots must not be empty")
+    if frames > capacity:
+        raise ValueError(
+            f"slot scatter stores {frames} frames per row into {capacity} slots"
+        )
+    if pool.dtype != scratch.dtype:
+        raise ValueError("scratch dtype differs from the pool dtype")
+    rows = int(scratch.shape[0])
+    for name, tensor in (
+        ("block_ids", block_ids),
+        ("head", head),
+        ("count", count),
+        ("row_status", row_status),
+    ):
+        if tensor.dim() != 1:
+            raise ValueError(f"{name} must be rank-one")
+        if int(tensor.shape[0]) != rows:
+            raise ValueError("slot scatter descriptor row count disagreement")
+        if not tensor.is_contiguous():
+            raise ValueError(f"{name} must be contiguous")
+        expected = torch.int64 if name == "block_ids" else torch.int32
+        if tensor.dtype != expected:
+            raise ValueError(f"{name} must have {expected} dtype")
+    devices = {
+        pool.device,
+        scratch.device,
+        block_ids.device,
+        head.device,
+        count.device,
+        row_status.device,
+    }
+    if len(devices) != 1:
+        raise ValueError("all scatter tensors must be on the same device")
+    if not _canonical_inner_layout(pool):
+        raise ValueError("slot scatter pool requires a contiguous row-major page")
+    if scratch.stride(2) != 1 and width > 1:
+        raise ValueError("slot scatter scratch rows must be contiguous")
+    if pool.requires_grad or scratch.requires_grad:
+        raise ValueError("resident scatter is inference-only")
+    if pool.untyped_storage().data_ptr() == scratch.untyped_storage().data_ptr():
+        raise ValueError("pool and scratch must not alias storage")
+    if pool.device.type == "cuda":
+        if pool.dtype not in _CUDA_DTYPES:
+            raise ValueError(f"CUDA masked scatter dtype {pool.dtype} is not qualified")
+        capability = torch.cuda.get_device_capability(pool.device)
+        if capability not in _QUALIFIED_CAPABILITIES:
+            qualified = ", ".join(
+                f"SM{major}{minor}" for major, minor in sorted(_QUALIFIED_CAPABILITIES)
+            )
+            raise ValueError(
+                "CUDA masked scatter is not qualified on "
+                f"SM{capability[0]}{capability[1]}; "
+                f"qualified capabilities: {qualified}. A capability joins the declared "
+                "set only with a green qualification round on real hardware."
+            )
+        if _TRITON_LOAD_ERROR is not None:
+            raise ValueError(
+                "CUDA masked scatter requires Triton"
+            ) from _TRITON_LOAD_ERROR
+        _ensure_cuda_slot_op_registered()
+        if (
+            require_cuda_warmup
+            and _cuda_slot_specialization(pool, scratch)
+            not in _WARMED_SLOT_SPECIALIZATIONS
+        ):
+            raise ValueError(
+                "masked slot scatter specialization was not warmed before "
+                "serving; warm every resident window layout after pool allocation"
+            )
+    elif pool.device.type != "cpu":
+        raise ValueError(
+            f"masked slot scatter does not support device {pool.device.type!r}"
+        )
+
+
+# @spec PORT-STATE-007, PORT-STATE-008
+def validate_masked_slot_scatter(
+    pool: torch.Tensor,
+    scratch: torch.Tensor,
+    block_ids: torch.Tensor,
+    head: torch.Tensor,
+    count: torch.Tensor,
+    row_status: torch.Tensor,
+) -> None:
+    """Validate one slot-scatter descriptor without reading tensor values:
+    ``pool`` ``[blocks, C, d]``, ``scratch`` ``[rows, F, d]`` with ``F <=
+    C``, ``block_ids`` int64 and ``head``, ``count`` and ``row_status``
+    int32, each rank one with ``rows`` entries, all on one device."""
+    _validate_masked_slot_scatter(
+        pool,
+        scratch,
+        block_ids,
+        head,
+        count,
+        row_status,
+        require_cuda_warmup=True,
+    )
+
+
+def _cuda_slot_scatter(
+    pool: torch.Tensor,
+    scratch: torch.Tensor,
+    block_ids: torch.Tensor,
+    head: torch.Tensor,
+    count: torch.Tensor,
+    row_status: torch.Tensor,
+) -> None:
+    assert triton is not None and tl is not None
+    rows, frames, width = (int(size) for size in scratch.shape)
+    if rows == 0 or frames == 0:
+        return
+    block_size, num_warps = _slot_launch_config(width)
+    _masked_slot_scatter_kernel[(rows, frames, triton.cdiv(width, block_size))](
+        pool,
+        scratch,
+        block_ids,
+        head,
+        count,
+        row_status,
+        width=width,
+        capacity=int(pool.shape[1]),
+        pool_stride_0=pool.stride(0),
+        pool_stride_1=pool.stride(1),
+        scratch_stride_0=scratch.stride(0),
+        scratch_stride_1=scratch.stride(1),
+        block_size=block_size,
+        num_warps=num_warps,
+    )
+
+
+def _fake_slot_scatter(
+    pool: torch.Tensor,
+    scratch: torch.Tensor,
+    block_ids: torch.Tensor,
+    head: torch.Tensor,
+    count: torch.Tensor,
+    row_status: torch.Tensor,
+) -> None:
+    del pool, scratch, block_ids, head, count, row_status
+
+
+def _ensure_cuda_slot_op_registered() -> None:
+    global _SLOT_OP_REGISTERED
+    if _SLOT_OP_REGISTERED:
+        return
+    with _REGISTRATION_LOCK:
+        if _SLOT_OP_REGISTERED:
+            return
+        if not hasattr(torch.ops.vllm, _SLOT_OP_NAME):
+            from vllm.utils.torch_utils import direct_register_custom_op
+
+            direct_register_custom_op(
+                op_name=_SLOT_OP_NAME,
+                op_func=_cuda_slot_scatter,
+                mutates_args=["pool"],
+                fake_impl=_fake_slot_scatter,
+            )
+        _SLOT_OP_REGISTERED = True
+
+
+def _slot_warmup_arguments(
+    pool: torch.Tensor, frames: int
+) -> tuple[torch.Tensor, ...]:
+    """A one-row rejected descriptor naming block 0, the scratch contiguous
+    as a transaction's is."""
+    device = pool.device
+    scratch = torch.empty(
+        (1, int(frames), int(pool.shape[2])), dtype=pool.dtype, device=device
+    )
+    block_ids = torch.zeros(1, dtype=torch.int64, device=device)
+    head = torch.zeros(1, dtype=torch.int32, device=device)
+    count = torch.zeros(1, dtype=torch.int32, device=device)
+    row_status = torch.ones(1, dtype=torch.int32, device=device)
+    return scratch, block_ids, head, count, row_status
+
+
+# @spec PORT-PERF-001, PORT-STATE-008
+def warmup_masked_slot_scatter(pool: torch.Tensor, frames: int) -> None:
+    """Compile one CUDA slot-scatter specialization for ``pool`` and a
+    contiguous ``[rows, frames, d]`` scratch before any session is admitted:
+    one rejected row, then a synchronize, as
+    :func:`warmup_masked_page_scatter` does. The status predicate returns
+    before any resident address is read."""
+    if pool.device.type != "cuda":
+        raise ValueError("masked scatter warmup requires CUDA tensors")
+    arguments = _slot_warmup_arguments(pool, frames)
+    _validate_masked_slot_scatter(pool, *arguments, require_cuda_warmup=False)
+    signature = _cuda_slot_specialization(pool, arguments[0])
+    with _WARMUP_LOCK:
+        if signature in _WARMED_SLOT_SPECIALIZATIONS:
+            return
+        _cuda_slot_scatter(pool, *arguments)
+        torch.accelerator.synchronize(pool.device)
+        _WARMED_SLOT_SPECIALIZATIONS.add(signature)
+
+
+# @spec TXG-CAP-006, TXG-CAP-013
+def launch_rejected_row_slot_scatter(
+    pool: torch.Tensor, frames: int, page: int = 1
+) -> None:
+    """The slot form of :func:`launch_rejected_row_scatter`: one rejected
+    row naming ``page``, launched on every call without a synchronize, and
+    the argument recorded as warmed."""
+    scratch, _, head, count, row_status = _slot_warmup_arguments(pool, frames)
+    block_ids = torch.full((1,), int(page), dtype=torch.int64, device=pool.device)
+    _validate_masked_slot_scatter(
+        pool, scratch, block_ids, head, count, row_status, require_cuda_warmup=False
+    )
+    execute_masked_slot_scatter_(pool, scratch, block_ids, head, count, row_status)
+    if pool.device.type == "cuda":
+        signature = _cuda_slot_specialization(pool, scratch)
+        with _WARMUP_LOCK:
+            _WARMED_SLOT_SPECIALIZATIONS.add(signature)
+
+
+def execute_masked_slot_scatter_(
+    pool: torch.Tensor,
+    scratch: torch.Tensor,
+    block_ids: torch.Tensor,
+    head: torch.Tensor,
+    count: torch.Tensor,
+    row_status: torch.Tensor,
+) -> None:
+    """Execute an already-validated slot-scatter descriptor without
+    allocation. The CPU path (development and tests) loops over clean rows."""
+    rows, frames = int(scratch.shape[0]), int(scratch.shape[1])
+    if rows == 0 or frames == 0:
+        return
+    if pool.device.type == "cpu":
+        capacity = int(pool.shape[1])
+        for row in range(rows):
+            if int(row_status[row]) != 0:
+                continue
+            block, start = int(block_ids[row]), int(head[row])
+            for frame in range(min(int(count[row]), frames)):
+                pool[block, (start + frame) % capacity].copy_(scratch[row, frame])
+        return
+    torch.ops.vllm.nemotron_asr_masked_slot_scatter_(
+        pool, scratch, block_ids, head, count, row_status
+    )
+
+
+# @spec PORT-ADV-004, PORT-STATE-008
+def masked_slot_scatter_(
+    pool: torch.Tensor,
+    scratch: torch.Tensor,
+    block_ids: torch.Tensor,
+    head: torch.Tensor,
+    count: torch.Tensor,
+    row_status: torch.Tensor,
+) -> None:
+    """Validate and execute one clean-row-only slot scatter."""
+    validate_masked_slot_scatter(pool, scratch, block_ids, head, count, row_status)
+    execute_masked_slot_scatter_(pool, scratch, block_ids, head, count, row_status)

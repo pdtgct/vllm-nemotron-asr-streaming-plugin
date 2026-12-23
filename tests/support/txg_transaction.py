@@ -52,7 +52,14 @@ POOL_TENSORS = (
     "frontend_counter_pool",
     "endpoint_book_pool",
 )
-POOL_LISTS = ("channel_pools", "time_pools", "len_pools")
+POOL_LISTS = (
+    "channel_pools",
+    "time_pools",
+    "len_pools",
+    "key_pools",
+    "value_pools",
+    "head_pools",
+)
 #: Transaction arguments a composed step supplies itself.
 STEP_OWNED = (
     set(POOL_TENSORS)
@@ -413,7 +420,8 @@ def same_bits(
 def pools_of(kwargs: dict[str, Any]) -> Pools:
     tensors: dict[str, Any] = {}
     for name in POOL_LISTS:
-        tensors[name] = list(kwargs[name])
+        # The projected window's lists are absent from older call records.
+        tensors[name] = list(kwargs.get(name, ()))
     for name in POOL_TENSORS:
         if kwargs.get(name) is not None:
             tensors[name] = kwargs[name]
@@ -966,10 +974,16 @@ def chunk_samples(lookahead: int) -> int:
 
 
 def build_env(
-    tmp_path: Path, lookahead: int, *, device: str = "cpu", capacity: int = 18
+    tmp_path: Path,
+    lookahead: int,
+    *,
+    device: str = "cpu",
+    capacity: int = 18,
+    overrides: dict[str, Any] | None = None,
 ) -> TransactionEnv:
     """See the module docstring. ``capacity`` is the composed pools' block
-    count (block 0 is the null page)."""
+    count (block 0 is the null page); ``overrides`` are further
+    ``--hf-overrides`` keys (an opt-in state form, for example)."""
     geometry = {0: 0, 1: 1, 3: 2, 6: 3, 13: 4}[lookahead]
     with pytest.MonkeyPatch.context() as mp:
         with recording(mp) as recorder:
@@ -987,7 +1001,7 @@ def build_env(
                 # range: NNPACK's convolution heuristic guards it to fewer
                 # than 16 rows (CUDA never selects NNPACK; see
                 # test_execution_memory's _no_nnpack).
-                overrides={"encoder_execution_arm": "eager-graphed"},
+                overrides={"encoder_execution_arm": "eager-graphed", **(overrides or {})},
             )
             # Seeded weights: the drive must reach every configuration the
             # planner produces whatever ran earlier in the process.

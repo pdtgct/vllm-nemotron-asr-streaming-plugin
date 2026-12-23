@@ -1101,10 +1101,8 @@ class TransactionGraphBinding:
             encoder_transition=encoder_transition,
             placeholder_id=int(config.audio_chunk_token_id),
         )
-        for op in body.scatters:
-            state_scatter.execute_masked_page_scatter_(
-                op.pool, op.scratch, op.blocks, op.row_status
-            )
+        # The page scatters, then the projected window's slot scatters.
+        advance.execute_body_scatters(body)
         slot = arena[self._slot_offset : self._slot_offset + 1]
         rejected = arena[self._rejection_offset : self._rejection_offset + p_max] != 0
         status_rejected = torch.full_like(
@@ -1347,18 +1345,7 @@ class TransactionGraphBinding:
                 # extension reports others; for a layout that is not
                 # block-compact core binds nothing and these views stay.
                 self._record[R_FINAL_BOUND_COUNT] = blocks
-        work.pool_kwargs = {
-            "channel_pools": list(roles.channel),
-            "time_pools": list(roles.convolution),
-            "len_pools": list(roles.valid_length),
-            "h_pool": roles.predictor_h,
-            "c_pool": roles.predictor_c,
-            "book_pool": roles.replay_book,
-            "frontend_raw_pool": roles.frontend_raw,
-            "frontend_mel_pool": roles.frontend_mel,
-            "frontend_counter_pool": roles.frontend_counters,
-            "endpoint_book_pool": roles.endpoint_book,
-        }
+        work.pool_kwargs = roles.pool_kwargs()
         work.resident = advance.resident_layout(**work.pool_kwargs)
         # Block 0, the null page every capture row names, to prove that no
         # capture stores a page (TXG-CAP-004, TXG-CAP-008): copied to host
@@ -1378,15 +1365,43 @@ class TransactionGraphBinding:
         The kernel's status predicate returns before it reads the page ID or
         any resident address. A projected view with the address, shape,
         strides and dtype of an argument already launched is the same
-        argument and is not launched again."""
+        argument and is not launched again.
+
+        The projected window's key and value pools and components (names
+        ending ``.window.key`` or ``.window.value``) are arguments of the slot
+        scatter, launched once per admitted frame count; the scatter kind is
+        part of the launched key, so a page-scatter launch on a layout cannot
+        stand in for a slot-scatter launch on it."""
         launched: set[tuple[Any, ...]] = set()
-        views = advance.resident_pool_sequence(**work.pool_kwargs)
-        for pool in (*work.components.values(), *views):
-            layout = _layout(pool)
+        # The shift layout (no head pools) commits its planes whole, by the
+        # page scatter.
+        slot_suffixes = (
+            (".window.key", ".window.value")
+            if work.pool_kwargs.get("head_pools")
+            else ()
+        )
+        components = tuple(
+            (
+                pool,
+                advance.SLOT_SCATTER
+                if name.endswith(slot_suffixes)
+                else advance.PAGE_SCATTER,
+            )
+            for name, pool in work.components.items()
+        )
+        views = advance.tagged_resident_pool_sequence(**work.pool_kwargs)
+        for pool, kind in (*components, *views):
+            layout = (kind, *_layout(pool))
             if layout in launched:
                 continue
             launched.add(layout)
-            state_scatter.launch_rejected_row_scatter(pool, page=0)
+            if kind == advance.SLOT_SCATTER:
+                for frames in advance.window_frame_counts():
+                    state_scatter.launch_rejected_row_slot_scatter(
+                        pool, frames, page=0
+                    )
+            else:
+                state_scatter.launch_rejected_row_scatter(pool, page=0)
 
     def _reading(self, work: _CaptureWork) -> int | None:
         call = work.call
@@ -2255,6 +2270,10 @@ class TransactionGraphBinding:
         # (TXG-COV-012); a caller that omits them gets a transaction with
         # ``endpoint_enabled`` false, which no cell's signature matches.
         pool_kwargs["endpoint_book_pool"] = transaction.get("endpoint_book_pool")
+        # The projected window's pools (empty unless
+        # ``experimental_encoder_window_state`` is ``"projections"``).
+        for name in ("key_pools", "value_pools", "head_pools"):
+            pool_kwargs[name] = transaction.get(name, [])
         row_bound = int(transaction["row_bound"])
         prepared = advance.prepare_model_rows(
             core,

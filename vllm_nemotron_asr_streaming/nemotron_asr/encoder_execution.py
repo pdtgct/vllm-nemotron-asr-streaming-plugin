@@ -117,11 +117,37 @@ class TensorSignature(NamedTuple):
 
 
 class EncoderCacheStorage(NamedTuple):
-    """All mutable cache tensors behind one encoder cache adapter."""
+    """All mutable cache tensors behind one encoder cache adapter.
+
+    Under the projected window (``experimental_encoder_window_state``
+    ``"projections"``) ``channel`` is empty and ``key``/``value`` (the staged
+    planes the encoder reads), ``new_key``/``new_value`` (the scratch it
+    writes) and ``count`` (its exported valid-frame counts) are populated;
+    otherwise those families are empty."""
 
     channel: tuple[torch.Tensor, ...]
     time: tuple[torch.Tensor, ...]
     valid: tuple[torch.Tensor, ...]
+    key: tuple[torch.Tensor, ...] = ()
+    value: tuple[torch.Tensor, ...] = ()
+    new_key: tuple[torch.Tensor, ...] = ()
+    new_value: tuple[torch.Tensor, ...] = ()
+    count: tuple[torch.Tensor, ...] = ()
+
+
+#: Families the encoder only reads (staged in, never staged out) and only
+#: writes (staged out, never staged in); every other family is both. The
+#: ring layout's ``key`` and ``value`` planes are read only; the shift
+#: layout (no ``new_key`` scratch) advances them in place, so there they are
+#: both (:func:`_read_only_families`).
+_READ_ONLY_FAMILIES = frozenset({"key", "value"})
+_WRITE_ONLY_FAMILIES = frozenset({"new_key", "new_value", "count"})
+
+
+def _read_only_families(storage: EncoderCacheStorage) -> frozenset[str]:
+    """The families ``storage``'s encoder only reads."""
+    return _READ_ONLY_FAMILIES if storage.new_key else frozenset()
+_WINDOW_PLANE_FAMILIES = ("channel", "key", "value", "new_key", "new_value")
 
 
 class EncoderGeometryShape(NamedTuple):
@@ -168,6 +194,11 @@ class EncoderSignature(NamedTuple):
     prompt_index: TensorSignature
     cache_type: str
     mel_lengths: TensorSignature | None = None
+    key: tuple[TensorSignature, ...] = ()
+    value: tuple[TensorSignature, ...] = ()
+    new_key: tuple[TensorSignature, ...] = ()
+    new_value: tuple[TensorSignature, ...] = ()
+    count: tuple[TensorSignature, ...] = ()
 
 
 def _tensor_signature(tensor: torch.Tensor) -> TensorSignature:
@@ -345,13 +376,18 @@ def _transition_tensor_items(
     mel_lengths: torch.Tensor | None = None,
 ) -> tuple[tuple[str, torch.Tensor], ...]:
     items: list[tuple[str, torch.Tensor]] = [("mel", mel)]
-    for family_name in ("channel", "time"):
-        value = getattr(caches, family_name)
+    for family_name in (*_WINDOW_PLANE_FAMILIES, "time"):
+        value = getattr(caches, family_name, None)
+        if value is None:
+            continue
         tensors = (value,) if isinstance(value, torch.Tensor) else tuple(value)
         items.extend(
             (f"caches.{family_name}[{index}]", tensor)
             for index, tensor in enumerate(tensors)
         )
+    count = getattr(caches, "count", None)
+    if count is not None:
+        items.append(("caches.count", count))
     items.extend(
         (
             ("caches.valid", caches.valid),
@@ -380,6 +416,7 @@ def _validate_transition_tensor_contract(
     expected_dtypes = {
         "mel": torch.float32,
         "caches.valid": torch.int64,
+        "caches.count": torch.int64,
         "out_offsets": torch.int64,
         "out_lengths": torch.int64,
         "prompt_index": torch.int64,
@@ -401,7 +438,9 @@ def _validate_transition_tensor_contract(
             raise ValueError(
                 f"encoder transition tensor {name} must use strided layout"
             )
-        if name.startswith("caches.channel["):
+        if name.startswith(
+            tuple(f"caches.{family}[" for family in _WINDOW_PLANE_FAMILIES)
+        ):
             expected_dtype = channel_dtype
         elif name.startswith("caches.time["):
             expected_dtype = time_dtype
@@ -428,9 +467,14 @@ def _encoder_signature(
     mel_lengths: torch.Tensor | None = None,
 ) -> EncoderSignature:
     """Return the complete static compiler input contract."""
+
+    def family(name: str) -> tuple[TensorSignature, ...]:
+        value = getattr(caches, name, None)
+        return () if value is None else _tensor_group_signature(value)
+
     return EncoderSignature(
         _tensor_signature(mel),
-        _tensor_group_signature(caches.channel),
+        family("channel"),
         _tensor_group_signature(caches.time),
         _tensor_signature(caches.valid),
         int(caches.left_context),
@@ -440,6 +484,11 @@ def _encoder_signature(
         _tensor_signature(prompt_index),
         f"{type(caches).__module__}.{type(caches).__qualname__}",
         None if mel_lengths is None else _tensor_signature(mel_lengths),
+        key=family("key"),
+        value=family("value"),
+        new_key=family("new_key"),
+        new_value=family("new_value"),
+        count=family("count"),
     )
 
 
@@ -450,7 +499,7 @@ def _cache_storage(caches: EncoderCaches) -> EncoderCacheStorage:
     storage = storage_factory()
     if not isinstance(storage, EncoderCacheStorage):
         raise TypeError("encoder cache graph_storage() returned malformed storage")
-    if not storage.channel or not storage.time or not storage.valid:
+    if not (storage.channel or storage.key) or not storage.time or not storage.valid:
         raise ValueError("graphed encoder cache storage is incomplete")
     if any(
         not isinstance(tensor, torch.Tensor) for family in storage for tensor in family
@@ -467,13 +516,33 @@ def _cache_storage_signature(
     )
 
 
+def _staged_families(
+    direction: str | None, storage: EncoderCacheStorage
+) -> frozenset[str]:
+    """The families a stage ``"in"`` or ``"out"`` skips (``None``: none)."""
+    if direction is None:
+        return frozenset()
+    if direction == "in":
+        return _WRITE_ONLY_FAMILIES
+    if direction == "out":
+        return _read_only_families(storage)
+    raise ValueError(f"unknown cache staging direction {direction!r}")
+
+
 def _copy_cache_storage_(
     destination: EncoderCacheStorage,
     source: EncoderCacheStorage,
+    direction: str | None = None,
 ) -> None:
     # Layouts are validated once, before any staging mutation. Graph-owned
     # storage remains fixed for the lifetime of the published domain.
-    for destination_family, source_family in zip(destination, source, strict=True):
+    # ``direction`` skips the families that stage only the other way.
+    skipped = _staged_families(direction, source)
+    for name, destination_family, source_family in zip(
+        EncoderCacheStorage._fields, destination, source, strict=True
+    ):
+        if name in skipped:
+            continue
         for destination_tensor, source_tensor in zip(
             destination_family,
             source_family,
@@ -541,6 +610,11 @@ def _bucketed_encoder_signature(
     return signature._replace(
         mel=row(signature.mel, "mel"),
         channel=channel,
+        key=tuple(row(item, "key") for item in signature.key),
+        value=tuple(row(item, "value") for item in signature.value),
+        new_key=tuple(row(item, "new_key") for item in signature.new_key),
+        new_value=tuple(row(item, "new_value") for item in signature.new_value),
+        count=tuple(row(item, "count") for item in signature.count),
         time=time,
         valid=row(signature.valid, "valid"),
         out_offsets=row(signature.out_offsets, "out_offsets"),
@@ -618,9 +692,7 @@ class _EncoderGraphEntry:
         return (
             self.raw,
             self.conditioned,
-            *storage.channel,
-            *storage.time,
-            *storage.valid,
+            *(tensor for family in storage for tensor in family),
         )
 
 
@@ -1306,7 +1378,9 @@ class ResolvedEncoderExecution:
         population = int(entry.mel.shape[0])
         rows = torch.arange(population, dtype=torch.int64, device=entry.mel.device)
         storage = entry.cache_storage()
-        for index, tensor in enumerate((entry.mel, *storage.channel, *storage.time)):
+        for index, tensor in enumerate(
+            (entry.mel, *storage.channel, *storage.key, *storage.value, *storage.time)
+        ):
             # Bound the values while varying both row and within-row position.
             # This runs outside capture and never replaces compiler-visible storage.
             positions = torch.arange(tensor[0].numel(), device=tensor.device).reshape(
@@ -1767,7 +1841,7 @@ class ResolvedEncoderExecution:
             raise ValueError("graphed encoder cache storage signature changed")
         with phase("port.encode.stage_in"):
             entry.mel.copy_(mel)
-            _copy_cache_storage_(entry.cache_storage(), caller_storage)
+            _copy_cache_storage_(entry.cache_storage(), caller_storage, "in")
             entry.out_offsets.copy_(out_offsets)
             entry.out_lengths.copy_(out_lengths)
             entry.prompt_index.copy_(prompt_index)
@@ -1776,7 +1850,7 @@ class ResolvedEncoderExecution:
         with phase("port.encode.replay"):
             self._call_graph_entry(entry, mode=mode)
         with phase("port.encode.stage_out"):
-            _copy_cache_storage_(caller_storage, entry.cache_storage())
+            _copy_cache_storage_(caller_storage, entry.cache_storage(), "out")
             return entry.raw.clone(), entry.conditioned.clone()
 
     # @spec REG-MEM-032, REG-MEM-034
@@ -1862,9 +1936,9 @@ class ResolvedEncoderExecution:
             )
         graph_storage = entry.cache_storage()
         copies = tuple(
-            (destination, source)
-            for destination_family, source_family in zip(
-                graph_storage, caller_storage, strict=True
+            (destination, source, name)
+            for name, destination_family, source_family in zip(
+                EncoderCacheStorage._fields, graph_storage, caller_storage, strict=True
             )
             for destination, source in zip(
                 destination_family, source_family, strict=True
@@ -1882,9 +1956,13 @@ class ResolvedEncoderExecution:
             # depends on an earlier step; any finite value would do, since
             # the graph has no value-dependent control flow and every encoder
             # operation is row-local.
-            for destination, source in (*controls, *copies):
+            for destination, source in controls:
                 destination[live:].zero_()
                 destination[:live].copy_(source)
+            for destination, source, name in copies:
+                destination[live:].zero_()
+                if name not in _WRITE_ONLY_FAMILIES:
+                    destination[:live].copy_(source)
             if entry.mel_lengths is not None and mel_lengths is not None:
                 # A masked row reads the full mel width, as the full seed does.
                 entry.mel_lengths[live:].fill_(int(entry.mel.shape[-1]))
@@ -1892,8 +1970,10 @@ class ResolvedEncoderExecution:
         with phase("port.encode.replay"):
             self._call_graph_entry(entry, mode=mode)
         with phase("port.encode.stage_out"):
-            for source, destination in copies:
-                destination[:live].copy_(source[:live])
+            read_only = _read_only_families(graph_storage)
+            for source, destination, name in copies:
+                if name not in read_only:
+                    destination[:live].copy_(source[:live])
             return entry.raw[:live].clone(), entry.conditioned[:live].clone()
 
     def ready_receipt(self) -> dict[str, Any]:

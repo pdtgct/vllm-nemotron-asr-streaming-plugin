@@ -1991,16 +1991,7 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
         # endpoint arguments (the endpoint book pool and the EOU token), so it
         # runs with ``endpoint_enabled`` true.
         transaction: dict[str, Any] = dict(
-            channel_pools=list(pools.channel),
-            time_pools=list(pools.convolution),
-            len_pools=list(pools.valid_length),
-            h_pool=pools.predictor_h,
-            c_pool=pools.predictor_c,
-            book_pool=pools.replay_book,
-            frontend_raw_pool=pools.frontend_raw,
-            frontend_mel_pool=pools.frontend_mel,
-            frontend_counter_pool=pools.frontend_counters,
-            endpoint_book_pool=pools.endpoint_book,
+            **pools.pool_kwargs(),
             eou_token_id=int(self.config.eou_token_id),
             decode_resolver=self._decode_resolver,
             encoder_transition=self._encoder_execution.transition,

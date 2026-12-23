@@ -630,8 +630,15 @@ endpoint) need stage 2.
    encoder-only FP16 policy (`experimental_encoder_compute_dtype` `float16`) is an unqualified
    experiment that no tier 5 claim covers, and so is its variant that also stores the encoder's
    attention and convolution state at FP16 (`experimental_encoder_state_dtype` `float16`, valid
-   only with the FP16 encoder; it holds the same values as the FP32 page in half the bytes). A
-   claim names its mode. In each of the two modes:
+   only with the FP16 encoder; it holds the same values as the FP32 page in half the bytes), and
+   so is the option that stores each layer's projected attention window in a ring in place of
+   its normed inputs (`experimental_encoder_window_state` `projections`, valid with either
+   state dtype; it holds the same window values, so the page grows by one head and the key
+   plane per layer, and it needs `att_context_left` at least the widest step's valid frames;
+   `experimental_encoder_window_layout` `shift`, valid only with it, keeps the planes in
+   logical order and advances them by the inputs form's per-row gather instead of a ring: the
+   page has the same bytes, its head entry is a spare that is never written).
+   A claim names its mode. In each of the two modes:
    1. step outputs and resident state equal bit for bit for the same row plan on the
       qualification workload;
    2. the same on a mixed workload with files in flight on core's route;
