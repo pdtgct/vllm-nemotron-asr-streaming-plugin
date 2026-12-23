@@ -595,6 +595,33 @@ measured at 160 ms ([evidence](evidence.md#v020rc2-on-an-a40)) and at 80 ms
 `chunk_bucket_graph_populations` is retired: a non-empty value is refused, naming transaction
 graphs ([Transaction graphs (opt-in)](#transaction-graphs-opt-in)) as the replacement.
 
+### Decoder options (experimental, opt-in)
+
+Two options change how the `dense-graphed` decoder runs its label trips. For each encoder frame the
+decoder runs up to 10 trips, and most frames emit at most one label. Both options are off by default,
+and startup refuses a configuration that sets both or gives either a value other than `true` or `false`.
+
+- `experimental_decode_gate`: the device skips the trips after one in which no row emitted. The
+  outputs are bit-identical to the default decode's. It needs PyTorch 2.14 or later (CUDA graph
+  conditional nodes).
+- `experimental_decode_compile`: `torch.compile` fuses each trip's kernels. The labels are equal to
+  the default decode's, and the confidences and decoder state agree to rounding. In measurements at
+  160 ms it added about 130 to 150 s of graph capture at startup.
+
+```bash
+--hf-overrides '{"experimental_decode_gate": true}'
+```
+
+Neither option has an effect with another `decode_dispatch_arm` or under `VLLM_BATCH_INVARIANT=1`.
+With transaction graphs, the gate needs more capture memory at 160 ms: 5,912 MiB against 4,006 MiB for
+128 row counts in one A40 measurement with chunked prefill off. Do not profile a gated server with Nsight Systems'
+`--cuda-graph-trace=node`: servers traced that way stopped with an illegal memory access. The cause is
+not known. The fault has not occurred without that trace.
+
+These options have exploratory measurements only and meet no acceptance tier. In one A40 round at
+160 ms with 128 sessions, the gate's mean final p50 was 34.25 ms against 45.1 ms without it. The compiled
+decode's gain in one round was not repeated beyond the threshold in the next.
+
 ### `--kv-cache-memory-bytes`
 
 With the extensible KV cache off (`--no-enable-extensible-kv-cache`), core profiles memory and
@@ -1153,6 +1180,8 @@ failed start names every problem. The message begins with one of these prefixes:
 | `no graph core's capture hook captures is selected` | the hook configuration with only eager arms | add `--enforce-eager` |
 | `encoder_capture_sizes ... is not supported for this model` | an unknown value | set `encoder_capture_sizes` `"vllm"` or `"exact"` |
 | `chunk_bucket_graph_populations is not supported for this model` | the retired key with a non-empty value | remove it; transaction graphs (`transaction_graph_populations`) replace CHUNK-bucket graphs |
+| `experimental_decode_gate ... is not supported for this model` (or `experimental_decode_compile`) | the value is not a boolean, for example `"false"` in quotes | set the option to `true` or `false` |
+| `experimental_decode_compile and experimental_decode_gate cannot both be set` | both are on | remove one of them |
 | `encoder_population_bucketing is not supported for this model` | the retired key | remove it; `encoder_capture_sizes` selects the sizes |
 | `prefix caching must be False` | set explicitly on | remove the setting |
 | `experimental_native_burst` ... not supported on the state layer | native burst set | remove `experimental_native_burst` |
