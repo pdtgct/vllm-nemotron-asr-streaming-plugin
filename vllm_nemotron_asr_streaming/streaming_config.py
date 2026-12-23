@@ -4,8 +4,8 @@
 Registered in ``MODELS_CONFIG_MAP`` under ``Nemotron3_5AsrStreamingForRNNT``
 only. ``verify_and_update_model_config`` runs at the end of model
 configuration, after core has applied every ``--hf-overrides`` key, resolves
-the server's one geometry (``lookahead.served_lookahead``) and turns the
-multimodal processor cache off;
+the server's one geometry (``lookahead.served_lookahead``) and the encoder's
+precision, and turns the multimodal processor cache off;
 ``verify_and_update_config`` runs once while the engine configuration is
 resolved and refuses the engine settings the model cannot run under, the
 transaction-graph conditions included.
@@ -14,6 +14,7 @@ transaction-graph conditions included.
 from __future__ import annotations
 
 import logging
+import os
 from typing import Any
 
 from vllm.model_executor.models.config import VerifyAndUpdateConfig
@@ -52,6 +53,44 @@ def _decode_option_errors(hf_config: Any) -> list[str]:
             " and ".join(DECODE_OPTIONS) + " cannot both be set: remove one of them"
         )
     return errors
+
+
+#: The encoder's compute precision setting.
+ENCODER_COMPUTE_DTYPE = "experimental_encoder_compute_dtype"
+
+
+# @spec REG-VAL-012, REG-VAL-013
+def _resolve_encoder_precision(hf_config: Any) -> list[str]:
+    """Write the encoder's compute dtype into the served configuration, and
+    return the refusals.
+
+    An absent or null dtype becomes ``float16``, or ``float32`` in vLLM's
+    batch-invariant mode, whose results on this plugin are recorded at FP32
+    only. Every later reader, in every process, sees the resolved value. A
+    configuration that never passes this hook keeps the FP32 reference.
+    """
+    given = getattr(hf_config, ENCODER_COMPUTE_DTYPE, None)
+    if given is not None and given not in ("float16", "float32"):
+        return [
+            f"{ENCODER_COMPUTE_DTYPE} {given!r} is not supported for this model: "
+            f'set {ENCODER_COMPUTE_DTYPE} to "float16" or "float32" in '
+            "--hf-overrides"
+        ]
+    compute = given
+    if compute is None:
+        # The same reading of the variable as installed_batch_invariant_mode.
+        batch_invariant = bool(int(os.getenv("VLLM_BATCH_INVARIANT", "0")))
+        compute = "float32" if batch_invariant else "float16"
+    setattr(hf_config, ENCODER_COMPUTE_DTYPE, compute)
+    logger.info(
+        "Encoder precision for %s: compute %s%s. Set %s in --hf-overrides to "
+        '"float16" or "float32" to change it.',
+        ARCHITECTURE,
+        compute,
+        "" if given is not None else " (default)",
+        ENCODER_COMPUTE_DTYPE,
+    )
+    return []
 
 
 def _lookahead_errors(hf_config: Any) -> list[str]:
@@ -166,7 +205,8 @@ class Nemotron3_5AsrStreamingConfig(VerifyAndUpdateConfig):
     @staticmethod
     # @spec REG-LA-002, REG-LA-003, REG-LA-004, REG-LA-006, REG-LA-008
     # @spec REG-VAL-001, REG-VAL-002, REG-VAL-003, REG-VAL-004, REG-VAL-005
-    # @spec REG-VAL-006, REG-VAL-007, REG-VAL-009, REG-ENG-037, REG-ENG-038
+    # @spec REG-VAL-006, REG-VAL-007, REG-VAL-009, REG-VAL-012, REG-VAL-013
+    # @spec REG-ENG-037, REG-ENG-038
     def verify_and_update_model_config(model_config: Any) -> None:
         from .nemotron_asr.manifests import REALTIME_MAX_TOKENS
 
@@ -190,6 +230,7 @@ class Nemotron3_5AsrStreamingConfig(VerifyAndUpdateConfig):
         # reads the value and never writes it (REG-VAL-007).
         errors += capture_size_errors(hf_config)
         errors += _decode_option_errors(hf_config)
+        errors += _resolve_encoder_precision(hf_config)
         blank = view.get("blank_token_id")
         park = (
             blank + 1

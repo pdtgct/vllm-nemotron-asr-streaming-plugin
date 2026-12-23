@@ -625,10 +625,10 @@ endpoint) need stage 2.
    32 and 64 sessions: transcripts equal, 0 fallbacks, and final latency p50/p90 and time to first
    transcript judged on net effect against same-configuration spread, with ready time, graph
    memory and KV blocks reported. A numerical mode is a precision policy and a batch-invariance
-   setting. Tier 5 has two: FP32 (`--dtype float32`, `experimental_encoder_compute_dtype` unset or
+   setting. Tier 5 has two: FP32 (`--dtype float32`, `experimental_encoder_compute_dtype`
    `float32`) with batch-invariant mode off, and FP32 with it on (`VLLM_BATCH_INVARIANT=1`). The
-   encoder-only FP16 policy (`experimental_encoder_compute_dtype` `float16`) is an unqualified
-   experiment that no tier 5 claim covers. A claim names its mode. In each of the two modes:
+   default FP16 encoder (`experimental_encoder_compute_dtype` `float16`) is a third mode that no
+   tier 5 claim covers. A claim names its mode. In each of the two modes:
    1. step outputs and resident state equal bit for bit for the same row plan on the
       qualification workload;
    2. the same on a mixed workload with files in flight on core's route;

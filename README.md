@@ -154,6 +154,10 @@ vllm serve nvidia/nemotron-3.5-asr-streaming-0.6b \
   not a default: it runs the model's own capture path, and the
   [user manual's Serving configurations](docs/manual.md#serving-configurations) says how to select
   it.
+- The encoder computes at FP16 and the rest of the model runs at FP32. The figures below, and every
+  figure for v0.2.0rc2 and earlier, are at FP32 throughout. To serve that way, add
+  `--hf-overrides '{"experimental_encoder_compute_dtype": "float32"}'`
+  ([manual](docs/manual.md#encoder-precision)).
 - On the release core, where this command runs the compiled `dense-graphed` encoder with chunked
   prefill off, tier 2's serving checks passed at 80, 160 and 320 ms, and tier 4 (mixed load) at
   320 ms is inconclusive with five of the ten blocks its rule needs

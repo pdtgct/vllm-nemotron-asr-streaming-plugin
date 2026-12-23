@@ -595,6 +595,24 @@ measured at 160 ms ([evidence](evidence.md#v020rc2-on-an-a40)) and at 80 ms
 `chunk_bucket_graph_populations` is retired: a non-empty value is refused, naming transaction
 graphs ([Transaction graphs (opt-in)](#transaction-graphs-opt-in)) as the replacement.
 
+### Encoder precision
+
+The encoder computes at FP16. The rest of the model, all stored state and `--dtype` stay at FP32.
+To compute the encoder at FP32, as v0.2.0rc2 does by default, add this to the serve command:
+
+```bash
+--hf-overrides '{"experimental_encoder_compute_dtype": "float32"}'
+```
+
+A server takes one `--hf-overrides` object, so merge the key with any others. Values other than
+`"float16"` and `"float32"` are refused. The server logs the setting at startup, on a line that
+begins `Encoder precision for`.
+
+- The FP16 encoder's outputs are not bit-identical to the FP32 encoder's, so a transcript can differ.
+- With `VLLM_BATCH_INVARIANT=1` the default is FP32, where the plugin's batch-invariance records were
+  made.
+- The results in the [evidence document](evidence.md) for v0.2.0rc2 and earlier are at FP32.
+
 ### Decoder options (experimental, opt-in)
 
 Two options change how the `dense-graphed` decoder runs its label trips. For each encoder frame the
@@ -1181,6 +1199,7 @@ failed start names every problem. The message begins with one of these prefixes:
 | `encoder_capture_sizes ... is not supported for this model` | an unknown value | set `encoder_capture_sizes` `"vllm"` or `"exact"` |
 | `chunk_bucket_graph_populations is not supported for this model` | the retired key with a non-empty value | remove it; transaction graphs (`transaction_graph_populations`) replace CHUNK-bucket graphs |
 | `experimental_decode_gate ... is not supported for this model` (or `experimental_decode_compile`) | the value is not a boolean, for example `"false"` in quotes | set the option to `true` or `false` |
+| `experimental_encoder_compute_dtype ... is not supported for this model` | a value other than `"float16"` or `"float32"` | set one of the two, or remove the key |
 | `experimental_decode_compile and experimental_decode_gate cannot both be set` | both are on | remove one of them |
 | `encoder_population_bucketing is not supported for this model` | the retired key | remove it; `encoder_capture_sizes` selects the sizes |
 | `prefix caching must be False` | set explicitly on | remove the setting |
