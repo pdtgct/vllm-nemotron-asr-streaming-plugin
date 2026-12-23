@@ -768,6 +768,12 @@ nothing and is accepted. Validation never changes `encoder_capture_sizes`, and a
 than the two strings is refused. Each refusal is a condition of REG-VAL-009, which the
 model-configuration hook raises with the others.
 
+**Decoder options.** `experimental_decode_compile` and `experimental_decode_gate` select a variant of
+the `dense-graphed` decode function: compiled by `torch.compile`, or with one label trip captured into
+a CUDA graph conditional WHILE node, so that the device skips the trips after one in which no row
+emitted. Both are off by default, and at most one may be on (REG-VAL-010). They have no effect with
+another `decode_dispatch_arm`. Batch-invariant mode keeps the eager decode function (REG-VAL-011).
+
 **`--enforce-eager`.** The reference path is unchanged: the eager arms capture nothing and run
 every bucket at its own count. The graphed arms under `--enforce-eager` capture the same list on
 the profiling dummy step. Fewer captures run under core's split limit there, but a listed size

@@ -609,9 +609,24 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
                 execution_tiers,
             )
 
+            decode_fn = decode_dense_masked_frames
+            # Experimental, opt-in: fuse the trip body with torch.compile, or
+            # skip dead label trips on the device. Batch-invariant mode keeps
+            # the eager decode.
+            if not self.core.batch_invariant_mode.enabled:
+                from vllm_nemotron_asr_streaming.nemotron_asr.rnnt import (
+                    select_dense_decode,
+                )
+
+                decode_fn = select_dense_decode(
+                    compile_decode=getattr(
+                        hf_config, "experimental_decode_compile", False
+                    ),
+                    gate_decode=getattr(hf_config, "experimental_decode_gate", False),
+                )
             self._decode_graph_binding = DenseGraphBinding(
                 batch_invariant_mode=self.core.batch_invariant_mode,
-                decode_fn=decode_dense_masked_frames,
+                decode_fn=decode_fn,
                 predictor=self.core.predictor,
                 joint=self.core.joint,
                 vllm_config=vllm_config,
@@ -1812,13 +1827,23 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
                 .to(dtype=torch.float32)
             )
             # Screening fails a request whose envelope breaks this rule
-            # before core's encoder path runs (REG-STATE-015).
-            fault = envelope_width_fault(int(envelope.shape[0]), carrier_width=hidden)
+            # before core's encoder path runs (REG-STATE-015). The check must
+            # precede the pad below, which crops silently when the pad is
+            # negative.
+            width = int(envelope.shape[0])
+            fault = envelope_width_fault(width, carrier_width=hidden)
             if fault is not None:
                 raise ValueError(f"audio {fault}")
-            row = torch.zeros(hidden, dtype=torch.float32)
-            row[: envelope.shape[0]] = envelope
-            rows.append(row.to(device).unsqueeze(0))
+            # Core's encoder path has already moved the envelope to the
+            # model's device, so the row is padded where the envelope is and
+            # never passes through host memory: a copy to the host waits for
+            # the work already queued on the device, and a copy from pageable
+            # host memory may, either of which ends the overlap of host and
+            # device steps. Each
+            # row stays its own tensor, so core's encoder cache holds and frees
+            # it alone.
+            row = torch.nn.functional.pad(envelope, (0, hidden - width))
+            rows.append(row.to(device, non_blocking=True).unsqueeze(0))
         return rows
 
     def embed_input_ids(

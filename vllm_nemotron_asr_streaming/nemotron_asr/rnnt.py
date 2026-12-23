@@ -17,6 +17,7 @@ reference the fused/batched implementation is held to by tests).
 """
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
@@ -544,6 +545,249 @@ def decode_dense_masked_frames(
         token_confidence=token_confidence,
         token_frames=token_frames,
     )
+
+
+def compiled_dense_masked_frames() -> Callable[..., FrameAlignedDecode]:
+    """:func:`decode_dense_masked_frames` compiled by ``torch.compile``.
+
+    Experimental, opt-in (``experimental_decode_compile``). Inductor fuses
+    each trip's pointwise, scatter and gather work into fewer kernels; the
+    matrix products stay library calls. The compiled function returns the
+    same labels as the eager one; the predictor state agrees to rounding.
+    ``dynamic=None`` lets Dynamo make the population dimension symbolic
+    after the second population it sees, so the captured tiers share a few
+    compiled entries rather than one each.
+
+    The binding runs every entry uncaptured before capturing it, so the
+    compile happens outside capture. A call whose Dynamo guards miss (for
+    example under another grad mode) would recompile; inside a graph capture
+    that compile fails. The trips unroll with the frame count (``t_pad``
+    times ``max_symbols``), so the compile takes longer at longer chunks.
+    """
+    return torch.compile(decode_dense_masked_frames, fullgraph=True, dynamic=None)
+
+
+def _device_while(
+    pred_fn: Callable[[], torch.Tensor],
+    body: Callable[[], None],
+    trips: int,
+    *,
+    on_cuda: bool,
+) -> None:
+    """Run ``body`` while ``pred_fn()`` is true, on the device under capture.
+
+    Inside a ``torch.cuda.graph`` capture the body is captured once into a
+    CUDA graph conditional WHILE node that the device repeats while
+    ``pred_fn()`` (a 0-dim bool CUDA tensor, re-evaluated after each pass)
+    is true; ``pred_fn`` must turn false within ``trips`` passes. Outside
+    capture the body runs ``trips`` times. Either way the body must write
+    only to tensors allocated before it, and a pass in which ``pred_fn()``
+    would be false must change none of them.
+    """
+    graph = None
+    if on_cuda and torch.cuda.is_current_stream_capturing():
+        graph = torch.cuda.CUDAGraph.get_currently_capturing_graph()
+    if graph is None:
+        for _ in range(trips):
+            body()
+        return
+    graph.begin_capture_to_while_node(pred_fn())
+    try:
+        body()
+        graph.set_conditional_handle_for_current_node(pred_fn())
+    finally:
+        graph.end_capture_to_conditional_node()
+
+
+def decode_dense_masked_frames_gated(
+    enc_frames: torch.Tensor,
+    enc_lengths: torch.Tensor,
+    predictor: Predictor,
+    joint: Joint,
+    state: DecodeState,
+    *,
+    max_symbols: int = MAX_SYMBOLS_PER_STEP,
+) -> FrameAlignedDecode:
+    """:func:`decode_dense_masked_frames` with dead label trips skipped.
+
+    Experimental, opt-in (``experimental_decode_gate``). Within a frame, the
+    trips after one in which no row emitted change no output and no state.
+    Under a CUDA graph capture this function captures one label trip, once
+    per call, into a conditional WHILE node: the frame index lives on the
+    device and advances after a trip in which no row emitted or after
+    ``max_symbols`` trips, and the node repeats until every frame is done.
+    The device therefore skips the dead trips, and each captured call holds
+    one trip's temporaries whatever the chunk width. The trips that run are
+    the eager decode's, in the same order and on the same values (the frame
+    and its encoder projection are selected by index), so the outputs are
+    bit-identical. Outside capture the trip runs ``t_pad * max_symbols``
+    times; the passes after the last frame change nothing.
+    """
+    batch, t_pad, _ = enc_frames.shape
+    device = enc_frames.device
+    blank = predictor.blank_id
+    enc_lengths = enc_lengths.clamp(min=0, max=t_pad)
+    h = state.h.clone()
+    c = state.c.clone()
+    last_label = state.last_label.clone()
+    capacity = max(t_pad * max_symbols, 1)
+    token_ids = torch.zeros(
+        batch, t_pad * max_symbols, dtype=torch.int32, device=device
+    )
+    token_lengths = torch.zeros(batch, dtype=torch.long, device=device)
+    token_confidence = torch.zeros(
+        batch, t_pad * max_symbols, dtype=torch.float32, device=device
+    )
+    token_frames = torch.zeros(
+        batch, t_pad * max_symbols, dtype=torch.int32, device=device
+    )
+    frame_emission_counts = torch.zeros(batch, t_pad, dtype=torch.int32, device=device)
+    frame_final_labels = torch.full(
+        (batch, t_pad), blank, dtype=torch.int32, device=device
+    )
+    first_out, (first_h, first_c) = predictor.step(last_label, (h, c))
+    pred_out = first_out.clone()
+    pred_h = first_h.clone()
+    pred_c = first_c.clone()
+    if t_pad == 0 or max_symbols <= 0:
+        return FrameAlignedDecode(
+            token_ids=token_ids,
+            token_lengths=token_lengths.to(torch.int32),
+            state=DecodeState(h=h, c=c, last_label=last_label),
+            frame_emission_counts=frame_emission_counts,
+            frame_final_labels=frame_final_labels,
+            token_confidence=token_confidence,
+            token_frames=token_frames,
+        )
+    # Each frame's encoder projection, computed per frame as the eager decode
+    # computes it, so that the trips read the same values.
+    projected_frames = None
+    if type(joint) is Joint:
+        projected_frames = torch.stack(
+            [
+                joint.enc(enc_frames[:, t].to(joint.enc.weight.dtype))
+                for t in range(t_pad)
+            ]
+        )
+    frame_index = torch.zeros(1, dtype=torch.long, device=device)
+    trips_in_frame = torch.zeros((), dtype=torch.int32, device=device)
+    active = enc_lengths > 0
+
+    def more_frames() -> torch.Tensor:
+        return (frame_index < t_pad).squeeze(0)
+
+    def trip() -> None:
+        index = frame_index.clamp(max=t_pad - 1)
+        if projected_frames is None:
+            frame = enc_frames.index_select(1, index).squeeze(1)
+            logits = joint.logits(frame, pred_out)
+        else:
+            projected = projected_frames.index_select(0, index).squeeze(0)
+            logits = joint.joint_net(
+                projected + joint.pred(pred_out.to(joint.enc.weight.dtype))
+            )
+        labels = logits.argmax(dim=-1)
+        confidence = entropy_confidence(logits, CONFIDENCE_ALPHA)
+        emit = active & (labels != blank)
+        idx = token_lengths.clamp(max=capacity - 1).unsqueeze(1)
+        token_confidence.scatter_(
+            1,
+            idx,
+            torch.where(
+                emit.unsqueeze(1),
+                confidence.unsqueeze(1),
+                token_confidence.gather(1, idx),
+            ),
+        )
+        token_frames.scatter_(
+            1,
+            idx,
+            torch.where(
+                emit.unsqueeze(1),
+                index.to(torch.int32).expand_as(idx),
+                token_frames.gather(1, idx),
+            ),
+        )
+        token_ids.scatter_(
+            1,
+            idx,
+            torch.where(
+                emit.unsqueeze(1),
+                labels.unsqueeze(1).to(torch.int32),
+                token_ids.gather(1, idx),
+            ),
+        )
+        token_lengths.add_(emit.long())
+        column = index.expand(batch).unsqueeze(1)
+        frame_emission_counts.scatter_add_(1, column, emit.to(torch.int32).unsqueeze(1))
+        frame_final_labels.scatter_(
+            1,
+            column,
+            torch.where(
+                emit.unsqueeze(1),
+                labels.to(torch.int32).unsqueeze(1),
+                frame_final_labels.gather(1, column),
+            ),
+        )
+        gate = emit.view(1, -1, 1)
+        last_label.copy_(torch.where(emit, labels, last_label))
+        h.copy_(torch.where(gate, pred_h, h))
+        c.copy_(torch.where(gate, pred_c, c))
+        new_out, (new_h, new_c) = predictor.step(last_label, (h, c))
+        pred_out.copy_(torch.where(emit.unsqueeze(-1), new_out, pred_out))
+        pred_h.copy_(torch.where(gate, new_h, pred_h))
+        pred_c.copy_(torch.where(gate, new_c, pred_c))
+        # The frame is done after a trip in which no row emitted, or after
+        # max_symbols trips; the next frame's rows start active by length.
+        trips_in_frame.add_(1)
+        advance = ~emit.any() | (trips_in_frame >= max_symbols)
+        frame_index.add_(advance.long())
+        trips_in_frame.mul_((~advance).to(torch.int32))
+        active.copy_(torch.where(advance, frame_index < enc_lengths, emit))
+
+    _device_while(more_frames, trip, t_pad * max_symbols, on_cuda=enc_frames.is_cuda)
+    return FrameAlignedDecode(
+        token_ids=token_ids,
+        token_lengths=token_lengths.to(torch.int32),
+        state=DecodeState(h=h, c=c, last_label=last_label),
+        frame_emission_counts=frame_emission_counts,
+        frame_final_labels=frame_final_labels,
+        token_confidence=token_confidence,
+        token_frames=token_frames,
+    )
+
+
+def select_dense_decode(
+    *, compile_decode: bool, gate_decode: bool
+) -> Callable[..., FrameAlignedDecode]:
+    """The dense decode for the experimental opt-ins.
+
+    ``experimental_decode_compile`` selects :func:`compiled_dense_masked_frames`
+    and ``experimental_decode_gate`` selects
+    :func:`decode_dense_masked_frames_gated`; the two cannot both be set.
+    The gate needs CUDA graph conditional WHILE nodes
+    (``torch.cuda.CUDAGraph.begin_capture_to_while_node``, PyTorch 2.14 and
+    later); with CUDA present and without them, this raises here rather than
+    in the middle of a graph capture.
+    """
+    if gate_decode:
+        if compile_decode:
+            raise ValueError(
+                "experimental_decode_gate and experimental_decode_compile "
+                "cannot both be set"
+            )
+        if torch.cuda.is_available() and not hasattr(
+            torch.cuda.CUDAGraph, "begin_capture_to_while_node"
+        ):
+            raise RuntimeError(
+                "experimental_decode_gate needs CUDA graph conditional nodes "
+                "(torch.cuda.CUDAGraph.begin_capture_to_while_node, "
+                "PyTorch 2.14 or later)"
+            )
+        return decode_dense_masked_frames_gated
+    if compile_decode:
+        return compiled_dense_masked_frames()
+    return decode_dense_masked_frames
 
 
 # ---- engine-tier decode seams (α3 tests-first; PORT-DEC-002/003/007/008) -----

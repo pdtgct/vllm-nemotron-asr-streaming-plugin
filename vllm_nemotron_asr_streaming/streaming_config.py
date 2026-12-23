@@ -31,6 +31,29 @@ logger = logging.getLogger(__name__)
 _ABSENT = object()
 
 
+#: The opt-in variants of the ``dense-graphed`` decoder; at most one may be true.
+DECODE_OPTIONS = ("experimental_decode_compile", "experimental_decode_gate")
+
+
+# @spec REG-VAL-010
+def _decode_option_errors(hf_config: Any) -> list[str]:
+    """The refusals of the decoder's two experimental options: a value other
+    than ``true`` or ``false`` (a quoted ``"false"`` would read as true), and
+    both options on."""
+    values = {name: getattr(hf_config, name, False) for name in DECODE_OPTIONS}
+    errors = [
+        f"{name} {value!r} is not supported for this model: set {name} to true "
+        "or false in --hf-overrides"
+        for name, value in values.items()
+        if not isinstance(value, bool)
+    ]
+    if all(value is True for value in values.values()):
+        errors.append(
+            " and ".join(DECODE_OPTIONS) + " cannot both be set: remove one of them"
+        )
+    return errors
+
+
 def _lookahead_errors(hf_config: Any) -> list[str]:
     """Check the server's geometry; set the nominal context."""
     errors: list[str] = []
@@ -166,6 +189,7 @@ class Nemotron3_5AsrStreamingConfig(VerifyAndUpdateConfig):
         # Encoder capture sizes and the retired bucketing key; validation
         # reads the value and never writes it (REG-VAL-007).
         errors += capture_size_errors(hf_config)
+        errors += _decode_option_errors(hf_config)
         blank = view.get("blank_token_id")
         park = (
             blank + 1
