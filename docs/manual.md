@@ -18,7 +18,8 @@ IEEE FP32 label and confidence comparison
 ([evidence](evidence.md#labels-against-nemos-cache-aware-inference-pipeline)).
 
 On the release core, for v0.2.0rc2 with frontend v0.5.0rc1, tier 1 is achieved. Under the
-README's serve command, tier 2's serving checks passed at 80, 160 and 320 ms (560 and 1120 ms and
+README's serve command, with the encoder at FP32 (the default then), tier 2's serving checks passed
+at 80, 160 and 320 ms (560 and 1120 ms and
 the synchronous runs were not run); tier 3 is not met at 320 ms (the frontend file route's
 transcripts differ from the streamed ones in whitespace and punctuation at utterance boundaries
 on three of eight clips); tier 4 (mixed load) at 320 ms is inconclusive, with five of the ten
@@ -605,8 +606,8 @@ To compute the encoder at FP32, as v0.2.0rc2 does by default, add this to the se
 ```
 
 A server takes one `--hf-overrides` object, so merge the key with any others. A `null`
-value selects the default, and values other than `"float16"` and `"float32"` are refused. The server logs the setting at startup, on a line that
-begins `Encoder precision for`.
+value selects the default, and values other than `"float16"` and `"float32"` are refused. The server
+logs the setting at startup, on a line that begins `Encoder precision for`.
 
 - The FP16 encoder's outputs are not bit-identical to the FP32 encoder's, so a transcript can differ.
 - With `VLLM_BATCH_INVARIANT=1` the default is FP32, where the plugin's batch-invariance records were
