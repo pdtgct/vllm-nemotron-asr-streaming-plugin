@@ -272,6 +272,47 @@ def encoder_state_dtype_name(config: Any) -> str:
         )
     return "float16"
 
+
+#: The values of ``experimental_encoder_window_state``.
+ENCODER_WINDOW_STATES: tuple[str, ...] = ("inputs", "projections")
+
+
+def encoder_window_state_name(config: Any) -> str:
+    """The form of each encoder layer's attention window state.
+
+    ``experimental_encoder_window_state`` is an opt-in startup selector.
+    ``"inputs"`` (omitted or null) keeps the published page: each layer
+    stores its last ``att_context_left`` normed attention inputs
+    (``window.channel``). ``"projections"`` stores their ``linear_k`` and
+    ``linear_v`` projections instead (``window.key``, ``window.value``) in
+    a ring whose next slot is ``window.head``; a step projects only its new
+    frames and stores only its valid ones. Both forms take the attention
+    cache dtype (:func:`encoder_state_dtype_name`).
+
+    The ring stores at most the most valid frames one step appends, F, of
+    any admitted geometry, in distinct slots, so it requires ``F <=
+    att_context_left``; any other configuration is refused here, at
+    startup.
+    """
+    selection = getattr(config, "experimental_encoder_window_state", None)
+    if selection is None or selection == "inputs":
+        return "inputs"
+    if selection != "projections":
+        raise ValueError(
+            "experimental_encoder_window_state must be None (null), 'inputs' "
+            f"or 'projections'; got {selection!r}"
+        )
+    most_valid_frames = max(right + 1 for _, right in CADENCES.values())
+    capacity = int(config.att_context_left)
+    if most_valid_frames > capacity:
+        raise ValueError(
+            "experimental_encoder_window_state 'projections' requires the most "
+            f"valid frames of one step ({most_valid_frames}) to be at most "
+            f"att_context_left ({capacity})"
+        )
+    return "projections"
+
+
 _INIT_VOCABULARY = frozenset(
     {"zeros", "blank_label", "admitted_prompt", "admitted_geometry"}
 )
@@ -299,7 +340,12 @@ def author_state_manifest(config: Any) -> dict[str, Any]:
       d_model]`` zeros; ``encoder.layers.{i}.conv.time``
       ``[d_model, conv_kernel - 1]`` zeros, both float32 unless
       :func:`encoder_state_dtype_name` selects float16;
-      ``encoder.layers.{i}.window.valid`` ``[1]`` int32 zeros;
+      ``encoder.layers.{i}.window.valid`` ``[1]`` int32 zeros. When
+      :func:`encoder_window_state_name` selects ``"projections"``,
+      ``window.key`` and ``window.value`` (each ``[att_context_left,
+      d_model]`` zeros, the attention cache dtype) and ``window.head``
+      (``[1]`` int32 zeros) take ``window.channel``'s place, in that
+      order;
     - ``frontend.raw_tail`` ``[FRONTEND_CONSTANTS["raw_tail_capacity"]]``
       float32 zeros; ``frontend.mel_tail`` ``[n_mels, MEL_TAIL_CAPACITY]``
       float32 zeros;
@@ -337,15 +383,27 @@ def author_state_manifest(config: Any) -> dict[str, Any]:
     """
     entries: list[dict[str, Any]] = []
     encoder_state = encoder_state_dtype_name(config)
+    projections = encoder_window_state_name(config) == "projections"
+    window_planes = ("key", "value") if projections else ("channel",)
     for i in range(config.n_layers):
-        entries.append(
-            {
-                "name": f"encoder.layers.{i}.window.channel",
-                "shape": [config.att_context_left, config.d_model],
-                "dtype": encoder_state,
-                "init": "zeros",
-            }
-        )
+        for plane in window_planes:
+            entries.append(
+                {
+                    "name": f"encoder.layers.{i}.window.{plane}",
+                    "shape": [config.att_context_left, config.d_model],
+                    "dtype": encoder_state,
+                    "init": "zeros",
+                }
+            )
+        if projections:
+            entries.append(
+                {
+                    "name": f"encoder.layers.{i}.window.head",
+                    "shape": [1],
+                    "dtype": "int32",
+                    "init": "zeros",
+                }
+            )
         entries.append(
             {
                 "name": f"encoder.layers.{i}.conv.time",

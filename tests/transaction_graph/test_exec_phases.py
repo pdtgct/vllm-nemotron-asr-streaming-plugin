@@ -95,7 +95,12 @@ def test_advance_model_rows_keeps_its_interface():
         "staging",
         "geometry_order",
     }
-    assert set(keyword) == required | false_default | none_default
+    # The projected window's pools (experimental_encoder_window_state): empty
+    # unless that option is "projections".
+    empty_default = {"key_pools", "value_pools", "head_pools"}
+    assert set(keyword) == required | false_default | none_default | empty_default
+    for name in empty_default:
+        assert keyword[name].default == (), name
     assert len(params) == 4 + len(keyword)
     for name in required:
         assert keyword[name].default is inspect.Parameter.empty, name

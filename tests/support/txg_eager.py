@@ -234,7 +234,11 @@ def build_covered(monkeypatch: Any, run: Any, *, lookahead: int = 0) -> CoveredS
 
 def pools_of(transaction: dict[str, Any]) -> dict[str, Any]:
     """The pool arguments of a transaction's keyword arguments."""
-    return {name: transaction[name] for name in POOL_ARGUMENTS}
+    pools = {name: transaction[name] for name in POOL_ARGUMENTS}
+    # The projected window's pools (``experimental_encoder_window_state``).
+    for name in ("key_pools", "value_pools", "head_pools"):
+        pools[name] = transaction.get(name, [])
+    return pools
 
 
 # ---------------------------------------------------------------------------

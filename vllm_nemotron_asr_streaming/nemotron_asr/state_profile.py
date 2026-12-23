@@ -204,7 +204,13 @@ def _adjacent_matrix(
 
 @dataclass(frozen=True)
 class NemotronStatePools:
-    """Zero-copy tensor vocabulary consumed by ``advance_model_rows``."""
+    """Zero-copy tensor vocabulary consumed by ``advance_model_rows``.
+
+    The window families follow ``experimental_encoder_window_state``:
+    ``channel`` holds one pool per layer under ``"inputs"`` and none under
+    ``"projections"``, where ``key``, ``value`` and ``head`` hold one pool
+    per layer instead (each empty under ``"inputs"``).
+    """
 
     channel: tuple[torch.Tensor, ...]
     convolution: tuple[torch.Tensor, ...]
@@ -217,6 +223,27 @@ class NemotronStatePools:
     frontend_mel: torch.Tensor
     frontend_counters: torch.Tensor
     endpoint_book: torch.Tensor
+    key: tuple[torch.Tensor, ...] = ()
+    value: tuple[torch.Tensor, ...] = ()
+    head: tuple[torch.Tensor, ...] = ()
+
+    def pool_kwargs(self) -> dict[str, Any]:
+        """The resident-pool arguments of ``advance_model_rows``."""
+        return {
+            "channel_pools": list(self.channel),
+            "time_pools": list(self.convolution),
+            "len_pools": list(self.valid_length),
+            "h_pool": self.predictor_h,
+            "c_pool": self.predictor_c,
+            "book_pool": self.replay_book,
+            "frontend_raw_pool": self.frontend_raw,
+            "frontend_mel_pool": self.frontend_mel,
+            "frontend_counter_pool": self.frontend_counters,
+            "endpoint_book_pool": self.endpoint_book,
+            "key_pools": list(self.key),
+            "value_pools": list(self.value),
+            "head_pools": list(self.head),
+        }
 
 
 # @spec REG-STATE-005
@@ -232,9 +259,21 @@ def project_nemotron_state_pools(
     slot) and ``spec`` the layout they follow; nothing else of the state rows
     is used.
     """
-    channels = tuple(
-        views[f"encoder.layers.{index}.window.channel"] for index in range(n_layers)
-    )
+    def family(name: str) -> tuple[torch.Tensor, ...]:
+        # A window family is present for every layer or for none
+        # (``experimental_encoder_window_state``).
+        names = [f"encoder.layers.{index}.window.{name}" for index in range(n_layers)]
+        return tuple(views[item] for item in names) if names[0] in views else ()
+
+    channels = family("channel")
+    keys, values, heads = family("key"), family("value"), family("head")
+    if not (bool(channels) ^ bool(keys)) or not (
+        len(keys) == len(values) == len(heads)
+    ):
+        raise ValueError(
+            "the state views hold neither one window.channel family nor one "
+            "window.key, window.value and window.head family"
+        )
     convolutions = tuple(
         views[f"encoder.layers.{index}.conv.time"] for index in range(n_layers)
     )
@@ -285,6 +324,9 @@ def project_nemotron_state_pools(
         frontend_mel=views["frontend.mel_tail"],
         frontend_counters=frontend_counters,
         endpoint_book=endpoint_book,
+        key=keys,
+        value=values,
+        head=heads,
     )
 
 

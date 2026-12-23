@@ -254,18 +254,7 @@ def run_persistent_state_profile(
         )
         pools = invocation.pools
         if device.type == "cuda":
-            warmup_advance_model_rows_scatter(
-                channel_pools=list(pools.channel),
-                time_pools=list(pools.convolution),
-                len_pools=list(pools.valid_length),
-                h_pool=pools.predictor_h,
-                c_pool=pools.predictor_c,
-                book_pool=pools.replay_book,
-                frontend_raw_pool=pools.frontend_raw,
-                frontend_mel_pool=pools.frontend_mel,
-                frontend_counter_pool=pools.frontend_counters,
-                endpoint_book_pool=pools.endpoint_book,
-            )
+            warmup_advance_model_rows_scatter(**pools.pool_kwargs())
 
         def invoke() -> torch.Tensor:
             body = advance_model_rows(
@@ -273,16 +262,7 @@ def run_persistent_state_profile(
                 invocation.input_ids,
                 invocation.inputs_embeds,
                 invocation.plan,
-                channel_pools=list(pools.channel),
-                time_pools=list(pools.convolution),
-                len_pools=list(pools.valid_length),
-                h_pool=pools.predictor_h,
-                c_pool=pools.predictor_c,
-                book_pool=pools.replay_book,
-                frontend_raw_pool=pools.frontend_raw,
-                frontend_mel_pool=pools.frontend_mel,
-                frontend_counter_pool=pools.frontend_counters,
-                endpoint_book_pool=pools.endpoint_book,
+                **pools.pool_kwargs(),
                 eou_token_id=_required_control(model.config, "eou_token_id"),
                 decode_resolver=_profile_decode_resolver(model),
                 encoder_transition=model._encoder_execution.transition,
