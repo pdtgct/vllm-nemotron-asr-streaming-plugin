@@ -784,3 +784,24 @@ def test_o6_shift_invariants_over_wrapping_runs(frames):
         assert all(
             not pool[0].any() for family in arm.pools.values() for pool in family
         )
+
+
+@pytest.mark.parametrize("layout", LAYOUTS)
+@pytest.mark.parametrize("frames", [1, 2, 4])
+def test_a_count_above_the_stored_frames_advances_head_and_valid_together(
+    layout, frames
+):
+    """The count clamp keeps I1: a row whose logical length exceeds the F
+    frames the step stores (here F + 1, inside the padded width F + 2, which
+    the convolution cache indexes without error) advances the valid count, and
+    in the ring the head, by the same F, as the commit's own clamp does."""
+    encoder = make_encoder(False, False)
+    arm = Arm(PROJECTIONS, 2, 2, 64, 56, 9, torch.float32, layout=layout)
+    _o5_step(arm, encoder, [0, 1], [True, True], [frames + 1, frames], width=frames + 2)
+    for layer in range(2):
+        assert arm.pools["valid"][layer][1:3].reshape(-1).tolist() == [frames, frames]
+        if layout == "ring":
+            assert arm.pools["head"][layer][1:3].reshape(-1).tolist() == [
+                frames,
+                frames,
+            ]

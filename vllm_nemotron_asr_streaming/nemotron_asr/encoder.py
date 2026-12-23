@@ -710,6 +710,14 @@ class StreamSDPAMask:
         self.dead_queries = mask.all(dim=-1, keepdim=True)
 
 
+#: The configured pre-encode outputs dropped from every chunk's encoder
+#: output, the first chunk included (NeMo's ``drop_extra_pre_encoded`` of 2
+#: on every step of the cache-aware inference pipeline; a value, never
+#: derived per row). A step's padded output width is ``F + PRE_ENCODE_DROP``,
+#: F being the most valid frames it appends.
+PRE_ENCODE_DROP = 2
+
+
 def _stream_cache_indices(new_lengths: torch.Tensor, capacity: int) -> torch.Tensor:
     """Select each row's retained history after its logical append."""
     return new_lengths.view(-1, 1) + torch.arange(
@@ -1107,9 +1115,18 @@ def stream_step(
     shift = projected and getattr(caches, "new_key", None) is None
     cache_len = (staged_keys if projected else caches.channel).shape[2]
     # Under the projected window the count of valid frames is clamped to the
-    # frames the step carries, device side, for the head, the valid length
-    # and (shift) the gather alike (I1).
-    advance = out_lengths.clamp(min=0, max=out_width) if projected else out_lengths
+    # frames the step stores, F (the ring's scratch width; the output width
+    # less the pre-encode drop), device side, for the head, the valid length
+    # and (shift) the gather alike (I1): the commit clamps its count to the
+    # same F.
+    advance = out_lengths
+    if projected:
+        stored = (
+            out_width - PRE_ENCODE_DROP
+            if shift
+            else int(caches.new_key[0].shape[1])
+        )
+        advance = out_lengths.clamp(min=0, max=stored)
     # All layers share the same logical lengths and cache geometry. Build
     # their read-only masks and gather indices once for this transition.
     mask = _stream_attention_mask(caches.valid, new_valid, cache_len)

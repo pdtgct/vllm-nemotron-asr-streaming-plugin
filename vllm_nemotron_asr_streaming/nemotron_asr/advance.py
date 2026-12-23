@@ -1247,11 +1247,12 @@ def advance_session(
     )
 
 
-#: The configured pre-encode outputs dropped from every chunk's encoder
-#: output, the first chunk included (NeMo's ``drop_extra_pre_encoded`` of 2
-#: on every step of the cache-aware inference pipeline; a value, never
-#: derived per row).
-PRE_ENCODE_DROP = 2
+# ``PRE_ENCODE_DROP`` (the configured pre-encode outputs dropped from every
+# chunk's encoder output, the first chunk included) is defined in ``encoder``,
+# whose projected-window count clamp needs it, and re-exported here.
+from vllm_nemotron_asr_streaming.nemotron_asr.encoder import (  # noqa: E402
+    PRE_ENCODE_DROP,
+)
 
 
 class _StackedRows:

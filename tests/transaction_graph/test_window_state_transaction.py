@@ -57,12 +57,15 @@ def layout(request):
 @pytest.fixture(scope="module")
 def forms(tmp_path_factory, layout):
     root = tmp_path_factory.mktemp("window-forms")
-    return {
+    built = {
         "inputs": tx.build_env(root / "inputs", LOOKAHEAD),
         "projections": tx.build_env(
             root / "projections", LOOKAHEAD, overrides=layout_overrides(layout)
         ),
     }
+    # The layout the test follows is the layout that was configured.
+    assert _shift(built["projections"].template) == (layout == "shift")
+    return built
 
 
 @pytest.fixture
@@ -501,7 +504,9 @@ def covered(on_cpu, monkeypatch, request):
         right_context=LOOKAHEAD,
         overrides=layout_overrides(request.param),
     )
-    return eager.build_covered(monkeypatch, run, lookahead=LOOKAHEAD)
+    built = eager.build_covered(monkeypatch, run, lookahead=LOOKAHEAD)
+    assert _shift(built.env.template) == (request.param == "shift")
+    return built
 
 
 def _covered_scenarios(env):

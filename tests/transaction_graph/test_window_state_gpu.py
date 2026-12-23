@@ -32,6 +32,7 @@ import contextlib
 import pytest
 import torch
 from support import txg_gpu as g
+from support import txg_transaction as tx
 
 from vllm_nemotron_asr_streaming.nemotron_asr import state_scatter
 
@@ -69,23 +70,24 @@ class _KernelSpy:
     a stream is capturing, whether its specialization had been warmed, and
     whether the launch grew the kernel's compile cache."""
 
-    def __init__(self, real, log: list) -> None:
+    def __init__(self, real, log: list, specialization, warmed) -> None:
         self.real = real
         self.log = log
+        self.specialization = specialization
+        self.warmed = warmed
 
     def __getitem__(self, grid):
         launcher = self.real[grid]
 
         def launch(pool, scratch, *args, **kwargs):
             capturing = torch.cuda.is_current_stream_capturing()
-            warmed = (
-                state_scatter._cuda_slot_specialization(pool, scratch)
-                in state_scatter._WARMED_SLOT_SPECIALIZATIONS
-            )
+            warmed = self.specialization(pool, scratch) in self.warmed
             before = _cache_size(self.real)
             result = launcher(pool, scratch, *args, **kwargs)
             after = _cache_size(self.real)
-            self.log.append((capturing, warmed, before, after))
+            self.log.append(
+                (capturing, warmed, before, after, int(pool.shape[1]))
+            )
             return result
 
         return launch
@@ -103,10 +105,28 @@ def test_captured_cells_equal_the_graphs_off_transaction_and_keep_the_null_page(
             "(device_caches), so the no-compile-in-capture check cannot run"
         )
     log: list = []
+    page_log: list = []
     monkeypatch.setattr(
         state_scatter,
         "_masked_slot_scatter_kernel",
-        _KernelSpy(state_scatter._masked_slot_scatter_kernel, log),
+        _KernelSpy(
+            state_scatter._masked_slot_scatter_kernel,
+            log,
+            state_scatter._cuda_slot_specialization,
+            state_scatter._WARMED_SLOT_SPECIALIZATIONS,
+        ),
+    )
+    # The page scatter commits every other pool, and under the shift layout
+    # the key and value planes too: none may first compile in a capture.
+    monkeypatch.setattr(
+        state_scatter,
+        "_masked_page_scatter_kernel",
+        _KernelSpy(
+            state_scatter._masked_page_scatter_kernel,
+            page_log,
+            state_scatter._cuda_specialization,
+            state_scatter._WARMED_SPECIALIZATIONS,
+        ),
     )
     env = on_cuda(
         startup=True,
@@ -153,12 +173,24 @@ def test_captured_cells_equal_the_graphs_off_transaction_and_keep_the_null_page(
     assert pools.tensors["key_pools"], "the option-on page has no projected planes"
     # Launches inside a capture (the cells' capture rows name block 0).
     captured = [entry for entry in log if entry[0]]
+    page_captured = [entry for entry in page_log if entry[0]]
+    assert page_captured, "no page-scatter launch was captured"
+    for _, warmed, before, after, _ in page_captured:
+        assert warmed, "a page-scatter specialization first launched in a capture"
+        assert before is not None and before == after, (
+            "a page-scatter kernel compiled inside a capture"
+        )
     if layout == "shift":
         assert not log, "the shift layout launched a slot scatter"
         assert not pools.tensors["head_pools"]
+        # The key and value planes were among the captured page scatters.
+        capacity = int(pools.tensors["key_pools"][0].shape[1])
+        assert any(
+            entry[0] and entry[4] == capacity for entry in page_log
+        ), "no key or value plane page scatter was captured"
         return
     assert captured, "no slot-scatter launch was captured"
-    for _, warmed, before, after in captured:
+    for _, warmed, before, after, _ in captured:
         assert warmed, "a slot-scatter specialization first launched in a capture"
         assert before is not None and before == after, (
             "a slot-scatter kernel compiled inside a capture"
@@ -269,23 +301,105 @@ def test_o4_the_persistent_state_profile_stages_two_planes(
 
 
 # ---------------------------------------------------------------------------
-# O1b in compiled execution with graph capture
+# O1b and the invariant cases in compiled execution with graph capture
 
 
-def _encoder_outputs(execution) -> list[torch.Tensor]:
-    """The encoder's output buffers of every sealed graph entry (the storage
-    the captured cells' nested encoder transition writes), cloned."""
-    outputs = []
-    for key in sorted(execution._graph_entries, key=repr):
-        entry = execution._graph_entries[key]
-        outputs += [entry.raw.detach().clone(), entry.conditioned.detach().clone()]
-    return outputs
+class _Run:
+    """One env's driven steps through captured cells, each checked as it
+    runs: the step reached ``execute`` and a cell covered it, every row
+    succeeded, the cell replayed, the plan holds exactly the active streams,
+    and the graphs-off transaction on a copy of the pools (``GpuEnv.compare``)
+    agrees on outputs and on every page. ``record`` of a step carries its
+    decoded outcome, and ``outputs`` the active rows of the encoder's output
+    buffers (the sealed entry that ran), cloned."""
+
+    def __init__(self, env) -> None:
+        self.env = env
+        self.execution = env.model._encoder_execution
+        self.records = env.compare()
+        self.events: list = []
+        env.spy_replays(self.events)
+        self.driver = g.Driver(env)
+        self.snapshot = {
+            key: (entry.raw.clone(), entry.conditioned.clone())
+            for key, entry in self.execution._graph_entries.items()
+        }
+        self.steps = 0
+        self.sizes: list[int] = []
+        self.outputs: list[tuple[torch.Tensor, torch.Tensor]] = []
+        self.labels: list[tuple[torch.Tensor, torch.Tensor]] = []
+
+    def entry_key(self, count: int):
+        from vllm_nemotron_asr_streaming.nemotron_asr.encoder_execution import (
+            capture_size_for,
+        )
+
+        size = capture_size_for(count, self.execution.warmup_populations)
+        return self.execution.graph_key("cuda", (int(self.env.geometry), size))
+
+    def step(self, active, rows: int | None = None, **kwargs):
+        """One step over the streams ``active``; ``rows`` is the number of
+        rows the plan holds (the streams that still have a unit)."""
+        rows = len(active) if rows is None else rows
+        before_records = len(self.records)
+        before_replays = sum(1 for e in self.events if e[0] == "replay")
+        self.driver.step(only=active, **kwargs)
+        self.steps += 1
+        assert len(self.records) == before_records + 1, "the step did not execute"
+        record = self.records[-1]
+        label = f"step {self.steps}"
+        assert record.covered, f"{label}: no cell covered it"
+        assert not record.problems, (label, record.problems)
+        assert len(record.plan.request_ids) == rows, label
+        status = record.outcome.status
+        assert not status.any(), f"{label}: a row failed, status {status.tolist()}"
+        assert sum(1 for e in self.events if e[0] == "replay") > before_replays, (
+            f"{label}: no captured replay ran"
+        )
+        count = rows
+        entry = self.execution._graph_entries[self.entry_key(count)]
+        raw, conditioned = entry.raw[:count].clone(), entry.conditioned[:count].clone()
+        initial_raw, initial_conditioned = self.snapshot[self.entry_key(count)]
+        assert not torch.equal(raw, initial_raw[:count]), (
+            f"{label}: the encoder output equals its post-startup snapshot"
+        )
+        assert not torch.equal(conditioned, initial_conditioned[:count]), label
+        self.sizes.append(count)
+        self.outputs.append((raw, conditioned))
+        self.labels.append(
+            (record.outcome.labels.clone(), record.outcome.num_sampled.clone())
+        )
+        return record
+
+    def page(self, block: int) -> dict[str, list[torch.Tensor]]:
+        tensors = self.env.pools().tensors
+        return {
+            name: [pool[block].clone() for pool in tensors.get(name, ())]
+            for name in ("key_pools", "value_pools", "head_pools", "len_pools")
+        }
+
+    def logical(self, block: int, layer: int):
+        """Layer ``layer``'s key and value planes of ``block`` in logical
+        order (oldest first, dead columns as stored)."""
+        from vllm_nemotron_asr_streaming.nemotron_asr import advance
+
+        tensors = self.env.pools().tensors
+        planes = [tensors["key_pools"][layer], tensors["value_pools"][layer]]
+        if not tensors["head_pools"]:
+            return tuple(plane[block].clone() for plane in planes)
+        pages = torch.tensor([block], device=planes[0].device)
+        slot, live = advance._window_ring_index(
+            tensors["head_pools"][0][pages].reshape(-1),
+            tensors["len_pools"][0][pages].reshape(-1),
+            int(planes[0].shape[1]),
+        )
+        return tuple(
+            advance._gather_window_plane(plane, pages, slot, live)[0]
+            for plane in planes
+        )
 
 
-def _o1b_run(on_cuda, arm: str, lookahead: int, overrides: dict):
-    """One window form over the O1b row plan through captured cells, ``3*C/F +
-    10`` steps long; returns the env, each step's encoder outputs and the
-    batch sizes the steps ran."""
+def _build_run(on_cuda, arm: str, lookahead: int, overrides: dict) -> _Run:
     env = on_cuda(
         startup=True,
         lookahead=lookahead,
@@ -295,18 +409,28 @@ def _o1b_run(on_cuda, arm: str, lookahead: int, overrides: dict):
     )
     execution = env.model._encoder_execution
     assert execution.arm == arm
-    assert execution._batch_invariant_mode.enabled
-    # The ring capacity C and the frames F one step appends.
-    steps = 3 * int(env.config.att_context_left) // (lookahead + 1) + 10
     if arm == "dense-graphed":
         assert execution._compiled_frames, "the dense-graphed arm did not compile"
-    driver = g.Driver(env)
+    return _Run(env)
+
+
+def _o1b_run(on_cuda, arm: str, lookahead: int, overrides: dict):
+    """One window form over the O1b row plan through captured cells, ``3*C/F +
+    10`` steps long (more than ``3*C`` frames on the persistent anchor);
+    returns the run and the steps' batch sizes."""
+    run = _build_run(on_cuda, arm, lookahead, overrides)
+    env = run.env
+    assert run.execution._batch_invariant_mode.enabled
+    capacity = int(env.config.att_context_left)
+    frames = lookahead + 1
+    steps = 3 * capacity // frames + 10
     names = [f"s{i}" for i in range(N)]
     for name in names:
-        driver.add_stream(name, [{} for _ in range(steps)])
+        run.driver.add_stream(name, [{} for _ in range(steps)])
+    anchor_block = None
+    anchor_valid: list[int] = []
     # s0 is active at every step; s7 is admitted mid-run (a fresh admission,
     # its first unit comes mid-way); the batch size cycles 8, 1, 3.
-    outputs, sizes = [], []
     for step in range(steps):
         pool = names if step >= steps // 2 else names[:-1]
         size = min((N, 1, 3)[step % 3], len(pool))
@@ -319,14 +443,23 @@ def _o1b_run(on_cuda, arm: str, lookahead: int, overrides: dict):
             active = [pool[0]] + [
                 rest[(step + i) % len(rest)] for i in range(size - 1)
             ]
-        driver.step(only=active)
-        sizes.append(len(active))
-        outputs.append(_encoder_outputs(execution))
+        run.step(active)
+        anchor_block = run.driver.handles["s0"][0]
+        anchor_valid.append(int(run.page(anchor_block)["len_pools"][0]))
+        if step:
+            # The anchor's row (always row 0) is a new step's output.
+            assert not torch.equal(run.outputs[-1][0][0], run.outputs[-2][0][0]), step
+    # The persistent anchor advanced and saturated: its valid count grew until
+    # it held C, and it appended more than 3*C frames over its one admission.
+    assert anchor_valid[-1] == capacity, anchor_valid[-5:]
+    assert anchor_valid[0] < capacity and anchor_valid == sorted(anchor_valid)
+    assert steps * frames >= 3 * capacity + 10 * frames
+    assert {1, 3, N} <= set(run.sizes), sorted(set(run.sizes))
     pools = env.pools()
     assert bool(pools.tensors.get("key_pools")) == (
         overrides.get("experimental_encoder_window_state") == "projections"
     )
-    return env, outputs, sizes
+    return run
 
 
 @pytest.mark.parametrize("lookahead", [0, 1, 3], ids=["80ms", "160ms", "320ms"])
@@ -335,15 +468,22 @@ def _o1b_run(on_cuda, arm: str, lookahead: int, overrides: dict):
 def test_o1b_compiled_projections_equal_inputs_bitwise_through_captured_cells(
     on_cuda, monkeypatch, lookahead, arm, layout
 ):
-    """O1b in compiled execution with graph capture: FP32 state, explicit lane,
-    ``VLLM_BATCH_INVARIANT=1``. The same rows (one stream active at every
-    step, batches of 8, 1 and 3 rows, one stream admitted mid-run on a reused
-    slot) are driven through captured cells, on the ``eager-graphed`` and
-    ``dense-graphed`` encoder arms, with ``"inputs"`` and with
-    ``"projections"`` over ``3*C/F + 10`` steps, so the ring wraps; the
-    encoder's outputs at every step are bitwise equal (``torch.equal``).
-    Both storage layouts run: the ring and the shift layout, each against
-    ``"inputs"``."""
+    """O1b in compiled execution with graph capture: the FP32 state (the
+    default page; asserted on the planes), the explicit lane (no SDPA policy),
+    ``VLLM_BATCH_INVARIANT=1`` (asserted on the sealed execution). The same
+    rows (one stream active at every step, batches of 8, 1 and 3 rows, one
+    stream admitted mid-run) are driven through captured cells, on the
+    ``eager-graphed`` and ``dense-graphed`` encoder arms, with ``"inputs"``
+    and with ``"projections"`` (the ring and the shift layout, each against
+    ``"inputs"``) over ``3*C/F + 10`` steps, so the ring wraps. At every step
+    of both forms every row succeeded, a captured replay ran, the plan held
+    the batch the schedule names, the cell's pages equal the graphs-off
+    transaction's, and the encoder's output buffers for the active rows
+    differ from their post-startup values and, for the persistent anchor, from
+    the previous step's; the persistent anchor saturated and appended more than
+    ``3*C`` frames. The encoder's outputs of the active rows (``torch.equal``)
+    and the decoded labels and counts are bitwise equal between the forms at
+    every step. The stale-page case runs in the invariant test below."""
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     from vllm_nemotron_asr_streaming.nemotron_asr import batch_invariance
 
@@ -360,16 +500,127 @@ def test_o1b_compiled_projections_equal_inputs_bitwise_through_captured_cells(
             # Release the first form's pools and graphs before building the next.
             with contextlib.suppress(Exception):
                 reference_env.state.shutdown()
-        env, outputs, sizes = _o1b_run(on_cuda, arm, lookahead, overrides)
-        assert {1, 3, N} <= set(sizes), sorted(set(sizes))
-        assert any(t.any() for step in outputs for t in step), (
-            "the encoder output buffers were never written"
-        )
-        results[form] = outputs
-        reference_env = env
+        run = _o1b_run(on_cuda, arm, lookahead, overrides)
+        # FP32 state: the window planes of the page are float32.
+        tensors = run.env.pools().tensors
+        planes = tensors["key_pools"] or tensors["channel_pools"]
+        assert planes[0].dtype == torch.float32
+        results[form] = run
+        reference_env = run.env
     inputs, projections = results["inputs"], results["projections"]
-    assert len(inputs) == len(projections)
-    for step, (a, b) in enumerate(zip(inputs, projections, strict=True)):
-        assert len(a) == len(b)
+    assert inputs.sizes == projections.sizes
+    pairs = zip(inputs.outputs, projections.outputs, strict=True)
+    for step, (a, b) in enumerate(pairs):
         for index, (x, y) in enumerate(zip(a, b, strict=True)):
             assert torch.equal(x, y), (step, index)
+    pairs = zip(inputs.labels, projections.labels, strict=True)
+    for step, (a, b) in enumerate(pairs):
+        for index, (x, y) in enumerate(zip(a, b, strict=True)):
+            assert torch.equal(x, y), (step, "labels", index)
+
+
+@pytest.mark.parametrize("lookahead", [0, 3], ids=["80ms", "320ms"])
+@pytest.mark.parametrize("arm", ["eager-graphed", "dense-graphed"])
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_compiled_invariant_cases_saturation_zero_count_partial_final_and_stale_page(
+    on_cuda, lookahead, arm, layout
+):
+    """The ring and shift invariants through captured cells on both graphed
+    arms (Inductor for the dense arm), over one schedule, every step checked as
+    in ``_Run.step``:
+
+    * a persistent anchor saturates its page (valid reaches C) and keeps
+      advancing for more than ``3*C`` frames;
+    * a stream that saturated its page ends in a final tail of zero samples:
+      a clean row with no new frame, whose planes, head and valid count (every
+      layer) are bit-identical before and after;
+    * a stream that saturated its page ends in a partial final tail, which
+      advances it;
+    * a stream admitted after both finished takes a reused page that holds
+      another session's saturated planes: its first step restarts from zero
+      (valid equal to the frames it appended, below C) and its logical window
+      has exactly that many live columns over zeros.
+
+    A zero-count row cannot be repeated on one page through serving (a final
+    tail ends the stream); the sustained run of 50 or more zero-count rows is
+    the standalone O6 replay test's."""
+    env_overrides = layout_overrides(layout)
+    run = _build_run(on_cuda, arm, lookahead, env_overrides)
+    env = run.env
+    capacity = int(env.config.att_context_left)
+    frames = lookahead + 1
+    chunk = tx.chunk_samples(lookahead)
+    layers = len(env.pools().tensors["key_pools"])
+    fill = -(-capacity // frames) + 2
+    total = 3 * capacity // frames + 10
+    anchor_steps = fill + 1 + 2 + total
+    run.driver.add_stream("anchor", [{} for _ in range(anchor_steps)])
+    run.driver.add_stream(
+        "zero", [{} for _ in range(fill)] + [{"samples": 0, "final": True}]
+    )
+    run.driver.add_stream(
+        "partial",
+        [{} for _ in range(fill)] + [{"samples": chunk // 2, "final": True}],
+    )
+    both = ["anchor", "zero", "partial"]
+    anchor_valid = []
+    for _ in range(fill):
+        run.step(both)
+        anchor_valid.append(
+            int(run.page(run.driver.handles["anchor"][0])["len_pools"][0])
+        )
+    zero_block = run.driver.handles["zero"][0]
+    partial_block = run.driver.handles["partial"][0]
+    for block in (zero_block, partial_block):
+        assert int(run.page(block)["len_pools"][0]) == capacity, "page not saturated"
+    # The zero-count row: the stream's page is unchanged by its final tail.
+    before = run.page(zero_block)
+    before_partial = run.page(partial_block)
+    run.step(both)
+    after = run.page(zero_block)
+    for name in ("key_pools", "value_pools", "head_pools", "len_pools"):
+        for layer in range(len(before[name])):
+            assert torch.equal(before[name][layer], after[name][layer]), (
+                name,
+                layer,
+                "a zero-count row changed its page",
+            )
+    # The partial final advanced its (saturated) window: the planes changed.
+    after_partial = run.page(partial_block)
+    assert any(
+        not torch.equal(a, b)
+        for a, b in zip(
+            before_partial["key_pools"], after_partial["key_pools"], strict=True
+        )
+    ), "the partial final did not advance its page"
+    stale = {
+        block: [run.logical(block, layer) for layer in range(layers)]
+        for block in (zero_block, partial_block)
+    }
+    assert all(planes[0][0].any() for planes in stale.values())
+    # Both streams finish (the step after their last unit reports it); the
+    # plan holds the anchor's row alone.
+    run.step(["anchor", "zero", "partial"], rows=1)
+    # A new stream takes a reused page.
+    run.driver.add_stream("late", [{} for _ in range(3)])
+    late_active = ["anchor", "late"]
+    run.step(late_active)
+    late_block = run.driver.handles["late"][0]
+    assert late_block in (zero_block, partial_block), "the page was not reused"
+    page = run.page(late_block)
+    appended = int(page["len_pools"][0])
+    assert 0 < appended < capacity, appended
+    for layer in range(layers):
+        for plane in run.logical(late_block, layer):
+            assert not plane[: capacity - appended].any(), "a stale column survived"
+            assert plane[capacity - appended :].any()
+    # The anchor keeps advancing past saturation: more than 3*C frames.
+    done = len(run.sizes)
+    while run.driver.streams["anchor"].delivered < anchor_steps:
+        run.step(["anchor"])
+        anchor_valid.append(
+            int(run.page(run.driver.handles["anchor"][0])["len_pools"][0])
+        )
+    assert anchor_valid[-1] == capacity
+    assert run.driver.streams["anchor"].delivered * frames >= 3 * capacity
+    assert len(run.sizes) > done

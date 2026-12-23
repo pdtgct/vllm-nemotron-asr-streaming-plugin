@@ -98,6 +98,20 @@ def test_o1_cuda_other_lanes_meet_the_tolerance_rule(
     ``"inputs"`` runs of the same rows grouped into different batches and the
     frozen floor (1e-5 at FP32, 2e-3 at FP16), at every cadence."""
     monkeypatch.delenv("VLLM_BATCH_INVARIANT", raising=False)
+    # vLLM's batch-invariant install is process-sticky: once any test in this
+    # process has installed it (the compiled O1b test does), these lanes would
+    # run with the mode on and pass for the wrong reason.
+    try:
+        from vllm.model_executor.determinism import batch_invariant
+    except ImportError:  # pragma: no cover - the gpu tier has vLLM
+        batch_invariant = None
+    if batch_invariant is not None and getattr(
+        batch_invariant, "_batch_invariant_MODE", False
+    ):
+        pytest.skip(
+            "vLLM's batch-invariant mode is installed in this process; the "
+            "mode-off lane needs a process that has not installed it"
+        )
     result = o1_runs(frames, fp16=fp16, bi=False, device=CUDA, layout=layout)
     check_schedule(result, frames)
     other = result.other()
@@ -397,7 +411,6 @@ def test_o6_shift_graph_replays_keep_the_planes_and_the_null_page():
     block_ids = torch.zeros(rows, dtype=torch.int64, device=device)
     status = torch.ones(rows, dtype=torch.int32, device=device)
     count = torch.full((rows,), frames, dtype=torch.int64, device=device)
-    advanced = torch.zeros(rows, capacity, width, device=device)
 
     def commit() -> None:
         plane = pool.index_select(0, block_ids)
@@ -408,14 +421,18 @@ def test_o6_shift_graph_replays_keep_the_planes_and_the_null_page():
             .expand(rows, capacity, width)
         )
         source = torch.cat([plane, scratch], dim=1)
-        _gather_into(source, 1, indices, advanced)
+        # As production does: the advance is written in place into the
+        # gathered plane, which the page scatter then commits.
+        _gather_into(source, 1, indices, plane)
         valid_next = torch.clamp(
             valid + count.to(torch.int32).reshape(-1, 1), max=capacity
         )
-        masked_page_scatter_(pool, advanced, block_ids, status)
+        masked_page_scatter_(pool, plane, block_ids, status)
         masked_page_scatter_(valid_pool, valid_next, block_ids, status)
 
-    warmup_masked_page_scatter(pool, advanced)
+    warmup_masked_page_scatter(
+        pool, torch.zeros(rows, capacity, width, device=device)
+    )
     column = torch.zeros(rows, 1, dtype=torch.int32, device=device)
     warmup_masked_page_scatter(valid_pool, column)
     side = torch.cuda.Stream()

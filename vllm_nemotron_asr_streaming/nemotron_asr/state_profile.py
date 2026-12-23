@@ -270,13 +270,22 @@ def project_nemotron_state_pools(
 
     channels = family("channel")
     keys, values, heads = family("key"), family("value"), family("head")
+    spares = family("spare")
+    # The ring has a head family and the shift layout a spare family in its
+    # place; a projected page with neither (or both) is not a page of either.
     if not (bool(channels) ^ bool(keys)) or not (
-        len(keys) == len(values) and len(heads) in (0, len(keys))
+        len(keys) == len(values)
+        and (
+            (len(heads) == len(keys) and not spares)
+            if heads
+            else (len(spares) == len(keys))
+        )
+        or not keys
     ):
         raise ValueError(
             "the state views hold neither one window.channel family nor one "
-            "window.key and window.value family (with a window.head family "
-            "for the ring layout)"
+            "window.key and window.value family with a window.head family (the "
+            "ring layout) or a window.spare family (the shift layout)"
         )
     convolutions = tuple(
         views[f"encoder.layers.{index}.conv.time"] for index in range(n_layers)
