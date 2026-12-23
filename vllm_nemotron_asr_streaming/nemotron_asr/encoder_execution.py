@@ -606,6 +606,17 @@ class _EncoderGraphEntry:
     def cache_storage(self) -> EncoderCacheStorage:
         return _cache_storage(self.caches)
 
+    def output_names(self) -> tuple[str, ...]:
+        """Names of ``output_tuple``'s tensors, in its order, for diagnostics."""
+        storage = self.cache_storage()
+        return (
+            "raw",
+            "conditioned",
+            *(f"channel[{i}]" for i in range(len(storage.channel))),
+            *(f"time[{i}]" for i in range(len(storage.time))),
+            *(f"valid[{i}]" for i in range(len(storage.valid))),
+        )
+
     def output_tuple(self) -> tuple[torch.Tensor, ...]:
         storage = self.cache_storage()
         return (
@@ -1521,18 +1532,79 @@ class ResolvedEncoderExecution:
         return tuple(tensor.clone() for tensor in output)
 
     @staticmethod
+    def _describe_graph_difference(
+        name: str, left: torch.Tensor, right: torch.Tensor
+    ) -> str:
+        """One tensor's difference, for the refusal message only.
+
+        The refusal rule stays ``torch.equal``; this text says where and how
+        the two sides differ, including non-finite values on either side
+        (``torch.equal`` treats NaN as unequal to itself)."""
+        if left.shape != right.shape or left.dtype != right.dtype:
+            return (
+                f"{name}: shape/dtype {tuple(left.shape)}/{left.dtype} against "
+                f"{tuple(right.shape)}/{right.dtype}"
+            )
+        if not (left.is_floating_point() or left.is_complex()):
+            differing = int((left != right).sum().item())
+            return f"{name}: {differing} of {left.numel()} elements differ"
+        lnf = ~torch.isfinite(left)
+        rnf = ~torch.isfinite(right)
+        both_nan = torch.isnan(left) & torch.isnan(right)
+        differing = int(((left != right) & ~both_nan).sum().item())
+        finite = ~(lnf | rnf)
+        if bool(finite.any().item()):
+            delta = (left[finite].double() - right[finite].double()).abs()
+            largest = float(delta.max().item())
+        else:
+            largest = float("nan")
+        return (
+            f"{name}: {differing} of {left.numel()} elements differ (NaN equal "
+            f"to NaN), largest finite abs difference {largest:.3e}, non-finite "
+            f"uncaptured {int(lnf.sum().item())}, graph {int(rnf.sum().item())}"
+        )
+
+    @classmethod
     def _assert_graph_equal(
+        cls,
         key: tuple[int, int],
         expected: tuple[torch.Tensor, ...],
         actual: tuple[torch.Tensor, ...],
+        *,
+        variant: str = "",
+        comparison: str = "",
+        names: tuple[str, ...] | None = None,
     ) -> None:
-        if len(expected) != len(actual) or any(
-            not torch.equal(left, right)
-            for left, right in zip(expected, actual, strict=True)
-        ):
+        if len(expected) != len(actual):
+            raise RuntimeError(
+                "graphed encoder capture/replay differs from uncaptured transition at "
+                f"key {key}: {len(actual)} outputs against {len(expected)}"
+            )
+        labels = (
+            names
+            if names is not None and len(names) == len(expected)
+            else tuple(f"output[{i}]" for i in range(len(expected)))
+        )
+        details = [
+            cls._describe_graph_difference(label, left, right)
+            for label, left, right in zip(labels, expected, actual, strict=True)
+            if not torch.equal(left, right)
+        ]
+        if details:
+            where = ", ".join(
+                part
+                for part in (
+                    f"variant {variant}" if variant else "",
+                    f"{comparison} against uncaptured" if comparison else "",
+                )
+                if part
+            )
             raise RuntimeError(
                 "graphed encoder capture/replay differs from uncaptured transition at "
                 f"key {key}"
+                + (f" ({where})" if where else "")
+                + ": "
+                + "; ".join(details)
             )
 
     def _capture_graph_entry(self, entry: _EncoderGraphEntry) -> None:
@@ -1553,12 +1625,26 @@ class ResolvedEncoderExecution:
             captured = self._snapshot_graph_entry(
                 self._call_graph_entry(entry, mode=runtime.graph_mode)
             )
-            self._assert_graph_equal(entry.key, eager, captured)
+            self._assert_graph_equal(
+                entry.key,
+                eager,
+                captured,
+                variant=variant,
+                comparison="captured",
+                names=entry.output_names(),
+            )
             self._seed_graph_entry(entry, variant=variant)
             replayed = self._snapshot_graph_entry(
                 self._call_graph_entry(entry, mode=runtime.graph_mode)
             )
-            self._assert_graph_equal(entry.key, eager, replayed)
+            self._assert_graph_equal(
+                entry.key,
+                eager,
+                replayed,
+                variant=variant,
+                comparison="replayed",
+                names=entry.output_names(),
+            )
 
     def _record_memory_diagnostic(
         self, device: torch.device, *, stage: str, key: tuple[int, int] | None = None
