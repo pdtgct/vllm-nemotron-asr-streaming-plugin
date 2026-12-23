@@ -1228,8 +1228,10 @@ What the measurements show, and their limits:
   - With the mp executor and the pin, a floor on the API server's threads lowered p50 from 90.1
     to 52.7 ms at 64 streams and from 98.1 to 81.6 ms at 128.
   - In-process and unpinned, floors on both the API server's and the engine's threads lowered it
-    from 109.5 to 50.5 ms and from 132.6 to 83.9 ms. With both floors on, mp against in-process
-    showed no change beyond the round's bound at 64 and 128 streams.
+    from 109.5 to 50.5 ms and from 132.6 to 83.9 ms. With both floors on, mp with the EngineCore
+    pin against in-process showed no change beyond the round's bound at 64 and 128 streams; mp
+    without the pin was slower than in-process at 64 streams (53.4 against 50.5 ms, bound 2.5 ms)
+    and showed no change at 128. Equal requested floors are not equal achieved clocks.
   - Accuracy was unchanged.
 - The round set the floor per thread with `sched_setattr`. The governor and the cgroup file
   recommended above were not measured. Both request the same top frequency, but the measured
