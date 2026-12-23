@@ -202,7 +202,9 @@ class GpuEnv:
     def pools(self) -> tx.Pools:
         return tx.pools_of(self._last_kwargs)
 
-    def compare(self, *, mutate=None, events: list | None = None) -> list[StepRecord]:
+    def compare(
+        self, *, mutate=None, events: list | None = None, observe=None
+    ) -> list[StepRecord]:
         """Spy on ``execute``: record every call; compare each covered step
         with the option-off transaction on a pool copy. ``mutate(kwargs,
         plan)`` may return replacement ``(kwargs, plan)`` for ``execute``;
@@ -213,7 +215,10 @@ class GpuEnv:
         row by row over every scheduled row (labels, values, number sampled,
         failure flag and status) with the private slot the option-off
         transaction wrote, and every page with the option-off transaction's
-        copy of the pools."""
+        copy of the pools. ``observe(plan)`` is called for a covered step right
+        after the real binding execution and before the option-off transaction
+        runs (which runs through the same sealed encoder and overwrites its
+        output buffers)."""
         binding = self.binding
         real = binding.execute
 
@@ -245,6 +250,8 @@ class GpuEnv:
                     record.problems.append("a declined step changed resident pages")
                 return out
             population = len(plan.request_ids)
+            if observe is not None:
+                observe(plan)
             mine = tx.Outcome(
                 **{
                     name: getattr(output, name)[:population].detach().clone()

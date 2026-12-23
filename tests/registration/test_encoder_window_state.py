@@ -805,3 +805,24 @@ def test_a_count_above_the_stored_frames_advances_head_and_valid_together(
                 frames,
                 frames,
             ]
+
+
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_the_uniform_drop_extra_form_is_refused_with_the_projected_window(layout):
+    """``drop_extra`` (the uniform legacy form) is not supported with the
+    projected window state: the count clamp is the per-row padded form's."""
+    encoder = make_encoder(False, False)
+    arm = Arm(PROJECTIONS, 2, 2, 64, 56, 9, torch.float32, layout=layout)
+    width = 4
+    mel = torch.randn(1, 128, 8 * (width + 2) - 7)
+    with pytest.raises(ValueError, match="drop_extra is not supported"):
+        arm.step(
+            encoder,
+            mel,
+            torch.tensor([1]),
+            torch.tensor([True]),
+            None,
+            None,
+            width,
+            drop_extra=2,
+        )

@@ -48,6 +48,10 @@ from typing import TYPE_CHECKING, Any, ClassVar, Protocol
 
 import torch
 
+# ``PRE_ENCODE_DROP`` (the configured pre-encode outputs dropped from every
+# chunk's encoder output, the first chunk included) is defined in ``encoder``,
+# whose projected-window count clamp needs it, and re-exported here.
+from vllm_nemotron_asr_streaming.nemotron_asr.encoder import PRE_ENCODE_DROP
 from vllm_nemotron_asr_streaming.nemotron_asr.endpointing import (
     ENDPOINT_BOOK_FIELDS,
     valid_policy_columns,
@@ -1245,14 +1249,6 @@ def advance_session(
         frame_valid_lengths=enc_lengths,
         token_values=token_values,
     )
-
-
-# ``PRE_ENCODE_DROP`` (the configured pre-encode outputs dropped from every
-# chunk's encoder output, the first chunk included) is defined in ``encoder``,
-# whose projected-window count clamp needs it, and re-exported here.
-from vllm_nemotron_asr_streaming.nemotron_asr.encoder import (  # noqa: E402
-    PRE_ENCODE_DROP,
-)
 
 
 class _StackedRows:

@@ -1091,6 +1091,12 @@ def stream_step(
                 "pass either drop_extra (uniform legacy) or the per-row "
                 "out_offsets/out_lengths/out_width form"
             )
+        if getattr(caches, "key", None) is not None:
+            raise ValueError(
+                "drop_extra is not supported with the projected window state "
+                "(experimental_encoder_window_state 'projections'): its count "
+                "clamp assumes the per-row out_offsets/out_lengths/out_width form"
+            )
         out_width = x.shape[1] - drop_extra
         out_offsets = torch.full((b,), drop_extra, dtype=torch.long, device=device)
         out_lengths = torch.full((b,), out_width, dtype=torch.long, device=device)

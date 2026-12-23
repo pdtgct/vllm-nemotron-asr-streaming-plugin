@@ -1423,6 +1423,12 @@ which v0.2.0rc2 does not support, with earlier plugin revisions; they are histor
   ([The transaction-graph option under the plain serve command](#the-transaction-graph-option-under-the-plain-serve-command),
   [Transaction graphs, tier 5](#transaction-graphs-tier-5)).
 - Served latency with repeats on more than one server per configuration.
+- Projected-window GPU runs (round R1 of the projected-window design): the registration GPU file
+  `tests/registration/test_encoder_window_state_gpu.py` runs in its own process, and the
+  transaction-graph GPU file in another, because vLLM's batch-invariant install is
+  process-sticky. Any skip in that lane counts as an R1 failure, not a pass: the file's mode-off
+  guard (`test_encoder_window_state_gpu.py`, the check of vLLM's batch-invariant mode before
+  the mode-off lanes) skips instead of failing when the mode is already installed in the process.
 
 ## Historical entries
 
