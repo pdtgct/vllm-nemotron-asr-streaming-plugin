@@ -16,14 +16,18 @@ pytestmark = pytest.mark.engine
 # @spec REG-MEM-040
 @pytest.mark.parametrize("population", (1, 2, 64, 256, 320, 512, 1024))
 def test_inputs_are_bounded_and_every_row_differs(population):
-    # 49 inputs: the features and two caches for each of 24 layers.
-    for index in (0, 48):
+    # The released card has 49 inputs: the features and two caches for each of
+    # its 24 layers. 69 inputs is 34 layers.
+    for index in (0, 48, 68):
         values = _seed_values(torch.Size((population, 8, 32)), index, "cpu")
         assert values.shape == (population, 8, 32)
         assert float(values.min()) > 0 and float(values.max()) < 4.0
         # Still different at FP16, the precision that the encoder computes in.
-        rows = values.to(torch.float16).flatten(1)
+        rows = values.to(torch.float16).flatten(1).float()
         assert len(torch.unique(rows, dim=0)) == population
+        # And by more than its rounding: at least 0.01 somewhere in every pair.
+        apart = torch.cdist(rows, rows, p=float("inf")).fill_diagonal_(1.0)
+        assert float(apart.min()) >= 0.01
 
 
 # @spec REG-MEM-040

@@ -2071,16 +2071,21 @@ _SEED_ROW_SPAN = 3.2
 def _seed_values(
     shape: torch.Size, index: int, device: torch.device | str
 ) -> torch.Tensor:
-    """The self-check's values for input ``index``: bounded at any row count,
-    and different by input, by row and by position within a row."""
+    """The self-check's values for input ``index``: below 4 at any row count for
+    a card of up to 34 encoder layers, and different by input, by row and by
+    position within a row. Near rows differ in the phase of the position
+    pattern, so that they stay apart at FP16 when the row step is small."""
     population = int(shape[0])
     rows = torch.arange(population, device=device)
     positions = torch.arange(shape[1:].numel(), device=device)
+    phase = positions.reshape(1, *shape[1:]) + 13 * rows.reshape(
+        population, *(1,) * (len(shape) - 1)
+    )
     return (
         0.01 * (index + 1)
         + rows.reshape(population, *(1,) * (len(shape) - 1))
         * (_SEED_ROW_SPAN / population)
-        + positions.reshape(1, *shape[1:]).remainder(97) * 0.001
+        + phase.remainder(97) * 0.001
     )
 
 

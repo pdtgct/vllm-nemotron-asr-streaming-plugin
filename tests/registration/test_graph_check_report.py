@@ -15,11 +15,13 @@ from vllm_nemotron_asr_streaming.nemotron_asr.encoder_execution import (
 check = ResolvedEncoderExecution._assert_graph_equal
 
 
+# @spec REG-MEM-040
 def test_equal_outputs_pass():
     a = (torch.ones(2, 3), torch.arange(4))
     check((1, 8), a, tuple(t.clone() for t in a), variant="full", comparison="captured")
 
 
+# @spec REG-MEM-040
 def test_a_finite_difference_is_named_and_sized():
     left = (torch.zeros(2, 3), torch.ones(4))
     right = (torch.zeros(2, 3), torch.tensor([1.0, 1.0, 1.5, 1.0]))
@@ -40,6 +42,7 @@ def test_a_finite_difference_is_named_and_sized():
     assert "raw:" not in text
 
 
+# @spec REG-MEM-040
 def test_nan_on_both_sides_is_reported_as_non_finite_not_as_a_value_difference():
     nan = torch.tensor([float("nan"), 2.0], dtype=torch.float16)
     with pytest.raises(RuntimeError) as err:
@@ -50,6 +53,7 @@ def test_nan_on_both_sides_is_reported_as_non_finite_not_as_a_value_difference()
     assert "non-finite uncaptured 1, graph 1" in text
 
 
+# @spec REG-MEM-040
 def test_integer_tensors_count_differences():
     with pytest.raises(RuntimeError) as err:
         check(
