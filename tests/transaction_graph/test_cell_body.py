@@ -584,9 +584,12 @@ def test_every_cells_warm_ups_and_capture_read_nothing_on_the_host(
         core.bind_serving()
     # The CPU scatter executor reads each row's status on the host; the CUDA
     # executor is one kernel launch.
-    monkeypatch.setattr(
-        state_scatter, "execute_masked_page_scatter_", eager.sync_free_scatter
-    )
+    # The cell's commit runs the body's descriptors through ``advance``'s
+    # executor name (``execute_body_scatters``), so both modules are bound.
+    for module in (state_scatter, api.advance_module()):
+        monkeypatch.setattr(
+            module, "execute_masked_page_scatter_", eager.sync_free_scatter
+        )
     eager.pause_in_host_only_functions(monkeypatch)
     nested: list[bool] = []
     nested_calls(monkeypatch, env, nested)
@@ -632,9 +635,12 @@ def test_covered_steps_with_accepted_rows_read_nothing_on_the_host(
     nested: list[bool] = []
     nested_calls(monkeypatch, env, nested)
     steps.cells._programs.clear()  # rebuild the programs over the watched paths
-    monkeypatch.setattr(
-        state_scatter, "execute_masked_page_scatter_", eager.sync_free_scatter
-    )
+    # The cell's commit runs the body's descriptors through ``advance``'s
+    # executor name (``execute_body_scatters``), so both modules are bound.
+    for module in (state_scatter, api.advance_module()):
+        monkeypatch.setattr(
+            module, "execute_masked_page_scatter_", eager.sync_free_scatter
+        )
     seen = []
 
     def inside(key):

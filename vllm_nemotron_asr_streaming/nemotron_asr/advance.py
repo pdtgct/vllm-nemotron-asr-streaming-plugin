@@ -1435,7 +1435,7 @@ def _gather_window_plane(
     and is zero otherwise, so a dead column is zero whatever stale slot a
     reused page holds."""
     rows = pool[pages.reshape(-1, 1), slot]
-    return torch.where(live.unsqueeze(-1), rows, rows.new_zeros(()))
+    return rows.masked_fill_(~live.unsqueeze(-1), 0)
 
 
 def window_frame_counts() -> tuple[int, ...]:
@@ -3587,8 +3587,12 @@ def model_rows_body(
             # The ring advance (I1): every layer stores the same next head,
             # computed from layer 0's pre-step head and the encoder's count.
             head0 = st.head[0]
-            count32 = st.count.to(torch.int32)
             capacity = int(key_pools[0].shape[1])
+            # The count is at most the frames the step stored; the clamp keeps
+            # a violation from advancing the head past them (device only).
+            count32 = st.count.to(torch.int32).clamp(
+                min=0, max=int(st.new_key[0].shape[1])
+            )
             head_next = (
                 ((head0 + count32) % capacity).to(torch.int32).reshape(-1, 1)
             )

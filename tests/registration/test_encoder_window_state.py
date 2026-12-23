@@ -18,30 +18,26 @@ gather and predicated commit around ``stream_step``.
 from __future__ import annotations
 
 import random
-from dataclasses import dataclass, field
 from types import SimpleNamespace
 
 import pytest
 import torch
+from support.window_state import (
+    PROJECTIONS,
+    Arm,
+    check_schedule,
+    make_encoder,
+    o1_runs,
+)
 
 from vllm_nemotron_asr_streaming.nemotron_asr.advance import (
     _gather_window_plane,
-    _GatheredCaches,
-    _initial_state_index,
     _window_ring_index,
     tagged_resident_pool_sequence,
     window_frame_counts,
 )
-from vllm_nemotron_asr_streaming.nemotron_asr.batch_invariance import (
-    BatchInvariantExecution,
-    bind_batch_invariant_mode,
-)
 from vllm_nemotron_asr_streaming.nemotron_asr.configuration_nemotron_asr import (
     NemotronASRConfig,
-)
-from vllm_nemotron_asr_streaming.nemotron_asr.encoder import (
-    FastConformerEncoder,
-    stream_step,
 )
 from vllm_nemotron_asr_streaming.nemotron_asr.manifests import (
     author_state_manifest,
@@ -58,8 +54,6 @@ from vllm_nemotron_asr_streaming.nemotron_asr.state_scatter import (
     masked_slot_scatter_,
     validate_masked_slot_scatter,
 )
-
-PROJECTIONS = "projections"
 
 
 def _config(window=None, compute=None, state=None, **values) -> NemotronASRConfig:
@@ -409,254 +403,28 @@ def test_ring_index_is_in_range_whatever_a_page_holds():
 # O1: the encoder against "inputs"
 
 
-@dataclass
-class _Arm:
-    """One window form's pools, one page per session (block 0 the null
-    page), with the transaction's gather and predicated commit around one
-    ``stream_step``: ``_initial_state_index``, the logical-order ring gather
-    with ``where(live, ..., 0)``, and the page and slot scatters."""
-
-    form: str
-    sessions: int
-    layers: int
-    d: int
-    capacity: int
-    conv: int
-    dtype: torch.dtype
-    pools: dict = field(default_factory=dict)
-
-    def __post_init__(self) -> None:
-        blocks, L = self.sessions + 1, self.layers
-
-        def zeros(*shape, dtype=self.dtype):
-            return [torch.zeros(blocks, *shape, dtype=dtype) for _ in range(L)]
-
-        self.pools = {
-            "time": zeros(self.d, self.conv - 1),
-            "valid": zeros(1, dtype=torch.int32),
-        }
-        if self.form == "inputs":
-            self.pools["channel"] = zeros(self.capacity, self.d)
-        else:
-            self.pools["key"] = zeros(self.capacity, self.d)
-            self.pools["value"] = zeros(self.capacity, self.d)
-            self.pools["head"] = zeros(1, dtype=torch.int32)
-
-    def stale(self, page: int, seed: int) -> None:
-        """Fill one page of every pool with garbage (a retired session)."""
-        gen = torch.Generator().manual_seed(seed)
-        for family in self.pools.values():
-            for pool in family:
-                if pool.is_floating_point():
-                    pool[page] = torch.randn(pool[page].shape, generator=gen).to(
-                        pool.dtype
-                    )
-                else:
-                    pool[page] = torch.randint(0, 50, pool[page].shape, generator=gen)
-
-    def step(
-        self, encoder, mel, pages, fresh, offsets, lengths, width, status=None, **kwargs
-    ):
-        p = self.pools
-        g = _initial_state_index(pages, fresh, 0)
-        rows = int(pages.shape[0])
-        if status is None:
-            status = torch.zeros(rows, dtype=torch.int32)
-        tensors = dict(
-            time=tuple(pool[g] for pool in p["time"]),
-            valid=tuple(pool[g] for pool in p["valid"]),
-            left_context=self.capacity,
-        )
-        if self.form == "inputs":
-            caches = _GatheredCaches._from_tensors(
-                channel=tuple(pool[g] for pool in p["channel"]), **tensors
-            )
-        else:
-            head0 = p["head"][0][g].reshape(-1)
-            slot, live = _window_ring_index(head0, p["valid"][0][g], self.capacity)
-            frames = width - 2
-
-            def scratch():
-                return tuple(
-                    torch.empty(rows, frames, self.d, dtype=self.dtype)
-                    for _ in range(self.layers)
-                )
-
-            caches = _GatheredCaches._from_tensors(
-                channel=(),
-                key=tuple(_gather_window_plane(q, g, slot, live) for q in p["key"]),
-                value=tuple(
-                    _gather_window_plane(q, g, slot, live) for q in p["value"]
-                ),
-                new_key=scratch(),
-                new_value=scratch(),
-                count=(torch.zeros(rows, dtype=torch.int64),),
-                **tensors,
-            )
-        with torch.inference_mode():
-            out = stream_step(
-                encoder,
-                mel,
-                caches,
-                out_offsets=offsets,
-                out_lengths=lengths,
-                out_width=width,
-                **kwargs,
-            )
-        storage = caches.graph_storage()
-        for pool, plane in zip(p["time"], storage.time, strict=True):
-            masked_page_scatter_(pool, plane, pages, status)
-        for pool, plane in zip(p["valid"], storage.valid, strict=True):
-            masked_page_scatter_(pool, plane, pages, status)
-        if self.form == "inputs":
-            for pool, plane in zip(p["channel"], storage.channel, strict=True):
-                masked_page_scatter_(pool, plane, pages, status)
-        else:
-            count32 = storage.count[0].to(torch.int32)
-            for pools, planes in ((p["key"], storage.new_key), (p["value"], storage.new_value)):
-                for pool, plane in zip(pools, planes, strict=True):
-                    masked_slot_scatter_(pool, plane, pages, head0, count32, status)
-            head_next = ((head0 + count32) % self.capacity).to(torch.int32)
-            for pool in p["head"]:
-                masked_page_scatter_(pool, head_next.reshape(-1, 1), pages, status)
-        return out
-
-
-def _schedule(frames: int, capacity: int, sessions: int, seed: int):
-    """Per step, the sessions that advance and how: valid count (F, a
-    partial final, or a long zero run after saturation), pre-encode offset,
-    and fresh admission (a session restarting on its reused page)."""
-    rng = random.Random(seed)
-    steps = 3 * capacity // frames + 10
-    silent = {1, 4}  # sessions with long zero runs once saturated
-    filled = [0] * sessions
-    admitted: set[int] = set()
-    out = []
-    for step in range(steps):
-        active = sorted(rng.sample(range(sessions), k=rng.randint(4, sessions)))
-        rows = []
-        for session in active:
-            # A session's first step is a fresh admission on its reused page,
-            # and some sessions restart mid-run.
-            fresh = session not in admitted or (
-                step in (steps // 3, 2 * steps // 3) and session % 3 == 0
-            )
-            admitted.add(session)
-            if fresh:
-                filled[session] = 0
-            if session in silent and filled[session] >= capacity and step % 9:
-                count = 0
-            elif frames > 1 and rng.random() < 0.2:
-                count = rng.randint(0, frames - 1)  # a partial final
-            else:
-                count = frames
-            filled[session] += count
-            rows.append((session, count, rng.randint(0, 2), fresh))
-        out.append(rows)
-    return out
-
-
-def _groups(rows, sizes):
-    """Partition one step's rows into batches of the cycling ``sizes``."""
-    out, index, cycle = [], 0, 0
-    while index < len(rows):
-        size = sizes[cycle % len(sizes)]
-        out.append(rows[index : index + size])
-        index += size
-        cycle += 1
-    return out
-
-
-def _run(arm, encoder, schedule, sizes, frames, dtype, inputs, **kwargs):
-    """Every step of ``schedule`` through ``arm`` in batches of ``sizes``,
-    with fresh rows gathering from the null page; returns each session's
-    outputs per step."""
-    width = frames + 2
-    mel_width = 8 * (width + 2) - 7
-    outputs = {}
-    for step, rows in enumerate(schedule):
-        for group in _groups(rows, sizes):
-            sessions = [session for session, *_ in group]
-            mel = torch.stack(
-                [inputs(session, step, mel_width) for session in sessions]
-            ).to(dtype)
-            out = arm.step(
-                encoder,
-                mel,
-                torch.tensor([s + 1 for s in sessions], dtype=torch.int64),
-                torch.tensor([fresh for *_, fresh in group]),
-                torch.tensor([offset for _, _, offset, _ in group]),
-                torch.tensor([count for _, count, _, _ in group]),
-                width,
-                **kwargs,
-            )
-            for row, session in enumerate(sessions):
-                outputs[(step, session)] = out[row]
-    return outputs
-
-
-def _encoder(fp16: bool, bi: bool):
-    torch.manual_seed(0)
-    encoder = FastConformerEncoder(
-        feat_in=128, d_model=64, d_ff=128, n_layers=2, n_heads=4,
-        subsampling_channels=16,
-    ).eval()
-    if fp16:
-        encoder = encoder.half()
-    if bi:
-        bind_batch_invariant_mode(
-            SimpleNamespace(encoder=encoder, lid=None), BatchInvariantExecution(True)
-        )
-    return encoder
-
-
-def _o1_runs(frames: int, *, fp16: bool, bi: bool):
-    sessions, capacity = 9, 56
-    dtype = torch.float16 if fp16 else torch.float32
-    kwargs = (
-        dict(preserve_conv_cache_precision=True, sdpa_attention=True) if fp16 else {}
-    )
-    encoder = _encoder(fp16, bi)
-    schedule = _schedule(frames, capacity, sessions, seed=frames)
-    cache = {}
-
-    def inputs(session, step, width):
-        key = (session, step)
-        if key not in cache:
-            gen = torch.Generator().manual_seed(1000 * session + step)
-            cache[key] = torch.randn(128, width, generator=gen)
-        return cache[key]
-
-    def arm(form):
-        built = _Arm(form, sessions, 2, 64, capacity, 9, dtype)
-        # Reused pages: every session's page starts with a retired
-        # session's garbage, which fresh rows never read.
-        for session in range(sessions):
-            built.stale(session + 1, seed=session)
-        return built
-
-    def run(form, sizes):
-        return _run(arm(form), encoder, schedule, sizes, frames, dtype, inputs, **kwargs)
-
-    regrouped = (1, 3, 8)
-    reference = run("inputs", regrouped)
-    projected = run(PROJECTIONS, regrouped)
-    return reference, projected, lambda: run("inputs", (8, 1, 3, 2))
+def _assert_equal_runs(result, *, bitwise: bool):
+    reference, projected = result.reference, result.projected
+    assert reference.keys() == projected.keys()
+    for key, value in reference.items():
+        assert torch.equal(value, projected[key]), key
 
 
 @pytest.mark.parametrize("frames", [1, 2, 4], ids=["80ms", "160ms", "320ms"])
-def test_o1_fp32_explicit_lane_batch_invariant_is_bitwise(frames, monkeypatch):
-    """FP32 state, explicit lane, batch-invariant mode on: every output of
-    every step is bitwise equal to ``"inputs"`` over ``3*C/F + 10`` steps,
-    with batch sizes 1, 3 and 8, regrouping between steps, rows of different
-    heads, partial finals, long zero runs after saturation and fresh
-    admissions on reused pages mid-run."""
+def test_o1_ring_bookkeeping_is_arithmetically_equivalent_to_inputs(
+    frames, monkeypatch
+):
+    """An arithmetic-equivalence check of the ring bookkeeping, not the O1
+    oracle: the projection GEMM is replaced by a row-invariant FP64-accumulate
+    product rounded once to FP32, so that the only difference between the
+    forms is where the window's projections come from (the ring, written one
+    step earlier, against the normed inputs projected again). Under it every
+    output of every step is bitwise equal over ``3*C/F + 10`` steps, with
+    batch sizes up to 8, regrouping between steps, rows of different heads,
+    partial finals, long zero runs after saturation and fresh admissions on
+    reused pages mid-run. The production kernel is the subject of the unpatched
+    test below (CPU, expected failure) and of the CUDA test."""
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
-    # The design's bitwise claim holds where the projection kernel's result
-    # for a row does not depend on the other rows (I5): the pinned CUDA GEMM
-    # is row-invariant, but the CPU GEMM picks another kernel below about 12
-    # rows (projecting B*W rows instead of B*(C+W)). The CPU oracle uses a
-    # double-precision GEMM rounded once to FP32, which is row-invariant.
     from vllm_nemotron_asr_streaming.nemotron_asr import batch_invariance
 
     def row_invariant_gemm(operand, matrix, bias):
@@ -666,10 +434,31 @@ def test_o1_fp32_explicit_lane_batch_invariant_is_bitwise(frames, monkeypatch):
         return result.float()
 
     monkeypatch.setattr(batch_invariance, "invariant_gemm", row_invariant_gemm)
-    reference, projected, _ = _o1_runs(frames, fp16=False, bi=True)
-    assert reference.keys() == projected.keys()
-    for key, value in reference.items():
-        assert torch.equal(value, projected[key]), key
+    result = o1_runs(frames, fp16=False, bi=True)
+    check_schedule(result, frames)
+    _assert_equal_runs(result, bitwise=True)
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "the CPU batch-invariant matmul is not row-invariant at small M, so "
+        "projecting B*W new rows (projections) differs bitwise from projecting "
+        "B*(C+W) rows (inputs): measured 267 of 634 outputs differing, max "
+        "abs 1.19e-6, at 160 ms. The CUDA kernel is the O1 oracle's subject."
+    ),
+)
+@pytest.mark.parametrize("frames", [1, 2, 4], ids=["80ms", "160ms", "320ms"])
+def test_o1_fp32_explicit_lane_batch_invariant_cpu_production_gemm(
+    frames, monkeypatch
+):
+    """The frozen O1 oracle on CPU, FP32 explicit lane, ``VLLM_BATCH_INVARIANT=1``
+    and the unpatched production GEMM: every output bitwise equal. It cannot
+    hold on CPU (see the reason); the bitwise claim is checked on CUDA."""
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    result = o1_runs(frames, fp16=False, bi=True)
+    check_schedule(result, frames)
+    _assert_equal_runs(result, bitwise=True)
 
 
 @pytest.mark.parametrize(
@@ -682,22 +471,25 @@ def test_o1_other_lanes_meet_the_tolerance_rule(frames, fp16):
     lane): the max abs difference from ``"inputs"`` is at most the larger of
     the difference between two ``"inputs"`` runs of the same rows grouped
     into different batches and the floor (1e-5 at FP32, 2e-3 at FP16)."""
-    reference, projected, regrouped = _o1_runs(frames, fp16=fp16, bi=False)
-    other = regrouped()
+    result = o1_runs(frames, fp16=fp16, bi=False)
+    check_schedule(result, frames)
+    other = result.other()
     floor = 2e-3 if fp16 else 1e-5
     grouping = max(
         float((value.float() - other[key].float()).abs().max())
-        for key, value in reference.items()
+        for key, value in result.reference.items()
     )
     difference = max(
-        float((value.float() - projected[key].float()).abs().max())
-        for key, value in reference.items()
+        float((value.float() - result.projected[key].float()).abs().max())
+        for key, value in result.reference.items()
     )
     assert difference <= max(grouping, floor), (difference, grouping, floor)
 
 
 # ---------------------------------------------------------------------------
-# O5: the transitions
+# O5: the transitions at the encoder level (the gather and the predicated
+# commit around stream_step); tests/transaction_graph/
+# test_window_state_transaction.py drives them through the transaction.
 
 
 def _o5_step(arm, encoder, sessions, fresh, counts, status=None, pages=None, width=4):
@@ -734,8 +526,8 @@ def _page_equal(arm, before, page):
 
 
 def test_o5_failed_and_rejected_rows_keep_planes_head_and_valid_together():
-    encoder = _encoder(False, False)
-    arm = _Arm(PROJECTIONS, 5, 2, 64, 56, 9, torch.float32)
+    encoder = make_encoder(False, False)
+    arm = Arm(PROJECTIONS, 5, 2, 64, 56, 9, torch.float32)
     sessions = [0, 1, 2, 3]
     _o5_step(arm, encoder, sessions, [True] * 4, [2, 2, 2, 2])
     _o5_step(arm, encoder, sessions, [False] * 4, [2, 1, 2, 2])
@@ -744,8 +536,14 @@ def test_o5_failed_and_rejected_rows_keep_planes_head_and_valid_together():
     _o5_step(arm, encoder, sessions, [False] * 4, [2, 2, 2, 0], status=[0, 5, 1, 0])
     assert not _page_equal(arm, before, 1)
     assert _page_equal(arm, before, 2) and _page_equal(arm, before, 3)
-    # Row 3 (n_b = 0) is bit-identical in the planes and head, as is a
-    # failed row; the clean row 0 advanced head and valid together.
+    # Row 3 (n_b = 0, a clean status) is bit-identical in the planes and
+    # head, as is a failed row; the clean row 0 advanced head and valid
+    # together.
+    for layer in range(2):
+        for name in ("key", "value", "head", "valid"):
+            assert torch.equal(
+                arm.pools[name][layer][4], before[name][layer][4]
+            ), (name, layer)
     assert int(arm.pools["head"][0][1]) == int(before["head"][0][1]) + 2
     assert int(arm.pools["valid"][0][1]) == int(before["valid"][0][1]) + 2
     for layer in range(2):
@@ -754,8 +552,8 @@ def test_o5_failed_and_rejected_rows_keep_planes_head_and_valid_together():
 
 
 def test_o5_rejected_rows_naming_the_null_page_leave_it_zero():
-    encoder = _encoder(False, False)
-    arm = _Arm(PROJECTIONS, 3, 2, 64, 56, 9, torch.float32)
+    encoder = make_encoder(False, False)
+    arm = Arm(PROJECTIONS, 3, 2, 64, 56, 9, torch.float32)
     # Unused rows and capture rows: three rows all naming the null page.
     _o5_step(
         arm, encoder, [0, 1, 2], [False] * 3, [2, 2, 2],
@@ -765,8 +563,8 @@ def test_o5_rejected_rows_naming_the_null_page_leave_it_zero():
 
 
 def test_o5_fresh_admission_on_a_reused_page_reads_only_its_new_frames():
-    encoder = _encoder(False, False)
-    arm = _Arm(PROJECTIONS, 3, 2, 64, 56, 9, torch.float32)
+    encoder = make_encoder(False, False)
+    arm = Arm(PROJECTIONS, 3, 2, 64, 56, 9, torch.float32)
     arm.stale(1, seed=11)
     arm.stale(2, seed=12)
     # A fresh row gathers the null page (head 0, valid 0), stores n_b slots.
