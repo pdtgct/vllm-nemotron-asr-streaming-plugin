@@ -4,10 +4,11 @@
 ``gpu`` tier: these tests need a CUDA device (an A40 suffices) and the stage 1
 vLLM build, and collect and skip without them.
 
-* O1: the encoder with the ring against ``"inputs"``, FP32 explicit lane,
-  batch-invariant mode on, the production CUDA GEMM: every output of every
-  step bitwise equal. The CPU batch-invariant matmul is not row-invariant at
-  small M, which is why the CPU form of this test is an expected failure.
+* O1: the encoder with the ring or the shift layout against ``"inputs"``,
+  FP32 explicit lane, batch-invariant mode on, the production CUDA GEMM:
+  every output of every step bitwise equal. The CPU batch-invariant matmul is
+  not row-invariant at small M, which is why the CPU form of this test is an
+  expected failure.
 * O1 tolerance: the FP16 state (SDPA lane) and FP32 with batch-invariant mode
   off, against ``"inputs"`` under the frozen tolerance rule, at all cadences.
 * The Triton slot scatter against its CPU path: random descriptors with
@@ -31,7 +32,7 @@ import random
 
 import pytest
 import torch
-from support.window_state import check_schedule, o1_runs
+from support.window_state import LAYOUTS, check_schedule, o1_runs
 
 from vllm_nemotron_asr_streaming.nemotron_asr.advance import (
     _gather_window_plane,
@@ -56,8 +57,11 @@ CUDA = "cuda"
 # O1 on CUDA
 
 
+@pytest.mark.parametrize("layout", LAYOUTS)
 @pytest.mark.parametrize("frames", [1, 2, 4], ids=["80ms", "160ms", "320ms"])
-def test_o1_fp32_explicit_lane_batch_invariant_is_bitwise_on_cuda(frames, monkeypatch):
+def test_o1_fp32_explicit_lane_batch_invariant_is_bitwise_on_cuda(
+    frames, layout, monkeypatch
+):
     """FP32 state, explicit lane, ``VLLM_BATCH_INVARIANT=1``, the production
     batch-invariant CUDA GEMM (no patch): every output of every step is
     bitwise equal to ``"inputs"`` over ``3*C/F + 10`` steps, with batches of
@@ -73,25 +77,28 @@ def test_o1_fp32_explicit_lane_batch_invariant_is_bitwise_on_cuda(frames, monkey
     subject of ``test_o1b_compiled_*`` in
     ``tests/transaction_graph/test_window_state_gpu.py``."""
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
-    result = o1_runs(frames, fp16=False, bi=True, device=CUDA)
+    result = o1_runs(frames, fp16=False, bi=True, device=CUDA, layout=layout)
     check_schedule(result, frames)
     assert result.reference.keys() == result.projected.keys()
     for key, value in result.reference.items():
         assert torch.equal(value, result.projected[key]), key
 
 
+@pytest.mark.parametrize("layout", LAYOUTS)
 @pytest.mark.parametrize("frames", [1, 2, 4], ids=["80ms", "160ms", "320ms"])
 @pytest.mark.parametrize(
     "fp16", [True, False], ids=["fp16-state-sdpa", "fp32-batch-invariant-off"]
 )
-def test_o1_cuda_other_lanes_meet_the_tolerance_rule(frames, fp16, monkeypatch):
+def test_o1_cuda_other_lanes_meet_the_tolerance_rule(
+    frames, fp16, layout, monkeypatch
+):
     """The FP16 state (SDPA lane) and FP32 with batch-invariant mode off, on
     CUDA, eager and encoder-level: the max abs difference of ``"projections"``
     from ``"inputs"`` is at most the larger of the difference between two
     ``"inputs"`` runs of the same rows grouped into different batches and the
     frozen floor (1e-5 at FP32, 2e-3 at FP16), at every cadence."""
     monkeypatch.delenv("VLLM_BATCH_INVARIANT", raising=False)
-    result = o1_runs(frames, fp16=fp16, bi=False, device=CUDA)
+    result = o1_runs(frames, fp16=fp16, bi=False, device=CUDA, layout=layout)
     check_schedule(result, frames)
     other = result.other()
     floor = 2e-3 if fp16 else 1e-5
@@ -364,6 +371,136 @@ def test_o6_graph_replays_keep_the_ring_invariants_and_the_null_page():
     # The pinned block took F frames at every replay: more than 3*C of them.
     assert len(model.history[pinned]) == replays * frames
     assert len(model.history[pinned]) >= 3 * capacity
+    assert replays - fill >= 50, "a long count-0 run after saturation"
+
+
+def test_o6_shift_graph_replays_keep_the_planes_and_the_null_page():
+    """The shift layout's commit under graph replay: the step's advance (the
+    encoder's per-row gather of ``[plane | new]``, into the plane) and the
+    page scatters of the planes and the valid count under one status, captured
+    once with rejected capture rows on block 0 and replayed 100 times. One
+    block takes a full count at every replay (more than 3*C frames); a second
+    block saturates and then takes explicit clean count-0 rows, which leave its
+    planes and valid count bit-identical; the planes always hold the newest
+    ``valid`` frames in order over zeros, and the null page stays zero."""
+    from vllm_nemotron_asr_streaming.nemotron_asr.encoder import (
+        _gather_into,
+        _stream_cache_indices,
+    )
+
+    capacity, width, frames, blocks, rows, replays = 56, 256, 14, 7, 5, 100
+    device = torch.device(CUDA)
+    rng = random.Random(2026)
+    pool = torch.zeros(blocks, capacity, width, device=device)
+    valid_pool = torch.zeros(blocks, 1, dtype=torch.int32, device=device)
+    scratch = torch.zeros(rows, frames, width, device=device)
+    block_ids = torch.zeros(rows, dtype=torch.int64, device=device)
+    status = torch.ones(rows, dtype=torch.int32, device=device)
+    count = torch.full((rows,), frames, dtype=torch.int64, device=device)
+    advanced = torch.zeros(rows, capacity, width, device=device)
+
+    def commit() -> None:
+        plane = pool.index_select(0, block_ids)
+        valid = valid_pool.index_select(0, block_ids)
+        indices = (
+            _stream_cache_indices(count, capacity)
+            .unsqueeze(-1)
+            .expand(rows, capacity, width)
+        )
+        source = torch.cat([plane, scratch], dim=1)
+        _gather_into(source, 1, indices, advanced)
+        valid_next = torch.clamp(
+            valid + count.to(torch.int32).reshape(-1, 1), max=capacity
+        )
+        masked_page_scatter_(pool, advanced, block_ids, status)
+        masked_page_scatter_(valid_pool, valid_next, block_ids, status)
+
+    warmup_masked_page_scatter(pool, advanced)
+    column = torch.zeros(rows, 1, dtype=torch.int32, device=device)
+    warmup_masked_page_scatter(valid_pool, column)
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        for _ in range(3):
+            commit()
+    torch.cuda.current_stream().wait_stream(side)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        commit()
+    torch.cuda.synchronize()
+    assert not pool.any() and not valid_pool.any()
+
+    history = [[] for _ in range(blocks)]
+    tag = 0.0
+    pinned, silent = 1, 2
+    fill = -(-capacity // frames) + 1
+    free = list(range(3, blocks))
+    snapshot = None
+    for replay in range(replays):
+        order = list(free)
+        rng.shuffle(order)
+        new_scratch = torch.zeros(rows, frames, width)
+        new_blocks = torch.zeros(rows, dtype=torch.int64)
+        new_status = torch.zeros(rows, dtype=torch.int32)
+        new_count = torch.zeros(rows, dtype=torch.int64)
+        appended: list[tuple[int, list[float]]] = []
+        for row in range(rows):
+            if row == 0:
+                kind, block = "clean", pinned
+            elif row == 1:
+                kind, block = "clean", silent
+            elif row == rows - 1 or (row == rows - 2 and replay % 3 == 0):
+                kind = "capture"
+            else:
+                kind = rng.choice(["clean", "clean", "failed", "short"])
+            if kind == "capture":
+                new_status[row], new_count[row] = 1, frames
+                continue
+            if row > 1:
+                block = order.pop()
+            new_blocks[row] = block
+            if kind == "failed":
+                new_status[row] = rng.randint(1, 1 << 17)
+            n = frames if kind != "short" else rng.randint(0, frames)
+            if row == 0 or (row == 1 and replay < fill):
+                n = frames
+            elif row == 1:
+                n = 0
+            new_count[row] = n
+            tags = []
+            for j in range(frames if row == 1 else n):
+                tag += 1.0
+                new_scratch[row, j] = tag
+                tags.append(tag)
+            if kind != "failed":
+                appended.append((block, tags[:n]))
+        scratch.copy_(new_scratch)
+        block_ids.copy_(new_blocks)
+        status.copy_(new_status)
+        count.copy_(new_count)
+        graph.replay()
+        torch.cuda.synchronize()
+        for block, tags in appended:
+            history[block].extend(tags)
+        assert not pool[0].any() and not valid_pool[0].any()
+        valid = valid_pool.cpu().reshape(-1).tolist()
+        for block in range(1, blocks):
+            n = min(len(history[block]), capacity)
+            assert valid[block] == n, (replay, block)
+            expected = torch.zeros(capacity)
+            if n:
+                expected[capacity - n :] = torch.tensor(history[block][-n:])
+            plane = pool[block].cpu()
+            assert torch.equal(plane[:, 0], expected), (replay, block)
+            assert torch.equal(plane[:, -1], expected), (replay, block)
+        if replay == fill - 1:
+            assert valid[silent] == capacity, "the second block saturated"
+            snapshot = (pool[silent].clone(), valid[silent])
+        elif snapshot is not None:
+            assert torch.equal(pool[silent], snapshot[0]), replay
+            assert valid[silent] == snapshot[1], replay
+    assert len(history[pinned]) == replays * frames
+    assert len(history[pinned]) >= 3 * capacity
     assert replays - fill >= 50, "a long count-0 run after saturation"
 
 

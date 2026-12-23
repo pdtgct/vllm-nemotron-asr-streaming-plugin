@@ -15,12 +15,14 @@ status. Steps then run through the cells' replays:
   launch made while a stream is capturing is a specialization warmed before
   it, and leaves the kernel's compile cache as it found it.
 
-Each case runs on both encoder arms transaction graphs allow: ``eager-graphed``
-(the native eager encoder captured) and ``dense-graphed`` (the encoder
-Inductor-compiled at startup, then captured; the test asserts that its frames
-compiled). ``compiled-static`` and ``eager`` are refused with transaction
-graphs (``test_config.py``), so ``"projections"`` has no other compiled arm to
-qualify.
+Each case runs on both storage layouts (``experimental_encoder_window_layout``
+``"ring"`` and ``"shift"``; the shift layout commits its planes by the page
+scatter and launches no slot scatter) and on both encoder arms transaction
+graphs allow: ``eager-graphed`` (the native eager encoder captured) and
+``dense-graphed`` (the encoder Inductor-compiled at startup, then captured; the
+test asserts that its frames compiled). ``compiled-static`` and ``eager`` are
+refused with transaction graphs (``test_config.py``), so ``"projections"`` has
+no other compiled arm to qualify.
 """
 
 from __future__ import annotations
@@ -37,6 +39,12 @@ pytestmark = [pytest.mark.gpu, pytest.mark.engine]
 
 N = 8
 PROJECTIONS = {"experimental_encoder_window_state": "projections"}
+LAYOUTS = ("ring", "shift")
+
+
+def layout_overrides(layout: str) -> dict:
+    return {**PROJECTIONS, "experimental_encoder_window_layout": layout}
+
 NULL_PAGE_POOLS = (
     "key_pools",
     "value_pools",
@@ -85,8 +93,9 @@ class _KernelSpy:
 
 @pytest.mark.parametrize("lookahead", [0, 1, 3], ids=["80ms", "160ms", "320ms"])
 @pytest.mark.parametrize("arm", ["eager-graphed", "dense-graphed"])
+@pytest.mark.parametrize("layout", LAYOUTS)
 def test_captured_cells_equal_the_graphs_off_transaction_and_keep_the_null_page(
-    on_cuda, monkeypatch, lookahead, arm
+    on_cuda, monkeypatch, lookahead, arm, layout
 ):
     if _cache_size(state_scatter._masked_slot_scatter_kernel) is None:
         pytest.skip(
@@ -103,7 +112,7 @@ def test_captured_cells_equal_the_graphs_off_transaction_and_keep_the_null_page(
         startup=True,
         lookahead=lookahead,
         n=N,
-        overrides={**PROJECTIONS, "encoder_execution_arm": arm},
+        overrides={**layout_overrides(layout), "encoder_execution_arm": arm},
     )
     execution = env.model._encoder_execution
     assert execution.arm == arm
@@ -144,6 +153,10 @@ def test_captured_cells_equal_the_graphs_off_transaction_and_keep_the_null_page(
     assert pools.tensors["key_pools"], "the option-on page has no projected planes"
     # Launches inside a capture (the cells' capture rows name block 0).
     captured = [entry for entry in log if entry[0]]
+    if layout == "shift":
+        assert not log, "the shift layout launched a slot scatter"
+        assert not pools.tensors["head_pools"]
+        return
     assert captured, "no slot-scatter launch was captured"
     for _, warmed, before, after in captured:
         assert warmed, "a slot-scatter specialization first launched in a capture"
@@ -171,8 +184,9 @@ def _window_families(source) -> dict[str, int]:
 
 
 @pytest.mark.parametrize("arm", ["eager-graphed", "dense-graphed"])
+@pytest.mark.parametrize("layout", LAYOUTS)
 def test_o4_the_persistent_state_profile_stages_two_planes(
-    on_cuda, monkeypatch, arm
+    on_cuda, monkeypatch, arm, layout
 ):
     """O4 on the device: the production startup runs the persistent-state
     profile transaction (``run_persistent_state_profile``, at the largest
@@ -185,7 +199,7 @@ def test_o4_the_persistent_state_profile_stages_two_planes(
     from vllm_nemotron_asr_streaming.nemotron_asr import advance, profile_execution
 
     measured: dict[str, dict[str, dict[str, int]]] = {}
-    for form, overrides in (("inputs", {}), ("projections", PROJECTIONS)):
+    for form, overrides in (("inputs", {}), ("projections", layout_overrides(layout))):
         env = on_cuda(
             startup=False,
             lookahead=0,
@@ -242,6 +256,13 @@ def test_o4_the_persistent_state_profile_stages_two_planes(
             inputs,
         )
         assert projected["key"] + projected["value"] == 2 * inputs["channel"]
+        if layout == "shift":
+            # The planes are advanced in place: no scratch.
+            assert projected["new_key"] == projected["new_value"] == 0, (
+                where,
+                projected,
+            )
+            continue
         # The scratch of the step's new frames: two planes of F <= C frames.
         assert projected["new_key"] == projected["new_value"] > 0, (where, projected)
         assert projected["new_key"] <= projected["key"], (where, projected)
@@ -310,8 +331,9 @@ def _o1b_run(on_cuda, arm: str, lookahead: int, overrides: dict):
 
 @pytest.mark.parametrize("lookahead", [0, 1, 3], ids=["80ms", "160ms", "320ms"])
 @pytest.mark.parametrize("arm", ["eager-graphed", "dense-graphed"])
+@pytest.mark.parametrize("layout", LAYOUTS)
 def test_o1b_compiled_projections_equal_inputs_bitwise_through_captured_cells(
-    on_cuda, monkeypatch, lookahead, arm
+    on_cuda, monkeypatch, lookahead, arm, layout
 ):
     """O1b in compiled execution with graph capture: FP32 state, explicit lane,
     ``VLLM_BATCH_INVARIANT=1``. The same rows (one stream active at every
@@ -320,8 +342,8 @@ def test_o1b_compiled_projections_equal_inputs_bitwise_through_captured_cells(
     ``dense-graphed`` encoder arms, with ``"inputs"`` and with
     ``"projections"`` over ``3*C/F + 10`` steps, so the ring wraps; the
     encoder's outputs at every step are bitwise equal (``torch.equal``).
-    The window has one layout, the ring (there is no shift layout), so there
-    is one case per arm and cadence."""
+    Both storage layouts run: the ring and the shift layout, each against
+    ``"inputs"``."""
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     from vllm_nemotron_asr_streaming.nemotron_asr import batch_invariance
 
@@ -333,7 +355,7 @@ def test_o1b_compiled_projections_equal_inputs_bitwise_through_captured_cells(
         pytest.skip("batch-invariant mode is not enabled in this process")
     reference_env = None
     results = {}
-    for form, overrides in (("inputs", {}), ("projections", PROJECTIONS)):
+    for form, overrides in (("inputs", {}), ("projections", layout_overrides(layout))):
         if reference_env is not None:
             # Release the first form's pools and graphs before building the next.
             with contextlib.suppress(Exception):

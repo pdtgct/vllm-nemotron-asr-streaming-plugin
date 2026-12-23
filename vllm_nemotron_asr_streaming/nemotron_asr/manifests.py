@@ -313,6 +313,40 @@ def encoder_window_state_name(config: Any) -> str:
     return "projections"
 
 
+#: The values of ``experimental_encoder_window_layout``.
+ENCODER_WINDOW_LAYOUTS: tuple[str, ...] = ("ring", "shift")
+
+
+def encoder_window_layout_name(config: Any) -> str:
+    """The storage layout of the projected attention window.
+
+    ``experimental_encoder_window_layout`` is an opt-in startup selector that
+    refines ``experimental_encoder_window_state`` ``"projections"`` and is
+    not supported with any other window state. ``"ring"`` (omitted or null,
+    the default) stores the window's projections in a ring whose next slot
+    is ``window.head``. ``"shift"`` keeps the planes in logical order and
+    advances them each step by the per-row gather the ``"inputs"`` form uses
+    on its inputs; it needs no head for ordering, so ``window.head`` stays
+    in the page as ``window.spare`` (the page has the same bytes under both
+    layouts) and is never written: it holds zero.
+    """
+    selection = getattr(config, "experimental_encoder_window_layout", None)
+    if selection is None:
+        return "ring"
+    if encoder_window_state_name(config) != "projections":
+        raise ValueError(
+            "experimental_encoder_window_layout is not supported without "
+            "experimental_encoder_window_state 'projections'; got "
+            f"{selection!r}"
+        )
+    if selection not in ENCODER_WINDOW_LAYOUTS:
+        raise ValueError(
+            "experimental_encoder_window_layout is not supported with "
+            f"{selection!r}; it must be None (null), 'ring' or 'shift'"
+        )
+    return selection
+
+
 _INIT_VOCABULARY = frozenset(
     {"zeros", "blank_label", "admitted_prompt", "admitted_geometry"}
 )
@@ -345,7 +379,9 @@ def author_state_manifest(config: Any) -> dict[str, Any]:
       ``window.key`` and ``window.value`` (each ``[att_context_left,
       d_model]`` zeros, the attention cache dtype) and ``window.head``
       (``[1]`` int32 zeros) take ``window.channel``'s place, in that
-      order;
+      order; under :func:`encoder_window_layout_name` ``"shift"`` the third
+      entry is named ``window.spare`` (the page has the same bytes and the
+      entry is never written);
     - ``frontend.raw_tail`` ``[FRONTEND_CONSTANTS["raw_tail_capacity"]]``
       float32 zeros; ``frontend.mel_tail`` ``[n_mels, MEL_TAIL_CAPACITY]``
       float32 zeros;
@@ -384,6 +420,7 @@ def author_state_manifest(config: Any) -> dict[str, Any]:
     entries: list[dict[str, Any]] = []
     encoder_state = encoder_state_dtype_name(config)
     projections = encoder_window_state_name(config) == "projections"
+    shift = encoder_window_layout_name(config) == "shift"
     window_planes = ("key", "value") if projections else ("channel",)
     for i in range(config.n_layers):
         for plane in window_planes:
@@ -396,9 +433,13 @@ def author_state_manifest(config: Any) -> dict[str, Any]:
                 }
             )
         if projections:
+            # The ring's next slot; under the shift layout the same bytes
+            # are a spare, never written, so that the page's size does not
+            # depend on the layout.
             entries.append(
                 {
-                    "name": f"encoder.layers.{i}.window.head",
+                    "name": f"encoder.layers.{i}.window."
+                    + ("spare" if shift else "head"),
                     "shape": [1],
                     "dtype": "int32",
                     "init": "zeros",

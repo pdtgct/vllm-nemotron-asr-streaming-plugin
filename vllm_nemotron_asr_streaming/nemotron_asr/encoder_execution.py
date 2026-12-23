@@ -136,9 +136,17 @@ class EncoderCacheStorage(NamedTuple):
 
 
 #: Families the encoder only reads (staged in, never staged out) and only
-#: writes (staged out, never staged in); every other family is both.
+#: writes (staged out, never staged in); every other family is both. The
+#: ring layout's ``key`` and ``value`` planes are read only; the shift
+#: layout (no ``new_key`` scratch) advances them in place, so there they are
+#: both (:func:`_read_only_families`).
 _READ_ONLY_FAMILIES = frozenset({"key", "value"})
 _WRITE_ONLY_FAMILIES = frozenset({"new_key", "new_value", "count"})
+
+
+def _read_only_families(storage: EncoderCacheStorage) -> frozenset[str]:
+    """The families ``storage``'s encoder only reads."""
+    return _READ_ONLY_FAMILIES if storage.new_key else frozenset()
 _WINDOW_PLANE_FAMILIES = ("channel", "key", "value", "new_key", "new_value")
 
 
@@ -508,14 +516,16 @@ def _cache_storage_signature(
     )
 
 
-def _staged_families(direction: str | None) -> frozenset[str]:
+def _staged_families(
+    direction: str | None, storage: EncoderCacheStorage
+) -> frozenset[str]:
     """The families a stage ``"in"`` or ``"out"`` skips (``None``: none)."""
     if direction is None:
         return frozenset()
     if direction == "in":
         return _WRITE_ONLY_FAMILIES
     if direction == "out":
-        return _READ_ONLY_FAMILIES
+        return _read_only_families(storage)
     raise ValueError(f"unknown cache staging direction {direction!r}")
 
 
@@ -527,7 +537,7 @@ def _copy_cache_storage_(
     # Layouts are validated once, before any staging mutation. Graph-owned
     # storage remains fixed for the lifetime of the published domain.
     # ``direction`` skips the families that stage only the other way.
-    skipped = _staged_families(direction)
+    skipped = _staged_families(direction, source)
     for name, destination_family, source_family in zip(
         EncoderCacheStorage._fields, destination, source, strict=True
     ):
@@ -1960,8 +1970,9 @@ class ResolvedEncoderExecution:
         with phase("port.encode.replay"):
             self._call_graph_entry(entry, mode=mode)
         with phase("port.encode.stage_out"):
+            read_only = _read_only_families(graph_storage)
             for source, destination, name in copies:
-                if name not in _READ_ONLY_FAMILIES:
+                if name not in read_only:
                     destination[:live].copy_(source[:live])
             return entry.raw[:live].clone(), entry.conditioned[:live].clone()
 

@@ -1373,7 +1373,13 @@ class TransactionGraphBinding:
         part of the launched key, so a page-scatter launch on a layout cannot
         stand in for a slot-scatter launch on it."""
         launched: set[tuple[Any, ...]] = set()
-        slot_suffixes = (".window.key", ".window.value")
+        # The shift layout (no head pools) commits its planes whole, by the
+        # page scatter.
+        slot_suffixes = (
+            (".window.key", ".window.value")
+            if work.pool_kwargs.get("head_pools")
+            else ()
+        )
         components = tuple(
             (
                 pool,

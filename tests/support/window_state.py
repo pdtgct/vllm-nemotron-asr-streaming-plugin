@@ -39,6 +39,8 @@ from vllm_nemotron_asr_streaming.nemotron_asr.state_scatter import (
 )
 
 PROJECTIONS = "projections"
+#: The projected window's storage layouts (``experimental_encoder_window_layout``).
+LAYOUTS = ("ring", "shift")
 CAPACITY = 56
 SESSIONS = 9
 #: The session that is active at every step, appends F valid frames each
@@ -48,7 +50,9 @@ ANCHOR = 0
 
 @dataclass
 class Arm:
-    """One window form's pools and its step (see the module docstring)."""
+    """One window form's pools and its step (see the module docstring);
+    ``layout`` is the projected form's storage layout (``"ring"`` or
+    ``"shift"``: logical-order planes advanced in place, no head)."""
 
     form: str
     sessions: int
@@ -59,6 +63,7 @@ class Arm:
     dtype: torch.dtype
     device: torch.device = field(default_factory=lambda: torch.device("cpu"))
     pools: dict = field(default_factory=dict)
+    layout: str = "ring"
 
     def __post_init__(self) -> None:
         blocks, L = self.sessions + 1, self.layers
@@ -78,7 +83,8 @@ class Arm:
         else:
             self.pools["key"] = zeros(self.capacity, self.d)
             self.pools["value"] = zeros(self.capacity, self.d)
-            self.pools["head"] = zeros(1, dtype=torch.int32)
+            if self.layout == "ring":
+                self.pools["head"] = zeros(1, dtype=torch.int32)
 
     def stale(self, page: int, seed: int) -> None:
         """Fill one page of every pool with garbage (a retired session)."""
@@ -117,6 +123,13 @@ class Arm:
         if self.form == "inputs":
             caches = _GatheredCaches._from_tensors(
                 channel=tuple(pool[g] for pool in p["channel"]), **tensors
+            )
+        elif self.layout == "shift":
+            caches = _GatheredCaches._from_tensors(
+                channel=(),
+                key=tuple(pool[g] for pool in p["key"]),
+                value=tuple(pool[g] for pool in p["value"]),
+                **tensors,
             )
         else:
             head0 = p["head"][0][g].reshape(-1)
@@ -158,6 +171,10 @@ class Arm:
         if self.form == "inputs":
             for pool, plane in zip(p["channel"], storage.channel, strict=True):
                 self._page(pool, plane, pages, status)
+        elif self.layout == "shift":
+            for name in ("key", "value"):
+                for pool, plane in zip(p[name], getattr(storage, name), strict=True):
+                    self._page(pool, plane, pages, status)
         else:
             stored = int(storage.new_key[0].shape[1])
             # As the transaction: the count is at most the stored frames.
@@ -292,11 +309,19 @@ def make_encoder(fp16: bool, bi: bool, device=None):
     return encoder
 
 
-def o1_runs(frames: int, *, fp16: bool, bi: bool, device=None, regrouped=(8, 1, 3)):
-    """``"inputs"`` and ``"projections"`` over one schedule, regrouped into
-    batches of ``regrouped``; returns the outputs of both, the schedule, the
-    batch sizes of the projections run and a thunk of ``"inputs"`` regrouped
-    differently."""
+def o1_runs(
+    frames: int,
+    *,
+    fp16: bool,
+    bi: bool,
+    device=None,
+    regrouped=(8, 1, 3),
+    layout: str = "ring",
+):
+    """``"inputs"`` and ``"projections"`` (in ``layout``) over one schedule,
+    regrouped into batches of ``regrouped``; returns the outputs of both, the
+    schedule, the batch sizes of the projections run and a thunk of ``"inputs"``
+    regrouped differently."""
     device = torch.device("cpu" if device is None else device)
     dtype = torch.float16 if fp16 else torch.float32
     kwargs = (
@@ -314,7 +339,9 @@ def o1_runs(frames: int, *, fp16: bool, bi: bool, device=None, regrouped=(8, 1, 
         return cache[key]
 
     def arm(form):
-        built = Arm(form, SESSIONS, 2, 64, CAPACITY, 9, dtype, device)
+        built = Arm(
+            form, SESSIONS, 2, 64, CAPACITY, 9, dtype, device, layout=layout
+        )
         # Reused pages: every session's page starts with a retired
         # session's garbage, which fresh rows never read.
         for session in range(SESSIONS):

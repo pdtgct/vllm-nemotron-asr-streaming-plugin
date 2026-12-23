@@ -826,6 +826,13 @@ def _stream_attention(
     ``new_key_out`` and ``new_value_out`` for the transaction's slot
     scatter; there is no shift gather, and ``new_key_out`` is returned in
     place of the advanced cache.
+
+    Shift layout (``experimental_encoder_window_layout`` ``"shift"``):
+    ``new_key_out`` and ``new_value_out`` are ``None`` and ``cache_indices``
+    is given; the new projections are appended to the staged planes and each
+    plane is advanced by the same per-row gather the inputs form applies to
+    its inputs, written into the staged plane itself (``cache_out`` is not
+    used), which the transaction commits whole.
     """
     attn = layer.self_attn
     batch, new_frames, _ = x.shape
@@ -834,7 +841,8 @@ def _stream_attention(
     projected = staged_key is not None
     if projected:
         assert staged_value is not None
-        assert new_key_out is not None and new_value_out is not None
+        assert (new_key_out is None) == (new_value_out is None)
+        assert (new_key_out is None) == (cache_indices is not None)
         capacity = staged_key.shape[1]
         t2 = capacity + new_frames
         # The new frames' projections, computed once; the stored ones are
@@ -919,7 +927,18 @@ def _stream_attention(
         weights = _softmax(attn, scores).masked_fill(mask, 0.0)
         out = invariant_matmul(attn, weights, v)
     out = out.transpose(1, 2).reshape(batch, new_frames, attn.h * attn.d_k)
+    if projected and new_key_out is None:
+        # The shift layout: slot j of each new plane is [staged | new][j +
+        # n_b], as the inputs form's advance; the sources are fresh
+        # concatenations, so writing the planes in place cannot alias a read
+        # (every read of the staged planes, ``k`` and ``v``, precedes it).
+        assert new_value_out is None and cache_indices is not None
+        for staged, projection in ((staged_key, k_new), (staged_value, v_new)):
+            source = torch.cat([staged, projection.to(staged.dtype)], dim=1)
+            _gather_into(source, 1, cache_indices, staged)
+        return invariant_linear(attn.linear_out, out), staged_key
     if projected:
+        assert new_key_out is not None and new_value_out is not None
         # The commit stores frames 0..n_b-1 of each row (n_b <= F); the
         # write-cast happens in the copy (same rounding as ``.to``).
         stored = new_key_out.shape[1]
@@ -1083,15 +1102,22 @@ def stream_step(
     # planes and ``new_key``/``new_value`` scratch in place of ``channel``.
     staged_keys = getattr(caches, "key", None)
     projected = staged_keys is not None
+    # The shift layout (``experimental_encoder_window_layout``): the staged
+    # planes are advanced in place, with no scratch and no count.
+    shift = projected and getattr(caches, "new_key", None) is None
     cache_len = (staged_keys if projected else caches.channel).shape[2]
+    # Under the projected window the count of valid frames is clamped to the
+    # frames the step carries, device side, for the head, the valid length
+    # and (shift) the gather alike (I1).
+    advance = out_lengths.clamp(min=0, max=out_width) if projected else out_lengths
     # All layers share the same logical lengths and cache geometry. Build
     # their read-only masks and gather indices once for this transition.
     mask = _stream_attention_mask(caches.valid, new_valid, cache_len)
     sdpa = StreamSDPAMask(mask, dtype=x.dtype) if sdpa_attention else None
     attn_indices = (
         None
-        if projected
-        else _stream_cache_indices(out_lengths, cache_len)
+        if projected and not shift
+        else _stream_cache_indices(advance, cache_len)
         .unsqueeze(-1)
         .expand(b, cache_len, x.shape[2])
     )
@@ -1138,8 +1164,9 @@ def stream_step(
                 sdpa=sdpa,
                 staged_key=caches.key[idx],
                 staged_value=caches.value[idx],
-                new_key_out=caches.new_key[idx],
-                new_value_out=caches.new_value[idx],
+                new_key_out=None if shift else caches.new_key[idx],
+                new_value_out=None if shift else caches.new_value[idx],
+                cache_indices=attn_indices,
             )
         else:
             channel = caches.channel[idx]
@@ -1173,7 +1200,7 @@ def stream_step(
         y = _norm(layer.norm_feed_forward2, residual)
         residual = residual + 0.5 * layer.feed_forward2(y)
         x = _norm(layer.norm_out, residual)
-    if projected:
+    if projected and not shift:
         # Each row's count of new valid frames, exported with the outputs:
         # the transaction's slot scatter stores that many frames and
         # advances the ring head by it (``(head' - head) mod C`` cannot
@@ -1183,10 +1210,7 @@ def stream_step(
         # the head advances by it, and ``valid`` advances by the same
         # clamped count, so a count above the output width cannot make the
         # two disagree (I1).
-        advance = out_lengths.clamp(min=0, max=out_width)
         caches.count.copy_(advance)
-    else:
-        advance = out_lengths
     caches.valid = torch.clamp(
         caches.valid + advance.to(caches.valid.dtype),
         max=caches.left_context,

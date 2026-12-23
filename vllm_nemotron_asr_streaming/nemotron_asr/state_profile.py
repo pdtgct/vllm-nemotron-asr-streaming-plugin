@@ -209,7 +209,10 @@ class NemotronStatePools:
     The window families follow ``experimental_encoder_window_state``:
     ``channel`` holds one pool per layer under ``"inputs"`` and none under
     ``"projections"``, where ``key``, ``value`` and ``head`` hold one pool
-    per layer instead (each empty under ``"inputs"``).
+    per layer instead (each empty under ``"inputs"``). Under
+    ``experimental_encoder_window_layout`` ``"shift"`` the page names its
+    head entry ``window.spare``, and ``head`` is empty: the key and value
+    pools are planes in logical order, committed by the page scatter.
     """
 
     channel: tuple[torch.Tensor, ...]
@@ -268,11 +271,12 @@ def project_nemotron_state_pools(
     channels = family("channel")
     keys, values, heads = family("key"), family("value"), family("head")
     if not (bool(channels) ^ bool(keys)) or not (
-        len(keys) == len(values) == len(heads)
+        len(keys) == len(values) and len(heads) in (0, len(keys))
     ):
         raise ValueError(
             "the state views hold neither one window.channel family nor one "
-            "window.key, window.value and window.head family"
+            "window.key and window.value family (with a window.head family "
+            "for the ring layout)"
         )
     convolutions = tuple(
         views[f"encoder.layers.{index}.conv.time"] for index in range(n_layers)

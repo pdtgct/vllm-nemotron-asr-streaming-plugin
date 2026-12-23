@@ -268,6 +268,11 @@ class SessionStateBatch:
       the encoder writes;
       ``head``: one ``(B,)`` int32 tensor, the rows' pre-step ring head
       (layer 0's, shared by every layer).
+
+    Shift layout (``experimental_encoder_window_layout`` ``"shift"``):
+    ``key`` / ``value`` are the logical-order planes the encoder advances in
+    place, as it does ``channel``; ``new_key``, ``new_value``, ``count`` and
+    ``head`` are ``None``.
     """
 
     raw_tail: torch.Tensor
@@ -1295,13 +1300,16 @@ class _GatheredCaches:
         self.key = self.value = self.new_key = self.new_value = None
         self.count: torch.Tensor | None = None
         if projected:
-            assert state.value is not None and state.count is not None
-            assert state.new_key is not None and state.new_value is not None
+            assert state.value is not None
             self.key = _StackedRows(state.key)
             self.value = _StackedRows(state.value)
-            self.new_key = _StackedRows(state.new_key)
-            self.new_value = _StackedRows(state.new_value)
-            self.count = state.count
+            if state.new_key is not None:
+                # The ring layout; under the shift layout the planes are
+                # advanced in place and there is no scratch or count.
+                assert state.new_value is not None and state.count is not None
+                self.new_key = _StackedRows(state.new_key)
+                self.new_value = _StackedRows(state.new_value)
+                self.count = state.count
 
     @classmethod
     def _from_tensors(
@@ -1325,9 +1333,9 @@ class _GatheredCaches:
         adapter.left_context = int(left_context)
         adapter.key = _StackedRows(list(key)) if projected else None
         adapter.value = _StackedRows(list(value)) if projected else None
-        adapter.new_key = _StackedRows(list(new_key)) if projected else None
-        adapter.new_value = _StackedRows(list(new_value)) if projected else None
-        adapter.count = count[0] if projected else None
+        adapter.new_key = _StackedRows(list(new_key)) if new_key else None
+        adapter.new_value = _StackedRows(list(new_value)) if new_key else None
+        adapter.count = count[0] if count else None
         return adapter
 
     @classmethod
@@ -1366,8 +1374,17 @@ class _GatheredCaches:
                 time=self.time.tensors,
                 valid=tuple(self._window_valid),
             )
-        assert self.value is not None and self.count is not None
-        assert self.new_key is not None and self.new_value is not None
+        assert self.value is not None
+        if self.new_key is None:
+            # The shift layout: the planes the encoder advances in place.
+            return EncoderCacheStorage(
+                channel=(),
+                time=self.time.tensors,
+                valid=tuple(self._window_valid),
+                key=self.key.tensors,
+                value=self.value.tensors,
+            )
+        assert self.count is not None and self.new_value is not None
         return EncoderCacheStorage(
             channel=(),
             time=self.time.tensors,
@@ -2486,8 +2503,13 @@ def tagged_resident_pool_sequence(
     """:func:`resident_pool_sequence` with each pool's scatter kind:
     :data:`SLOT_SCATTER` for the projected window's key and value pools
     (``experimental_encoder_window_state`` ``"projections"``), whose commit
-    is the slot scatter, and :data:`PAGE_SCATTER` for every other pool."""
-    slot = {id(pool) for pool in (*key_pools, *value_pools)}
+    is the slot scatter, and :data:`PAGE_SCATTER` for every other pool,
+    including the key and value pools of the shift layout (no head pools:
+    ``experimental_encoder_window_layout`` ``"shift"``), whose planes are in
+    logical order and are committed whole."""
+    slot = (
+        {id(pool) for pool in (*key_pools, *value_pools)} if head_pools else set()
+    )
     return tuple(
         (pool, SLOT_SCATTER if id(pool) in slot else PAGE_SCATTER)
         for pool in resident_pool_sequence(
@@ -3036,7 +3058,10 @@ def prepare_model_rows(
         == layer_count
     ) or (
         projected
-        and not len(resident.key) == len(resident.value) == len(resident.head)
+        and not (
+            len(resident.key) == len(resident.value)
+            and len(resident.head) in (0, len(resident.key))
+        )
     ):
         raise ValueError("encoder state pool counts disagree with model layers")
     if (
@@ -3382,7 +3407,15 @@ def model_rows_body(
         incoming = status.index_select(0, rows_dev)
         window_valid = [pool.index_select(0, gather_bucket) for pool in len_pools]
         projected_window: dict[str, Any] = {}
-        if key_pools:
+        if key_pools and not head_pools:
+            # The shift layout: the planes are in logical order on the page
+            # (a fresh row gathers the null page: zeros) and no permutation
+            # or scratch is needed.
+            projected_window = dict(
+                key=[pool.index_select(0, gather_bucket) for pool in key_pools],
+                value=[pool.index_select(0, gather_bucket) for pool in value_pools],
+            )
+        elif key_pools:
             # The projected window: layer 0's pre-step head and valid count
             # index every layer's ring (one advance for all layers).
             rows_b = int(rows_dev.shape[0])
@@ -3580,7 +3613,12 @@ def model_rows_body(
             (c_pool, st.c),
         ]
         pairs += list(zip(channel_pools, st.channel, strict=True))
-        if st.key is not None:
+        if st.key is not None and st.new_key is None:
+            # The shift layout: the advanced planes, committed whole.
+            assert st.value is not None
+            pairs += list(zip(key_pools, st.key, strict=True))
+            pairs += list(zip(value_pools, st.value, strict=True))
+        elif st.key is not None:
             assert st.value is not None and st.count is not None
             assert st.new_key is not None and st.new_value is not None
             assert st.head is not None

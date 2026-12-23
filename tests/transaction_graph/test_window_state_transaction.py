@@ -11,6 +11,11 @@ through the transaction graph's cell body (``TransactionGraphBinding.
 _run_cell``, which issues the same descriptors through
 ``execute_body_scatters``), and compare:
 
+Both storage layouts run every case (``experimental_encoder_window_layout``
+``"ring"`` and ``"shift"``; the shift layout keeps the planes in logical
+order, advances them by the inputs form's per-row gather and commits them whole
+by the page scatter, with no head and no slot scatter).
+
 * statuses, labels and counts with the ``"inputs"`` form's, step by step;
 * every page after the step, plane by plane: a failed or rejected row keeps
   its slots, head and valid count bit for bit; a clean row's logical window
@@ -36,16 +41,26 @@ CC = ("chunk", False)
 CF = ("chunk", True)
 OC = ("other", False)
 LOOKAHEAD = 3
+LAYOUTS = ("ring", "shift")
 PROJECTIONS = {"experimental_encoder_window_state": "projections"}
 
 
+def layout_overrides(layout: str) -> dict:
+    return {**PROJECTIONS, "experimental_encoder_window_layout": layout}
+
+
+@pytest.fixture(scope="module", params=LAYOUTS)
+def layout(request):
+    return request.param
+
+
 @pytest.fixture(scope="module")
-def forms(tmp_path_factory):
+def forms(tmp_path_factory, layout):
     root = tmp_path_factory.mktemp("window-forms")
     return {
         "inputs": tx.build_env(root / "inputs", LOOKAHEAD),
         "projections": tx.build_env(
-            root / "projections", LOOKAHEAD, overrides=PROJECTIONS
+            root / "projections", LOOKAHEAD, overrides=layout_overrides(layout)
         ),
     }
 
@@ -80,8 +95,17 @@ def _view(pools, name, layer, block):
     return pools.tensors[name][layer][block]
 
 
+def _shift(pools) -> bool:
+    """Whether ``pools`` hold the shift layout (planes, no head pools)."""
+    return not pools.tensors["head_pools"]
+
+
 def _logical(pools, layer, block):
     """Layer ``layer``'s key and value planes of ``block`` in logical order."""
+    if _shift(pools):
+        return tuple(
+            pools.tensors[name][layer][block] for name in ("key_pools", "value_pools")
+        )
     head = _view(pools, "head_pools", layer, block).reshape(1)
     valid = _view(pools, "len_pools", layer, block).reshape(1)
     key_pool = pools.tensors["key_pools"][layer]
@@ -101,7 +125,10 @@ def _same(a, b):
 def _check_page(before, after, block, *, failed, fresh, label):
     layers = len(before.tensors["key_pools"])
     capacity = int(before.tensors["key_pools"][0].shape[1])
-    names = ("key_pools", "value_pools", "head_pools", "len_pools")
+    shift = _shift(before)
+    names = ("key_pools", "value_pools", "len_pools") + (
+        () if shift else ("head_pools",)
+    )
     if failed:
         # A failed or rejected row stores nothing: planes, head and valid
         # count are bit-identical, every layer.
@@ -111,10 +138,20 @@ def _check_page(before, after, block, *, failed, fresh, label):
                     _view(before, name, layer, block), _view(after, name, layer, block)
                 ), (label, name, layer)
         return None
-    heads = {int(_view(after, "head_pools", layer, block)) for layer in range(layers)}
-    assert len(heads) == 1, (label, heads)
-    old_head = 0 if fresh else int(_view(before, "head_pools", 0, block))
-    new_frames = (heads.pop() - old_head) % capacity
+    if shift:
+        # No head: the frames the step stored are the valid count's growth
+        # (the window never saturates in these fixtures).
+        old_head = 0
+        old = 0 if fresh else int(_view(before, "len_pools", 0, block))
+        new_frames = int(_view(after, "len_pools", 0, block)) - old
+        assert 0 <= new_frames and old + new_frames < capacity, (label, new_frames)
+    else:
+        heads = {
+            int(_view(after, "head_pools", layer, block)) for layer in range(layers)
+        }
+        assert len(heads) == 1, (label, heads)
+        old_head = 0 if fresh else int(_view(before, "head_pools", 0, block))
+        new_frames = (heads.pop() - old_head) % capacity
     for layer in range(layers):
         old_valid = 0 if fresh else int(_view(before, "len_pools", layer, block))
         assert int(_view(after, "len_pools", layer, block)) == min(
@@ -132,7 +169,7 @@ def _check_page(before, after, block, *, failed, fresh, label):
         assert _same(new_value[:keep], old_value[new_frames:]), (label, "value", layer)
         written = {(old_head + j) % capacity for j in range(new_frames)}
         for name in ("key_pools", "value_pools"):
-            for slot in range(capacity):
+            for slot in range(0 if shift else capacity):
                 if slot not in written:
                     assert _same(
                         before.tensors[name][layer][block, slot],
@@ -183,10 +220,12 @@ def _compare_forms(step_of, forms, spied=None, **overrides):
 
 
 def _expect_descriptors(spied, env):
-    """The body described one slot scatter per layer and plane."""
+    """The ring body described one slot scatter per layer and plane; the shift
+    body described none (its planes are page scatters)."""
     layers = len(env.template.tensors["key_pools"])
     assert spied["bodies"], "model_rows_body did not run"
-    assert all(len(body.slot_scatters) == 2 * layers for body in spied["bodies"][-1:])
+    expected = 0 if _shift(env.template) else 2 * layers
+    assert all(len(body.slot_scatters) == expected for body in spied["bodies"][-1:])
     assert spied["commits"] >= 1
 
 
@@ -259,8 +298,14 @@ def test_a_late_device_failure_keeps_its_page(forms, spied):
     assert got.status.tolist() == [advance.ROW_STATUS_BOOK_INVARIANT, 0, 0]
     # The failed row's descriptor carried frames: the predicate alone kept them.
     body = spied["bodies"][-1]
-    assert int(body.slot_scatters[0].count[0]) > 0
-    assert int(body.slot_scatters[0].row_status[0]) != 0
+    if body.slot_scatters:
+        assert int(body.slot_scatters[0].count[0]) > 0
+        assert int(body.slot_scatters[0].row_status[0]) != 0
+    else:
+        # The shift layout: the advanced plane is a page scatter.
+        capacity = int(forms["projections"].template.tensors["key_pools"][0].shape[1])
+        planes = [op for op in body.scatters if op.pool.shape[1] == capacity]
+        assert planes and all(int(op.row_status[0]) != 0 for op in planes)
     _check_step(step, got)
 
 
@@ -279,7 +324,8 @@ def test_a_fresh_row_on_a_reused_page_never_reads_its_stale_planes(forms, spied)
     key, _ = _logical(got.pools, 0, 1)
     assert not key[: key.shape[0] - frames[0]].any()
     # Block 1's head and valid count restart from zero.
-    assert int(_view(got.pools, "head_pools", 0, 1)) == frames[0]
+    if not _shift(got.pools):
+        assert int(_view(got.pools, "head_pools", 0, 1)) == frames[0]
     assert int(_view(got.pools, "len_pools", 0, 1)) == frames[0]
 
 
@@ -293,7 +339,9 @@ def test_a_row_without_a_new_frame_keeps_its_planes_and_head(forms, spied):
     frames = _check_step(step, got, expect_empty=(0,))
     assert frames[0] == 0 and frames[1] > 0
     for layer in range(len(got.pools.tensors["key_pools"])):
-        for name in ("key_pools", "value_pools", "head_pools"):
+        for name in ("key_pools", "value_pools") + (
+            () if _shift(got.pools) else ("head_pools",)
+        ):
             assert _same(
                 _view(step.pools, name, layer, 1), _view(got.pools, name, layer, 1)
             ), (name, layer)
@@ -359,34 +407,34 @@ def test_an_endpoint_firing_keeps_the_ring_state_of_its_stream(
 
 def test_o4_the_memory_profile_counts_both_staged_planes(forms, monkeypatch):
     """The profile runs the real transaction over pools of the selected
-    page, so what it stages is what the transaction allocates: per bucket,
-    each layer's gathered key and value planes (rows, C, d) and its scratch
-    for the step's new frames (rows, F, d), both planes of both. The profiled
-    figure, summed over the planes the run allocated, is checked against the
-    bytes those shapes give, and against twice the inputs form's one
-    gathered plane per layer."""
+    page, so what it stages is what the transaction allocates. The staged
+    bytes are read from the gathered state of each form's run: the inputs
+    form's one plane per layer, the projected form's key and value planes
+    per layer (each the size of the inputs plane), and, in the ring layout
+    only, the scratch for the step's new frames (rows, F, d) of both planes.
+    Nothing is compared with a constant."""
     from vllm_nemotron_asr_streaming.nemotron_asr import profile_execution as pe
 
-    staged: dict[str, list[int]] = {}
+    staged: dict[str, dict[str, int]] = {}
     for form, env in forms.items():
-        gathered: list[torch.Tensor] = []
-        bodies: list[object] = []
-        real_gather = advance._gather_window_plane
-        real_body = advance.model_rows_body
+        recorded: list[dict[str, int]] = []
+        real_class = advance._GatheredCaches
 
-        def gather(*args, __real=real_gather, __out=gathered, **kwargs):
-            plane = __real(*args, **kwargs)
-            __out.append(plane)
-            return plane
-
-        def body(*args, __real=real_body, __out=bodies, **kwargs):
-            result = __real(*args, **kwargs)
-            __out.append(result)
-            return result
+        class Recording(real_class):
+            def __init__(self, state, log_=recorded):
+                super().__init__(state)
+                log_.append(
+                    {
+                        name: sum(
+                            t.numel() * t.element_size()
+                            for t in (getattr(state, name, None) or ())
+                        )
+                        for name in ("channel", "key", "value", "new_key", "new_value")
+                    }
+                )
 
         with monkeypatch.context() as patch:
-            patch.setattr(advance, "_gather_window_plane", gather)
-            patch.setattr(advance, "model_rows_body", body)
+            patch.setattr(advance, "_GatheredCaches", Recording)
             rows = 3
             # The profile's transaction (``run_persistent_state_profile``'s
             # ``invoke``) over its own ephemeral pools; the model's encoder
@@ -398,7 +446,7 @@ def test_o4_the_memory_profile_counts_both_staged_planes(forms, monkeypatch):
                 device=torch.device("cpu"),
                 geometry_id=env.geometry,
             )
-            advance.advance_model_rows(
+            body = advance.advance_model_rows(
                 model.core,
                 invocation.input_ids,
                 invocation.inputs_embeds,
@@ -416,33 +464,43 @@ def test_o4_the_memory_profile_counts_both_staged_planes(forms, monkeypatch):
                 graph_covers_decode=False,
                 staging=None,
             )
-        layers = len(env.template.tensors["time_pools"])
+        assert recorded, "the profile gathered no state"
+        staged[form] = recorded[-1]
         if form == "inputs":
-            staged[form] = [rows * 56 * 1024 * 4 * layers]
-            assert not gathered and not bodies[-1].slot_scatters
+            assert staged[form]["channel"] > 0 and not body.slot_scatters
             continue
-        assert gathered, "the profile staged no projected plane"
-        capacity, width = (int(n) for n in gathered[0].shape[1:])
-        assert len(gathered) == 2 * layers, len(gathered)
-        gathered_bytes = sum(p.numel() * p.element_size() for p in gathered)
-        assert gathered_bytes == 2 * layers * rows * capacity * width * 4
-        scratch = [op.scratch for op in bodies[-1].slot_scatters]
-        assert len(scratch) == 2 * layers
-        scratch_bytes = sum(t.numel() * t.element_size() for t in scratch)
-        frames = int(scratch[0].shape[1])
-        assert scratch_bytes == 2 * layers * rows * frames * width * 4
-        staged[form] = [gathered_bytes, scratch_bytes]
-    # Both planes: the projected gather is twice the inputs form's.
-    assert staged["projections"][0] == 2 * staged["inputs"][0]
+        projected = staged[form]
+        assert projected["channel"] == 0
+        assert projected["key"] == projected["value"] > 0
+        if not invocation.pools.head:
+            # No scratch, no slot scatter: the planes are advanced in place.
+            assert projected["new_key"] == projected["new_value"] == 0
+            assert not body.slot_scatters
+        else:
+            layers = len(env.template.tensors["time_pools"])
+            scratch = [op.scratch for op in body.slot_scatters]
+            assert len(scratch) == 2 * layers
+            assert projected["new_key"] + projected["new_value"] == sum(
+                t.numel() * t.element_size() for t in scratch
+            )
+    # Both planes, either layout: the projected gather is twice the inputs form's.
+    assert staged["projections"]["key"] + staged["projections"]["value"] == (
+        2 * staged["inputs"]["channel"]
+    )
 
 
 # ---------------------------------------------------------------------------
 # The transaction graph's commit (the cell body)
 
 
-@pytest.fixture
-def covered(on_cpu, monkeypatch):
-    run = on_cpu(n=4, max_num_seqs=4, right_context=LOOKAHEAD, overrides=PROJECTIONS)
+@pytest.fixture(params=LAYOUTS)
+def covered(on_cpu, monkeypatch, request):
+    run = on_cpu(
+        n=4,
+        max_num_seqs=4,
+        right_context=LOOKAHEAD,
+        overrides=layout_overrides(request.param),
+    )
     return eager.build_covered(monkeypatch, run, lookahead=LOOKAHEAD)
 
 
