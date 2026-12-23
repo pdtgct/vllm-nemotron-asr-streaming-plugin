@@ -36,12 +36,15 @@ def state_spec(layout: StateLayout, *, block_size: int) -> MambaSpec:
     """The ``MambaSpec`` of ``layout``: its states in manifest order, state
     alignment 1 (the manifest publishes its padding explicitly), of the
     persistent-state Mamba type."""
+    # Later cores have no ``state_alignment`` and pack a MambaSpec with none.
+    fields = MambaSpec.__dataclass_fields__
+    alignment = {"state_alignment": 1} if "state_alignment" in fields else {}
     return MambaSpec(
         shapes=layout.shapes,
         dtypes=layout.dtypes,
-        state_alignment=1,
         block_size=block_size,
         mamba_type=MambaAttentionBackendEnum.PERSISTENT_STATE,
+        **alignment,
     )
 
 
