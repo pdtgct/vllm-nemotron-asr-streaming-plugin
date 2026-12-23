@@ -1181,6 +1181,64 @@ cells twice when core's graph-memory estimate runs, in addition to the segment g
 captures, and once otherwise; on the state-pool build the tier 5
 servers were ready 179 to 221 s after launch. If startup exceeds the timeout, raise it.
 
+### Host CPU clocks
+
+The API server's main thread and the engine's Python threads are each busy for only part of a
+160 ms chunk period. Under a demand-driven cpufreq governor such as `schedutil`, a CPU that runs
+a thread in short bursts can stay at a low clock, and the thread then takes longer for the same
+work. On the measured hosts (below) this raised final latency at 64 and 128 streams. Hold the
+clocks with the host's own mechanism, set by the operator for the whole server:
+
+1. **The `performance` governor**, where the operator controls the host. With it, cpufreq selects
+   the highest frequency within `scaling_max_freq` on each policy
+   ([cpufreq](https://www.kernel.org/doc/html/latest/admin-guide/pm/cpufreq.html)). Set it on
+   the CPUs that the API server and the engine run on, for example
+   `cpupower frequency-set -g performance`, or write `performance` to each policy's
+   `scaling_governor` in sysfs. Check it with
+   `cat /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor`.
+2. **A utilization clamp minimum on the server's cgroup**, where the host keeps `schedutil`. Write
+   a percentage to `cpu.uclamp.min` of the cgroup v2 group that holds the vLLM server's processes,
+   for example `echo 100 > <group>/cpu.uclamp.min` (`max` is also accepted). The value applies
+   to every process in the group, including processes started later, and a task inherits it when its own minimum
+   is lower ([cgroup v2](https://www.kernel.org/doc/html/latest/admin-guide/cgroup-v2.html#cpu-interface-files),
+   [utilization clamping](https://www.kernel.org/doc/html/latest/scheduler/sched-util-clamp.html#cgroup-interface)).
+   A utilization clamp changes the frequency only under the `schedutil` governor. It needs a kernel
+   with utilization clamping for task groups, a non-root group with the `cpu` controller enabled, and a
+   `kernel.sched_util_clamp_min` sysctl that is not below the requested value. Read the
+   file back to confirm it, and read `scaling_cur_freq` under load to confirm that the clock rose.
+
+Neither mechanism is set by the plugin or by vLLM. Both raise the host's power draw while the
+server is idle. Apply them only to the server's CPUs or cgroup, not to the whole host.
+
+**Where the operator cannot control the clocks**, as on a rented container without access to the
+governor or the cgroup, run the mp executor (`--distributed-executor-backend mp`) and pin every
+thread of the EngineCore process to one CPU on the GPU's NUMA node (`taskset -a -pc <cpu>
+<EngineCore pid>`). Under mp the worker's main thread was busy most of the time and ran at
+3,178 to 3,381 MHz without a floor in the clock round. This leaves the API server's thread at its demand-driven
+clock, which the measurements below show still costs latency.
+
+What the measurements show, and their limits:
+
+- G160 clock round (`pdtgct/nemotron-omni-port` `experiments/2026-12-24-g160-clock-a40/`, PR 257),
+  2026-12-23. One A40 pod on an Intel Xeon Gold 6342 host with `schedutil` and `intel_cpufreq`.
+  One API server, the Riva gRPC frontend and NVIDIA's C++ streaming client, with FP16 encoder
+  compute and state. It measured p50 of the client's per-chunk latency, mean of two servers:
+  - With the mp executor and the pin, a floor on the API server's threads lowered p50 from 90.1
+    to 52.7 ms at 64 streams and from 98.1 to 81.6 ms at 128.
+  - In-process and unpinned, floors on both the API server's and the engine's threads lowered it
+    from 109.5 to 50.5 ms and from 132.6 to 83.9 ms. With both floors on, mp against in-process
+    showed no change beyond the round's bound at 64 and 128 streams.
+  - Accuracy was unchanged.
+- The round set the floor per thread with `sched_setattr`. The governor and the cgroup file
+  recommended above were not measured. Both request the same top frequency, but the measured
+  numbers come from the per-thread floor.
+- The pin and an API server floor also met the hill-climb gate at 256 sessions on the realtime
+  WebSocket route (HC-60, HC-61 and HC-63 in `pdtgct/vllm-omni-notes`
+  `docs/topics/hill-climb-findings.md`). Each of those results is from one pod type.
+- A requested floor does not guarantee the achieved clock. Thermal and power limits still apply,
+  and hyperthread siblings share a core's clock. Other hosts, other CPU vendors, `intel_pstate` in
+  active mode and virtual machines whose host sets the clock are not measured.
+
 ## Troubleshooting
 
 The plugin collects configuration refusals and raises them together as one `ValueError`, so one
