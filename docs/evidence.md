@@ -1425,10 +1425,18 @@ which v0.2.0rc2 does not support, with earlier plugin revisions; they are histor
 - Served latency with repeats on more than one server per configuration.
 - Projected-window GPU runs (round R1 of the projected-window design): the registration GPU file
   `tests/registration/test_encoder_window_state_gpu.py` runs in its own process, and the
-  transaction-graph GPU file in another, because vLLM's batch-invariant install is
-  process-sticky. Any skip in that lane counts as an R1 failure, not a pass: the file's mode-off
-  guard (`test_encoder_window_state_gpu.py`, the check of vLLM's batch-invariant mode before
-  the mode-off lanes) skips instead of failing when the mode is already installed in the process.
+  transaction-graph GPU file `tests/transaction_graph/test_window_state_gpu.py` in another,
+  because vLLM's batch-invariant install is process-sticky. Any skip in either file counts as an
+  R1 failure, not a pass. The skip sites are: `test_window_state_gpu.py:529-532` (the compiled O1b
+  test skips when batch-invariant mode cannot be installed or is not enabled), `:114` (the
+  no-compile-inside-capture check skips when Triton does not expose its compile cache), and the
+  registration file's guard at `:108-114` (the mode-off lanes skip when the mode is already
+  installed in the process).
+  The sustained zero-count test
+  (`test_compiled_zero_count_rows_keep_their_saturated_pages_over_replays`) has two caveats. Its
+  route is crafted: serving yields one zero-count row per page, so the test restores each row's
+  non-encoder state after every replay. And each replay repeats the identical zero-count input,
+  which is what a long run of zero-count steps looks like.
 
 ## Historical entries
 

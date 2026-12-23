@@ -35,6 +35,7 @@ from support import txg_gpu as g
 from support import txg_transaction as tx
 
 from vllm_nemotron_asr_streaming.nemotron_asr import state_scatter
+from vllm_nemotron_asr_streaming.nemotron_asr.frontend import CTR_FINALIZED
 
 pytestmark = [pytest.mark.gpu, pytest.mark.engine]
 
@@ -717,7 +718,12 @@ def test_compiled_zero_count_rows_keep_their_saturated_pages_over_replays(
     state (frontend counters and tails, decoder state, books: ``RESTORED_POOLS``)
     back to its saturated value after each replay, as it was before the
     empty tail, so the same stream can be driven again; the encoder's state is
-    never touched by the test."""
+    never touched by the test. Before each restore the test asserts the row's
+    finalized counter is 1, which shows the replay accepted the empty final tail.
+
+    Two caveats. The route is crafted: serving yields one such row per page.
+    And each replay repeats the identical zero-count input, which is what a
+    long run of zero-count steps looks like."""
     run = _build_run(on_cuda, arm, lookahead, layout_overrides(layout))
     env = run.env
     capacity = int(env.config.att_context_left)
@@ -775,6 +781,14 @@ def test_compiled_zero_count_rows_keep_their_saturated_pages_over_replays(
                         layer,
                         "a zero-count row changed its saturated page",
                     )
+            # The empty final tail was accepted at this replay: the row is
+            # finalized (the frontend sets it only for a clean row).
+            counters = pools.tensors["frontend_counter_pool"][block]
+            assert int(counters[CTR_FINALIZED]) == 1, (
+                index,
+                name,
+                "the replay did not accept the empty final tail",
+            )
             for pool, value in kept[name].items():
                 pools.tensors[pool][block].copy_(value)
         for pool, tensor in pools.flat():
