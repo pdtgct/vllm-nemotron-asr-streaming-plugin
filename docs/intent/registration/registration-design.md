@@ -703,10 +703,13 @@ seconds, Dynamo's compile times, the Inductor and AOT-autograd cache hits and mi
 generated kernel count and Inductor's compile threads (a reading this torch lacks logs as
 unavailable). Each
 captured graph is checked at startup, bit for bit, against the compiled frame it captures at the
-same size. Batch-invariant mode adds selective decomposition, which keeps eager pointwise
+same size. The check's inputs stay within a fixed range at every row count, so that they do not
+overflow the FP16 encoder, and a check whose uncaptured run is not finite fails startup, because
+such a run cannot confirm a graph (REG-MEM-040). Batch-invariant mode adds selective decomposition, which keeps eager pointwise
 rounding (PORT-PREC-026); outside it Inductor fuses as it does by default, so the frames'
 kernels may round differently from the eager transition's, and transcript equality with
-`eager-graphed` is a GPU-tier comparison, not a startup check.
+`eager-graphed` is a GPU-tier comparison, not a startup check. A GPU test also bounds the
+difference between the compiled and the eager encoder's outputs.
 
 ### Encoder capture sizes
 
@@ -1823,7 +1826,13 @@ adding it here and to the import-time check.
   rule of runner configurations (Runner configurations), which the configuration hook, the model
   state's construction and model construction call; no other module judges a runner mode.
 - **Precision.** The supported deployment runs at float32 (`--dtype float32`); the model's
-  precision check at load refuses any other dtype.
+  precision check at load refuses any other dtype. Within it the encoder computes at FP16 by default;
+  the frontend, the predictor, the joint and all persistent state stay at FP32.
+  `experimental_encoder_compute_dtype` set to `float32` turns it off. The configuration hook writes the
+  resolved value into the served configuration (REG-VAL-012), as it does for the server's geometry,
+  so the precision policy and every process read the same value, and code that builds a model
+  without the hook keeps the FP32 reference. Batch-invariant mode keeps FP32 by default: this
+  plugin's records of that mode are at FP32.
 
 ## Decisions & Alternatives
 

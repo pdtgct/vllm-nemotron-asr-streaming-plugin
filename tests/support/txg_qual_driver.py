@@ -1452,7 +1452,8 @@ def run_sizing(spec: dict[str, Any]) -> str:
 
 
 def engine_settings(spec: dict[str, Any]) -> dict[str, Any]:
-    """The run's ``AsyncEngineArgs`` keywords: the plain startup under
+    """The run's ``AsyncEngineArgs`` keywords: the plain startup with the
+    encoder at FP32 (``txgcap_qual.fp32_overrides``), under
     the run's KV-cache sizing (:func:`run_sizing`); under a fixed block count
     ``--num-gpu-blocks-override`` is the spec's, or the admission limit plus
     one. ``B_hook`` is the same spec with ``transaction_graph_populations``
@@ -1487,7 +1488,7 @@ def engine_settings(spec: dict[str, Any]) -> dict[str, Any]:
         enforce_eager=bool(spec.get("enforce_eager", False)),
         # Both runs take the spec's encoder capture sizes, so B_hook differs
         # from the option-on run only in the option.
-        hf_overrides=dict(spec["hf_overrides"]),
+        hf_overrides=q.fp32_overrides(spec["hf_overrides"]),
         **q.plain_startup(),
         **q.kv_cache_sizing(sizing, blocks=blocks, budget=budget),
     )
