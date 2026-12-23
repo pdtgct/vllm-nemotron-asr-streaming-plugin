@@ -180,6 +180,18 @@ def served(execution: Any, bucket: dict[str, Any]) -> tuple[torch.Tensor, ...]:
     return (raw, conditioned, *cache_rows(bucket["caches"]))
 
 
+def uncaptured(
+    execution: Any, geometry: int, bucket: dict[str, Any]
+) -> tuple[torch.Tensor, ...]:
+    """The arm's own transition on ``bucket`` with no graph replay, at the
+    size a served bucket replays: its outputs and the caller's caches."""
+    n = int(bucket["mel"].shape[0])
+    raw, conditioned = execution.uncaptured_transition(geometry=geometry, count=n)(
+        **bucket
+    )
+    return (raw, conditioned, *cache_rows(bucket["caches"]))
+
+
 def poison_(tensor: torch.Tensor, kind: str, generator: torch.Generator) -> None:
     """Overwrite ``tensor`` with NaN, +Inf, -Inf or random bits."""
     if kind == "bits":
@@ -224,6 +236,22 @@ def assert_equal(left: tuple, right: tuple, context: Any) -> None:
     assert len(left) == len(right), context
     for index, (a, b) in enumerate(zip(left, right, strict=True)):
         assert torch.equal(a, b), (context, index)
+
+
+def max_relative_difference(left: tuple, right: tuple) -> float:
+    """The largest absolute difference of each tensor pair over the largest
+    magnitude in the right one, and the maximum over the pairs. NaN or an
+    infinity on either side gives infinity."""
+    worst = 0.0
+    for a, b in zip(left, right, strict=True):
+        a, b = a.double(), b.double()
+        if not (torch.isfinite(a).all() and torch.isfinite(b).all()):
+            return float("inf")
+        if a.numel() and not torch.equal(a, b):
+            scale = float(b.abs().max())
+            difference = float((a - b).abs().max())
+            worst = max(worst, difference / scale if scale else float("inf"))
+    return worst
 
 
 def max_abs_difference(left: tuple, right: tuple) -> float:

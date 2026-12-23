@@ -4614,6 +4614,10 @@ def test_compiled_graphed_encoder_pads_off_grid_buckets(build, monkeypatch):
             served = ep.served(execution, bucket)
             assert record["replayed"] == [size], (n, record["replayed"])
             ep.assert_equal(served, tuple(t[:n] for t in reference), (n, size))
+            again = ep.make_bucket(execution, n, seed=200 + n, partial=bool(n % 2))
+            geometry = execution.warmup_geometries[0]
+            own = ep.uncaptured(execution, geometry, again)
+            ep.assert_equal(served, own, (n, size, "uncaptured"))
 
 
 #: (bucket rows, replay size) at ``max_num_seqs`` 104. 17 and 33 replay 24

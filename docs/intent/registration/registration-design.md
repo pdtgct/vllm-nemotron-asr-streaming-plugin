@@ -703,10 +703,13 @@ seconds, Dynamo's compile times, the Inductor and AOT-autograd cache hits and mi
 generated kernel count and Inductor's compile threads (a reading this torch lacks logs as
 unavailable). Each
 captured graph is checked at startup, bit for bit, against the compiled frame it captures at the
-same size. Batch-invariant mode adds selective decomposition, which keeps eager pointwise
+same size. The check's inputs stay within a fixed range at every row count, so that they do not
+overflow the FP16 encoder, and a check whose uncaptured run is not finite fails startup, because
+such a run cannot confirm a graph (REG-MEM-040). Batch-invariant mode adds selective decomposition, which keeps eager pointwise
 rounding (PORT-PREC-026); outside it Inductor fuses as it does by default, so the frames'
 kernels may round differently from the eager transition's, and transcript equality with
-`eager-graphed` is a GPU-tier comparison, not a startup check.
+`eager-graphed` is a GPU-tier comparison, not a startup check. A GPU test also bounds the
+difference between the compiled and the eager encoder's outputs.
 
 ### Encoder capture sizes
 
