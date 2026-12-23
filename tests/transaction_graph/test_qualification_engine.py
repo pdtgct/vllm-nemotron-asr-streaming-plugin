@@ -94,7 +94,7 @@ def engine_settings(
         enforce_eager=False,
         max_model_len=4096,
         max_num_seqs=N,
-        hf_overrides=hf,
+        hf_overrides=q.fp32_overrides(hf),
         **q.plain_startup(),
         **q.kv_cache_sizing(
             sizing,

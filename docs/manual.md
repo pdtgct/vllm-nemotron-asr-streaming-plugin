@@ -604,14 +604,15 @@ To compute the encoder at FP32, as v0.2.0rc2 does by default, add this to the se
 --hf-overrides '{"experimental_encoder_compute_dtype": "float32"}'
 ```
 
-A server takes one `--hf-overrides` object, so merge the key with any others. Values other than
-`"float16"` and `"float32"` are refused. The server logs the setting at startup, on a line that
+A server takes one `--hf-overrides` object, so merge the key with any others. A `null`
+value selects the default, and values other than `"float16"` and `"float32"` are refused. The server logs the setting at startup, on a line that
 begins `Encoder precision for`.
 
 - The FP16 encoder's outputs are not bit-identical to the FP32 encoder's, so a transcript can differ.
 - With `VLLM_BATCH_INVARIANT=1` the default is FP32, where the plugin's batch-invariance records were
   made.
-- The results in the [evidence document](evidence.md) for v0.2.0rc2 and earlier are at FP32.
+- The results in the [evidence document](evidence.md) for v0.2.0rc2 and earlier are at FP32, and no
+  acceptance tier covers the FP16 encoder yet.
 
 ### Decoder options (experimental, opt-in)
 

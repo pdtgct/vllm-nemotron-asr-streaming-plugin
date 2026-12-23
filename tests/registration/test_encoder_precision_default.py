@@ -2,6 +2,7 @@
 """The encoder's default precision, resolved in the configuration hook."""
 
 import logging
+import pickle
 from types import SimpleNamespace
 
 import pytest
@@ -62,6 +63,30 @@ def test_batch_invariant_mode_keeps_fp32_unless_fp16_is_given(monkeypatch):
     config = _config(**{ENCODER_COMPUTE_DTYPE: "float16"})
     assert _resolve_encoder_precision(config) == []
     assert resolve_precision_policy(config) is FP16_ENCODER_EXPERIMENT
+
+
+# @spec REG-VAL-012
+@pytest.mark.parametrize(
+    ("overrides", "batch_invariant", "policy"),
+    [
+        ({}, "0", FP16_ENCODER_EXPERIMENT),
+        ({ENCODER_COMPUTE_DTYPE: None}, "0", FP16_ENCODER_EXPERIMENT),
+        ({ENCODER_COMPUTE_DTYPE: "float32"}, "0", FP32_BRINGUP),
+        ({}, "1", FP32_BRINGUP),
+    ],
+)
+def test_core_configuration_carries_the_resolved_precision(
+    make_model_config, card_dir, monkeypatch, overrides, batch_invariant, policy
+):
+    """Core runs the hook after ``--hf-overrides``, and the configuration it
+    sends to the engine and worker processes keeps the resolved value."""
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", batch_invariant)
+    hf_config = make_model_config(card_dir, overrides=overrides).hf_config
+    received = pickle.loads(pickle.dumps(hf_config))
+    expected = "float16" if policy is FP16_ENCODER_EXPERIMENT else "float32"
+    for config in (hf_config, received):
+        assert getattr(config, ENCODER_COMPUTE_DTYPE) == expected
+        assert resolve_precision_policy(config) is policy
 
 
 # @spec REG-VAL-012
