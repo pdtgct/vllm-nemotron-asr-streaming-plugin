@@ -1178,9 +1178,17 @@ def stream_step(
         # the transaction's slot scatter stores that many frames and
         # advances the ring head by it (``(head' - head) mod C`` cannot
         # tell 0 from C).
-        caches.count.copy_(out_lengths)
+        #
+        # The count is clamped to the frames the step stored, device side:
+        # the head advances by it, and ``valid`` advances by the same
+        # clamped count, so a count above the output width cannot make the
+        # two disagree (I1).
+        advance = out_lengths.clamp(min=0, max=out_width)
+        caches.count.copy_(advance)
+    else:
+        advance = out_lengths
     caches.valid = torch.clamp(
-        caches.valid + out_lengths.to(caches.valid.dtype),
+        caches.valid + advance.to(caches.valid.dtype),
         max=caches.left_context,
     )
     # Padded-output zeroing (PORT-ADV-004): frames at or past each

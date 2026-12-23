@@ -8,6 +8,8 @@ vLLM build, and collect and skip without them.
   batch-invariant mode on, the production CUDA GEMM: every output of every
   step bitwise equal. The CPU batch-invariant matmul is not row-invariant at
   small M, which is why the CPU form of this test is an expected failure.
+* O1 tolerance: the FP16 state (SDPA lane) and FP32 with batch-invariant mode
+  off, against ``"inputs"`` under the frozen tolerance rule, at all cadences.
 * The Triton slot scatter against its CPU path: random descriptors with
   wraparound, both state dtypes, ``d = 1024``, every admitted frame count,
   layer views at a pointer that is not 16-byte aligned, failed and rejected
@@ -15,8 +17,10 @@ vLLM build, and collect and skip without them.
 * O6 through graph replay: the commit of a step (gather the head and valid
   count, slot scatter, head and valid page scatters) captured once with
   rejected capture rows on block 0, then replayed 100 times over random
-  descriptors; the ring invariants hold after every replay and the null page
-  stays zero.
+  descriptors, with one block pinned to a full count at every replay (more
+  than 3*C frames) and a second block that, once saturated, takes only
+  explicit count-0 rows and stays bit-identical; the ring invariants hold
+  after every replay and the null page stays zero.
 * A specialization that was not warmed is refused, and a warmed one is not
   compiled again.
 """
@@ -60,13 +64,46 @@ def test_o1_fp32_explicit_lane_batch_invariant_is_bitwise_on_cuda(frames, monkey
     up to 8 rows regrouped between steps, rows of different heads, partial
     finals, long zero runs after saturation, fresh admissions on reused
     pages mid-run, and one always-active session appending ``F`` frames at
-    every step for more than ``3*C`` frames from its one admission."""
+    every step for more than ``3*C`` frames from its one admission.
+
+    Scope (O1b): the eager encoder at the encoder level, ``d_model`` as the
+    harness builds it (64), the production kernel's row invariance across
+    the two forms' row counts, in eager execution. Compiled execution with
+    graph capture (the ``eager-graphed`` and ``dense-graphed`` arms) is the
+    subject of ``test_o1b_compiled_*`` in
+    ``tests/transaction_graph/test_window_state_gpu.py``."""
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     result = o1_runs(frames, fp16=False, bi=True, device=CUDA)
     check_schedule(result, frames)
     assert result.reference.keys() == result.projected.keys()
     for key, value in result.reference.items():
         assert torch.equal(value, result.projected[key]), key
+
+
+@pytest.mark.parametrize("frames", [1, 2, 4], ids=["80ms", "160ms", "320ms"])
+@pytest.mark.parametrize(
+    "fp16", [True, False], ids=["fp16-state-sdpa", "fp32-batch-invariant-off"]
+)
+def test_o1_cuda_other_lanes_meet_the_tolerance_rule(frames, fp16, monkeypatch):
+    """The FP16 state (SDPA lane) and FP32 with batch-invariant mode off, on
+    CUDA, eager and encoder-level: the max abs difference of ``"projections"``
+    from ``"inputs"`` is at most the larger of the difference between two
+    ``"inputs"`` runs of the same rows grouped into different batches and the
+    frozen floor (1e-5 at FP32, 2e-3 at FP16), at every cadence."""
+    monkeypatch.delenv("VLLM_BATCH_INVARIANT", raising=False)
+    result = o1_runs(frames, fp16=fp16, bi=False, device=CUDA)
+    check_schedule(result, frames)
+    other = result.other()
+    floor = 2e-3 if fp16 else 1e-5
+    grouping = max(
+        float((value.float() - other[key].float()).abs().max())
+        for key, value in result.reference.items()
+    )
+    difference = max(
+        float((value.float() - result.projected[key].float()).abs().max())
+        for key, value in result.reference.items()
+    )
+    assert difference <= max(grouping, floor), (difference, grouping, floor)
 
 
 # ---------------------------------------------------------------------------
@@ -240,8 +277,18 @@ def test_o6_graph_replays_keep_the_ring_invariants_and_the_null_page():
 
     model = _Ring(blocks, capacity)
     tag = 0.0
+    # Row 0 is pinned to one fixed block and appends a full count, F frames,
+    # at every replay. Row 1 is pinned to a second fixed block that appends
+    # full counts for the first ``fill`` replays, saturating its ring, and
+    # then carries explicit clean rows with count 0 (and live scratch it
+    # must not store) for the rest of the run. Every other row draws from
+    # the remaining blocks.
+    pinned, silent = 1, 2
+    fill = -(-capacity // frames) + 1
+    free = list(range(3, blocks))
+    snapshot = None
     for replay in range(replays):
-        order = list(range(1, blocks))
+        order = list(free)
         rng.shuffle(order)
         new_scratch = torch.zeros(rows, frames, width)
         new_blocks = torch.zeros(rows, dtype=torch.int64)
@@ -249,8 +296,10 @@ def test_o6_graph_replays_keep_the_ring_invariants_and_the_null_page():
         new_count = torch.zeros(rows, dtype=torch.int32)
         appended: list[tuple[int, list[float]]] = []
         for row in range(rows):
-            if row == 0:  # always clean, a full count at every replay
-                kind = "clean"
+            if row == 0:
+                kind, block = "clean", pinned  # n_b = F at every replay
+            elif row == 1:
+                kind, block = "clean", silent
             elif row == rows - 1 or (row == rows - 2 and replay % 3 == 0):
                 kind = "capture"  # a rejected row on the null page
             else:
@@ -258,15 +307,19 @@ def test_o6_graph_replays_keep_the_ring_invariants_and_the_null_page():
             if kind == "capture":
                 new_status[row], new_count[row] = 1, frames
                 continue
-            block = order.pop()
+            if row > 1:
+                block = order.pop()
             new_blocks[row] = block
             if kind == "failed":
                 new_status[row] = rng.randint(1, 1 << 17)
             n = frames if kind != "short" else rng.randint(0, frames)
-            n = frames if row == 0 else n
+            if row == 0 or (row == 1 and replay < fill):
+                n = frames
+            elif row == 1:
+                n = 0
             new_count[row] = n
             tags = []
-            for j in range(n):
+            for j in range(frames if row == 1 else n):
                 tag += 1.0
                 new_scratch[row, j] = tag
                 tags.append(tag)
@@ -295,8 +348,23 @@ def test_o6_graph_replays_keep_the_ring_invariants_and_the_null_page():
                 expected[capacity - n :] = torch.tensor(model.history[block][-n:])
             assert torch.equal(staged[block][:, 0], expected), (replay, block)
             assert torch.equal(staged[block][:, -1], expected), (replay, block)
-    # The always-clean row held its page for every replay: more than 3*C frames.
-    assert replays * frames > 3 * capacity
+        if replay == fill - 1:
+            assert model.valid[silent] == capacity, "the second block saturated"
+            snapshot = (
+                pool[silent].clone(),
+                head[silent].clone(),
+                valid[silent].clone(),
+            )
+        elif snapshot is not None:
+            # A saturated block that only receives explicit count-0 clean rows
+            # keeps its plane, head and valid count bit-identical.
+            assert torch.equal(pool[silent], snapshot[0]), replay
+            assert torch.equal(head[silent], snapshot[1]), replay
+            assert torch.equal(valid[silent], snapshot[2]), replay
+    # The pinned block took F frames at every replay: more than 3*C of them.
+    assert len(model.history[pinned]) == replays * frames
+    assert len(model.history[pinned]) >= 3 * capacity
+    assert replays - fill >= 50, "a long count-0 run after saturation"
 
 
 # ---------------------------------------------------------------------------

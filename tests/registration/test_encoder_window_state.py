@@ -444,8 +444,11 @@ def test_o1_ring_bookkeeping_is_arithmetically_equivalent_to_inputs(
     reason=(
         "the CPU batch-invariant matmul is not row-invariant at small M, so "
         "projecting B*W new rows (projections) differs bitwise from projecting "
-        "B*(C+W) rows (inputs): measured 267 of 634 outputs differing, max "
-        "abs 1.19e-6, at 160 ms. The CUDA kernel is the O1 oracle's subject."
+        "B*(C+W) rows (inputs): measured at 4917450 plus the round-3 schedule "
+        "(batches of 1, 3 and 8): 696 of 1329, 243 of 666 and 105 of 369 outputs "
+        "differing at 80, 160 and 320 ms, max abs 1.19e-6, 1.43e-6 and 1.19e-6. "
+        "The CUDA kernel is the O1 oracle's subject; the difference is bounded "
+        "by the test below."
     ),
 )
 @pytest.mark.parametrize("frames", [1, 2, 4], ids=["80ms", "160ms", "320ms"])
@@ -459,6 +462,30 @@ def test_o1_fp32_explicit_lane_batch_invariant_cpu_production_gemm(
     result = o1_runs(frames, fp16=False, bi=True)
     check_schedule(result, frames)
     _assert_equal_runs(result, bitwise=True)
+
+
+@pytest.mark.parametrize("frames", [1, 2, 4], ids=["80ms", "160ms", "320ms"])
+def test_o1a_batch_invariant_cpu_production_gemm_is_within_the_tolerance_rule(
+    frames, monkeypatch
+):
+    """O1a: FP32 explicit lane, ``VLLM_BATCH_INVARIANT=1``, the unpatched CPU
+    GEMM. The bitwise case above cannot hold on CPU; here the max abs
+    difference of ``"projections"`` from ``"inputs"`` is bounded by the
+    larger of the difference between two ``"inputs"`` runs of the same rows
+    grouped into different batches and 1e-5, at every cadence."""
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    result = o1_runs(frames, fp16=False, bi=True)
+    check_schedule(result, frames)
+    other = result.other()
+    grouping = max(
+        float((value - other[key]).abs().max())
+        for key, value in result.reference.items()
+    )
+    difference = max(
+        float((value - result.projected[key]).abs().max())
+        for key, value in result.reference.items()
+    )
+    assert difference <= max(grouping, 1e-5), (difference, grouping)
 
 
 @pytest.mark.parametrize(

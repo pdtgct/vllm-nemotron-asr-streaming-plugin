@@ -222,9 +222,10 @@ def schedule(frames: int, capacity: int, sessions: int, seed: int):
     return out
 
 
-def groups(rows, sizes):
-    """Partition one step's rows into batches of the cycling ``sizes``."""
-    out, index, cycle = [], 0, 0
+def groups(rows, sizes, rotate=0):
+    """Partition one step's rows into batches of the cycling ``sizes``,
+    starting ``rotate`` places into the cycle."""
+    out, index, cycle = [], 0, rotate
     while index < len(rows):
         size = sizes[cycle % len(sizes)]
         out.append(rows[index : index + size])
@@ -233,18 +234,23 @@ def groups(rows, sizes):
     return out
 
 
-def run(arm, encoder, plan, sizes, frames, dtype, inputs, **kwargs):
+def run(arm, encoder, plan, sizes, frames, dtype, inputs, shift=0, **kwargs):
     """Every step of ``plan`` through ``arm`` in batches of ``sizes``, with
-    fresh rows gathering from the null page; returns each session's outputs
-    per step and the batch sizes that ran."""
+    fresh rows gathering from the null page; the cycle of ``sizes`` starts
+    at a different place on each step (``step + shift``), so that the rows
+    of one step, the always-active anchor among them, land in batches of
+    every size. Returns each session's outputs per step, the batch sizes
+    that ran and the sizes of the batches the anchor ran in."""
     width = frames + 2
     mel_width = 8 * (width + 2) - 7
     device = arm.device
-    outputs, batches = {}, []
+    outputs, batches, anchor_batches = {}, [], []
     for step, rows in enumerate(plan):
-        for group in groups(rows, sizes):
+        for group in groups(rows, sizes, rotate=step + shift):
             batches.append(len(group))
             sessions = [session for session, *_ in group]
+            if ANCHOR in sessions:
+                anchor_batches.append(len(group))
             mel = torch.stack(
                 [inputs(session, step, mel_width) for session in sessions]
             ).to(device=device, dtype=dtype)
@@ -262,7 +268,7 @@ def run(arm, encoder, plan, sizes, frames, dtype, inputs, **kwargs):
             )
             for row, session in enumerate(sessions):
                 outputs[(step, session)] = out[row]
-    return outputs, batches
+    return outputs, batches, anchor_batches
 
 
 def make_encoder(fp16: bool, bi: bool, device=None):
@@ -315,23 +321,27 @@ def o1_runs(frames: int, *, fp16: bool, bi: bool, device=None, regrouped=(8, 1, 
             built.stale(session + 1, seed=session)
         return built
 
-    def go(form, sizes):
-        return run(arm(form), encoder, plan, sizes, frames, dtype, inputs, **kwargs)
+    def go(form, sizes, shift=0):
+        return run(
+            arm(form), encoder, plan, sizes, frames, dtype, inputs, shift, **kwargs
+        )
 
-    reference, _ = go("inputs", regrouped)
-    projected, batches = go(PROJECTIONS, regrouped)
+    reference, _, _ = go("inputs", regrouped)
+    projected, batches, anchor_batches = go(PROJECTIONS, regrouped)
     return SimpleNamespace(
         reference=reference,
         projected=projected,
         plan=plan,
         batches=batches,
-        other=lambda: go("inputs", (3, 8, 2, 1))[0],
+        anchor_batches=anchor_batches,
+        other=lambda: go("inputs", (3, 8, 2, 1), shift=1)[0],
     )
 
 
 def check_schedule(result, frames: int) -> None:
     """The O1 population: the anchor session appended at least ``3*C`` valid
-    frames after its one admission, a batch of eight rows ran, and rows with
+    frames after its one admission, batches of one, three and eight rows ran
+    (the anchor in batches of one and of three among them), and rows with
     ``n_b = 0`` and partial counts occurred."""
     anchor_frames = sum(
         count
@@ -344,7 +354,9 @@ def check_schedule(result, frames: int) -> None:
     )
     assert fresh_anchor == 1, fresh_anchor
     assert anchor_frames >= 3 * CAPACITY, (anchor_frames, 3 * CAPACITY)
+    assert {1, 3, 8} <= set(result.batches), sorted(set(result.batches))
     assert max(result.batches) == 8, sorted(set(result.batches))
+    assert {1, 3} <= set(result.anchor_batches), sorted(set(result.anchor_batches))
     counts = [count for rows in result.plan for _, count, _, _ in rows]
     assert 0 in counts, "no row had n_b = 0"
     assert frames in counts
