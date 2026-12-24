@@ -1,8 +1,8 @@
 # High-Level Design: Nemotron 3.5 ASR streaming plugin for vLLM
 
-## Release status: v0.2.0rc2
+## Release status: v0.2.0rc3
 
-This document is the target design. Release v0.2.0rc2 differs from it as follows; where a section
+This document is the target design. Release v0.2.0rc3 differs from it as follows; where a section
 below states otherwise in the present tense, this list describes the release.
 
 - **Build.** The release runs on the release core, `pdtgct/vllm` `fab1cba836`: RFC 1's state layer
@@ -10,7 +10,7 @@ below states otherwise in the present tense, this list describes the release.
   `token_values` (vllm#74077) and RFC 2. It lacks core's speech-to-text route change for
   exact-sample chunks. In this document *the target core* names the design's build, which carries
   that route change; the README, quick start and manual use *the target core* for stage 1,
-  `9503e3b878`, and *the release core* for `fab1cba836`. v0.2.0rc2 is not supported on stage 1 or
+  `9503e3b878`, and *the release core* for `fab1cba836`. v0.2.0rc3 is not supported on stage 1 or
   stage 2, and `register()` does not refuse them by name (Future roadmap).
 - **Files.** The model refuses core's `POST /v1/audio/transcriptions` on every core:
   `get_generation_prompt` raises `FILE_TRANSCRIPTION_UNSUPPORTED` for every request. Files reach the
@@ -28,7 +28,9 @@ below states otherwise in the present tense, this list describes the release.
   serving checks passed at 80, 160 and 320 ms; tier 3 is not met at 320 ms; tier 4 at 320 ms is
   inconclusive with five of the ten blocks its rule needs; tier 5's served comparison passed at 80
   and 160 ms with batch-invariant mode off
-  (`docs/evidence.md`, "Acceptance tiers on v0.2.0rc2 and the release core"). The tier records on
+  (`docs/evidence.md`, "Acceptance tiers on v0.2.0rc2 and the release core"). v0.2.0rc3 meets tier 1 with
+  the same frontend; tiers 2 to 5 were not run on it, and no tier covers its FP16 encoder default
+  (`docs/evidence.md`, "v0.2.0rc3 on an A40"). The tier records on
   stage 1 and stage 2 are historical.
 
 ## Problem
@@ -119,8 +121,7 @@ segment audio differently. The final tail is its own unit and its own input. The
 each stream's applied inputs on the device, so no producer stamps a sequence, and each unit
 carries a unique multimodal identifier.
 
-Three entries reach the plugin, two of them HTTP file routes (Pete, 2026-12-12). In v0.2.0rc1
-and v0.2.0rc2, entries 1 and 3 serve files, and entry 2 is the proposed core-route design: the
+Three entries reach the plugin, two of them HTTP file routes (Pete, 2026-12-12). From v0.2.0rc1 to v0.2.0rc3, entries 1 and 3 serve files, and entry 2 is the proposed core-route design: the
 model refuses core's route on every core (`get_generation_prompt` raises
 `FILE_TRANSCRIPTION_UNSUPPORTED` for every request) until core splits a file at exact sample
 positions and a plugin release uses that split:
@@ -375,7 +376,7 @@ docstrings; the leaf designs cite them where they depend on them.
   serves a frontend endpoint plugin such as `vllm-riva-frontend`, whose routes run through the
   session factory (Approach, section 2). The earlier build targets, stage 1 (the target core,
   `9503e3b878`) and stage 2 (stage 1 plus RFC 2, `bd06e77e05`), carry no input-driven streams,
-  and v0.2.0rc2 does not support them.
+  and v0.2.0rc3 does not support them.
 
   The plugin refuses to start on a core without #67583's model-state hooks or the state layer,
   naming what is missing. It does not yet refuse a core without the input-driven mode by name
@@ -385,8 +386,8 @@ docstrings; the leaf designs cite them where they depend on them.
   met again on the target core. Python `>=3.11`.
 - **Rollback.** The input-driven mode is fixed per model class, so the rollback is a release pair:
   the last turn-mode plugin `86cc01f` on core `9503e3b878` with frontend `b625886` (v0.4.0b4), tagged as a
-  release before this design's port merges. The release that carries this design is plugin v0.2.0rc2
-  with frontend v0.5.0rc1 on core `fab1cba8362a36f888c1fccd2c4e9f6c5b881782`. Release tags are Pete's.
+  release before this design's port merges. The releases that carry this design are plugin v0.2.0rc2 and
+  v0.2.0rc3 with frontend v0.5.0rc1 on core `fab1cba8362a36f888c1fccd2c4e9f6c5b881782`. Release tags are Pete's.
 - **Engine settings.** The resolved engine settings must be no prefix caching, no chunked prefill
   and a runner that captures no CUDA graph over the model's forward and compiles none of the
   model, and the plugin refuses to start otherwise. Asynchronous scheduling is accepted with

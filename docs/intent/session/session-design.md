@@ -530,7 +530,7 @@ one `error` event with code `processing_error` and no `transcription.done` (PSTA
 
 `transcribe_file(samples, *, locale, endpointing=None, word_time_offsets=False,
 punctuation_cleanup=False, strip_punctuation=False)` transcribes a complete file as one
-input-driven stream. It is the file path on every core in v0.2.0rc2, until core's transcription route can split a file at exact sample
+input-driven stream. It is the file path on every core in v0.2.0rc3, until core's transcription route can split a file at exact sample
 positions: core's route chunks a file with its own splitter and calls the model's
 `get_generation_prompt` once per chunk, and that hook cannot tell which chunk is the last, so the
 route cannot send a final tail. The model therefore refuses core's `/v1/audio/transcriptions`,
