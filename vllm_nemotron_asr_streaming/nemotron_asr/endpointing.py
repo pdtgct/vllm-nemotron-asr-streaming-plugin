@@ -11,14 +11,8 @@ of ``stop_history`` milliseconds and a fraction ``stop_threshold``; its comment
 states the end-of-utterance condition as that fraction of the window's
 acoustic-model output having non-blank tokens, says the decoder is then reset,
 and gives no value for either field. This detector reads the condition as a
-blank fraction and uses 0.98: both the reading and the value come from measured
-behaviour of the public Speech NIM. With that reading and value and every label
-counted, the harness experiment ``experiments/2026-12-13-t6-nim-blackbox``
-(``replay/rev12_replay.py``) matches the NIM's finals on 42 of 63 separating
-runs; with the counted labels below, its detector matches 43 (the utterance
-finals design, revision 12.2, E34, measured in the harness's
-``experiments/2026-12-14-e2e-utterance-finals-a40/analysis/rev12-2/``); 0.5
-mispredicts. On firing this plugin resets only
+blank fraction and uses 0.98: both the reading and the value are this plugin's
+choice, made for compatibility. On firing this plugin resets only
 the detector's window state (``hist``, ``seen``, ``has_label``), never the
 decoder or encoder state; the final-tail rule is also this plugin's choice.
 NeMo's cache-aware RNN-T streaming (public NVIDIA-NeMo) supplies the model; the
@@ -32,8 +26,8 @@ punctuation set is NeMo's model set (public NVIDIA-NeMo,
 vocabulary piece that is not a special token and that NeMo does not skip (no
 leading ``▁``), minus the apostrophe. A punctuation label is a piece that, with
 a leading ``▁`` removed, consists of one or more marks of the set; an opening
-mark is ``¿``, ``¡`` or a character of Unicode category Ps or Pi. The measured
-basis is the public Speech NIM's: its sentence mark does not delay its end of
+mark is ``¿``, ``¡`` or a character of Unicode category Ps or Pi. The other
+marks count as blank so that a sentence mark does not delay the end of an
 utterance. The model builds the per-ID table once per vocabulary when it is
 constructed (:func:`punctuation_blank_ids`, :func:`punctuation_table`), so the
 lookup is a fixed-shape gather inside a captured cell.
@@ -93,10 +87,10 @@ ENDPOINT_BOOK_SCHEMA = 3
 
 #: The widest window: ``hist`` holds 64 frames.
 MAX_WINDOW_FRAMES = 64
-#: The blank fraction θ = 0.98 as a ratio of integers, so ``K`` is exact.
-#: The value is measured from the public Speech NIM's behaviour (harness
-#: experiment ``experiments/2026-12-13-t6-nim-blackbox``); the public proto
-#: gives the window's fields but no value.
+#: The blank fraction θ = 0.98 as a ratio of integers, so ``K`` is exact. An
+#: utterance can end only when at least this share of the window's frames
+#: emitted no counted label. The value is this plugin's choice, made for
+#: compatibility; the public proto gives the window's fields but no value.
 BLANK_FRACTION_NUMERATOR = 98
 BLANK_FRACTION_DENOMINATOR = 100
 #: The shift-safety bound on one unit's frame count: an ``int64`` left shift

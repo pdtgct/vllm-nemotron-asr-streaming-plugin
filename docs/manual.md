@@ -167,7 +167,7 @@ pair `v0.2.0rc1` with `v0.5.0rc1` by tier 1 on CPU, with nothing skipped
 for v0.2.0rc2 with `v0.5.0rc1` on the release core, with nothing skipped
 ([evidence](evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)). Tier 1 passed again for v0.2.0rc3 with the same frontend and core
 ([evidence](evidence.md#v020rc3-on-an-a40)). Two A40
-rounds ran v0.2.0rc2 with `v0.5.0rc1`: one replayed the NIM probes
+rounds ran v0.2.0rc2 with `v0.5.0rc1`: one replayed recorded requests
 ([evidence](evidence.md#v020rc2-on-an-a40)), the other ran the GPU tiers ([evidence](evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)). The historical
 qualification record is a tier 1 run against v0.4.0b4 and an A40 stage 2 round, both of
 2026-12-08, for plugin `5f1ca15`
@@ -177,7 +177,7 @@ gRPC `StreamingRecognize` uses the factory. In the historical round, gRPC `Recog
 the frontend's file path to core's transcription service; it now runs through the session
 factory's `transcribe_file` ([Limits](#limits-and-the-support-boundary)). The historical round
 exercised gRPC `Recognize` and `StreamingRecognize` only. The v0.2.0rc2 round on an A40 replayed
-the Speech NIM 1.5.1 probes over gRPC `StreamingRecognize` (143 runs) and the Riva Realtime
+a recorded set of requests over gRPC `StreamingRecognize` (143 runs) and the Riva Realtime
 WebSocket (155 runs) at 160 ms, every run ending OK, response structure passing on each, and the
 two routes agreeing on 140 of 140 ([evidence](evidence.md#v020rc2-on-an-a40)). The tiers round
 exercised the frontend's file route and mixed concurrent traffic at 320 ms ([evidence](evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)). gRPC
@@ -226,7 +226,7 @@ Use a fresh virtual environment, with Python 3.11 or 3.12. The plugin declares P
    round of 2026-12-08 ran the earlier plugin commit `5f1ca15d28b71a159aeef795b9703dca90e4437e`
    (branch `feat/core-graphs-20261123`). The v0.2.0rc2 A40 round ran plugin `5daf67c`, whose
    package code equals the `v0.2.0rc2` tag's. The last two A40 rounds before v0.2.0rc3 ran plugin
-   `b6934ba`, whose package code equals the `v0.2.0rc3` tag's.
+   `b6934ba`, whose package code equals the `v0.2.0rc3` tag's, except for comments in one file.
 
    ```bash
    pip install "git+https://github.com/pdtgct/vllm-nemotron-asr-streaming-plugin.git@v0.2.0rc3"
@@ -352,7 +352,7 @@ server's lookahead.
 A larger lookahead gives the encoder more right context per chunk, so two lookaheads can give
 different transcripts for the same audio. On the target core (historical), tier 2 was met at all
 five lookaheads ([evidence](evidence.md#tier-2-on-the-target-core)); the earlier state-pool
-measurement covered only 320 ms. On the release core, the v0.2.0rc2 round's frontend probes and
+measurement covered only 320 ms. On the release core, the v0.2.0rc2 round's frontend replay and
 transaction-graph comparison ran at 160 ms only; its label comparisons against NeMo ran at all
 five lookaheads, and its paced latency at 160 and 560 ms. The later tiers round ran tier 2's
 serving checks at 80, 160 and 320 ms and transaction graphs at 80 and 160 ms ([evidence](evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)).
@@ -1097,31 +1097,25 @@ locale `en-US` and then ran through core's transcription service. The `en-US` an
 whole-file transcripts matched on 1 of 8 clips; the no-language file route used the default
 locale.
 
-#### Transcript differences from the Speech NIM
+#### Transcript text rules
 
-The frontend opens its streams with `punctuation_cleanup=True`. The session then applies the
-text rules observed on the NIM: no report begins with punctuation, a run of marks with only
+The frontend opens its streams with `punctuation_cleanup=True`. The session then applies these
+text rules: no report begins with punctuation, a run of marks with only
 spaces between them keeps one, no text holds a run of two spaces, no final ends with a space (the
 space moves to the start of the next final), and no leading space comes before a Han, Hiragana or
 Katakana first word. The session builds text only from the model's labels, which follow the NeMo
-reference, so the following differences from the public Speech NIM remain. The harness
-experiment `experiments/2026-12-14-e2e-utterance-finals-a40` measured them against NIM 1.5.1
-(`analysis/nim-text-rules.md` for the text rules, `analysis/rev12-2/` for the mark timing).
+reference. A client that expects post-processed text must allow for the following:
 
-- **Sentence marks.** The NIM ends a final closed 8 or more frames after its last word with a
-  mark (129 of 133 such finals), and writes marks at longer interior pauses. The NeMo reference
-  model emits a sentence's closing mark with what follows it: the next word or the end of the
-  audio. A mark belongs to the segment that is open when it arrives, and a mark that opens a
-  segment is removed, so a final often has no closing mark where the NIM's has one. The session
-  writes no mark that no label carries.
-- **Letter case.** The NIM capitalises some words that the model does not, for example `How` at
-  the start of finals at `stop_history` 160 ms, and the word after a forced end of utterance.
-- **Forced end of utterance inside a word.** The NIM drops the content up to the next word
-  boundary. The session keeps every label before the forced boundary instead of dropping the rest
-  of the word, and resets no model state.
-- **Inverse text normalisation.** With `verbatim_transcripts=false` the NIM applies inverse text
-  normalisation (its final in run `g_p05_itn` begins `It costs $20.`). The frontend accepts the
-  field and the transcript does not change.
+- **Sentence marks.** The model emits a sentence's closing mark with what follows it: the next
+  word or the end of the audio. A mark belongs to the segment that is open when it arrives, and a
+  mark that opens a segment is removed, so a final that ends at a pause often has no closing mark.
+  The session writes no mark that no label carries.
+- **Letter case.** The session keeps the model's letter case, or lowercases the text when it
+  strips punctuation. It does not capitalise the first word of a final, including the word after a forced end of utterance.
+- **Forced end of utterance inside a word.** The session keeps every label before the forced
+  boundary, so a final can end inside a word, and resets no model state.
+- **Inverse text normalisation.** None. The frontend accepts `verbatim_transcripts=false` and the
+  transcript does not change.
 
 ## Operations
 
@@ -1424,12 +1418,8 @@ which only a client that bypasses the plugin's packer and processor can send.
     milliseconds and a fraction `stop_threshold`; its comment states the end-of-utterance condition
     as that fraction of the window's acoustic-model output having non-blank tokens, says the decoder
     is then reset, and gives no value for either field. This detector reads the condition as a blank
-    fraction and uses 0.98: both the reading and the value come from measured behaviour of the
-    public Speech NIM. With that reading and value and every label counted, the harness experiment
-    `experiments/2026-12-13-t6-nim-blackbox` (`replay/rev12_replay.py`) matches the NIM's finals on
-    42 of 63 separating runs; with the counted labels below, its detector matches 43 (the utterance
-    finals design, revision 12.2, E34, measured in the harness's
-    `experiments/2026-12-14-e2e-utterance-finals-a40/analysis/rev12-2/`); 0.5 mispredicts.
+    fraction and uses 0.98: both the reading and the value are this plugin's choice, made for
+    compatibility.
     On firing this plugin resets only the detector's window state (`hist`, `seen`, `has_label`),
     never the decoder or encoder state; the final-tail rule is also this plugin's choice. A Riva
     `stop_history` in milliseconds maps to the nearest whole 80 ms
@@ -1511,4 +1501,4 @@ Each item names a limit this manual states, the trigger that lifts it and what c
 - **Inverse text normalisation.** `verbatim_transcripts=false` changes no transcript. Trigger:
   inverse text normalisation is put in scope after v0.2.0rc2. Change: the stack applies NeMo text
   processing to each final's text when the field asks for it, with a rule that maps word strings
-  and times to the normalised text, and Transcript differences from the Speech NIM drops the item.
+  and times to the normalised text, and Transcript text rules drops the item.

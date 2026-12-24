@@ -94,7 +94,7 @@ with that frontend
 ([evidence](docs/evidence.md#tier-1-on-plugin-v020rc1-with-frontend-v050rc1)), and tier 1 passed
 again for v0.2.0rc2 with that frontend on the release core, with nothing skipped
 ([evidence](docs/evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)). Tier 1 passed again for v0.2.0rc3 with the same frontend and core
-([evidence](docs/evidence.md#v020rc3-on-an-a40)). Two A40 rounds ran v0.2.0rc2 with v0.5.0rc1: the first replayed the NIM probes
+([evidence](docs/evidence.md#v020rc3-on-an-a40)). Two A40 rounds ran v0.2.0rc2 with v0.5.0rc1: the first replayed recorded requests
 ([evidence](docs/evidence.md#v020rc2-on-an-a40)), the second ran the GPU tiers
 ([evidence](docs/evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)). The
 qualification before these, a tier 1 run against v0.4.0b4 and an A40 stage 2 round, both of
@@ -104,7 +104,7 @@ qualification before these, a tier 1 run against v0.4.0b4 and an A40 stage 2 rou
 Through the frontend, the historical round exercised gRPC `StreamingRecognize`, which uses the
 factory, and gRPC `Recognize`, which then ran through the frontend's file path to core's
 transcription service. `Recognize` now runs through the session factory's `transcribe_file`. The
-v0.2.0rc2 round replayed the Speech NIM 1.5.1 probes over gRPC `StreamingRecognize` (143 runs) and
+v0.2.0rc2 round replayed a recorded set of requests over gRPC `StreamingRecognize` (143 runs) and
 the Riva Realtime WebSocket (155 runs) at 160 ms, each run ending OK
 ([evidence](docs/evidence.md#v020rc2-on-an-a40)). The tiers round exercised the frontend's file route
 and mixed concurrent traffic (streams beside a file request) at 320 ms

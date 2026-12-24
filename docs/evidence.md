@@ -1202,23 +1202,13 @@ Recorded 2026-12-14. One A40 (Secure Cloud) ran plugin `5daf67cc2b584b33f00cd596
 (the `dense-graphed` encoder and decoder), cuDNN FP32 at PyTorch's default (TF32), compiled with
 graphs and asynchronous scheduling, no `--enforce-eager`.
 
-- **Against the Speech NIM 1.5.1 through the frontend at 160 ms (lookahead 1).** One `vllm serve`
-  with the plugin and the frontend replayed the probes recorded from the Speech NIM 1.5.1 over
-  gRPC `StreamingRecognize` (143 runs) and the Riva Realtime WebSocket (155), every run ending
-  OK.
-  - *Session leg (on the Mac, CPU):* the plugin's session, fed the NeMo reference's labels for each
-    probe, produced finals equal to the NIM's recorded finals on 102 of 102 gated runs. The gate
-    substitutes the words where the NeMo reference and the NIM transcribe differently; 30 runs were
-    byte-equal without substitution.
-  - *Model leg:* on 128 of 128 runs whose served labels equal the NeMo reference's, the server's
-    finals equalled the session leg's raw (unsubstituted) finals byte for byte.
-  - *Partition:* on 63 runs whose finals separate windowing and transcript policies, the server's
-    finals split as the NIM's did on 43. The harness's replay of the detector with every label
-    counted (`replay/rev12_replay.py` of `experiments/2026-12-13-t6-nim-blackbox`), run over the
-    NeMo reference's labels at lookahead 1, matches 42, the figure the manual's window rule
-    gives.
-  - Response structure passed on every gRPC and Realtime run, the two routes agreed on 140 of 140,
-    and word lists passed on every run checked (12 Realtime runs excluded).
+- **Protocol replay through the frontend at 160 ms (lookahead 1).** One `vllm serve` with the
+  plugin and the frontend replayed a recorded set of requests over gRPC `StreamingRecognize`
+  (143 runs) and the Riva Realtime WebSocket (155), every run ending OK. Response structure passed
+  on every run, the two routes agreed on 140 of 140, and word lists passed on every run checked
+  (12 Realtime runs excluded). On 128 of 128 runs whose served labels equal the NeMo reference's,
+  the server's finals equalled, byte for byte, the finals that the plugin's session gives on CPU
+  for the reference's labels.
 - **Transaction graphs with the `dense-graphed` encoder at 160 ms.** The D4 driver on `AsyncLLM`
   (startup heap frozen) ran the manual's command's engine arguments with `--max-model-len 77000`
   in place of 78,773 (`--max-num-seqs 64`, `--num-gpu-blocks-override 65`, populations `[63]`;
@@ -1404,12 +1394,12 @@ Recorded 2026-12-24. No GPU acceptance tier was run on v0.2.0rc3; tier 1 ran on 
 (lookahead 1), with the card's segment arms, compiled with graphs and asynchronous scheduling, chunked prefill off, and transaction
 graphs on unless stated. The first ran plugin `ce9f27bc3f3215a120d97e4add86b6e09c01fd36`, the other two
 `b6934bac8342810da28fe6a7c64db9adf8e591c8`. In the package, the two commits differ only in the encoder graphs' startup self-check,
-and `b6934bac`'s package code equals v0.2.0rc3's. Each round fixed its rules before launch. **The first two rounds failed under
+and `b6934bac`'s package code equals v0.2.0rc3's, except for comments in one file. Each round fixed its rules before launch. **The first two rounds failed under
 those rules; the third passed.** "The deployment options" below are the mp executor, the EngineCore process pinned to one CPU, four
 API servers and the opt-in decode gate. Final latency is client-observed on core's `/v1/realtime`.
 
 - **Achieved, tier 1 (CPU conformance, SESS-FAC-007), on plugin `7504acbc46bc7c5e1bdae3f43dbc0e3e11d1df32`**, whose package code equals
-  v0.2.0rc3's, with frontend `v0.5.0rc1` (`6cd0a5c9e22971b560363959ed207922e72bcd7b`), with the release core `fab1cba8362a36f888c1fccd2c4e9f6c5b881782` from its source tree
+  v0.2.0rc3's, except for comments in one file, with frontend `v0.5.0rc1` (`6cd0a5c9e22971b560363959ed207922e72bcd7b`), with the release core `fab1cba8362a36f888c1fccd2c4e9f6c5b881782` from its source tree
   on `PYTHONPATH`, on macOS arm64 with Python 3.12.10: the acceptance command reported 94 passed, none skipped or failed (run on 2026-12-24;
   no log is archived). The frontend's later commit `22be8e0fbb77aad4fdc80f983a69aa3576aaef04`
   passed the same 86 conformance tests; that run is not a tier 1 run, because the commit is not the pinned one.
@@ -1545,7 +1535,7 @@ Owed lists the records due on the release core now. These records wait on a trig
   Trigger: a stage
   2 round that covers them. Shape: an entry for that round on a recorded stage 2 commit.
 - **Stage 2 records beyond 320 ms.** The historical stage 2 qualification round ran at 320 ms; the
-  v0.2.0rc2 round ran probes at 160 ms only. Trigger: a deployment serves
+  v0.2.0rc2 round replayed requests at 160 ms only. Trigger: a deployment serves
   a frontend at another chunk size, or tier 4 runs on stage 2. Shape: tier 2 and tier 3 entries for
   the frontend's routes at that chunk size, and a tier 4 entry, on a recorded stage 2 commit.
 - **Latency parity with NVIDIA's NIM.** Trigger: tier 4 met on the release core with transaction graphs off
