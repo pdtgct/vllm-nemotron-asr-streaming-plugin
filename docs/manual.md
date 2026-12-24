@@ -1110,8 +1110,8 @@ reference. A client that expects post-processed text must allow for the followin
   word or the end of the audio. A mark belongs to the segment that is open when it arrives, and a
   mark that opens a segment is removed, so a final that ends at a pause often has no closing mark.
   The session writes no mark that no label carries.
-- **Letter case.** The session keeps the model's letter case. It does not capitalise the first
-  word of a final, including the word after a forced end of utterance.
+- **Letter case.** The session keeps the model's letter case, or lowercases the text when it
+  strips punctuation. It does not capitalise the first word of a final, including the word after a forced end of utterance.
 - **Forced end of utterance inside a word.** The session keeps every label before the forced
   boundary, so a final can end inside a word, and resets no model state.
 - **Inverse text normalisation.** None. The frontend accepts `verbatim_transcripts=false` and the
