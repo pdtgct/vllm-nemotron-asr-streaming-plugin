@@ -638,7 +638,7 @@ next content label, keeps one mark (C-RUN, the first unless `PUNCT_RUN_KEEP` say
 `▁` labels, within the open segment only, so `, ▁ ¿ cómo` reads `, cómo` and a final is never
 revised. C-LEAD also removes every `▁` label before the last removed leading mark, so
 `? ▁ <es-US> ▁ ¿ P or` reads `Por`; a `▁` after it stays (`, ▁ no` reads ` no` after the first
-final). The utterance finals design settles the targets.
+final). The targets are provisional (Deferred 1).
 
 **Whitespace (utterance finals design revision 12.2, A15).** With `punctuation_cleanup` the
 session builds each report's text in a fixed order (SESS-SEG-017): no run of two spaces, no final ending with a space, and no leading space before a CJK

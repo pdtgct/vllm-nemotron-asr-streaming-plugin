@@ -226,7 +226,7 @@ Use a fresh virtual environment, with Python 3.11 or 3.12. The plugin declares P
    round of 2026-12-08 ran the earlier plugin commit `5f1ca15d28b71a159aeef795b9703dca90e4437e`
    (branch `feat/core-graphs-20261123`). The v0.2.0rc2 A40 round ran plugin `5daf67c`, whose
    package code equals the `v0.2.0rc2` tag's. The last two A40 rounds before v0.2.0rc3 ran plugin
-   `b6934ba`, whose package code equals the `v0.2.0rc3` tag's.
+   `b6934ba`, whose package code equals the `v0.2.0rc3` tag's, except for comments in one file.
 
    ```bash
    pip install "git+https://github.com/pdtgct/vllm-nemotron-asr-streaming-plugin.git@v0.2.0rc3"
@@ -352,7 +352,7 @@ server's lookahead.
 A larger lookahead gives the encoder more right context per chunk, so two lookaheads can give
 different transcripts for the same audio. On the target core (historical), tier 2 was met at all
 five lookaheads ([evidence](evidence.md#tier-2-on-the-target-core)); the earlier state-pool
-measurement covered only 320 ms. On the release core, the v0.2.0rc2 round's frontend probes and
+measurement covered only 320 ms. On the release core, the v0.2.0rc2 round's frontend replay and
 transaction-graph comparison ran at 160 ms only; its label comparisons against NeMo ran at all
 five lookaheads, and its paced latency at 160 and 560 ms. The later tiers round ran tier 2's
 serving checks at 80, 160 and 320 ms and transaction graphs at 80 and 160 ms ([evidence](evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)).

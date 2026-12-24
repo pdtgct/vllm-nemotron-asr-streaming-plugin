@@ -9,7 +9,7 @@ audio API. It is a living record. Each row carries one status:
 | Measured | An [evidence](evidence.md) record shows it; the row links that record |
 | Released | Served by v0.2.0rc3 and specified by the [manual](manual.md), the [session design](intent/session/session-design.md) or the frontend's documentation; the comparison with the reference system is not recorded beyond what the row states |
 | Supported | Served by the plugin or by core and covered by the [manual](manual.md); the row compares no reference behaviour |
-| Differs | Differs from the reference; the row states how |
+| Differs | Measured to differ from the reference; the row states how |
 | Known gap | Measured; the plugin makes no guarantee there, and the row states what was measured |
 | Refused | The plugin or core rejects the request by name |
 | Not supported | Not served; no refusal is promised |
@@ -78,7 +78,7 @@ the Speech NIM. They state no test result of the NIM itself.
 | Word data on interim results | Released | None |
 | `stability` on interim results | Released | Unset (0.0 on the wire) |
 | Punctuation cleanup | Released | On `StreamingRecognize` and the Realtime WebSocket, the frontend turns it on. It removes leading punctuation and collapses a run of punctuation labels, including a run separated by a space, within one utterance. With `enable_automatic_punctuation` false (the proto default), marks are removed and text is lowercased |
-| Text rules on finals and interims | Measured | No report begins with punctuation; a run of marks separated only by spaces keeps one; no text holds two consecutive spaces; no final ends with a space; no leading space precedes a Han, Hiragana or Katakana first word. On all 128 served runs whose labels equal the NeMo reference's, the server's finals equalled the session's raw (unsubstituted) finals byte for byte ([evidence](evidence.md#v020rc2-on-an-a40), [manual](manual.md#transcript-differences-from-the-speech-nim)) |
+| Text rules on finals and interims | Measured | No report begins with punctuation; a run of marks separated only by spaces keeps one; no text holds two consecutive spaces; no final ends with a space; no leading space precedes a Han, Hiragana or Katakana first word. On all 128 served runs whose labels equal the NeMo reference's, the server's finals equalled the session's finals for the same labels byte for byte ([evidence](evidence.md#v020rc2-on-an-a40), [manual](manual.md#transcript-text-rules)) |
 | Sentence marks | Released | The plugin writes only the marks that the model's labels carry. The model emits a sentence's closing mark with the next word or at the end of the audio, so a final that ends at a pause often lacks its closing mark ([manual](manual.md#transcript-text-rules)) |
 | Letter case | Released | The model's own. The plugin does not capitalise the first word of a final ([manual](manual.md#transcript-text-rules)) |
 | Forced end inside a word | Released | The plugin keeps every label before the forced boundary, so a final can end inside a word ([manual](manual.md#transcript-text-rules)) |

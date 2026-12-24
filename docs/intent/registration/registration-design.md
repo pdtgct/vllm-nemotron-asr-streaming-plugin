@@ -1437,8 +1437,8 @@ opening marks count. The punctuation set is NeMo's model set (public NVIDIA-NeMo
 character of Unicode category P in a vocabulary piece that is not a special token and that NeMo
 does not skip (no leading `▁`), minus the apostrophe. A punctuation label is a piece that, with a
 leading `▁` removed, consists of one or more marks of the set (`...` is one); an opening mark is
-`¿`, `¡` or a character of Unicode category Ps or Pi. These labels count as blank so
-that a sentence mark does not delay the end of an utterance. The model builds the per-ID table
+`¿`, `¡` or a character of Unicode category Ps or Pi. Punctuation labels without an
+opening mark count as blank, so that a sentence mark does not delay the end of an utterance. The model builds the per-ID table
 once per vocabulary when it is constructed (REG-STATE-025): it reads the served tokenizer's `tokenizer.json` (the
 tokenizer path and revision of the model configuration, through `transformers.utils.cached_file`
 and the `tokenizers` library, no vLLM symbol), refuses a tokenizer without that file or with fewer

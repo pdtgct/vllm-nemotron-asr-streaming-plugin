@@ -1394,7 +1394,7 @@ Recorded 2026-12-24. No GPU acceptance tier was run on v0.2.0rc3; tier 1 ran on 
 (lookahead 1), with the card's segment arms, compiled with graphs and asynchronous scheduling, chunked prefill off, and transaction
 graphs on unless stated. The first ran plugin `ce9f27bc3f3215a120d97e4add86b6e09c01fd36`, the other two
 `b6934bac8342810da28fe6a7c64db9adf8e591c8`. In the package, the two commits differ only in the encoder graphs' startup self-check,
-and `b6934bac`'s package code equals v0.2.0rc3's. Each round fixed its rules before launch. **The first two rounds failed under
+and `b6934bac`'s package code equals v0.2.0rc3's, except for comments in one file. Each round fixed its rules before launch. **The first two rounds failed under
 those rules; the third passed.** "The deployment options" below are the mp executor, the EngineCore process pinned to one CPU, four
 API servers and the opt-in decode gate. Final latency is client-observed on core's `/v1/realtime`.
 
@@ -1535,7 +1535,7 @@ Owed lists the records due on the release core now. These records wait on a trig
   Trigger: a stage
   2 round that covers them. Shape: an entry for that round on a recorded stage 2 commit.
 - **Stage 2 records beyond 320 ms.** The historical stage 2 qualification round ran at 320 ms; the
-  v0.2.0rc2 round ran probes at 160 ms only. Trigger: a deployment serves
+  v0.2.0rc2 round replayed requests at 160 ms only. Trigger: a deployment serves
   a frontend at another chunk size, or tier 4 runs on stage 2. Shape: tier 2 and tier 3 entries for
   the frontend's routes at that chunk size, and a tier 4 entry, on a recorded stage 2 commit.
 - **Latency parity with NVIDIA's NIM.** Trigger: tier 4 met on the release core with transaction graphs off
