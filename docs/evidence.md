@@ -1399,7 +1399,7 @@ those rules; the third passed.** "The deployment options" below are the mp execu
 API servers and the opt-in decode gate. Final latency is client-observed on core's `/v1/realtime`.
 
 - **Achieved, tier 1 (CPU conformance, SESS-FAC-007), on plugin `7504acbc46bc7c5e1bdae3f43dbc0e3e11d1df32`**, whose package code equals
-  v0.2.0rc3's, with frontend `v0.5.0rc1` (`6cd0a5c9e22971b560363959ed207922e72bcd7b`), with the release core `fab1cba8362a36f888c1fccd2c4e9f6c5b881782` from its source tree
+  v0.2.0rc3's, except for comments in one file, with frontend `v0.5.0rc1` (`6cd0a5c9e22971b560363959ed207922e72bcd7b`), with the release core `fab1cba8362a36f888c1fccd2c4e9f6c5b881782` from its source tree
   on `PYTHONPATH`, on macOS arm64 with Python 3.12.10: the acceptance command reported 94 passed, none skipped or failed (run on 2026-12-24;
   no log is archived). The frontend's later commit `22be8e0fbb77aad4fdc80f983a69aa3576aaef04`
   passed the same 86 conformance tests; that run is not a tier 1 run, because the commit is not the pinned one.
