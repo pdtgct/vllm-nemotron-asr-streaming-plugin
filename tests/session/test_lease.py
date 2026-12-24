@@ -1399,3 +1399,31 @@ def test_input_capacity_stays_a_reason_that_no_path_raises():
         if path.name != "errors.py" and "input_capacity" in path.read_text()
     ]
     assert raisers == []
+
+
+# ------------------------------------------------- experimental_narrow_rows
+
+
+@pytest.mark.parametrize("lookahead", [0, 1])
+def test_narrow_rows_option_sends_rows_of_one_unit(build, lookahead):
+    """With ``experimental_narrow_rows`` the factory's packers emit rows of
+    the 7-value header and one regular unit, the tail included."""
+    from support.fake_engine import make_hf_config
+
+    hf = make_hf_config(lookahead=lookahead)
+    hf.experimental_narrow_rows = True
+    unit = 1280 * (lookahead + 1)
+
+    async def scenario():
+        engine, _, lease = await opened(build, hf=hf)
+        await feed(lease, audio(unit + 40))
+        await lease.flush()
+        return engine
+
+    engine = run(scenario())
+    rows = [i.prompt["multi_modal_data"]["audio"] for i in engine.inputs]
+    assert [r.shape for r in rows] == [(7 + unit,), (7 + unit,)]
+    units = [unit_of(i) for i in engine.inputs]
+    assert [u.final_tail for u in units] == [0, 1]
+    np.testing.assert_array_equal(units[0].samples, audio(unit))
+    np.testing.assert_array_equal(units[1].samples, audio(40, unit))

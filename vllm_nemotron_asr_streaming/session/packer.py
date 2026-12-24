@@ -26,6 +26,23 @@ HEADER_WIDTH = 7
 #: The widest regular unit (right context 13): 1280 * 14 samples.
 MAX_UNIT_SAMPLES = FRAME_SAMPLES * 14
 ROW_WIDTH = HEADER_WIDTH + MAX_UNIT_SAMPLES
+#: The model configuration key that selects geometry-wide rows (opt-in,
+#: experimental): each row is ``HEADER_WIDTH`` plus the geometry's unit
+#: samples rather than ``ROW_WIDTH``. The model pads an envelope narrower
+#: than its carrier row on the device, so the samples it reads are the same;
+#: the multimodal hand-off carries no zero padding. Every unit on a server
+#: has the same geometry, so every row has the same width and core's
+#: same-shape stacking holds.
+NARROW_ROWS_KEY = "experimental_narrow_rows"
+
+
+def narrow_rows(hf_config: Any) -> bool:
+    """The served configuration's ``experimental_narrow_rows``: ``False``
+    when absent; any value other than ``True`` or ``False`` raises."""
+    value = getattr(hf_config, NARROW_ROWS_KEY, False)
+    if not isinstance(value, bool):
+        raise ValueError(f"{NARROW_ROWS_KEY} must be true or false, got {value!r}")
+    return value
 #: The envelope version (SESS-PACK-001): slot 5 is reserved and 0, since
 #: the model counts a stream's applied inputs itself.
 ENVELOPE_VERSION = 3
@@ -72,12 +89,16 @@ class Packer:
         locale_row: int,
         carrier_token_id: int,
         clock_ms: Callable[[], int] = wall_clock_ms,
+        narrow_rows: bool = False,
     ) -> None:
         if right_context < 0:
             raise ValueError("right_context must be non-negative")
         self._unit_samples = FRAME_SAMPLES * (right_context + 1)
         if self._unit_samples > MAX_UNIT_SAMPLES:
             raise ValueError(f"right_context {right_context} exceeds the row width")
+        self._row_width = (
+            HEADER_WIDTH + self._unit_samples if narrow_rows else ROW_WIDTH
+        )
         self._geometry_index = int(geometry_index)
         self._locale_row = int(locale_row)
         self._carrier = int(carrier_token_id)
@@ -98,7 +119,7 @@ class Packer:
         return int(self._clock_ms()) % HEADER_LIMIT
 
     def _unit(self, samples: np.ndarray, *, final_tail: bool, stamp: int) -> Unit:
-        row = np.zeros(ROW_WIDTH, dtype=np.float32)
+        row = np.zeros(self._row_width, dtype=np.float32)
         row[:HEADER_WIDTH] = (
             ENVELOPE_VERSION,
             samples.shape[0],
@@ -139,6 +160,11 @@ class Packer:
     def unit_samples(self) -> int:
         """Samples in a regular unit."""
         return self._unit_samples
+
+    @property
+    def row_width(self) -> int:
+        """Values in every row this packer emits."""
+        return self._row_width
 
     # @spec SESS-EP-003
     def pad(self) -> Unit | None:
@@ -213,6 +239,7 @@ async def pack_realtime(
         geometry_index=geometry_index(right_context),
         locale_row=table[locale],
         carrier_token_id=hf_config.audio_chunk_token_id,
+        narrow_rows=narrow_rows(hf_config),
     )
     drain = asyncio.ensure_future(_drain(input_stream))
     drain.add_done_callback(lambda t: t.cancelled() or t.exception())

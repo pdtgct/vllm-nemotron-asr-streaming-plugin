@@ -244,7 +244,33 @@ def manifest_hash(obj: Any) -> str:
     return f"sha256:{digest}"
 
 
-_DTYPE_BYTES = {"float32": 4, "int32": 4, "int64": 8}
+_DTYPE_BYTES = {"float32": 4, "float16": 2, "int32": 4, "int64": 8}
+
+
+def encoder_state_dtype_name(config: Any) -> str:
+    """The dtype name of the encoder's attention and convolution state.
+
+    ``experimental_encoder_state_dtype`` is an opt-in startup selector,
+    valid only with ``experimental_encoder_compute_dtype`` ``"float16"``.
+    Under that policy every value the encoder writes to its attention
+    and convolution state is an FP16 result widened to FP32, so FP16
+    storage holds the same values in half the bytes. Omitted, null or
+    ``"float32"`` keeps the published FP32 page.
+    """
+    selection = getattr(config, "experimental_encoder_state_dtype", None)
+    if selection is None or selection == "float32":
+        return "float32"
+    if selection != "float16":
+        raise ValueError(
+            "experimental_encoder_state_dtype must be None (null), 'float32' "
+            f"or 'float16'; got {selection!r}"
+        )
+    if getattr(config, "experimental_encoder_compute_dtype", None) != "float16":
+        raise ValueError(
+            "experimental_encoder_state_dtype 'float16' requires "
+            "experimental_encoder_compute_dtype 'float16'"
+        )
+    return "float16"
 
 _INIT_VOCABULARY = frozenset(
     {"zeros", "blank_label", "admitted_prompt", "admitted_geometry"}
@@ -270,8 +296,9 @@ def author_state_manifest(config: Any) -> dict[str, Any]:
 
     - per encoder layer ``i`` in ``range(config.n_layers)``:
       ``encoder.layers.{i}.window.channel`` ``[att_context_left,
-      d_model]`` float32 zeros; ``encoder.layers.{i}.conv.time``
-      ``[d_model, conv_kernel - 1]`` float32 zeros;
+      d_model]`` zeros; ``encoder.layers.{i}.conv.time``
+      ``[d_model, conv_kernel - 1]`` zeros, both float32 unless
+      :func:`encoder_state_dtype_name` selects float16;
       ``encoder.layers.{i}.window.valid`` ``[1]`` int32 zeros;
     - ``frontend.raw_tail`` ``[FRONTEND_CONSTANTS["raw_tail_capacity"]]``
       float32 zeros; ``frontend.mel_tail`` ``[n_mels, MEL_TAIL_CAPACITY]``
@@ -309,12 +336,13 @@ def author_state_manifest(config: Any) -> dict[str, Any]:
 
     """
     entries: list[dict[str, Any]] = []
+    encoder_state = encoder_state_dtype_name(config)
     for i in range(config.n_layers):
         entries.append(
             {
                 "name": f"encoder.layers.{i}.window.channel",
                 "shape": [config.att_context_left, config.d_model],
-                "dtype": "float32",
+                "dtype": encoder_state,
                 "init": "zeros",
             }
         )
@@ -322,7 +350,7 @@ def author_state_manifest(config: Any) -> dict[str, Any]:
             {
                 "name": f"encoder.layers.{i}.conv.time",
                 "shape": [config.d_model, config.conv_kernel - 1],
-                "dtype": "float32",
+                "dtype": encoder_state,
                 "init": "zeros",
             }
         )

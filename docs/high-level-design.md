@@ -628,7 +628,10 @@ endpoint) need stage 2.
    setting. Tier 5 has two: FP32 (`--dtype float32`, `experimental_encoder_compute_dtype`
    `float32`) with batch-invariant mode off, and FP32 with it on (`VLLM_BATCH_INVARIANT=1`). The
    default FP16 encoder (`experimental_encoder_compute_dtype` `float16`) is a third mode that no
-   tier 5 claim covers. A claim names its mode. In each of the two modes:
+   tier 5 claim covers, and so is its opt-in variant that also stores the encoder's attention and
+   convolution state at FP16 (`experimental_encoder_state_dtype` `float16`, valid only with the
+   FP16 encoder; it holds the same values as the FP32 page in half the bytes). A claim names its
+   mode. In each of the two modes:
    1. step outputs and resident state equal bit for bit for the same row plan on the
       qualification workload;
    2. the same on a mixed workload with files in flight on core's route;
