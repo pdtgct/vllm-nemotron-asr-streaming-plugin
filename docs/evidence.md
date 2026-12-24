@@ -1451,8 +1451,7 @@ API servers and the opt-in decode gate. Final latency is client-observed on core
   The mp executor was lower than FP16 alone beyond the round's bound at all three loads; the pin was lower than mp alone beyond it at 128 streams only. The
   round claims nothing for FP16 against FP32: its FP32 server at 128 streams was slower than the previous round's three (178.7 to 209.4 ms) by more
   than the allowed 15.5 %. Word-error rate over 384 utterances was 2.758 % on every server but the
-  one with the mp executor and the pin (2.769 %), within the round's tolerance. A server that combined these with other options also had 2.758 %. The Speech NIM 1.5.1 measured 27.7 ms at 128 streams with the
-  same client in that previous round, on another pod.
+  one with the mp executor and the pin (2.769 %), within the round's tolerance. A server that combined these with other options also had 2.758 %.
 - **Not covered.** Acceptance tiers 2 to 5 at FP16. Accuracy at chunk sizes other than 160 ms. A server stopped under load. FP32 with the
   deployment options at 256 sessions. The routes of frontend `v0.5.0rc1` on a GPU: the
   first round loaded `22be8e0` on one server, and the other two loaded no frontend.
