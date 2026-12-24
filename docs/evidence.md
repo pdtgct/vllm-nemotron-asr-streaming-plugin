@@ -1409,8 +1409,9 @@ those rules; the third passed.** "The deployment options" below are the mp execu
 API servers and the opt-in decode gate. Final latency is client-observed on core's `/v1/realtime`.
 
 - **Achieved, tier 1 (CPU conformance, SESS-FAC-007), on plugin `7504acbc46bc7c5e1bdae3f43dbc0e3e11d1df32`**, whose package code equals
-  v0.2.0rc3's, with frontend `v0.5.0rc1` (`6cd0a5c9e22971b560363959ed207922e72bcd7b`), on macOS arm64 with Python 3.12.10: the acceptance
-  command reported 94 passed, none skipped or failed. The frontend's later commit `22be8e0fbb77aad4fdc80f983a69aa3576aaef04`
+  v0.2.0rc3's, with frontend `v0.5.0rc1` (`6cd0a5c9e22971b560363959ed207922e72bcd7b`), with the release core `fab1cba8362a36f888c1fccd2c4e9f6c5b881782` from its source tree
+  on `PYTHONPATH`, on macOS arm64 with Python 3.12.10: the acceptance command reported 94 passed, none skipped or failed (run on 2026-12-24;
+  no log is archived). The frontend's later commit `22be8e0fbb77aad4fdc80f983a69aa3576aaef04`
   passed the same 86 conformance tests; that run is not a tier 1 run, because the commit is not the pinned one.
 - **First round, FP16 against FP32 with the default settings.**
   - *Accuracy, pass:* word-error rate 3.867 against 3.865 % on LibriSpeech test-clean, 8.588 against 8.622 % on test-other
@@ -1422,24 +1423,41 @@ API servers and the opt-in decode gate. Final latency is client-observed on core
     up with 256 sessions, at either precision, so the passes measured overloaded servers.
   - *GPU tests, **fail**:* one test required the compiled encoder to equal the eager one bit for bit, which it does at neither precision. The
     job then reached its time limit. The self-check also refused to start an FP16 server at `--max-num-seqs 320`. Plugin PR 22 changed both.
-- **Second round, plugin `b6934bac`, with the deployment options.**
+- **Second round, plugin `b6934bac`, with the deployment options, `--max-num-seqs 256` and 256 transaction graphs unless stated.**
   - *GPU tests:* 279 passed and 1 was skipped over four jobs, all with exit code 0. The round's frozen checker marked one job as failed,
     because it read a line that followed pytest's summary. The skipped test covers REG-MS-005, which stays untested.
   - *FP16 at 256 sessions, pass:* six passes on two servers, final latency p50 51.1 to 63.1 ms and p99 120.1 to 235.8 ms.
   - *Isolation and recovery, pass,* on FP16 with those options.
-  - *Start above 256 sessions, pass:* a server with `--max-num-seqs 320`, without transaction graphs, returned 600 of 600 finals (p50 228.6 ms, one pass). With 512
-    transaction graphs at 512 sessions the server ran out of memory at startup.
-  - *FP16 against FP32, **fail**, no result:* both FP32 servers refused to start. FP32, the decode gate and 256 transaction graphs left 99 and
-    136 usable state pages for 256 sessions.
+  - *Start above 256 sessions, pass:* a server with `--max-num-seqs 320`, without transaction graphs, returned 600 of 600 finals (p50 228.6 ms, one pass). A server with `--max-num-seqs 512` and 512
+    transaction graphs ran out of memory at startup.
+  - *FP16 against FP32, **fail**, no result:* both FP32 servers refused to start. FP32, the decode gate and 256 transaction graphs left state for 99 and
+    136 of the 256 sessions.
 - **Third round, FP16 against FP32 at 128 sessions, pass.** Plugin `b6934bac` with the deployment options, `--max-num-seqs 128` and 128
   transaction graphs; four servers in the order FP16, FP32, FP32, FP16, three passes of 600 utterances each. The median final
   latency p50 of the servers was 33.8 and 32.7 ms with FP16 and 95.0 and 94.2 ms with FP32. The rule asked only that FP16 be no more than 5 % slower. One pod and two
-  servers for each precision do not give a general figure for the difference.
+  servers for each precision do not give a general figure for the difference. This round answers the
+  second round's FP16 against FP32 question. It does not change that round's verdict.
+- **An earlier round through the Riva frontend, 2026-12-23** (the factor round), on plugin `1f3087f`: `main` at `48534dd` plus the unmerged,
+  unused FP16-state option. Frontend `22be8e0`, NVIDIA's `riva_streaming_asr_client`, one API server, `--max-num-seqs 256`, 128 transaction
+  graphs and the decode gate. The figures are the client's median per-chunk response delay, in ms, which is not the final latency above.
+
+  | Server | 1 stream | 64 streams | 128 streams |
+  | --- | --- | --- | --- |
+  | FP32 encoder (one server) | 28.6 | 107.8 | 271.9 |
+  | FP16 encoder (mean of two servers) | 26.2 | 107.8 | 138.2 |
+  | FP16, mp executor (one server) | 20.2 | 91.9 | 106.1 |
+  | FP16, mp executor, EngineCore pinned to one CPU (one server) | 19.8 | 90.3 | 100.6 |
+
+  The mp executor was lower than FP16 alone beyond the round's bound at all three loads; the pin was lower than mp alone beyond it at 128 streams only. The
+  round claims nothing for FP16 against FP32: its FP32 server at 128 streams was slower than the previous round's three (178.7 to 209.4 ms) by more
+  than the allowed 15.5 %. Word-error rate over 384 utterances was unchanged on every server. The Speech NIM 1.5.1 measured 27.7 ms at 128 streams with the
+  same client in that previous round, on another pod.
 - **Not covered.** Acceptance tiers 2 to 5 at FP16. Accuracy at chunk sizes other than 160 ms. A server stopped under load. FP32 with the
   deployment options at 256 sessions. The routes of frontend `v0.5.0rc1` on a GPU: the
   first round loaded `22be8e0` on one server, and the other two loaded no frontend.
 
-Evidence: `pdtgct/nemotron-omni-port` `main`, `experiments/2026-12-24-plugin-rc3-release-a40/`,
+Evidence: `pdtgct/nemotron-omni-port` `main`, `experiments/2026-12-24-g160-factor-a40/`,
+`experiments/2026-12-23-g160-matched-a40/` (the NIM figure), `experiments/2026-12-24-plugin-rc3-release-a40/`,
 `experiments/2026-12-24-plugin-rc3-retest-a40/` and `experiments/2026-12-24-plugin-rc3-precision-a40/`.
 
 ## Owed

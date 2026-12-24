@@ -60,7 +60,7 @@ build. One A40 round ran v0.2.0rc2's code on the release core
 ([evidence](docs/evidence.md#v020rc2-on-an-a40)), and a later A40 round ran the acceptance tiers there:
 tier 1 is achieved, tiers 2 and 5 are partly achieved, tier 3 is not met and tier 4 is
 inconclusive ([evidence](docs/evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)).
-Three A40 rounds on 2026-12-23 ran
+Three A40 rounds on 2026-12-23 and 2026-12-24 (UTC) ran
 v0.2.0rc3's package code or, in the first, that code before one startup-check change ([evidence](docs/evidence.md#v020rc3-on-an-a40)):
 they compared the FP16 encoder with FP32 and tested isolation, recovery and starts, and ran no GPU acceptance
 tier.

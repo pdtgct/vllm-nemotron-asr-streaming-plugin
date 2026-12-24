@@ -36,7 +36,7 @@ earlier development revisions of the plugin (the split-limit round, for example,
 [evidence document](evidence.md) names its own plugin revision, and none of these GPU measurements ran
 v0.2.0rc2. Two A40 rounds ran v0.2.0rc2's code on the release core
 ([evidence](evidence.md#v020rc2-on-an-a40); [evidence](evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)).
-Three A40 rounds on 2026-12-23 ran
+Three A40 rounds on 2026-12-23 and 2026-12-24 (UTC) ran
 v0.2.0rc3's package code or, in the first, that code before one startup-check change ([evidence](evidence.md#v020rc3-on-an-a40)):
 they compared the FP16 encoder with FP32 and tested isolation, recovery and starts, and ran no GPU acceptance
 tier.

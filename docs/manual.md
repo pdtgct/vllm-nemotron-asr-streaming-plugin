@@ -11,7 +11,7 @@ build `bd06e77e05` and the state-pool build. One A40 round ran v0.2.0rc2's code 
 ([evidence](evidence.md#v020rc2-on-an-a40)), and a later A40 round ran the acceptance tiers there:
 tier 1 is achieved, tiers 2 and 5 are partly achieved, tier 3 is not met and tier 4 is
 inconclusive ([evidence](evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)).
-Three A40 rounds on 2026-12-23 ran
+Three A40 rounds on 2026-12-23 and 2026-12-24 (UTC) ran
 v0.2.0rc3's package code or, in the first, that code before one startup-check change ([evidence](evidence.md#v020rc3-on-an-a40)):
 they compared the FP16 encoder with FP32 and tested isolation, recovery and starts, and ran no GPU acceptance
 tier.
@@ -80,8 +80,8 @@ same model serves:
   refuses every file on every core ([Limits](#limits-and-the-support-boundary)).
 
 A frontend's streaming routes use the session factory (Riva gRPC `StreamingRecognize` uses it).
-Tier 1 (CPU) qualified it for v0.2.0rc1 with v0.5.0rc1 and passed again for v0.2.0rc2 on the
-release core; two A40 rounds ran v0.2.0rc2 with v0.5.0rc1
+Tier 1 (CPU) qualified it for v0.2.0rc1 with v0.5.0rc1 and passed again
+for v0.2.0rc2 and v0.2.0rc3 on the release core; no A40 round ran v0.2.0rc3 with v0.5.0rc1; two A40 rounds ran v0.2.0rc2 with v0.5.0rc1
 ([evidence](evidence.md#v020rc2-on-an-a40); [evidence](evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)); the A40 stage 2 round of 2026-12-08
 is historical.
 [The session factory](#the-session-factory) states the coverage.
@@ -144,7 +144,7 @@ every core, so their limits do not apply to this release
 ([Limits](#limits-and-the-support-boundary)). Stage 1 changes no compiled code, so it installs over vLLM's precompiled wheel of its upstream base. Stage 2 installs over the same wheel
 (`842f74fa8d`, `cu132`) and carries neither vllm#67144 nor #67151. The frontend's streaming routes
 use the session factory. Tier 1 (CPU) qualified it for v0.2.0rc1 with v0.5.0rc1 and passed again
-for v0.2.0rc2 on the release core; two A40 rounds ran v0.2.0rc2 with v0.5.0rc1; the A40 stage 2
+for v0.2.0rc2 and v0.2.0rc3 on the release core; no A40 round ran v0.2.0rc3 with v0.5.0rc1; two A40 rounds ran v0.2.0rc2 with v0.5.0rc1; the A40 stage 2
 round of 2026-12-08 is historical ([The session factory](#the-session-factory)).
 
 ### The session factory
