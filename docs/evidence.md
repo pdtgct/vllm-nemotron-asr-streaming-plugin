@@ -1449,7 +1449,7 @@ API servers and the opt-in decode gate. Final latency is client-observed on core
   | FP16, mp executor, EngineCore pinned to one CPU (one server) | 19.8 | 90.3 | 100.6 |
 
   The mp executor was lower than FP16 alone beyond the round's bound at all three loads; the pin was lower than mp alone beyond it at 128 streams only. The
-  round claims nothing for FP16 against FP32: its FP32 server at 128 streams was slower than the previous round's three (178.7 to 209.4 ms) by more
+  round claims nothing for FP16 against FP32: its FP32 server at 128 streams was slower than the three of the matched round of 2026-12-23 (178.7 to 209.4 ms) by more
   than the allowed 15.5 %. Word-error rate over 384 utterances was 2.758 % on every server but the
   one with the mp executor and the pin (2.769 %), within the round's tolerance. A server that combined these with other options also had 2.758 %.
 - **Not covered.** Acceptance tiers 2 to 5 at FP16. Accuracy at chunk sizes other than 160 ms. A server stopped under load. FP32 with the
@@ -1457,7 +1457,7 @@ API servers and the opt-in decode gate. Final latency is client-observed on core
   first round loaded `22be8e0` on one server, and the other two loaded no frontend.
 
 Evidence: `pdtgct/nemotron-omni-port` `main`, `experiments/2026-12-24-g160-factor-a40/`,
-`experiments/2026-12-23-g160-matched-a40/` (the NIM figure), `experiments/2026-12-24-plugin-rc3-release-a40/`,
+`experiments/2026-12-23-g160-matched-a40/` (the matched round), `experiments/2026-12-24-plugin-rc3-release-a40/`,
 `experiments/2026-12-24-plugin-rc3-retest-a40/` and `experiments/2026-12-24-plugin-rc3-precision-a40/`.
 
 ## Owed
