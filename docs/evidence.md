@@ -1202,23 +1202,13 @@ Recorded 2026-12-14. One A40 (Secure Cloud) ran plugin `5daf67cc2b584b33f00cd596
 (the `dense-graphed` encoder and decoder), cuDNN FP32 at PyTorch's default (TF32), compiled with
 graphs and asynchronous scheduling, no `--enforce-eager`.
 
-- **Against the Speech NIM 1.5.1 through the frontend at 160 ms (lookahead 1).** One `vllm serve`
-  with the plugin and the frontend replayed the probes recorded from the Speech NIM 1.5.1 over
-  gRPC `StreamingRecognize` (143 runs) and the Riva Realtime WebSocket (155), every run ending
-  OK.
-  - *Session leg (on the Mac, CPU):* the plugin's session, fed the NeMo reference's labels for each
-    probe, produced finals equal to the NIM's recorded finals on 102 of 102 gated runs. The gate
-    substitutes the words where the NeMo reference and the NIM transcribe differently; 30 runs were
-    byte-equal without substitution.
-  - *Model leg:* on 128 of 128 runs whose served labels equal the NeMo reference's, the server's
-    finals equalled the session leg's raw (unsubstituted) finals byte for byte.
-  - *Partition:* on 63 runs whose finals separate windowing and transcript policies, the server's
-    finals split as the NIM's did on 43. The harness's replay of the detector with every label
-    counted (`replay/rev12_replay.py` of `experiments/2026-12-13-t6-nim-blackbox`), run over the
-    NeMo reference's labels at lookahead 1, matches 42, the figure the manual's window rule
-    gives.
-  - Response structure passed on every gRPC and Realtime run, the two routes agreed on 140 of 140,
-    and word lists passed on every run checked (12 Realtime runs excluded).
+- **Protocol replay through the frontend at 160 ms (lookahead 1).** One `vllm serve` with the
+  plugin and the frontend replayed a recorded set of requests over gRPC `StreamingRecognize`
+  (143 runs) and the Riva Realtime WebSocket (155), every run ending OK. Response structure passed
+  on every run, the two routes agreed on 140 of 140, and word lists passed on every run checked
+  (12 Realtime runs excluded). On 128 of 128 runs whose served labels equal the NeMo reference's,
+  the server's finals equalled, byte for byte, the finals that the plugin's session gives on CPU
+  for the reference's labels.
 - **Transaction graphs with the `dense-graphed` encoder at 160 ms.** The D4 driver on `AsyncLLM`
   (startup heap frozen) ran the manual's command's engine arguments with `--max-model-len 77000`
   in place of 78,773 (`--max-num-seqs 64`, `--num-gpu-blocks-override 65`, populations `[63]`;
