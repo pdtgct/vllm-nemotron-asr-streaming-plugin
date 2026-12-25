@@ -1,5 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Offline Parakeet Unified: waveform to token ids, from a ``.nemo`` archive."""
+"""Offline Parakeet Unified: waveform to token ids, from a ``.nemo`` archive.
+
+The prediction network, the joint and the greedy label loop are the plugin's
+RNN-T modules (``nemotron_asr/rnnt.py``), so the offline path decodes through
+the same code, and the same carried state, as the streaming path.
+"""
 
 from __future__ import annotations
 
@@ -9,11 +14,16 @@ from pathlib import Path
 import torch
 from torch import nn
 
+from vllm_nemotron_asr_streaming.nemotron_asr.rnnt import (
+    DecodeState,
+    Joint,
+    Predictor,
+    greedy_decode_chunk,
+)
 from vllm_nemotron_asr_streaming.parakeet_unified.checkpoint import load_nemo_archive
 from vllm_nemotron_asr_streaming.parakeet_unified.config import (
     ParakeetUnifiedConfig,
 )
-from vllm_nemotron_asr_streaming.parakeet_unified.decode import GreedyRnnt
 from vllm_nemotron_asr_streaming.parakeet_unified.encoder import (
     ParakeetUnifiedEncoder,
 )
@@ -42,12 +52,25 @@ class ParakeetUnifiedOffline(nn.Module):
             hop_length=cfg.hop_length,
         )
         self.encoder = ParakeetUnifiedEncoder(cfg)
-        self.decoder = GreedyRnnt(cfg)
+        self.predictor = Predictor(
+            vocab_size=cfg.vocab_size,
+            pred_hidden=cfg.pred_hidden,
+            pred_rnn_layers=cfg.pred_layers,
+        )
+        self.joint = Joint(
+            enc_hidden=cfg.d_model,
+            pred_hidden=cfg.pred_hidden,
+            joint_hidden=cfg.joint_hidden,
+            vocab_size=cfg.vocab_size,
+        )
 
     @classmethod
     def from_nemo(cls, path: str | Path) -> ParakeetUnifiedOffline:
         raw_cfg, state = load_nemo_archive(path)
         cfg = ParakeetUnifiedConfig.from_model_config(raw_cfg)
+        window = state["preprocessor.featurizer.window"]
+        if window.shape != (cfg.win_length,):
+            raise ValueError(f"window {tuple(window.shape)} != ({cfg.win_length},)")
         model = cls(
             cfg,
             state["preprocessor.featurizer.fb"],
@@ -56,15 +79,16 @@ class ParakeetUnifiedOffline(nn.Module):
         model.load_nemo_state(state)
         return model.eval()
 
-    # NeMo checkpoint prefix -> this module tree. The greedy decoder owns the
-    # prediction network and the joint.
+    # NeMo checkpoint prefix -> this module tree. ``ManualLSTM`` keeps
+    # ``nn.LSTM``'s parameter names; NeMo's joint_net is (ReLU, Dropout,
+    # Linear) and the plugin's is (ReLU, Linear).
     _RENAMES = (
         ("encoder.", "encoder."),
-        ("decoder.prediction.embed.", "decoder.prediction.embed."),
-        ("decoder.prediction.dec_rnn.lstm.", "decoder.prediction.lstm."),
-        ("joint.enc.", "decoder.joint.enc."),
-        ("joint.pred.", "decoder.joint.pred."),
-        ("joint.joint_net.2.", "decoder.joint.out."),
+        ("decoder.prediction.embed.", "predictor.embed."),
+        ("decoder.prediction.dec_rnn.lstm.", "predictor.rnn."),
+        ("joint.enc.", "joint.enc."),
+        ("joint.pred.", "joint.pred."),
+        ("joint.joint_net.2.", "joint.joint_net.1."),
     )
 
     def load_nemo_state(self, state: dict[str, torch.Tensor]) -> None:
@@ -86,6 +110,24 @@ class ParakeetUnifiedOffline(nn.Module):
                 f"missing {missing[:3]}, unexpected {result.unexpected_keys[:3]}"
             )
 
+    def initial_decode_state(self, batch: int = 1) -> DecodeState:
+        """Start of stream: zero ``(h, c)`` and the blank as the last label."""
+        shape = (self.cfg.pred_layers, batch, self.cfg.pred_hidden)
+        return DecodeState(
+            h=torch.zeros(shape),
+            c=torch.zeros(shape),
+            last_label=torch.full((batch,), self.cfg.blank_id, dtype=torch.long),
+        )
+
+    @torch.no_grad()
+    def decode(
+        self, enc: torch.Tensor, state: DecodeState
+    ) -> tuple[list[int], DecodeState]:
+        """Greedy labels for ``enc`` ``[T, d_model]``, from and to carried state."""
+        return greedy_decode_chunk(
+            enc, self.predictor, self.joint, state, max_symbols=self.cfg.max_symbols
+        )
+
     @torch.no_grad()
     def transcribe(self, samples: torch.Tensor) -> OfflineResult:
         """``samples`` ``[N]`` fp32 PCM in [-1, 1]."""
@@ -94,7 +136,9 @@ class ParakeetUnifiedOffline(nn.Module):
         feats, n_mel = self.featurizer(wave, lengths)
         enc, n_enc = self.encoder(feats, n_mel)
         ne = int(n_enc[0])
-        ids = self.decoder.decode(enc[0, :, :ne].transpose(0, 1))
+        ids, _ = self.decode(
+            enc[0, :, :ne].transpose(0, 1), self.initial_decode_state()
+        )
         return OfflineResult(
             feats=feats[0, :, : int(n_mel[0])],
             n_mel=int(n_mel[0]),

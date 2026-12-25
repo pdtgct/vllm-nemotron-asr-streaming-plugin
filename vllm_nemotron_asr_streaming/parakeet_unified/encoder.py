@@ -38,14 +38,16 @@ def conv_output_length(lengths: torch.Tensor) -> torch.Tensor:
     return torch.div(lengths - 1, 2, rounding_mode="floor") + 1
 
 
-def subsampled_length(lengths: torch.Tensor, stages: int = 3) -> torch.Tensor:
+def subsampled_length(lengths: torch.Tensor, subsampling_factor: int) -> torch.Tensor:
     """Encoder valid length for a valid mel length, as NeMo ``calc_length``.
+
+    One stride-2 stage per factor of two in ``subsampling_factor``.
 
     NeMo computes this in float32; every operand is an integer below 2**24 for
     the lengths served, so the integer form here is exact.
     """
     out = lengths.to(torch.long)
-    for _ in range(stages):
+    for _ in range(int(math.log2(subsampling_factor))):
         out = conv_output_length(out)
     return out
 

@@ -18,7 +18,6 @@ from vllm_nemotron_asr_streaming.parakeet_unified.encoder import (  # noqa: E402
 )
 from vllm_nemotron_asr_streaming.parakeet_unified.featurizer import (  # noqa: E402
     ParakeetMelFeaturizer,
-    mel_valid_length,
     per_feature_normalize,
 )
 from vllm_nemotron_asr_streaming.parakeet_unified.masks import (  # noqa: E402
@@ -100,7 +99,7 @@ def test_masks_match_nemo_create_masks(context) -> None:
 
 @pytest.mark.parametrize("n", [0, 1, 159, 160, 161, 16000, 16050, 33279, 320000])
 def test_mel_valid_length_is_floor_n_over_160(n) -> None:
-    got = mel_valid_length(torch.tensor([n]), n_fft=512, hop=160)
+    got = _random_featurizer().output_lengths(torch.tensor([n]))
     assert got.item() == n // 160
 
 
@@ -114,8 +113,8 @@ def _nemo_calc_length(lengths: torch.Tensor) -> torch.Tensor:
 
 def test_encoder_valid_length_matches_nemo_formula() -> None:
     mel = torch.arange(0, 4000)
-    assert torch.equal(subsampled_length(mel).to(torch.int), _nemo_calc_length(mel))
-    assert subsampled_length(torch.tensor([1043])).item() == 131
+    assert torch.equal(subsampled_length(mel, 8).to(torch.int), _nemo_calc_length(mel))
+    assert subsampled_length(torch.tensor([1043]), 8).item() == 131
 
 
 def _random_featurizer(n_mels: int = 8) -> ParakeetMelFeaturizer:
@@ -233,3 +232,187 @@ def test_silent_featurizer_matches_nemo() -> None:
     theirs, _ = pre(input_signal=x, length=torch.tensor([16000]))
     mine, _ = ours(x, torch.tensor([16000]))
     assert torch.equal(mine, theirs)
+
+
+# ------------------------------------------------- small random model
+
+
+def _small_config(**overrides):
+    from vllm_nemotron_asr_streaming.parakeet_unified.config import (
+        ParakeetUnifiedConfig,
+    )
+
+    fields = dict(
+        sample_rate=16000,
+        n_mels=8,
+        n_fft=512,
+        win_length=400,
+        hop_length=160,
+        d_model=32,
+        n_layers=2,
+        n_heads=4,
+        ff_expansion=2,
+        subsampling_factor=8,
+        subsampling_channels=8,
+        conv_kernel=9,
+        causal_downsampling=False,
+        xscaling=True,
+        trained_left=(70,),
+        trained_chunk=(1, 2, 7, 13),
+        trained_right=(0, 1, 2, 3, 4, 7, 13),
+        pred_hidden=16,
+        pred_layers=2,
+        joint_hidden=16,
+        vocab_size=6,
+        max_symbols=10,
+    )
+    fields.update(overrides)
+    return ParakeetUnifiedConfig(**fields)
+
+
+def _small_model(**overrides):
+    from vllm_nemotron_asr_streaming.parakeet_unified.model import (
+        ParakeetUnifiedOffline,
+    )
+
+    torch.manual_seed(0)
+    cfg = _small_config(**overrides)
+    fb = torch.rand(cfg.n_mels, cfg.n_fft // 2 + 1) * 0.02
+    window = torch.hann_window(cfg.win_length, periodic=False)
+    return ParakeetUnifiedOffline(cfg, fb, window).eval()
+
+
+@pytest.mark.parametrize("context", [(-1, -1, -1), (70, 7, 7), (70, 13, 13)])
+def test_padded_mel_frames_do_not_reach_valid_encoder_frames(context) -> None:
+    """Garbage past the valid mel length leaves the valid encoder frames alone."""
+    model = _small_model()
+    gen = torch.Generator().manual_seed(1)
+    valid = 150
+    feats = torch.randn(1, 8, valid, generator=gen)
+    garbage = torch.randn(1, 8, 57, generator=gen) * 100.0
+    padded = torch.cat((feats, garbage), dim=2)
+    length = torch.tensor([valid])
+    with torch.no_grad():
+        alone, n_alone = model.encoder(feats, length, context)
+        mixed, n_mixed = model.encoder(padded, length, context)
+    n = int(n_alone[0])
+    assert n == int(n_mixed[0])
+    assert torch.allclose(alone[..., :n], mixed[..., :n], atol=1e-5, rtol=0)
+
+
+class _ScriptedJoint(torch.nn.Module):
+    """Joint whose argmax is set per frame: frame value ``v`` scores label ``v``."""
+
+    def __init__(self, num_classes: int) -> None:
+        super().__init__()
+        self.num_classes = num_classes
+
+    def logits(self, enc_frame: torch.Tensor, pred_out: torch.Tensor) -> torch.Tensor:
+        label = int(enc_frame[0, 0])
+        out = torch.zeros(enc_frame.shape[0], self.num_classes)
+        out[:, label] = 1.0
+        return out
+
+
+def _scripted(model, labels: list[int]) -> torch.Tensor:
+    model.joint = _ScriptedJoint(model.cfg.vocab_size + 1)
+    enc = torch.zeros(len(labels), model.cfg.d_model)
+    enc[:, 0] = torch.tensor(labels, dtype=torch.float)
+    return enc
+
+
+def test_max_symbols_forces_frame_advance_and_advances_predictor() -> None:
+    model = _small_model()
+    blank = model.cfg.blank_id
+    steps = []
+    step = model.predictor.step
+
+    def counted(labels, state):
+        steps.append(int(labels[0]))
+        return step(labels, state)
+
+    model.predictor.step = counted
+    enc = _scripted(model, [3, blank, 5])
+    ids, state = model.decode(enc, model.initial_decode_state())
+    assert ids == [3] * 10 + [5] * 10
+    # The start label, then every emitted label, including each tenth.
+    assert steps == [blank] + [3] * 10 + [5] * 10
+    assert int(state.last_label[0]) == 5
+
+
+def test_blank_frames_preserve_decode_state() -> None:
+    model = _small_model()
+    blank = model.cfg.blank_id
+    _, start = model.decode(_scripted(model, [2]), model.initial_decode_state())
+    ids, after = model.decode(_scripted(model, [blank] * 4), start)
+    assert ids == []
+    assert torch.equal(after.h, start.h) and torch.equal(after.c, start.c)
+    assert torch.equal(after.last_label, start.last_label)
+
+
+def test_config_refuses_unsupported_featurizer_and_conv_options() -> None:
+    from vllm_nemotron_asr_streaming.parakeet_unified.config import (
+        ParakeetUnifiedConfig,
+    )
+
+    def raw(pre=None, enc=None):
+        cfg = {
+            "preprocessor": {
+                "sample_rate": 16000,
+                "normalize": "per_feature",
+                "window_size": 0.025,
+                "window_stride": 0.01,
+                "window": "hann",
+                "features": 128,
+                "n_fft": 512,
+                "frame_splicing": 1,
+                "pad_to": 0,
+                "pad_value": 0.0,
+            },
+            "encoder": {
+                "feat_in": 128,
+                "n_layers": 24,
+                "d_model": 1024,
+                "subsampling": "dw_striding",
+                "subsampling_factor": 8,
+                "subsampling_conv_channels": 256,
+                "causal_downsampling": False,
+                "reduction": None,
+                "ff_expansion_factor": 4,
+                "self_attention_model": "rel_pos",
+                "n_heads": 8,
+                "att_chunk_context_size": [[70], [1, 2, 7, 13], [0, 7, 13]],
+                "att_context_style": "chunked_limited_with_rc",
+                "xscaling": True,
+                "untie_biases": True,
+                "conv_kernel_size": 9,
+                "conv_norm_type": "batch_norm",
+                "conv_context_size": None,
+            },
+            "decoder": {
+                "vocab_size": 1024,
+                "prednet": {"pred_hidden": 640, "pred_rnn_layers": 2},
+            },
+            "joint": {"jointnet": {"joint_hidden": 640}},
+            "decoding": {"greedy": {"max_symbols": 10}},
+        }
+        cfg["preprocessor"].update(pre or {})
+        cfg["encoder"].update(enc or {})
+        return cfg
+
+    cfg = ParakeetUnifiedConfig.from_model_config(raw())
+    assert cfg.trained_chunk == (1, 2, 7, 13) and cfg.trained_right == (0, 7, 13)
+    assert ParakeetUnifiedConfig.from_model_config(
+        raw(enc={"conv_context_size": [4, 4]})
+    )
+    for bad in (
+        {"pre": {"pad_to": 16}},
+        {"pre": {"preemph": 0.9}},
+        {"pre": {"mag_power": 1.0}},
+        {"pre": {"frame_splicing": 3}},
+        {"enc": {"conv_context_size": [8, 0]}},
+        {"enc": {"att_context_style": "regular"}},
+        {"enc": {"feat_in": 80}},
+    ):
+        with pytest.raises(ValueError):
+            ParakeetUnifiedConfig.from_model_config(raw(**bad))
