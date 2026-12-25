@@ -86,14 +86,15 @@ def request(model_dir: Path, clips: list[dict], device_settings=None) -> dict:
         for g in (GEOMETRIES[1],)
     ]
     # OR-16 with full windows: four streams long enough (each clip played
-    # four times, 8.9 s or more) that their windows (7.68 s) fill at the
-    # widest geometry and stay full for several steps
+    # eight times, 17.8 s or more) that their windows (7.68 s) fill at the
+    # widest geometry and stay full together for many steps, whatever the
+    # admission order
     memory = [
         {
             "id": f"mem{n}-{c['id']}",
             "audio": c["path"],
             "geometry": index[g],
-            "repeat": 4,
+            "repeat": 8,
         }
         for n, c in enumerate([*clips, clips[0]])
         for g in (GEOMETRIES[1],)
