@@ -54,6 +54,7 @@ the record states; the README's current serve command sets neither flag.
 - [Labels against NeMo's cache-aware inference pipeline](#labels-against-nemos-cache-aware-inference-pipeline)
 - [Acceptance tiers on v0.2.0rc2 and the release core](#acceptance-tiers-on-v020rc2-and-the-release-core)
 - [v0.2.0rc3 on an A40](#v020rc3-on-an-a40)
+- [FP16 encoder state on an A40](#fp16-encoder-state-on-an-a40)
 - [Owed](#owed)
 - [Historical entries](#historical-entries)
 - [Future roadmap](#future-roadmap)
@@ -1449,6 +1450,28 @@ API servers and the opt-in decode gate. Final latency is client-observed on core
 Evidence: `pdtgct/nemotron-omni-port` `main`, `experiments/2026-12-24-g160-factor-a40/`,
 `experiments/2026-12-23-g160-matched-a40/` (the matched round), `experiments/2026-12-24-plugin-rc3-release-a40/`,
 `experiments/2026-12-24-plugin-rc3-retest-a40/` and `experiments/2026-12-24-plugin-rc3-precision-a40/`.
+
+## FP16 encoder state on an A40
+
+Recorded 2026-12-25. No acceptance tier was run. Builds after v0.2.0rc3 store the encoder's attention and convolution state at FP16 by
+default. Three rounds, each on one A40 (Secure Cloud), ran on the release core `fab1cba8362a36f888c1fccd2c4e9f6c5b881782` with the
+default precisions unless stated.
+
+- **GPU tests, pass**, on plugin `44d0ecf714e9ff8da140ac95883d8c2b650a54bd`: 220 registration tests, 6 padding, 31 engine (1 skipped for
+  missing test support) and 47 transaction-graph tests. The padding tests passed again on `268cdf8eded37c617b93809b074c23b84da6f0ba` with
+  random bits in the FP16 caches of masked rows.
+- **Service, pass**, on `44d0ecf`: one server at 160 ms with the mp executor, the EngineCore process pinned to one CPU, four API servers, the
+  opt-in decode gate and 256 transaction graphs returned 600 of 600 finals in each of two passes at 256 sessions, with no
+  preemption, error or transaction-graph fallback. Word-error rate on the 600 LibriSpeech test-clean utterances was 3.02 and 3.03 %.
+- **FP16 against FP32 storage in the compiled encoder, equal**, on `f1b5bf15af67944b6b70883a00a7345152e48dac`: with a two-layer encoder of random
+  weights at 320 ms, four chunks at 1, 5, 33 and 64 rows gave equal outputs, and equal caches once the FP32 ones were rounded to FP16.
+  The FP32 caches did hold unrounded values. A first version of this test expected none and failed on `268cdf8`.
+- **Latency, exploratory**, on earlier builds of the option at 256 sessions: with the EngineCore process pinned to one CPU, four servers
+  per setting on one machine, final latency p50 was 40.7 ms with FP16 state and 44.4 ms with FP32. Without the pin there was no gain: 106.3
+  against 102.1 ms, within the variation between servers.
+
+Evidence: `experiments/2026-12-25-fp16-state-default-a40/`, `experiments/2026-12-25-fp16-state-default-2-a40/` and
+`experiments/2026-12-25-fp16-state-default-3-a40/`.
 
 ## Owed
 

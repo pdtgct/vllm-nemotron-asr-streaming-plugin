@@ -165,10 +165,10 @@ def test_fp16_storage_against_fp32_storage_in_the_compiled_fp16_encoder(
     """The compiled FP16 encoder can write an unrounded result to an FP32
     cache, because the compiler's fusion skips the rounding, and rounds it when
     a later chunk reads it; an FP16 cache rounds it as it is written. Over four
-    chunks from the same caches, the outputs under the two storages, and the
-    FP32 caches rounded to FP16 against the FP16 caches, stay within
-    ``COMPILED_BOUND``. The number of values that differ and the number of
-    unrounded values in the FP32 caches are recorded."""
+    chunks from the same caches, the outputs under the two storages are equal,
+    and so are the FP32 caches rounded to FP16 and the FP16 caches, as they
+    were on an A40 (2026-12-25). The largest relative difference and the number
+    of unrounded values in the FP32 caches are recorded."""
     arms = {}
     for storage in ("float32", "float16"):
         torch.manual_seed(0)
@@ -221,7 +221,7 @@ def test_fp16_storage_against_fp32_storage_in_the_compiled_fp16_encoder(
         for name, value in results[n].items():
             record_property(f"{name}_n{n}", value)
     print("FP16 against FP32 storage, by rows:", results)
-    assert max(r["worst"] for r in results.values()) <= COMPILED_BOUND["float16"]
+    assert all(r["differing"] == 0 for r in results.values()), results
 
 
 _INVARIANCE_CHILD = """

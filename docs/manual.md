@@ -628,7 +628,8 @@ state with an FP32 encoder. The server logs both settings at startup, on a line 
 
 - The FP16 encoder converts this state to FP16 whenever it reads it. FP16 state is rounded once, when
   it is written; the compiled encoder can write unrounded values to FP32 state, which are rounded
-  when a later chunk reads them.
+  when a later chunk reads them. On an A40 the compiled encoder's outputs were equal with either
+  ([evidence](evidence.md#fp16-encoder-state-on-an-a40)).
 - A state page takes 3,161,992 bytes instead of 6,307,720, so the same KV cache budget holds about
   twice as many streams' state.
 - The FP16 encoder's outputs are not bit-identical to the FP32 encoder's, so a transcript can differ.
