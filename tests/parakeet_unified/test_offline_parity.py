@@ -26,6 +26,8 @@ import pytest
 torch = pytest.importorskip("torch")
 soundfile = pytest.importorskip("soundfile")
 
+from parakeet_unified.refset import count_short_and_long  # noqa: E402
+
 CKPT = os.environ.get("PARAKEET_UNIFIED_CKPT")
 CLIPS = os.environ.get("PARAKEET_UNIFIED_CLIPS")
 REF = os.environ.get("PARAKEET_UNIFIED_REF")
@@ -65,9 +67,8 @@ def _manifest() -> list[dict]:
 def test_reference_set_is_complete() -> None:
     clips = _manifest()
     assert clips, f"no manifest.json in {CLIPS}"
-    seconds = [c["dur"] for c in clips]
-    assert sum(s <= SHORT_CLIP_SECONDS for s in seconds) >= MIN_SHORT_CLIPS
-    assert sum(s > SHORT_CLIP_SECONDS for s in seconds) >= MIN_LONG_CLIPS
+    short, long = count_short_and_long(clips, CLIPS, SHORT_CLIP_SECONDS)
+    assert short >= MIN_SHORT_CLIPS and long >= MIN_LONG_CLIPS
     meta = json.loads((Path(REF) / "meta.json").read_text())
     ids = [c["id"] for c in clips]
     assert meta["clip_ids"] == ids

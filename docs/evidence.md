@@ -1462,7 +1462,7 @@ not registered with vLLM, and no tier applies yet.
 - Clips: 22 LibriSpeech test-clean utterances (20 up to 20 s, 2 above), digests in the manifest.
 - Command: `tests/parakeet_unified` with `PARAKEET_UNIFIED_CKPT`, `_CLIPS` and `_REF` set;
   references from `tests/parakeet_unified/make_nemo_reference.py`.
-- Result: 70 passed. Normalized features are bit-equal on every clip. Encoder valid frames differ
+- Result: 71 passed. Normalized features are bit-equal on every clip. Encoder valid frames differ
   by at most 4.35e-6 (max abs) and 6.93e-7 (relative L2). Token ids are identical on all 22 clips.
 - Not covered: buffered streaming calls, carried decoder state against NeMo's, batches above 1,
   GPU and compiled execution.

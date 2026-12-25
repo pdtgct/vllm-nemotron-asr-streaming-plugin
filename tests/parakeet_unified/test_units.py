@@ -413,6 +413,26 @@ def test_config_refuses_unsupported_featurizer_and_conv_options() -> None:
         {"enc": {"conv_context_size": [8, 0]}},
         {"enc": {"att_context_style": "regular"}},
         {"enc": {"feat_in": 80}},
+        {"pre": {"snip_edges": True}},
+        {"pre": {"log_base": 10}},
+        {"enc": {"subsampling_factor": 6}},
+        {"enc": {"att_chunk_context_size": [[70], [0, 7], [7]]}},
+        {"enc": {"att_chunk_context_size": [[70], [], [7]]}},
     ):
         with pytest.raises(ValueError):
             ParakeetUnifiedConfig.from_model_config(raw(**bad))
+
+
+def test_reference_set_counts_clip_lengths_from_the_audio(tmp_path) -> None:
+    """A stale manifest duration must not stand in for long audio."""
+    soundfile = pytest.importorskip("soundfile")
+    from parakeet_unified.refset import count_short_and_long
+
+    for name, seconds in (("a", 1.0), ("b", 20.5)):
+        soundfile.write(
+            tmp_path / f"{name}.wav", torch.zeros(int(seconds * 16000)).numpy(), 16000
+        )
+    clips = [{"id": "a", "dur": 25.0}, {"id": "b", "dur": 1.0}]
+    assert count_short_and_long(clips, tmp_path, 20.0) == (1, 1)
+    clips = [{"id": "a", "dur": 25.0}, {"id": "a", "dur": 25.0}]
+    assert count_short_and_long(clips, tmp_path, 20.0) == (2, 0)

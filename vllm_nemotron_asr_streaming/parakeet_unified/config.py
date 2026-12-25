@@ -66,6 +66,8 @@ class ParakeetUnifiedConfig:
             "frame_splicing": 1,
             "pad_value": 0.0,
             "exact_pad": False,
+            "snip_edges": False,
+            "log_base": None,
         }
         for key, expected in featurizer_defaults.items():
             if pre.get(key, expected) != expected:
@@ -92,7 +94,14 @@ class ParakeetUnifiedConfig:
             raise ValueError("only untied position biases are implemented")
         if enc["att_context_style"] != "chunked_limited_with_rc":
             raise ValueError("only chunked_limited_with_rc attention is implemented")
+        factor = int(enc["subsampling_factor"])
+        if factor < 2 or factor & (factor - 1):
+            raise ValueError(f"subsampling_factor={factor} is not a power of two")
         left, chunk, right = enc["att_chunk_context_size"]
+        if not (left and chunk and right):
+            raise ValueError("att_chunk_context_size has an empty set")
+        if min(left) < 0 or min(right) < 0 or min(chunk) < 1:
+            raise ValueError("att_chunk_context_size has an out-of-range value")
         return cls(
             sample_rate=sr,
             n_mels=int(pre["features"]),
