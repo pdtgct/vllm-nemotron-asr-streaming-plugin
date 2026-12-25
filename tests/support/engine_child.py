@@ -136,9 +136,20 @@ def _reader(name: str) -> Callable[[Any], Any]:
 
 def _target(name: str) -> Callable[[Any], Any] | str:
     """A read of :data:`READS`, or else a worker method of the engine's
-    worker extension, called by name (mode ``"async"``: core's serializer
-    refuses a function unless insecure serialization is on)."""
-    return _reader(name) if name in READS else name
+    worker extension, called by name. A read of :data:`READS` is a function,
+    which core's serializer refuses unless insecure serialization is on
+    (``VLLM_ALLOW_INSECURE_SERIALIZATION``): without it the name is refused
+    here, with the remedy, rather than at the engine."""
+    if name not in READS:
+        return name
+    if os.environ.get("VLLM_ALLOW_INSECURE_SERIALIZATION", "0") not in ("1", "true"):
+        raise ValueError(
+            f"{name!r} is a function read, and core refuses to send a function to "
+            "the worker under its default serialization: expose it as a method "
+            "of the worker extension, or set VLLM_ALLOW_INSECURE_SERIALIZATION "
+            "in the request's env"
+        )
+    return _reader(name)
 
 
 class _Records(logging.Handler):

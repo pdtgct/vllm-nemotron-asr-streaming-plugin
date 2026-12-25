@@ -274,6 +274,9 @@ def test_another_error_in_a_stream_is_not_swallowed(tmp_path):
 # ---------------------------------------------------- the serving evaluations
 
 
+SIZES = (1, 2, 4)
+
+
 def _group(geometry, rows, size, replayed=True):
     return {"geometry": geometry, "rows": rows, "size": size, "replayed": replayed}
 
@@ -308,7 +311,7 @@ def serving_report():
 
 
 def test_a_complete_serving_report_has_no_problems():
-    assert checks.evaluate_dispatch(serving_report()) == []
+    assert checks.evaluate_dispatch(serving_report(), SIZES) == []
 
 
 @pytest.mark.parametrize(
@@ -344,7 +347,21 @@ def test_a_complete_serving_report_has_no_problems():
         ),
         (
             lambda r: r["dispatch"][0]["groups"][0].update({"rows": 2, "size": 2}),
-            "three rows",
+            "three real rows replayed at size 4",
+        ),
+        (
+            # the probe: three rows replayed at size three, sizes as reported
+            lambda r: (
+                r["capture_sizes"].insert(2, 3),
+                r["dispatch"][0]["groups"][0].update({"size": 3}),
+            ),
+            "expected [1, 2, 4]",
+        ),
+        (
+            lambda r: [
+                x.update({"commit": 3}) for x in r["dispatch"] if x["rows"] == 3
+            ],
+            "commit at size 4",
         ),
         (lambda r: r["tf32"].update({"NVIDIA_TF32_OVERRIDE": None}), "TF32"),
     ],
@@ -352,7 +369,7 @@ def test_a_complete_serving_report_has_no_problems():
 def test_each_serving_check_can_fail(mutate, text):
     report = serving_report()
     mutate(report)
-    problems = checks.evaluate_dispatch(report)
+    problems = checks.evaluate_dispatch(report, SIZES)
     assert any(text in p for p in problems), problems
 
 
@@ -361,46 +378,164 @@ def test_no_group_at_an_uncaptured_geometry_is_a_problem_when_one_is_expected():
     report["dispatch"].pop()
     report["counters"].update({"steps": 2, "uncaptured-geometry": 0})
     assert any(
-        "no group ran at an uncaptured" in p for p in checks.evaluate_dispatch(report)
+        "no group ran at an uncaptured" in p
+        for p in checks.evaluate_dispatch(report, SIZES)
     )
-    assert checks.evaluate_dispatch(report, uncaptured_expected=False) == []
+    assert checks.evaluate_dispatch(report, SIZES, uncaptured_expected=False) == []
 
 
 def memory_report():
+    """Figures that pass: cells 1000 and margin charge 120 give call total
+    1120, which core charged; serving 900 is within it; core's KV budget is
+    its requested memory less consumed less peak activation (headroom 400
+    plus the estimate)."""
     report = {
         "memory": {
             "profiling_ran": True,
-            "profiling_call_total": 900,
-            "serving_total": 800,
+            "profiling_cells_total": 1000,
+            "margin_bytes": 100,
+            "margin_charge": 120,
+            "profiling_call_total": 1120,
+            "serving_total": 900,
             "serving_excess": 0,
-        }
+        },
+        "sizes": {"device_bytes": 2000},
     }
-    history = {"profile_peak_bytes": 500, "step_peaks": [100, 400]}
-    return report, history, [1000, 5000]
+    history = {"profile_peak_bytes": 300, "step_peaks": [100, 250]}
+    core = {
+        "cudagraph_memory_estimate": 1120,
+        "requested_memory": 10000,
+        "total_consumed": 3000,
+        "peak_activation_memory": 1520,
+        "available_kv_cache_memory_bytes": 5480,
+    }
+    return report, history, core
 
 
 def test_a_measured_memory_report_has_no_problems():
-    assert checks.evaluate_memory(*memory_report()) == []
+    report, history, core = memory_report()
+    assert checks.evaluate_memory(report, history, core, slack=0) == []
 
 
 @pytest.mark.parametrize(
     "mutate, text",
     [
-        (lambda r, h, e: r["memory"].update({"profiling_ran": False}), "did not run"),
-        (lambda r, h, e: r["memory"].update({"serving_total": None}), "serving_total"),
-        (lambda r, h, e: r["memory"].update({"serving_excess": 5}), "exceeds"),
-        (lambda r, h, e: r["memory"].update({"serving_excess": None}), "exceeds"),
-        (lambda r, h, e: h.update({"step_peaks": [600]}), "exceeds the profile"),
-        (lambda r, h, e: h.update({"profile_peak_bytes": 0}), "not measured"),
-        (lambda r, h, e: h.update({"step_peaks": []}), "no real step"),
-        (lambda r, h, e: e.__setitem__(0, 0), "estimate"),
+        (lambda r, h, c: r["memory"].update({"profiling_ran": False}), "did not run"),
+        (lambda r, h, c: r["memory"].update({"serving_total": None}), "serving_total"),
+        (
+            lambda r, h, c: r["memory"].update({"serving_excess": 5}),
+            "exceeds profiling",
+        ),
+        (
+            lambda r, h, c: r["memory"].update({"serving_excess": None}),
+            "exceeds profiling",
+        ),
+        (
+            lambda r, h, c: r["memory"].update({"serving_total": 2000}),
+            "exceeds profiling",
+        ),
+        # a margin that was not held: charge below its size
+        (lambda r, h, c: r["memory"].update({"margin_charge": 0}), "not charged"),
+        (lambda r, h, c: r["memory"].update({"margin_charge": 50}), "not charged"),
+        # a call total that is not the cells plus the charge
+        (
+            lambda r, h, c: r["memory"].update({"profiling_call_total": 1500}),
+            "not the cells",
+        ),
+        # core charged something other than what was measured
+        (lambda r, h, c: c.update({"cudagraph_memory_estimate": 1}), "core charged"),
+        (lambda r, h, c: c.update({"cudagraph_memory_estimate": 5000}), "core charged"),
+        (lambda r, h, c: c.update({"available_kv_cache_memory_bytes": 9}), "KV budget"),
+        (lambda r, h, c: c.update({"total_consumed": 0}), "incomplete"),
+        (lambda r, h, c: c.update({"peak_activation_memory": 1120}), "incomplete"),
+        (lambda r, h, c: h.update({"profile_peak_bytes": 500}), "core's headroom"),
+        (lambda r, h, c: h.update({"step_peaks": [320]}), "exceeds the profile"),
+        (lambda r, h, c: h.update({"profile_peak_bytes": 0}), "not measured"),
+        (lambda r, h, c: h.update({"step_peaks": []}), "no real step"),
+        (lambda r, h, c: r["sizes"].update({"device_bytes": 4000}), "workspace"),
     ],
 )
 def test_each_memory_check_can_fail(mutate, text):
-    report, history, estimate = memory_report()
-    mutate(report, history, estimate)
-    problems = checks.evaluate_memory(report, history, estimate)
+    report, history, core = memory_report()
+    mutate(report, history, core)
+    problems = checks.evaluate_memory(report, history, core, slack=0)
     assert any(text in p for p in problems), problems
+
+
+def test_the_probe_that_passed_before_now_fails():
+    """A 900-byte profiling total, no margin charge and a one-byte estimate."""
+    report, history, core = memory_report()
+    report["memory"].update(
+        {"profiling_cells_total": 900, "profiling_call_total": 900, "margin_charge": 0}
+    )
+    core["cudagraph_memory_estimate"] = 1
+    assert checks.evaluate_memory(report, history, core)  # default slack
+
+
+def test_realistic_sizes_a_one_byte_estimate_fails_beyond_the_slack():
+    mib = 1 << 20
+    report, history, core = memory_report()
+    report["memory"].update(
+        {
+            "profiling_cells_total": 180 * mib,
+            "margin_bytes": 20 * mib,
+            "margin_charge": 20 * mib,
+            "profiling_call_total": 200 * mib,
+            "serving_total": 190 * mib,
+        }
+    )
+    core.update(
+        {
+            "cudagraph_memory_estimate": 200 * mib,
+            "requested_memory": 20000 * mib,
+            "total_consumed": 3000 * mib,
+            "peak_activation_memory": 1000 * mib,
+            "available_kv_cache_memory_bytes": 16000 * mib,
+        }
+    )
+    history.update({"profile_peak_bytes": 300 * mib, "step_peaks": [100 * mib]})
+    report["sizes"]["device_bytes"] = 300 * mib
+    assert checks.evaluate_memory(report, history, core) == []
+    core["cudagraph_memory_estimate"] = 1
+    assert any(
+        "core charged" in p for p in checks.evaluate_memory(report, history, core)
+    )
+
+
+def test_a_function_read_is_refused_without_insecure_serialization(monkeypatch):
+    monkeypatch.delenv("VLLM_ALLOW_INSECURE_SERIALIZATION", raising=False)
+    with pytest.raises(ValueError, match="worker extension"):
+        engine_child._target("estimate")
+    assert engine_child._target("parakeet_estimate") == "parakeet_estimate"
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    assert callable(engine_child._target("estimate"))
+
+
+def test_no_graph_run_rpc_names_a_function_read(tmp_path):
+    """Every name the graphed GPU request sends is a worker-extension method,
+    never one of ``engine_child.READS``."""
+    from parakeet_unified import test_graphs_gpu as gpu
+    from support import parakeet_steps
+
+    clips = [{"id": f"c{n}", "path": str(tmp_path / f"c{n}.wav")} for n in range(3)]
+    for measured in (False, True):
+        built = gpu.request(tmp_path, clips, None, measured)
+        names = [*built["reads"], *built["after_reads"]]
+        assert names and not set(names) & set(engine_child.READS), names
+        for name in names:
+            assert callable(getattr(parakeet_steps.ParakeetSteps, name)), name
+
+
+def test_the_worker_estimate_is_plain_integers():
+    from support import parakeet_steps
+
+    worker = SimpleNamespace(
+        cudagraph_memory_estimate=5, total_consumed=7, requested_memory=None
+    )
+    got = parakeet_steps.ParakeetSteps.parakeet_estimate(worker)
+    assert got["cudagraph_memory_estimate"] == 5 and got["total_consumed"] == 7
+    assert got["requested_memory"] == 0 and got["peak_activation_memory"] == 0
+    assert all(type(v) is int for v in got.values())
 
 
 def test_compare_tensors_rejects_non_finite_values():

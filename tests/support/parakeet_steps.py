@@ -159,6 +159,20 @@ class ParakeetSteps:
     def parakeet_graph_report(self) -> dict[str, Any]:
         return graph_report(self)
 
+    def parakeet_estimate(self) -> dict[str, int]:
+        """Core's graph-memory and activation figures on this worker, as plain
+        integers (a named method: core refuses to send a function)."""
+        return {
+            name: int(getattr(self, name, 0) or 0)
+            for name in (
+                "cudagraph_memory_estimate",
+                "available_kv_cache_memory_bytes",
+                "peak_activation_memory",
+                "total_consumed",
+                "requested_memory",
+            )
+        }
+
     def parakeet_record_graph_history(self) -> bool:
         """OR-9c: record each step's rows and device statuses from now on."""
         from support import parakeet_graph_checks

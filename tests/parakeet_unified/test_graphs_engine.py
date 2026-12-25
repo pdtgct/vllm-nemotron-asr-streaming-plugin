@@ -83,6 +83,8 @@ def test_the_replay_check_passes_on_the_stand_in_driver(tmp_path, monkeypatch):
     result = checks.replay_check(env.model)
     assert result["ok"], result["problems"]
     assert result["max_float_diff"] == 0.0
+    # opted-in rows were compared: their confidence column is not all zero
+    assert result["observed"]["confidence_abs_max"] > 0.0
     steps = {s["name"]: s for s in result["observed"]["steps"]}
     assert list(steps) == ["pad", "larger", "smaller", "fallback", "changed"]
     pad = steps["pad"]["groups"][0]

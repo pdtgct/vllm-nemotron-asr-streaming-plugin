@@ -119,7 +119,7 @@ def request(model_dir: Path, clips: list[dict], arm: str | None, measured: bool)
         "parakeet_graph_history",
         "parakeet_block_zero_check",
         "parakeet_graph_replay_check",
-        "estimate",
+        "parakeet_estimate",
     ]
     env = {"NVIDIA_TF32_OVERRIDE": "0"}
     if measured:
@@ -128,12 +128,25 @@ def request(model_dir: Path, clips: list[dict], arm: str | None, measured: bool)
     return built
 
 
+def expected_sizes() -> tuple[int, ...]:
+    """The capture sizes the engine's configuration implies (four rows)."""
+    from vllm_nemotron_asr_streaming import capture_sizes
+    from vllm_nemotron_asr_streaming.parakeet_unified.serving_config import (
+        ParakeetUnifiedServingConfig,
+    )
+
+    config = ParakeetUnifiedServingConfig()
+    sizes = capture_sizes.encoder_capture_sizes(4, capture_sizes.served_mode(config))
+    assert sizes == (1, 2, 4), sizes  # three real rows replay at size 4
+    return sizes
+
+
 def check_report(report: dict, arm: str | None) -> None:
     assert report["arm"] == (arm or "compiled-graphed")
     assert report["captured"] == geometry_indexes()
     from support import parakeet_graph_checks as checks
 
-    assert checks.evaluate_dispatch(report) == []
+    assert checks.evaluate_dispatch(report, expected_sizes()) == []
 
 
 def run(tmp_path, arm: str | None, measured: bool) -> None:
@@ -170,7 +183,7 @@ def run(tmp_path, arm: str | None, measured: bool) -> None:
 
         (history,) = reply["reads"]["parakeet_graph_history"]
         problems = checks.evaluate_memory(
-            report, history, reply["reads"]["estimate"][0]
+            report, history, reply["reads"]["parakeet_estimate"][0]
         )
         assert problems == [], (problems, report["memory"])
 

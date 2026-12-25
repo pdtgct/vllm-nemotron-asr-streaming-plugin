@@ -271,8 +271,15 @@ def _step_rows(g: Any, plan: list[tuple[str, int, int, bool, int]]) -> list[Any]
         geo = g.geometries[geometry]
         count = geo.first_call_samples if first else geo.chunk_samples
         gen = torch.Generator().manual_seed(seed)
+        # odd slots opt in to label confidence, so that column is compared
         rows.append(
-            R.Row(request, slot, geometry, torch.randn(count, generator=gen) * 0.1)
+            R.Row(
+                request,
+                slot,
+                geometry,
+                torch.randn(count, generator=gen) * 0.1,
+                opt=bool(slot % 2),
+            )
         )
     return rows
 
@@ -293,7 +300,7 @@ def _run(sg: Any, pools: dict[str, Any], ring: Any, rows: list[Any], device: Any
         carrier,
         slots=[r.slot for r in rows],
         headers=[r.header for r in rows],
-        opted=[False] * len(rows),
+        opted=[bool(r.opt) for r in rows],
         requests=[(r.req, r.generation) for r in rows],
     )
     _sync(device)
@@ -321,6 +328,7 @@ def _replay_check(model: Any, atol: float | None) -> dict[str, Any]:
     import torch
 
     from vllm_nemotron_asr_streaming.nemotron_asr.label_values import (
+        CONFIDENCE_COLUMN,
         TOKEN_VALUE_NAMES,
     )
     from vllm_nemotron_asr_streaming.parakeet_unified import graphs
@@ -481,6 +489,13 @@ def _replay_check(model: Any, atol: float | None) -> dict[str, Any]:
                     atol=0.0,
                     problems=problems,
                 )
+            opted = [i for i, r in enumerate(rows_a) if r.opt]
+            observed.setdefault("confidence_abs_max", 0.0)
+            if opted:
+                observed["confidence_abs_max"] = max(
+                    observed["confidence_abs_max"],
+                    float(ring_b.values[opted, :, CONFIDENCE_COLUMN].abs().max()),
+                )
             diff = max(
                 diff,
                 compare_tensors(
@@ -561,7 +576,10 @@ def _replay_check(model: Any, atol: float | None) -> dict[str, Any]:
 
 
 def evaluate_dispatch(
-    report: dict[str, Any], *, uncaptured_expected: bool = True
+    report: dict[str, Any],
+    expected_sizes: tuple[int, ...],
+    *,
+    uncaptured_expected: bool = True,
 ) -> list[str]:
     """What a graphed engine's dispatch records and counters must show after
     the OR-9c streams, as a list of problems (empty: it shows all of it):
@@ -570,8 +588,11 @@ def evaluate_dispatch(
     counter of uncaptured-geometry groups equals their number in the
     dispatch records (and, when ``uncaptured_expected``, is not zero); every
     commit replayed, one of them above its row count (a padded commit); both
-    ring slots were used; some step held two geometries; some group of three
-    rows replayed the smallest capture size above three."""
+    ring slots were used; some step held two geometries. ``expected_sizes`` are
+    the capture sizes the configuration implies, not the worker's report of
+    them: the worker's sizes must equal them, and a step of three real rows
+    must have replayed its group and its commit at the smallest expected size
+    above three (a commit above its row count)."""
     problems: list[str] = []
     counters = report["counters"]
     records = report["dispatch"]
@@ -601,6 +622,13 @@ def evaluate_dispatch(
         problems.append("a group holds more rows than its capture size")
     if not all(r["commit_replayed"] for r in records):
         problems.append("a commit did not replay")
+    if report["capture_sizes"] != list(expected_sizes):
+        problems.append(
+            f"the worker captured sizes {report['capture_sizes']}, "
+            f"expected {list(expected_sizes)}"
+        )
+    above = [n for n in expected_sizes if n >= 3]
+    padded = min(above) if above else None
     if not any(r["commit_replayed"] and r["commit"] > r["rows"] for r in records):
         problems.append("no commit replayed above its row count")
     slots = {r["ring_slot"] for r in records}
@@ -610,42 +638,128 @@ def evaluate_dispatch(
         )
     if not any(len({g["geometry"] for g in r["groups"]}) > 1 for r in records):
         problems.append("no step held two geometries")
-    above = [n for n in report["capture_sizes"] if n >= 3]
-    if above and not any(
-        g["rows"] == 3 and g["size"] == min(above) and g["replayed"] for g in groups
-    ):
-        problems.append("no group of three rows replayed the next capture size")
+    if padded is None:
+        problems.append(
+            f"the expected sizes {list(expected_sizes)} leave no size above 3"
+        )
+    else:
+        if not any(
+            g["rows"] == 3 and g["size"] == padded and g["replayed"] for g in groups
+        ):
+            problems.append(f"no group of three real rows replayed at size {padded}")
+        if not any(
+            r["rows"] == 3 and r["commit"] == padded and r["commit_replayed"]
+            for r in records
+        ):
+            problems.append(
+                f"no step of three real rows replayed its commit at size {padded}"
+            )
     if report["tf32"]["NVIDIA_TF32_OVERRIDE"] != "0":
         problems.append("NVIDIA_TF32_OVERRIDE is not 0 on the worker")
     return problems
 
 
+#: How far core's measured graph memory may differ from the profiling call's
+#: total: two readings of driver free memory, each rounded to an allocation
+#: granule.
+ESTIMATE_SLACK = 8 << 20
+
+
 def evaluate_memory(
-    report: dict[str, Any], history: dict[str, Any], estimate: list[int]
+    report: dict[str, Any],
+    history: dict[str, Any],
+    core: dict[str, int],
+    *,
+    slack: int = ESTIMATE_SLACK,
 ) -> list[str]:
-    """OR-9e on a worker's graph report, step history and core's estimate
-    (``[graph memory estimate, available KV cache bytes]``): the profiling
-    capture ran, and both captures were measured; the serving capture did not
-    retain more than the profiling one core charged to the budget; the profile
-    step's incremental peak, which core's budget covers, is not below any real
-    step's."""
+    """OR-9e on a worker's graph report, step history and core's figures
+    (:meth:`ParakeetSteps.parakeet_estimate`), as a list of problems.
+
+    * The profiling capture ran and measured: its call total is its cells
+      plus the margin's retained charge, and the charge is at least the
+      margin's size (a charge below it means the margin was not held).
+    * Core charged what was measured: its graph-memory estimate equals the
+      call total within ``slack``, and its KV budget is what it left after the
+      activation peak and that estimate (core's formula: requested memory
+      less non-KV memory less the estimate).
+    * The serving capture retained no more than the profiling call total.
+    * The profile step's incremental peak and the serving steps' incremental
+      peak are each within the activation headroom core measured (its peak
+      activation memory less the estimate), and the workspace the model
+      allocated is within the memory core measured as consumed. Replays draw
+      from the graph pool, so a step's allocator peak does not include them: the
+      graph memory is the estimate's part of the budget."""
     problems: list[str] = []
     memory = report["memory"]
     if not memory["profiling_ran"]:
         problems.append("the profiling capture did not run")
-    for key in ("profiling_call_total", "serving_total"):
-        if not memory[key]:
-            problems.append(f"{key} was not measured ({memory[key]!r})")
-    if memory["serving_excess"] != 0:
+        return problems
+    cells, charge = memory["profiling_cells_total"], memory["margin_charge"]
+    margin, call = memory["margin_bytes"], memory["profiling_call_total"]
+    serving = memory["serving_total"]
+    for key, value in (
+        ("profiling_cells_total", cells),
+        ("margin_bytes", margin),
+        ("profiling_call_total", call),
+        ("serving_total", serving),
+    ):
+        if not value or value <= 0:
+            problems.append(f"{key} was not measured ({value!r})")
+    if problems:
+        return problems
+    if charge is None or charge < margin:
+        problems.append(
+            f"the margin's charge {charge!r} is below its size {margin}: not charged"
+        )
+    elif call != cells + charge:
+        problems.append(
+            f"the profiling total {call} is not the cells {cells} plus the "
+            f"margin's charge {charge}"
+        )
+    if memory["serving_excess"] != 0 or serving > call:
         problems.append(f"the serving capture exceeds profiling: {memory}")
-    peak = history.get("profile_peak_bytes")
+    estimate = core.get("cudagraph_memory_estimate", 0)
+    if abs(estimate - call) > slack:
+        problems.append(
+            f"core charged {estimate} for graphs, not the measured profiling "
+            f"total {call} (within {slack})"
+        )
+    requested = core.get("requested_memory", 0)
+    consumed = core.get("total_consumed", 0)
+    peak_activation = core.get("peak_activation_memory", 0)
+    available = core.get("available_kv_cache_memory_bytes", 0)
+    headroom = peak_activation - estimate
+    if min(requested, consumed, peak_activation, available) <= 0 or headroom <= 0:
+        problems.append(f"core's memory figures are incomplete: {core}")
+        return problems
+    if available != requested - consumed - peak_activation:
+        problems.append(
+            f"core's KV budget {available} is not its requested memory {requested} "
+            f"less consumed {consumed} less peak activation {peak_activation}"
+        )
+    profile = history.get("profile_peak_bytes")
     steps = history.get("step_peaks") or []
-    if not peak:
+    if not profile:
         problems.append("the profile step's peak was not measured")
     elif not steps:
         problems.append("no real step's peak was measured")
-    elif max(steps) > peak:
-        problems.append(f"a step's peak {max(steps)} exceeds the profile step's {peak}")
-    if not estimate or estimate[0] <= 0 or estimate[1] <= 0:
-        problems.append(f"core's estimate {estimate} holds no graph or KV budget")
+    else:
+        if profile > headroom:
+            problems.append(
+                f"the profile step's peak {profile} exceeds core's headroom {headroom}"
+            )
+        if max(steps) > profile:
+            problems.append(
+                f"a step's peak {max(steps)} exceeds the profile step's {profile}"
+            )
+        if max(steps) > headroom:
+            problems.append(
+                f"a step's peak {max(steps)} exceeds core's headroom {headroom}"
+            )
+    workspace = report["sizes"]["device_bytes"]
+    if workspace > consumed:
+        problems.append(
+            f"the workspace {workspace} exceeds the memory core measured as "
+            f"consumed {consumed}"
+        )
     return problems
