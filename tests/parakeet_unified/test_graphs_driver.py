@@ -20,6 +20,7 @@ pytest.importorskip("vllm")
 import soundfile  # noqa: E402
 from support import engine_child  # noqa: E402
 from support import parakeet_graph_checks as checks  # noqa: E402
+from vllm.exceptions import GenerationError  # noqa: E402
 
 from vllm_nemotron_asr_streaming.nemotron_asr.advance import (  # noqa: E402
     ROW_STATUS_STREAM_FAILED,
@@ -150,7 +151,10 @@ class Engine:
 
     model_config = SimpleNamespace(hf_config=ParakeetUnifiedServingConfig())
 
-    def __init__(self, histories):
+    def __init__(self, histories, *, failure=GenerationError("model failure")):
+        #: Raised from a ``fail`` stream's generator after its second unit
+        #: (core turns a model failure into it); ``None``: the stream succeeds.
+        self.failure = failure
         self.sent: dict[str, list] = {}
         self.histories = list(histories)
         self.calls: list[str] = []
@@ -159,6 +163,12 @@ class Engine:
         self.sent[request_id] = []
         async for item in inputs:
             self.sent[request_id].append(item.prompt)
+            if (
+                self.failure is not None
+                and request_id.startswith("fail")
+                and len(self.sent[request_id]) == 2
+            ):
+                raise self.failure
             yield SimpleNamespace(
                 finished=False,
                 outputs=[SimpleNamespace(token_ids=[1], finish_reason="stop")],
@@ -174,10 +184,10 @@ class Engine:
         return [script(self)]
 
 
-def drive(tmp_path, histories):
+def drive(tmp_path, histories, **kwargs):
     path = tmp_path / "a.wav"
     soundfile.write(path, np.zeros(16000 * 3, np.float32), 16000)
-    engine = Engine(histories)
+    engine = Engine(histories, **kwargs)
     phases = [
         [
             {"id": "fail", "audio": str(path), "geometry": DEFAULT, "failure": FAILURE},
@@ -192,13 +202,18 @@ def drive(tmp_path, histories):
 def test_the_driver_sends_three_units_with_the_geometry_changed(tmp_path):
     engine, reply = drive(tmp_path, [lambda e: history("fail")])
     rows = [p["multi_modal_data"]["audio"] for p in engine.sent["fail"]]
-    assert [int(r[2]) for r in rows] == [DEFAULT, CHANGED, DEFAULT]
+    # the fake engine stops reading at the failure, the real one has all three
+    assert [int(r[2]) for r in rows] == [DEFAULT, CHANGED]
     assert len(engine.sent["other"]) > 3  # the other stream sends its whole file
     sequence = reply["reads"]["failure_sequence"]
     assert sequence["shown"] is True and sequence["problems"] == []
     assert [a["id"] for a in sequence["attempts"]] == ["fail"]
     assert engine.calls == ["parakeet_graph_history"]
-    assert len(reply["reads"]["streams"]["fail"]["reports"]) == 3
+    streams = reply["reads"]["streams"]
+    # the expected failure is recorded, and the other stream still succeeds
+    assert streams["fail"]["failed"].startswith("GenerationError")
+    assert streams["other"]["finish_reason"] == "stop" and streams["other"]["reports"]
+    assert "failed" not in streams["other"]
 
 
 def test_the_driver_repeats_the_stream_until_the_order_is_shown(tmp_path):
@@ -240,3 +255,172 @@ def test_a_wrong_status_ends_the_attempts_with_a_problem(tmp_path):
     assert sequence["shown"] is False
     assert any("call 2 has status 0" in p for p in sequence["problems"])
     assert len(sequence["attempts"]) == 1 and len(engine.calls) == 1
+
+
+def test_a_failure_stream_that_does_not_fail_is_a_problem(tmp_path):
+    engine, reply = drive(tmp_path, [lambda e: history("fail")], failure=None)
+    sequence = reply["reads"]["failure_sequence"]
+    assert sequence["shown"] is False
+    assert any("did not end in the expected failure" in p for p in sequence["problems"])
+
+
+def test_another_error_in_a_stream_is_not_swallowed(tmp_path):
+    with pytest.raises(RuntimeError, match="engine died"):
+        drive(
+            tmp_path, [lambda e: history("fail")], failure=RuntimeError("engine died")
+        )
+
+
+# ---------------------------------------------------- the serving evaluations
+
+
+def _group(geometry, rows, size, replayed=True):
+    return {"geometry": geometry, "rows": rows, "size": size, "replayed": replayed}
+
+
+def _record(step, ring_slot, groups, commit, rows, replayed=True):
+    return {
+        "step": step,
+        "ring_slot": ring_slot,
+        "rows": rows,
+        "groups": groups,
+        "commit": commit,
+        "commit_replayed": replayed,
+    }
+
+
+def serving_report():
+    """A report that passes every check: geometries 5 and 6 captured, 9 not."""
+    records = [
+        _record(0, 0, [_group(5, 3, 4)], 4, 3),
+        _record(1, 1, [_group(5, 2, 2), _group(6, 1, 1)], 4, 3),
+        _record(2, 0, [_group(9, 1, 1, replayed=False)], 1, 1),
+    ]
+    return {
+        "captured": [5, 6],
+        "capture_sizes": [1, 2, 4],
+        "cells": ["a"],
+        "expected_cells": ["a"],
+        "counters": {"steps": 3, "eager-steps": 0, "uncaptured-geometry": 1},
+        "dispatch": records,
+        "tf32": {"NVIDIA_TF32_OVERRIDE": "0"},
+    }
+
+
+def test_a_complete_serving_report_has_no_problems():
+    assert checks.evaluate_dispatch(serving_report()) == []
+
+
+@pytest.mark.parametrize(
+    "mutate, text",
+    [
+        (lambda r: r["counters"].update({"uncaptured-geometry": 0}), "uncaptured-geom"),
+        (lambda r: r["counters"].update({"eager-steps": 1}), "ran eagerly"),
+        (lambda r: r["counters"].update({"steps": 9}), "dispatch records"),
+        (lambda r: r.update({"cells": []}), "expected cells"),
+        (
+            lambda r: r["dispatch"][0]["groups"][0].update({"replayed": False}),
+            "captured geometry ran eagerly",
+        ),
+        (
+            lambda r: r["dispatch"][2]["groups"][0].update({"replayed": True}),
+            "uncaptured geometry replayed",
+        ),
+        (
+            lambda r: r["dispatch"][0].update({"commit_replayed": False}),
+            "did not replay",
+        ),
+        (
+            lambda r: [x.update({"commit": x["rows"]}) for x in r["dispatch"]],
+            "above its row count",
+        ),
+        (
+            lambda r: [x.update({"ring_slot": 0}) for x in r["dispatch"]],
+            "ring slots",
+        ),
+        (
+            lambda r: r["dispatch"][1].update({"groups": [_group(5, 3, 4)]}),
+            "two geometries",
+        ),
+        (
+            lambda r: r["dispatch"][0]["groups"][0].update({"rows": 2, "size": 2}),
+            "three rows",
+        ),
+        (lambda r: r["tf32"].update({"NVIDIA_TF32_OVERRIDE": None}), "TF32"),
+    ],
+)
+def test_each_serving_check_can_fail(mutate, text):
+    report = serving_report()
+    mutate(report)
+    problems = checks.evaluate_dispatch(report)
+    assert any(text in p for p in problems), problems
+
+
+def test_no_group_at_an_uncaptured_geometry_is_a_problem_when_one_is_expected():
+    report = serving_report()
+    report["dispatch"].pop()
+    report["counters"].update({"steps": 2, "uncaptured-geometry": 0})
+    assert any(
+        "no group ran at an uncaptured" in p for p in checks.evaluate_dispatch(report)
+    )
+    assert checks.evaluate_dispatch(report, uncaptured_expected=False) == []
+
+
+def memory_report():
+    report = {
+        "memory": {
+            "profiling_ran": True,
+            "profiling_call_total": 900,
+            "serving_total": 800,
+            "serving_excess": 0,
+        }
+    }
+    history = {"profile_peak_bytes": 500, "step_peaks": [100, 400]}
+    return report, history, [1000, 5000]
+
+
+def test_a_measured_memory_report_has_no_problems():
+    assert checks.evaluate_memory(*memory_report()) == []
+
+
+@pytest.mark.parametrize(
+    "mutate, text",
+    [
+        (lambda r, h, e: r["memory"].update({"profiling_ran": False}), "did not run"),
+        (lambda r, h, e: r["memory"].update({"serving_total": None}), "serving_total"),
+        (lambda r, h, e: r["memory"].update({"serving_excess": 5}), "exceeds"),
+        (lambda r, h, e: r["memory"].update({"serving_excess": None}), "exceeds"),
+        (lambda r, h, e: h.update({"step_peaks": [600]}), "exceeds the profile"),
+        (lambda r, h, e: h.update({"profile_peak_bytes": 0}), "not measured"),
+        (lambda r, h, e: h.update({"step_peaks": []}), "no real step"),
+        (lambda r, h, e: e.__setitem__(0, 0), "estimate"),
+    ],
+)
+def test_each_memory_check_can_fail(mutate, text):
+    report, history, estimate = memory_report()
+    mutate(report, history, estimate)
+    problems = checks.evaluate_memory(report, history, estimate)
+    assert any(text in p for p in problems), problems
+
+
+def test_compare_tensors_rejects_non_finite_values():
+    import torch
+
+    good = torch.tensor([1.0, 2.0])
+    for atol in (0.0, 1e-4):
+        problems: list[str] = []
+        checks.compare_tensors(
+            "x", good, torch.tensor([1.0, float("nan")]), atol=atol, problems=problems
+        )
+        assert any("not finite" in p for p in problems), (atol, problems)
+        problems = []
+        checks.compare_tensors(
+            "x", torch.tensor([float("inf"), 1.0]), good, atol=atol, problems=problems
+        )
+        assert problems
+    problems = []
+    checks.compare_tensors("x", good, good.clone(), atol=0.0, problems=problems)
+    checks.compare_tensors("x", good, good + 5e-5, atol=1e-4, problems=problems)
+    assert problems == []
+    checks.compare_tensors("x", good, good + 1e-3, atol=1e-4, problems=problems)
+    assert problems

@@ -50,13 +50,27 @@ def install_history(model: Any) -> bool:
             HISTORY_STEPS, graphs.dims.rows, dtype=torch.int32, device=device
         )
     meta: list[dict[str, Any]] = []
-    state = {"overflow": False}
+    state: dict[str, Any] = {"overflow": False, "profile_peak": None}
+    if device.type == "cuda":
+        # the profile step's incremental peak, on scratch pages, with the
+        # device idle (the same measurement as the eager runner's)
+        from support.parakeet_steps import PROFILE, _peak
+
+        _peak(device, lambda: model._run_profile_call(device))
+        state["profile_peak"] = int(PROFILE.pop("_last", 0))
     run_step = model._run_step
 
     @torch.inference_mode()
     def recording(*args: Any, **kwargs: Any) -> Any:
         projection, slot, req_ids = args[0], args[1], args[4]
+        # the step's incremental allocator peak: host-side statistics, read
+        # without a device synchronization, so the step order is undisturbed
+        cuda = device.type == "cuda"
+        if cuda:
+            base = torch.cuda.memory_allocated(device)
+            torch.cuda.reset_peak_memory_stats(device)
         result = run_step(*args, **kwargs)
+        peak = torch.cuda.max_memory_allocated(device) - base if cuda else 0
         record = graphs.dispatch[-1]
         generations = projection.admission_generations
         meta.append(
@@ -64,6 +78,7 @@ def install_history(model: Any) -> bool:
                 "step": int(record["step"]),
                 "ring_slot": record["ring_slot"],
                 "rows": [[r, int(generations.get(r, 0))] for r in req_ids],
+                "peak_bytes": int(peak),
             }
         )
         index = len(meta) - 1
@@ -87,7 +102,10 @@ def read_history(model: Any) -> dict[str, Any]:
     meta, status, state = model._history
     _sync(status.device)
     count = min(len(meta), HISTORY_STEPS)
-    return parse_history(meta, status[:count].cpu().tolist(), state["overflow"])
+    history = parse_history(meta, status[:count].cpu().tolist(), state["overflow"])
+    history["profile_peak_bytes"] = state["profile_peak"]
+    history["step_peaks"] = [record["peak_bytes"] for record in meta]
+    return history
 
 
 def parse_history(
@@ -192,6 +210,9 @@ def compare_tensors(
     import torch
 
     if want.dtype.is_floating_point:
+        if not bool(torch.isfinite(want).all() and torch.isfinite(got).all()):
+            problems.append(f"{name}: a value is not finite")
+            return float("nan")
         if atol == 0.0:
             if not _same_bits(want, got):
                 diff = float((want - got).abs().max())
@@ -199,7 +220,7 @@ def compare_tensors(
                 return diff
             return 0.0
         diff = float((want.double() - got.double()).abs().max()) if want.numel() else 0
-        if diff > atol:
+        if not diff <= atol:
             problems.append(f"{name}: floats differ by {diff} (> {atol})")
         return diff
     if not torch.equal(want, got):
@@ -279,12 +300,24 @@ def _run(sg: Any, pools: dict[str, Any], ring: Any, rows: list[Any], device: Any
 
 
 def replay_check(model: Any, atol: float | None = None) -> dict[str, Any]:
+    """OR-9d, run under ``torch.inference_mode()``: the serving frames were
+    compiled in inference mode, and a sealed frame refuses to compile again
+    for the same input in another mode. See :func:`_replay_check`."""
+    import torch
+
+    with torch.inference_mode():
+        return _replay_check(model, atol)
+
+
+def _replay_check(model: Any, atol: float | None) -> dict[str, Any]:
     """OR-9d. See the module docstring. Returns ``{"ok", "problems",
     "observed", "max_float_diff"}``; every scratch cell and buffer is released
     before it returns. ``atol`` replaces the design's float tolerance (0, bit
     for bit, for ``eager-graphed``; :data:`COMPILED_ATOL` for
-    ``compiled-graphed``). Both sides run the same cell functions at the same
-    padded sizes, the eager side through the stand-in driver."""
+    ``compiled-graphed``). Both sides run cells at the same padded sizes; the
+    eager side runs the uncompiled encoder (the ``eager-graphed`` arm's
+    functions) through the stand-in driver, the replay side the serving frames
+    (the compiled ones under ``compiled-graphed``) through recorded graphs."""
     import torch
 
     from vllm_nemotron_asr_streaming.nemotron_asr.label_values import (
@@ -307,7 +340,9 @@ def replay_check(model: Any, atol: float | None = None) -> dict[str, Any]:
     pad_rows = next((k for k in range(1, biggest) if k not in g.sizes), None)
     observed["pad_rows"] = pad_rows
 
-    def scratch(arm: str | None, captured: tuple[int, ...], driver: Any) -> Any:
+    def scratch(
+        arm: str | None, captured: tuple[int, ...], driver: Any, frames: bool
+    ) -> Any:
         sg = graphs.ParakeetGraphs(
             model.core,
             dims=dims,
@@ -324,8 +359,9 @@ def replay_check(model: Any, atol: float | None = None) -> dict[str, Any]:
         # the serving frames, already compiled and sealed, are the ones used
         sg.compile_encoders = lambda _device: None
         sg.allocate(device, 2)
-        for index in captured:
-            sg._cores[index] = g._cores[index]
+        if frames:
+            for index in captured:
+                sg._cores[index] = g._cores[index]
         return sg
 
     class OwnPoolDriver:
@@ -358,12 +394,14 @@ def replay_check(model: Any, atol: float | None = None) -> dict[str, Any]:
         pools_a = _pools(cfg, blocks, device)
         pools_b = _pools(cfg, blocks, device)
         pools_c = _pools(cfg, blocks, device)
-        # The eager side runs the same cell functions at the same padded sizes
-        # with the stand-in driver (a "replay" calls the recorded function),
-        # so the comparison isolates replay from eager execution at equal
-        # shapes; OR-9a compares padded against unpadded calls.
-        eager = scratch(g.arm, (default,), graphs.StandInGraphDriver())
-        replayed = scratch(g.arm, (default,), own_pool_driver())
+        # The eager side runs the uncompiled functions at the same padded
+        # sizes through the stand-in driver (a "replay" calls the recorded
+        # function); the replay side runs the serving frames. OR-9a compares
+        # padded against unpadded calls.
+        eager = scratch(
+            graphs.ARM_EAGER, (default,), graphs.StandInGraphDriver(), frames=False
+        )
+        replayed = scratch(g.arm, (default,), own_pool_driver(), frames=True)
         # cells: warm up on a third set, record over sets A and B
         for pools in (pools_a, pools_b, pools_c):
             graphs.warm_scatters(pools)
@@ -517,3 +555,97 @@ def replay_check(model: Any, atol: float | None = None) -> dict[str, Any]:
         "observed": observed,
         "max_float_diff": observed.get("max_float_diff"),
     }
+
+
+# ------------------------------------------------------------ serving checks
+
+
+def evaluate_dispatch(
+    report: dict[str, Any], *, uncaptured_expected: bool = True
+) -> list[str]:
+    """What a graphed engine's dispatch records and counters must show after
+    the OR-9c streams, as a list of problems (empty: it shows all of it):
+    every expected cell exists; no step ran eagerly; every group at a captured
+    geometry replayed, every group at another geometry ran eagerly, and the
+    counter of uncaptured-geometry groups equals their number in the
+    dispatch records (and, when ``uncaptured_expected``, is not zero); every
+    commit replayed, one of them above its row count (a padded commit); both
+    ring slots were used; some step held two geometries; some group of three
+    rows replayed the smallest capture size above three."""
+    problems: list[str] = []
+    counters = report["counters"]
+    records = report["dispatch"]
+    captured = set(report["captured"])
+    if report["cells"] != report["expected_cells"]:
+        problems.append("the captured cells are not the expected cells")
+    if counters["steps"] != len(records) or not records:
+        problems.append(
+            f"{counters['steps']} steps but {len(records)} dispatch records"
+        )
+    if counters["eager-steps"]:
+        problems.append(f"{counters['eager-steps']} steps ran eagerly")
+    groups = [g for r in records for g in r["groups"]]
+    outside = [g for g in groups if g["geometry"] not in captured]
+    if any(not g["replayed"] for g in groups if g["geometry"] in captured):
+        problems.append("a group at a captured geometry ran eagerly")
+    if any(g["replayed"] for g in outside):
+        problems.append("a group at an uncaptured geometry replayed")
+    if counters["uncaptured-geometry"] != len(outside):
+        problems.append(
+            f"uncaptured-geometry counts {counters['uncaptured-geometry']}, the "
+            f"dispatch records hold {len(outside)} such groups"
+        )
+    if uncaptured_expected and not outside:
+        problems.append("no group ran at an uncaptured geometry")
+    if any(g["rows"] > g["size"] for g in groups):
+        problems.append("a group holds more rows than its capture size")
+    if not all(r["commit_replayed"] for r in records):
+        problems.append("a commit did not replay")
+    if not any(r["commit_replayed"] and r["commit"] > r["rows"] for r in records):
+        problems.append("no commit replayed above its row count")
+    slots = {r["ring_slot"] for r in records}
+    if not {0, 1} <= slots:
+        problems.append(
+            f"the ring slots used are {sorted(slots, key=str)}, not 0 and 1"
+        )
+    if not any(len({g["geometry"] for g in r["groups"]}) > 1 for r in records):
+        problems.append("no step held two geometries")
+    above = [n for n in report["capture_sizes"] if n >= 3]
+    if above and not any(
+        g["rows"] == 3 and g["size"] == min(above) and g["replayed"] for g in groups
+    ):
+        problems.append("no group of three rows replayed the next capture size")
+    if report["tf32"]["NVIDIA_TF32_OVERRIDE"] != "0":
+        problems.append("NVIDIA_TF32_OVERRIDE is not 0 on the worker")
+    return problems
+
+
+def evaluate_memory(
+    report: dict[str, Any], history: dict[str, Any], estimate: list[int]
+) -> list[str]:
+    """OR-9e on a worker's graph report, step history and core's estimate
+    (``[graph memory estimate, available KV cache bytes]``): the profiling
+    capture ran, and both captures were measured; the serving capture did not
+    retain more than the profiling one core charged to the budget; the profile
+    step's incremental peak, which core's budget covers, is not below any real
+    step's."""
+    problems: list[str] = []
+    memory = report["memory"]
+    if not memory["profiling_ran"]:
+        problems.append("the profiling capture did not run")
+    for key in ("profiling_call_total", "serving_total"):
+        if not memory[key]:
+            problems.append(f"{key} was not measured ({memory[key]!r})")
+    if memory["serving_excess"] != 0:
+        problems.append(f"the serving capture exceeds profiling: {memory}")
+    peak = history.get("profile_peak_bytes")
+    steps = history.get("step_peaks") or []
+    if not peak:
+        problems.append("the profile step's peak was not measured")
+    elif not steps:
+        problems.append("no real step's peak was measured")
+    elif max(steps) > peak:
+        problems.append(f"a step's peak {max(steps)} exceeds the profile step's {peak}")
+    if not estimate or estimate[0] <= 0 or estimate[1] <= 0:
+        problems.append(f"core's estimate {estimate} holds no graph or KV budget")
+    return problems

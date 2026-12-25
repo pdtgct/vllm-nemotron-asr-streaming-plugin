@@ -153,3 +153,62 @@ def test_a_history_beyond_its_buffer_is_a_wrap(tmp_path, monkeypatch):
     assert history["overflow"] is True and len(history["steps"]) > 2
     verdict = checks.evaluate_failure_stream(history, "a")
     assert any("wrapped" in p for p in verdict["problems"])
+
+
+@pytest.mark.parametrize("rejected", [False, True], ids=["live-row", "all-rejected"])
+def test_views_that_do_not_fit_are_refused_before_any_slot_is_claimed(
+    tmp_path, monkeypatch, rejected
+):
+    from parakeet_unified.test_serving_engine import _first, _step
+
+    from vllm_nemotron_asr_streaming.parakeet_unified import graphs
+
+    env = build_graphed(monkeypatch, tmp_path, keys={"captured_geometries": [OTHER]})
+    env.core.startup(warmup=True)
+    env.core.rebind_views()  # another address: the cells no longer fit
+    item = _first(1, version=2) if rejected else _first(1)
+    with pytest.raises(graphs.GraphError, match="do not fit"):
+        _step(env, {"a": (1, 0, item)})
+    assert env.model._slot_owners == {}  # no slot claimed, no page initialized
+    assert env.graphs.counters["steps"] == 0
+
+
+def test_the_eager_reference_runs_in_full_fp32(tmp_path):
+    from parakeet_unified.test_serving_engine import _env
+
+    flags = (
+        torch.backends.cuda.matmul.allow_tf32,
+        torch.backends.cudnn.allow_tf32,
+        torch.get_float32_matmul_precision(),
+    )
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+    torch.set_float32_matmul_precision("high")
+    try:
+        _env(tmp_path)  # --enforce-eager: no graphs
+        assert torch.backends.cuda.matmul.allow_tf32 is False
+        assert torch.backends.cudnn.allow_tf32 is False
+        assert torch.get_float32_matmul_precision() == "highest"
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = flags[0]
+        torch.backends.cudnn.allow_tf32 = flags[1]
+        torch.set_float32_matmul_precision(flags[2])
+
+
+def test_the_memory_report_names_the_measured_figures(tmp_path, monkeypatch):
+    from support.txg_api import Sizing
+
+    env = build_graphed(
+        monkeypatch,
+        tmp_path,
+        keys={"captured_geometries": [OTHER]},
+        sizing=Sizing.PROFILED,
+        driver="fake-cuda",
+    )
+    assert env.graphs.memory_report()["profiling_ran"] is False
+    env.core.startup()
+    memory = env.graphs.memory_report()
+    assert memory["profiling_ran"] is True
+    assert memory["profiling_call_total"] > 0 and memory["serving_total"] > 0
+    assert memory["margin_bytes"] > 0 and memory["margin_charge"] is not None
+    assert memory["serving_excess"] == 0

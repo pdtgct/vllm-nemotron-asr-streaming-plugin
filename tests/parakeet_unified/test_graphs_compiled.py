@@ -123,3 +123,32 @@ def test_the_compiled_arm_equals_the_eager_arm(model):
     out = rig.step(_rows(NARROW, 2, first=False, seed=9))
     R.assert_outputs_equal(out)
     rig.assert_pages_equal()
+
+
+def test_many_geometries_keep_the_seal_and_the_raised_limit(model):
+    """More frames than Dynamo's default cap: the cap stays raised after the
+    compile, so a later recompilation reaches the sealed backend and is
+    refused by name, not by the cap."""
+    import torch._dynamo.config as dynamo_config
+
+    saved = (dynamo_config.recompile_limit, dynamo_config.accumulated_recompile_limit)
+    try:
+        captured = tuple(range(6))
+        rig = R.Rig(model, captured=captured, arm=graphs.ARM_COMPILED, backend="eager")
+        frames = 2 * len(captured)
+        assert frames > saved[0]
+        assert dynamo_config.recompile_limit >= frames
+        assert set(rig.graphs._encoders) == set(captured)
+        for encoder in rig.graphs._encoders.values():
+            assert sorted(encoder.frames) == ["dynamic", "singleton"]
+        encoder = rig.graphs._encoders[0]
+        encoder.seal()
+        window = rig.graphs.geometries[0].window_samples
+        feats, lengths = model.featurizer(
+            torch.zeros(2, window), torch.full((2,), window)
+        )
+        with pytest.raises(Exception, match="after the frames were sealed") as error:
+            encoder._dynamic(feats[:, :, :-1].contiguous(), lengths)
+        assert "recompile_limit" not in str(error.value)
+    finally:
+        dynamo_config.recompile_limit, dynamo_config.accumulated_recompile_limit = saved

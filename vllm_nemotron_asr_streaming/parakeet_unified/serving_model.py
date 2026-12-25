@@ -490,6 +490,9 @@ class ParakeetUnifiedForRNNT(nn.Module, SupportsTranscription, SupportsPersisten
         state_batch = projection.state_batch
         if state_batch is None:
             raise RuntimeError("the projection carries no state views")
+        # The views fit the captured ones before any slot is claimed or page
+        # initialized, whether or not a row will run.
+        self._graphs.check_pools(state_batch.pools)
         self._claim_slots(projection.bindings)
         state_batch.initialize_fresh_pages()
         row_ids, row_embeds, _ = self._rows_by_position(

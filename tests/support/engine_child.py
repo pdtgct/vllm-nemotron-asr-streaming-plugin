@@ -60,7 +60,9 @@ The child reads a JSON request and writes a JSON reply:
   ``"failure"`` entry ``{"changed_call", "geometry", "calls"}`` sends only its
   first ``calls`` units, the unit ``changed_call`` (counting from 1) carrying
   the header of another admitted geometry, every unit queued at once; after
-  its phase the driver reads the worker's step history
+  its phase (it is expected to end in core's ``GenerationError``, which is
+  caught for this stream only and recorded as ``"failed"``) the driver reads
+  the worker's step history
   (``parakeet_graph_history``, installed by the request's ``reads``) and
   evaluates the stream (:func:`_check_failure_stream`), repeating the stream
   as ``<id>.2`` and ``<id>.3`` while the order of calls 2 and 3 is not shown;
@@ -316,9 +318,24 @@ async def _run_streams(llm: Any, phases: Any, reply: dict[str, Any]) -> None:
             carrier_token_id=int(hf_config.audio_chunk_token_id),
         )
         units = packer.pack_file(samples)
-        if spec.get("failure"):
-            units = failure_units(units, spec["failure"])
-        return await served_clients.stream_units(llm, units, spec["id"])
+        if not spec.get("failure"):
+            return await served_clients.stream_units(llm, units, spec["id"])
+        # The failure stream is expected to fail: core turns the model's
+        # failure into a ``GenerationError`` raised from the stream, which
+        # must not end the other streams of the phase. Any other error is a
+        # real one and propagates.
+        from vllm.exceptions import GenerationError
+
+        units = failure_units(units, spec["failure"])
+        try:
+            return await served_clients.stream_units(llm, units, spec["id"])
+        except GenerationError as error:
+            return {
+                "reports": [],
+                "finish_reason": "error",
+                "terminal": [],
+                "failed": f"{type(error).__name__}: {error}",
+            }
 
     for phase in phases:
         outcomes = await asyncio.gather(*(run(spec) for spec in phase))
@@ -384,6 +401,13 @@ async def _check_failure_stream(
             results[current["id"]] = await run(current)
         histories = await llm.collective_rpc("parakeet_graph_history")
         verdict = evaluate_failure_stream(histories[0], current["id"])
+        outcome = results[current["id"]]
+        failed = bool(outcome.get("failed")) or outcome.get("finish_reason") == "error"
+        if not failed:
+            verdict["problems"].append(
+                f"{current['id']} did not end in the expected failure: "
+                f"{outcome.get('finish_reason')!r}"
+            )
         attempts.append({"id": current["id"], **verdict})
         if verdict["problems"] or verdict["order_shown"]:
             break

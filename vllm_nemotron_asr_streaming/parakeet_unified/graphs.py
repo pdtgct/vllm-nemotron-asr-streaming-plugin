@@ -659,6 +659,8 @@ class ParakeetGraphs:
         self._serving_attempted = False
         self._profiling_figures: dict[str, Any] | None = None
         self._margin: Any = None
+        #: What the serving capture retained, once it passed (bytes).
+        self._serving_total: int | None = None
         self._serving_layout: dict[str, Any] | None = None
         #: ``(geometry index or "commit", size)`` to replay count.
         self.replays: dict[tuple[Any, int], int] = {}
@@ -689,10 +691,11 @@ class ParakeetGraphs:
             )
         for index in range(len(self.geometries)):
             self._cores[index] = self.core
-        if self.graphed:
-            disable_tf32()
-            if self.arm == ARM_COMPILED:
-                self.compile_encoders(device)
+        # Every arm, ``--enforce-eager`` included, runs the numerics the
+        # default does: full fp32, whatever the environment says.
+        disable_tf32()
+        if self.arm == ARM_COMPILED:
+            self.compile_encoders(device)
 
     def sizes_report(self) -> dict[str, int]:
         """The sizes the configuration implies, in elements and bytes."""
@@ -725,13 +728,14 @@ class ParakeetGraphs:
         import torch._dynamo.config as dynamo_config
 
         frames = 2 * len(self.captured) + 2
-        with dynamo_config.patch(
-            recompile_limit=max(dynamo_config.recompile_limit, frames),
-            accumulated_recompile_limit=max(
-                dynamo_config.accumulated_recompile_limit, 2 * frames
-            ),
-        ):
-            self._compile_encoders(device)
+        # Raised for good, not only while compiling: a later recompilation of
+        # a frame must reach the sealed encoder's backend, which refuses it
+        # by name, not stop at Dynamo's cap with a message about the cap.
+        dynamo_config.recompile_limit = max(dynamo_config.recompile_limit, frames)
+        dynamo_config.accumulated_recompile_limit = max(
+            dynamo_config.accumulated_recompile_limit, 2 * frames
+        )
+        self._compile_encoders(device)
 
     def _compile_encoders(self, device: torch.device) -> None:
         for index in self.captured:
@@ -902,6 +906,12 @@ class ParakeetGraphs:
         self.replays[key] = self.replays.get(key, 0) + 1
         self.driver.replay(cell.graph)
 
+    def check_pools(self, views: Mapping[str, torch.Tensor]) -> None:
+        """:meth:`check_fit` for a graphed arm; nothing under
+        ``--enforce-eager``, which records no views."""
+        if self.graphed:
+            self.check_fit(views)
+
     def check_fit(self, views: Mapping[str, torch.Tensor]) -> None:
         """The step's pool views fit the captured ones: the same address, page
         shape, strides and dtype, and no more pages. Raises before any
@@ -1045,12 +1055,14 @@ class ParakeetGraphs:
                 )
                 self._margin = margin
                 self._profiling_figures = {
+                    "cells_total": total,
                     "call_total": graph_memory.retained(free_before, margin.free_after),
                     "margin_bytes": margin.margin_bytes,
                     "margin_charge": margin.charge,
                 }
             else:
                 self._serving_layout = _views_layout(pools)
+                self._serving_total = total
                 self._end_serving(total, requirement)
             logger.info(
                 "Parakeet Unified graphs: %s captured %d cells (%s) over %d "
@@ -1090,6 +1102,29 @@ class ParakeetGraphs:
             f"{seconds:.3f} s. Remedies: fewer captured_geometries or a smaller "
             "--max-num-seqs, which shrink the capture; or --enforce-eager"
         )
+
+    def memory_report(self) -> dict[str, Any]:
+        """The graph memory this worker measured, as plain values: whether the
+        profiling capture ran, its total (cells plus the charged margin), the
+        margin and what was charged of it, the serving capture's total and its
+        excess over the profiling total."""
+        figures = self._profiling_figures
+        serving = self._serving_total
+        return {
+            "profiling_ran": figures is not None,
+            "profiling_cells_total": None
+            if figures is None
+            else figures["cells_total"],
+            "profiling_call_total": None if figures is None else figures["call_total"],
+            "margin_bytes": None if figures is None else figures["margin_bytes"],
+            "margin_charge": None if figures is None else figures["margin_charge"],
+            "serving_total": serving,
+            "serving_excess": (
+                None
+                if figures is None or serving is None
+                else graph_memory.serving_excess(serving, figures["call_total"])
+            ),
+        }
 
     def _end_serving(self, serving_total: int | None, requirement: Any) -> None:
         """Compare the serving capture with the profiling capture core charged

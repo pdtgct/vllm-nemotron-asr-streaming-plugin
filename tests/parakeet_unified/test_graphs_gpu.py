@@ -48,6 +48,17 @@ def geometry_indexes() -> list[int]:
     ]
 
 
+def narrow_index() -> int:
+    """A geometry that ``geometry_indexes`` does not capture."""
+    from vllm_nemotron_asr_streaming.parakeet_unified.serving_config import (
+        GEOMETRY_TABLE,
+    )
+
+    index = GEOMETRY_TABLE.index((70, 1, 1))
+    assert index not in geometry_indexes()
+    return index
+
+
 def settings(model_dir: Path, arm: str | None, *, measured: bool) -> dict:
     from parakeet_unified.test_serving_gpu import settings as eager_settings
 
@@ -58,7 +69,12 @@ def settings(model_dir: Path, arm: str | None, *, measured: bool) -> dict:
         overrides["parakeet_execution_arm"] = arm
     config["hf_overrides"] = overrides
     if measured:
-        # OR-9e: core sizes the KV cache from what is left after the captures
+        # OR-9e: core charges the graphs to a profiled budget: the extensible
+        # KV cache off and no fixed KV-cache bytes, so that core runs its
+        # graph-memory estimate (a profiling capture) and sizes the KV cache
+        # from the budget left after it
+        config["enable_extensible_kv_cache"] = False
+        config.pop("kv_cache_memory_bytes", None)
         config["gpu_memory_utilization"] = 0.5
     return config
 
@@ -69,6 +85,7 @@ def request(model_dir: Path, clips: list[dict], arm: str | None, measured: bool)
     built = eager_request(model_dir, clips)
     built["settings"] = settings(model_dir, arm, measured=measured)
     default, _, changed = geometry_indexes()
+    narrow = narrow_index()
     # OR-9c: three streams at the captured default geometry, so that a
     # three-row group replays the cell above it
     three = [
@@ -88,9 +105,22 @@ def request(model_dir: Path, clips: list[dict], arm: str | None, measured: bool)
             for n, c in enumerate(clips[1:])
         ],
     ]
-    built["streams"] = [*built["streams"], three, failure]
-    built["reads"] = ["parakeet_record_graph_history"]
-    built["after_reads"] = ["parakeet_graph_report", "parakeet_graph_replay_check"]
+    # OR-9c: a stream at a geometry that is not captured runs its group eagerly
+    uncaptured = [
+        {"id": f"uncap-{clips[0]['id']}", "audio": clips[0]["path"], "geometry": narrow}
+    ]
+    built["streams"] = [*built["streams"], three, failure, uncaptured]
+    built["reads"] = [
+        "parakeet_record_graph_history",
+        "parakeet_block_zero_snapshot",
+    ]
+    built["after_reads"] = [
+        "parakeet_graph_report",
+        "parakeet_graph_history",
+        "parakeet_block_zero_check",
+        "parakeet_graph_replay_check",
+        "estimate",
+    ]
     env = {"NVIDIA_TF32_OVERRIDE": "0"}
     if measured:
         env["VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS"] = "1"
@@ -100,21 +130,10 @@ def request(model_dir: Path, clips: list[dict], arm: str | None, measured: bool)
 
 def check_report(report: dict, arm: str | None) -> None:
     assert report["arm"] == (arm or "compiled-graphed")
-    assert report["cells"] == report["expected_cells"], report
-    counters = report["counters"]
-    assert counters["eager-steps"] == 0, counters
-    assert counters["uncaptured-geometry"] == 0, counters
-    assert counters["steps"] > 0
-    replayed = [
-        group["replayed"] for record in report["dispatch"] for group in record["groups"]
-    ]
-    assert replayed and all(replayed), "a group ran eagerly"
-    assert all(record["commit_replayed"] for record in report["dispatch"])
-    # one worker, one capture size per group: no group is larger than its size
-    for record in report["dispatch"]:
-        for group in record["groups"]:
-            assert group["rows"] <= group["size"], record
-    assert report["tf32"]["NVIDIA_TF32_OVERRIDE"] == "0"
+    assert report["captured"] == geometry_indexes()
+    from support import parakeet_graph_checks as checks
+
+    assert checks.evaluate_dispatch(report) == []
 
 
 def run(tmp_path, arm: str | None, measured: bool) -> None:
@@ -133,14 +152,27 @@ def run(tmp_path, arm: str | None, measured: bool) -> None:
     )
     (evidence / f"reply-{arm}-{measured}.json").write_text(json.dumps(reply, indent=1))
     assert reply["ok"], reply.get("error")
+    built = request(model_dir, clips, arm, measured)
+    check_inventory(built, reply)
     check_streams(reply, model_dir, clips, references)
+    check_realtime(reply, model_dir, clips, references)
     (report,) = reply["reads"]["parakeet_graph_report"]
     check_report(report, arm)
-    check_three_row_group(report)
     check_failure_stream(reply)
     (replay,) = reply["reads"]["parakeet_graph_replay_check"]
     assert replay["ok"], replay["problems"]
     assert replay["observed"]["arm"] == report["arm"]
+    # block 0 of every serving pool is what it was before the streams
+    (zero,) = reply["reads"]["parakeet_block_zero_check"]
+    assert zero["snapshot"] and zero["pools"] and zero["changed"] == [], zero
+    if measured:
+        from support import parakeet_graph_checks as checks
+
+        (history,) = reply["reads"]["parakeet_graph_history"]
+        problems = checks.evaluate_memory(
+            report, history, reply["reads"]["estimate"][0]
+        )
+        assert problems == [], (problems, report["memory"])
 
 
 def check_failure_stream(reply: dict) -> None:
@@ -153,17 +185,37 @@ def check_failure_stream(reply: dict) -> None:
     assert len(sequence["attempts"]) <= 3
 
 
-def check_three_row_group(report: dict) -> None:
-    """OR-9c: some step held a three-row group, which replayed the smallest
-    capture size above three."""
-    size = min(n for n in report["capture_sizes"] if n >= 3)
-    groups = [
-        group
-        for record in report["dispatch"]
-        for group in record["groups"]
-        if group["rows"] == 3
+def check_inventory(built: dict, reply: dict) -> None:
+    """Every stream of the request has a result: a missing stream cannot pass
+    by not being compared."""
+    expected = {spec["id"] for phase in built["streams"] for spec in phase}
+    got = set(reply["reads"]["streams"])
+    assert expected <= got, sorted(expected - got)
+
+
+def check_realtime(reply: dict, model_dir: Path, clips: list[dict], references: dict):
+    """OR-15's realtime check: the default geometry, live framing; the token
+    IDs equal the reference's labels and the text its detokenization."""
+    from tokenizers import Tokenizer
+
+    tokenizer = Tokenizer.from_file(str(model_dir / "tokenizer.json"))
+    labels = [
+        label
+        for call in references[(clips[0]["id"], GEOMETRIES[0])]["calls"]
+        for label in call["labels"]
     ]
-    assert any(g["size"] == size and g["replayed"] for g in groups), groups
+    realtime = reply["reads"]["streams"]["realtime"]
+    # live framing equals file framing unless the clip ends on a call boundary
+    import soundfile
+
+    length = soundfile.info(clips[0]["path"]).frames
+    first, chunk = (7 + 7) * 1280, 7 * 1280
+    assert length > first and (length - first) % chunk != 0, length
+    assert realtime["finish_reason"] == "stop", realtime
+    assert realtime["token_ids"] == labels
+    assert " ".join(realtime["text"].split()) == " ".join(
+        tokenizer.decode(labels).split()
+    )
 
 
 def check_streams(reply: dict, model_dir: Path, clips: list[dict], references: dict):
@@ -171,7 +223,7 @@ def check_streams(reply: dict, model_dir: Path, clips: list[dict], references: d
     recorder's reads."""
     streams = reply["reads"]["streams"]
     for stream_id, result in streams.items():
-        if stream_id == "realtime" or stream_id.startswith("mem"):
+        if stream_id == "realtime" or stream_id.startswith(("mem", "uncap")):
             assert result["finish_reason"] == "stop", (stream_id, result)
             continue
         if stream_id.startswith("fail"):
