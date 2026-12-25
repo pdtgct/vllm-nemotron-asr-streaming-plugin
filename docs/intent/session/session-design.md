@@ -530,7 +530,7 @@ one `error` event with code `processing_error` and no `transcription.done` (PSTA
 
 `transcribe_file(samples, *, locale, endpointing=None, word_time_offsets=False,
 punctuation_cleanup=False, strip_punctuation=False)` transcribes a complete file as one
-input-driven stream. It is the file path on every core in v0.2.0rc2, until core's transcription route can split a file at exact sample
+input-driven stream. It is the file path on every core in v0.2.0rc3, until core's transcription route can split a file at exact sample
 positions: core's route chunks a file with its own splitter and calls the model's
 `get_generation_prompt` once per chunk, and that hook cannot tell which chunk is the last, so the
 route cannot send a final tail. The model therefore refuses core's `/v1/audio/transcriptions`,
@@ -638,11 +638,10 @@ next content label, keeps one mark (C-RUN, the first unless `PUNCT_RUN_KEEP` say
 `▁` labels, within the open segment only, so `, ▁ ¿ cómo` reads `, cómo` and a final is never
 revised. C-LEAD also removes every `▁` label before the last removed leading mark, so
 `? ▁ <es-US> ▁ ¿ P or` reads `Por`; a `▁` after it stays (`, ▁ no` reads ` no` after the first
-final). The black-box NIM run (T6 of the utterance finals design) settles the targets.
+final). The targets are provisional (Deferred 1).
 
 **Whitespace (utterance finals design revision 12.2, A15).** With `punctuation_cleanup` the
-session builds each report's text in a fixed order (SESS-SEG-017), matching the NIM's observed
-texts: no run of two spaces, no final ending with a space, and no leading space before a CJK
+session builds each report's text in a fixed order (SESS-SEG-017): no run of two spaces, no final ending with a space, and no leading space before a CJK
 first word. W1 collapses every run of U+0020 to one, before the first final loses its leading
 space, so `▁ <en-US> ▁Hello` reads `Hello`. W2 drops a closed report's trailing `▁` labels from its
 text; when it drops any on a non-terminal close, it sets a carry, one flag per stream, and every
@@ -654,8 +653,8 @@ confidence are those of the labels, and an open report keeps its trailing space.
 the text keeps the tokenizer's spacing. A mark belongs to the segment open when its label arrives,
 and the session writes no mark that no label carries. With cleanup on, a mark that arrives after
 its sentence's end of utterance opens the next segment, where C-LEAD removes it, so a final
-without the NIM's closing mark is a known difference
-([manual](../../manual.md#transcript-differences-from-the-speech-nim)).
+can lack its closing mark
+([manual](../../manual.md#transcript-text-rules)).
 
 ## Words
 
@@ -681,7 +680,7 @@ rounded up: 100 ms gives 1, 800 ms 10 and 4500 ms 56. The model's detector holds
 so a `stop_history` from 5160 ms refuses the `open` with `unsupported_capability`, and a negative
 one with `invalid_config_field`, both with reason `endpointing` and the Riva field
 (SESS-OPEN-009). The other five `EndpointingConfig` fields are accepted and ignored whatever
-their value, as the NIM ignores them; the blank fraction is the model's constant 0.98.
+their value; the blank fraction is the model's constant 0.98.
 `buffer_realtime_audio` and the file prompt set no policy, so core `/v1/realtime` runs with endpointing disabled, as core's transcription route would in the proposed core-route design.
 
 **Forced EOU (Pete, 2026-12-13).** A Riva `StreamingRecognizeRequest` carries `force_eou`

@@ -1,6 +1,6 @@
 # User manual
 
-This manual covers `vllm-nemotron-asr-streaming` v0.2.0rc2, which pairs with `vllm-riva-frontend`
+This manual covers `vllm-nemotron-asr-streaming` v0.2.0rc3, which pairs with `vllm-riva-frontend`
 v0.5.0rc1 and runs on the release core, `pdtgct/vllm` branch `stage2-d4-token-values-20261214` at
 `fab1cba8362a36f888c1fccd2c4e9f6c5b881782` (RFC 1 persistent state, input-driven streams (D4),
 `token_values` ([vllm#74077](https://github.com/vllm-project/vllm/pull/74077)) and RFC 2). For the
@@ -11,6 +11,10 @@ build `bd06e77e05` and the state-pool build. One A40 round ran v0.2.0rc2's code 
 ([evidence](evidence.md#v020rc2-on-an-a40)), and a later A40 round ran the acceptance tiers there:
 tier 1 is achieved, tiers 2 and 5 are partly achieved, tier 3 is not met and tier 4 is
 inconclusive ([evidence](evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)).
+Three A40 rounds on 2026-12-23 and 2026-12-24 (UTC) ran
+v0.2.0rc3's package code or, in the first, that code before one startup-check change ([evidence](evidence.md#v020rc3-on-an-a40)):
+they compared the FP16 encoder with FP32 and tested isolation, recovery and starts, and ran no GPU acceptance
+tier.
 Earlier pre-release plugin builds also ran on it: `5b582ed` for the default encoder arm
 ([evidence](evidence.md#default-encoder-arm-on-an-a40)) and the cuDNN precision round
 ([evidence](evidence.md#cudnn-fp32-precision-and-repeatability-on-an-a40)), and `83a24c9` for the
@@ -25,7 +29,7 @@ transcripts differ from the streamed ones in whitespace and punctuation at utter
 on three of eight clips); tier 4 (mixed load) at 320 ms is inconclusive, with five of the ten
 blocks its rule needs; and tier 5's served comparison passed at 80 and 160 ms with batch-invariant
 mode off ([evidence](evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)). The other tier records below are historical: they ran on
-the target core, stage 1 (`9503e3b878`), which v0.2.0rc2 does not support, with earlier plugin
+the target core, stage 1 (`9503e3b878`), which v0.2.0rc3 does not support, with earlier plugin
 revisions. There, tier 2 (the installed-engine cycle) was met at all five chunk sizes for
 `--enforce-eager` and the hook configuration, both with `--no-async-scheduling` and chunked prefill
 off ([evidence](evidence.md#tier-2-on-the-target-core)). Tier 2's serving checks passed at all five
@@ -41,7 +45,7 @@ session's transcript did not depend on how many sessions shared its batches
 with the `eager-graphed` encoder. The compiled default's transcripts equalled `eager-graphed`'s at
 every chunk size with cuDNN in IEEE FP32 on pre-release plugin `5b582ed`; under PyTorch's TF32 default, which v0.2.0rc2 serves, the two arms were compared at 160 ms only, with label sequences equal on 400 of 400 streams ([evidence](evidence.md#default-encoder-arm-on-an-a40)). With the compiled
 default, the tiers ran on the release core as summarized above
-([evidence](evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)). The previous release, `v0.1.0b2`, ran
+([evidence](evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)). An earlier release, `v0.1.0b2`, ran
 on the earlier state-pool build (`hook-build-20261114b`), where it partly met tier 2 (the installed-engine
 cycle) at 320 ms in the hook configuration and did not meet tier 5 (transaction graphs), on one
 NVIDIA A40 at FP32. Those runs are a historical record for this plugin. The [evidence document](evidence.md) defines the tiers and lists the revisions of
@@ -76,8 +80,8 @@ same model serves:
   refuses every file on every core ([Limits](#limits-and-the-support-boundary)).
 
 A frontend's streaming routes use the session factory (Riva gRPC `StreamingRecognize` uses it).
-Tier 1 (CPU) qualified it for v0.2.0rc1 with v0.5.0rc1 and passed again for v0.2.0rc2 on the
-release core; two A40 rounds ran v0.2.0rc2 with v0.5.0rc1
+Tier 1 (CPU) qualified it for v0.2.0rc1 with v0.5.0rc1 and passed again
+for v0.2.0rc2 and v0.2.0rc3 on the release core; no A40 round ran v0.2.0rc3 with v0.5.0rc1; two A40 rounds ran v0.2.0rc2 with v0.5.0rc1
 ([evidence](evidence.md#v020rc2-on-an-a40); [evidence](evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)); the A40 stage 2 round of 2026-12-08
 is historical.
 [The session factory](#the-session-factory) states the coverage.
@@ -121,11 +125,11 @@ on a fork branch of upstream vLLM `main`, which carries changes that upstream ha
 
 | Build | `pdtgct/vllm` branch | Commit | Carries |
 | --- | --- | --- | --- |
-| The release core (v0.2.0rc2) | `stage2-d4-token-values-20261214` | `fab1cba8362a36f888c1fccd2c4e9f6c5b881782` | RFC 1 persistent state, input-driven streams (D4), `token_values` ([vllm#74077](https://github.com/vllm-project/vllm/pull/74077)) and RFC 2, on upstream `main` at `842f74fa8dff2c6792bd68b021c92d8fbf2b93bc` |
+| The release core (v0.2.0rc2 and v0.2.0rc3) | `stage2-d4-token-values-20261214` | `fab1cba8362a36f888c1fccd2c4e9f6c5b881782` | RFC 1 persistent state, input-driven streams (D4), `token_values` ([vllm#74077](https://github.com/vllm-project/vllm/pull/74077)) and RFC 2, on upstream `main` at `842f74fa8dff2c6792bd68b021c92d8fbf2b93bc` |
 | Stage 1 (the target core) | `pstate-impl-20261122` | `9503e3b878f3b0c8e2ce4a308721971bbd524a91` | RFC 1's state layer, vllm#67583's model-state hooks and the state-group layout accessor `ModelState.state_group_layouts`, on upstream `main` at `842f74fa8dff2c6792bd68b021c92d8fbf2b93bc` |
 | Stage 2 | `stage2-build-20261208` | `bd06e77e058fc7baf019087e119d9a5b37551423` | stage 1 plus RFC 2 (#65546 as merged upstream, `33d6db79bc`, and #67294's own changes, its head `59a263c92b` against its main parent, without its `/health_generate` changes, which need upstream code newer than the base) and a frontend endpoint plugin |
 
-The release core, not stage 1 or stage 2, is the build that plugin v0.2.0rc2 runs on; it carries
+The release core, not stage 1 or stage 2, is the build that plugin v0.2.0rc3 runs on; it carries
 a single-use encoder cache manager that input-driven streams need. The two earlier builds are the
 ones most recorded measurements ran on.
 
@@ -140,7 +144,7 @@ every core, so their limits do not apply to this release
 ([Limits](#limits-and-the-support-boundary)). Stage 1 changes no compiled code, so it installs over vLLM's precompiled wheel of its upstream base. Stage 2 installs over the same wheel
 (`842f74fa8d`, `cu132`) and carries neither vllm#67144 nor #67151. The frontend's streaming routes
 use the session factory. Tier 1 (CPU) qualified it for v0.2.0rc1 with v0.5.0rc1 and passed again
-for v0.2.0rc2 on the release core; two A40 rounds ran v0.2.0rc2 with v0.5.0rc1; the A40 stage 2
+for v0.2.0rc2 and v0.2.0rc3 on the release core; no A40 round ran v0.2.0rc3 with v0.5.0rc1; two A40 rounds ran v0.2.0rc2 with v0.5.0rc1; the A40 stage 2
 round of 2026-12-08 is historical ([The session factory](#the-session-factory)).
 
 ### The session factory
@@ -160,8 +164,10 @@ does not establish retirement records a cleanup fault and closes admission) and 
 finals protocol. It is the current compatibility pin (`6cd0a5c`). The factory is qualified for the
 pair `v0.2.0rc1` with `v0.5.0rc1` by tier 1 on CPU, with nothing skipped
 ([evidence](evidence.md#tier-1-on-plugin-v020rc1-with-frontend-v050rc1)), and tier 1 passed again
-for v0.2.0rc2 with `v0.5.0rc1` on the release core, with nothing skipped ([evidence](evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)). Two A40
-rounds ran v0.2.0rc2 with `v0.5.0rc1`: one replayed the NIM probes
+for v0.2.0rc2 with `v0.5.0rc1` on the release core, with nothing skipped
+([evidence](evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)). Tier 1 passed again for v0.2.0rc3 with the same frontend and core
+([evidence](evidence.md#v020rc3-on-an-a40)). Two A40
+rounds ran v0.2.0rc2 with `v0.5.0rc1`: one replayed recorded requests
 ([evidence](evidence.md#v020rc2-on-an-a40)), the other ran the GPU tiers ([evidence](evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)). The historical
 qualification record is a tier 1 run against v0.4.0b4 and an A40 stage 2 round, both of
 2026-12-08, for plugin `5f1ca15`
@@ -171,7 +177,7 @@ gRPC `StreamingRecognize` uses the factory. In the historical round, gRPC `Recog
 the frontend's file path to core's transcription service; it now runs through the session
 factory's `transcribe_file` ([Limits](#limits-and-the-support-boundary)). The historical round
 exercised gRPC `Recognize` and `StreamingRecognize` only. The v0.2.0rc2 round on an A40 replayed
-the Speech NIM 1.5.1 probes over gRPC `StreamingRecognize` (143 runs) and the Riva Realtime
+a recorded set of requests over gRPC `StreamingRecognize` (143 runs) and the Riva Realtime
 WebSocket (155 runs) at 160 ms, every run ending OK, response structure passing on each, and the
 two routes agreeing on 140 of 140 ([evidence](evidence.md#v020rc2-on-an-a40)). The tiers round
 exercised the frontend's file route and mixed concurrent traffic at 320 ms ([evidence](evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)). gRPC
@@ -179,9 +185,9 @@ exercised the frontend's file route and mixed concurrent traffic at 320 ms ([evi
 
 The factory's `open` takes a locale only. The plugin and the frontend are released and qualified
 as a pair, because their protocol has no version negotiation
-([README, Install and test](../README.md#install-and-test)). The previous released pair, plugin
-`v0.1.0b2` with frontend `v0.4.0b3`, ran on the state-pool build; the current pair is plugin
-`v0.2.0rc2` with frontend `v0.5.0rc1`. The last pair qualified on GPU was plugin
+([README, Install and test](../README.md#install-and-test)). The released pair plugin
+`v0.1.0b2` with frontend `v0.4.0b3` ran on the state-pool build; the previous pair is plugin `v0.2.0rc2` and
+the current pair plugin `v0.2.0rc3`, both with frontend `v0.5.0rc1`. The last pair qualified on GPU was plugin
 `5f1ca15` with frontend `v0.4.0b4`. A frontend that reads the
 factory's served cadences at startup, such as `v0.4.0b1`, fails its own startup against this
 plugin.
@@ -192,7 +198,7 @@ plugin.
 | --- | --- |
 | A released vLLM, the state-pool build (`hook-build-20261114b`), or another build without RFC 1's state layer or vllm#67583's hooks | `register()` raises `RuntimeError`: `vllm-nemotron-asr-streaming requires a vLLM build with RFC 1's state layer and vllm#67583's model-state hooks; this build lacks ...`, naming each missing item |
 | A state-layer build without the state-group layout accessor | the model serves; transaction graphs are refused, naming `ModelState.state_group_layouts` |
-| Stage 1 (`9503e3b878`) or stage 2 (`bd06e77e05`) | not supported by v0.2.0rc2: neither carries input-driven streams. `register()` does not refuse these cores by name, so a failure there need not name the missing mode ([Future roadmap](#future-roadmap)). Earlier plugin revisions served them |
+| Stage 1 (`9503e3b878`) or stage 2 (`bd06e77e05`) | not supported by v0.2.0rc3: neither carries input-driven streams. `register()` does not refuse these cores by name, so a failure there need not name the missing mode ([Future roadmap](#future-roadmap)). Earlier plugin revisions served them |
 
 ## Installation
 
@@ -215,16 +221,17 @@ Use a fresh virtual environment, with Python 3.11 or 3.12. The plugin declares P
    cd ..
    ```
 
-2. Install the plugin at the release tag `v0.2.0rc2`, never from `main`. The previous release,
-   `v0.1.0b2`, needs the state-pool build and does not run on the release core. The A40 stage 2
+2. Install the plugin at the release tag `v0.2.0rc3`, never from `main`. The earlier release
+   `v0.1.0b2` needs the state-pool build and does not run on the release core. The A40 stage 2
    round of 2026-12-08 ran the earlier plugin commit `5f1ca15d28b71a159aeef795b9703dca90e4437e`
    (branch `feat/core-graphs-20261123`). The v0.2.0rc2 A40 round ran plugin `5daf67c`, whose
-   package code equals the `v0.2.0rc2` tag's.
+   package code equals the `v0.2.0rc2` tag's. The last two A40 rounds before v0.2.0rc3 ran plugin
+   `b6934ba`, whose package code equals the `v0.2.0rc3` tag's, except for comments in one file.
 
    ```bash
-   pip install "git+https://github.com/pdtgct/vllm-nemotron-asr-streaming-plugin.git@v0.2.0rc2"
+   pip install "git+https://github.com/pdtgct/vllm-nemotron-asr-streaming-plugin.git@v0.2.0rc3"
    # or uv
-   uv pip install "git+https://github.com/pdtgct/vllm-nemotron-asr-streaming-plugin.git@v0.2.0rc2"
+   uv pip install "git+https://github.com/pdtgct/vllm-nemotron-asr-streaming-plugin.git@v0.2.0rc3"
    ```
 
    Do not install `vllm-riva-frontend-dev` into a serving environment. It is the frontend's
@@ -345,7 +352,7 @@ server's lookahead.
 A larger lookahead gives the encoder more right context per chunk, so two lookaheads can give
 different transcripts for the same audio. On the target core (historical), tier 2 was met at all
 five lookaheads ([evidence](evidence.md#tier-2-on-the-target-core)); the earlier state-pool
-measurement covered only 320 ms. On the release core, the v0.2.0rc2 round's frontend probes and
+measurement covered only 320 ms. On the release core, the v0.2.0rc2 round's frontend replay and
 transaction-graph comparison ran at 160 ms only; its label comparisons against NeMo ran at all
 five lookaheads, and its paced latency at 160 and 560 ms. The later tiers round ran tier 2's
 serving checks at 80, 160 and 320 ms and transaction graphs at 80 and 160 ms ([evidence](evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)).
@@ -625,7 +632,8 @@ state with an FP32 encoder. The server logs both settings at startup, on a line 
 - With `VLLM_BATCH_INVARIANT=1` the default is FP32 for both, where the plugin's batch-invariance
   records were made.
 - The results in the [evidence document](evidence.md) for v0.2.0rc2 and earlier are at FP32, and no
-  acceptance tier covers the FP16 encoder yet.
+  acceptance tier covers the FP16 encoder yet. The FP16 encoder's accuracy and latency against FP32 are
+  in the [v0.2.0rc3 record](evidence.md#v020rc3-on-an-a40), measured with its state stored at FP32.
 
 ### Decoder options (experimental, opt-in)
 
@@ -646,7 +654,10 @@ and startup refuses a configuration that sets both or gives either a value other
 
 Neither option has an effect with another `decode_dispatch_arm` or under `VLLM_BATCH_INVARIANT=1`.
 With transaction graphs, the gate needs more capture memory at 160 ms: 5,912 MiB against 4,006 MiB for
-128 row counts in one A40 measurement with chunked prefill off. Do not profile a gated server with Nsight Systems'
+128 row counts in one A40 measurement with chunked prefill off. The FP32 encoder, the gate and 256
+transaction graphs together leave an A40 too little memory for 256 sessions at 160 ms: core refuses to start
+with "The KV cache holds <n> requests of state that can't be recomputed". Keep the FP16 encoder, or leave the
+gate off ([evidence](evidence.md#v020rc3-on-an-a40)). Do not profile a gated server with Nsight Systems'
 `--cuda-graph-trace=node`: servers traced that way stopped with an illegal memory access. The cause is
 not known. The fault has not occurred without that trace.
 
@@ -1099,31 +1110,25 @@ locale `en-US` and then ran through core's transcription service. The `en-US` an
 whole-file transcripts matched on 1 of 8 clips; the no-language file route used the default
 locale.
 
-#### Transcript differences from the Speech NIM
+#### Transcript text rules
 
-The frontend opens its streams with `punctuation_cleanup=True`. The session then applies the
-text rules observed on the NIM: no report begins with punctuation, a run of marks with only
+The frontend opens its streams with `punctuation_cleanup=True`. The session then applies these
+text rules: no report begins with punctuation, a run of marks with only
 spaces between them keeps one, no text holds a run of two spaces, no final ends with a space (the
 space moves to the start of the next final), and no leading space comes before a Han, Hiragana or
 Katakana first word. The session builds text only from the model's labels, which follow the NeMo
-reference, so the following differences from the public Speech NIM remain. The harness
-experiment `experiments/2026-12-14-e2e-utterance-finals-a40` measured them against NIM 1.5.1
-(`analysis/nim-text-rules.md` for the text rules, `analysis/rev12-2/` for the mark timing).
+reference. A client that expects post-processed text must allow for the following:
 
-- **Sentence marks.** The NIM ends a final closed 8 or more frames after its last word with a
-  mark (129 of 133 such finals), and writes marks at longer interior pauses. The NeMo reference
-  model emits a sentence's closing mark with what follows it: the next word or the end of the
-  audio. A mark belongs to the segment that is open when it arrives, and a mark that opens a
-  segment is removed, so a final often has no closing mark where the NIM's has one. The session
-  writes no mark that no label carries.
-- **Letter case.** The NIM capitalises some words that the model does not, for example `How` at
-  the start of finals at `stop_history` 160 ms, and the word after a forced end of utterance.
-- **Forced end of utterance inside a word.** The NIM drops the content up to the next word
-  boundary. The session keeps every label before the forced boundary instead of dropping the rest
-  of the word, and resets no model state.
-- **Inverse text normalisation.** With `verbatim_transcripts=false` the NIM applies inverse text
-  normalisation (its final in run `g_p05_itn` begins `It costs $20.`). The frontend accepts the
-  field and the transcript does not change.
+- **Sentence marks.** The model emits a sentence's closing mark with what follows it: the next
+  word or the end of the audio. A mark belongs to the segment that is open when it arrives, and a
+  mark that opens a segment is removed, so a final that ends at a pause often has no closing mark.
+  The session writes no mark that no label carries.
+- **Letter case.** The session keeps the model's letter case, or lowercases the text when it
+  strips punctuation. It does not capitalise the first word of a final, including the word after a forced end of utterance.
+- **Forced end of utterance inside a word.** The session keeps every label before the forced
+  boundary, so a final can end inside a word, and resets no model state.
+- **Inverse text normalisation.** None. The frontend accepts `verbatim_transcripts=false` and the
+  transcript does not change.
 
 ## Operations
 
@@ -1192,6 +1197,68 @@ become ready. Graph capture counts against it. With transaction graphs on, start
 cells twice when core's graph-memory estimate runs, in addition to the segment graphs' two
 captures, and once otherwise; on the state-pool build the tier 5
 servers were ready 179 to 221 s after launch. If startup exceeds the timeout, raise it.
+
+### Host CPU clocks
+
+The API server's main thread and the engine's Python threads are each busy for only part of a
+160 ms chunk period. Under a demand-driven cpufreq governor such as `schedutil`, a CPU that runs
+a thread in short bursts can stay at a low clock, and the thread then takes longer for the same
+work. On the measured hosts (below) this raised final latency at 64 and 128 streams. Hold the
+clocks with the host's own mechanism, set by the operator for the whole server:
+
+1. **The `performance` governor**, where the operator controls the host. With it, cpufreq selects
+   the highest frequency within `scaling_max_freq` on each policy
+   ([cpufreq](https://www.kernel.org/doc/html/latest/admin-guide/pm/cpufreq.html)). Set it on
+   the CPUs that the API server and the engine run on, for example
+   `cpupower frequency-set -g performance`, or write `performance` to each policy's
+   `scaling_governor` in sysfs. Check it with
+   `cat /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor`.
+2. **A utilization clamp minimum on the server's cgroup**, where the host keeps `schedutil`. Write
+   a percentage to `cpu.uclamp.min` of the cgroup v2 group that holds the vLLM server's processes,
+   for example `echo 100 > <group>/cpu.uclamp.min` (`max` is also accepted). The value applies
+   to every process in the group, including processes started later, and a task inherits it when its own minimum
+   is lower ([cgroup v2](https://www.kernel.org/doc/html/latest/admin-guide/cgroup-v2.html#cpu-interface-files),
+   [utilization clamping](https://www.kernel.org/doc/html/latest/scheduler/sched-util-clamp.html#cgroup-interface)).
+   A utilization clamp changes the frequency only under the `schedutil` governor. It needs a kernel
+   with utilization clamping for task groups, a non-root group with the `cpu` controller enabled, and a
+   `kernel.sched_util_clamp_min` sysctl that is not below the requested value. Read the
+   file back to confirm it, and read `scaling_cur_freq` under load to confirm that the clock rose.
+
+Neither mechanism is set by the plugin or by vLLM. Both raise the host's power draw while the
+server is idle. Apply them only to the server's CPUs or cgroup, not to the whole host. A
+utilization clamp minimum can also raise the clock of other tasks that share a CPU with a clamped
+task; the measurements below recorded no such cost, but did not test for it.
+
+**Where the operator cannot control the clocks**, as on a rented container without access to the
+governor or the cgroup, run the mp executor (`--distributed-executor-backend mp`) and pin every
+thread of the EngineCore process to one CPU on the GPU's NUMA node (`taskset -a -pc <cpu>
+<EngineCore pid>`). Under mp the worker's main thread was busy most of the time and ran at
+3,178 to 3,381 MHz without a floor in the clock round. This leaves the API server's thread at its demand-driven
+clock, which the measurements below show still costs latency.
+
+What the measurements show, and their limits:
+
+- G160 clock round (`pdtgct/nemotron-omni-port` `experiments/2026-12-24-g160-clock-a40/`, PR 257),
+  2026-12-23. One A40 pod on an Intel Xeon Gold 6342 host with `schedutil` and `intel_cpufreq`.
+  One API server, the Riva gRPC frontend and NVIDIA's C++ streaming client, with FP16 encoder
+  compute and state. It measured p50 of the client's per-chunk latency, mean of two servers:
+  - With the mp executor and the pin, a floor on the API server's threads lowered p50 from 90.1
+    to 52.7 ms at 64 streams and from 98.1 to 81.6 ms at 128.
+  - In-process and unpinned, floors on both the API server's and the engine's threads lowered it
+    from 109.5 to 50.5 ms and from 132.6 to 83.9 ms. With both floors on, mp with the EngineCore
+    pin against in-process showed no change beyond the round's bound at 64 and 128 streams; mp
+    without the pin was slower than in-process at 64 streams (53.4 against 50.5 ms, bound 2.5 ms)
+    and showed no change at 128. Equal requested floors are not equal achieved clocks.
+  - Accuracy was unchanged.
+- The round set the floor per thread with `sched_setattr`. The governor and the cgroup file
+  recommended above were not measured. Both request the same top frequency, but the measured
+  numbers come from the per-thread floor.
+- The pin and an API server floor also met the hill-climb gate at 256 sessions on the realtime
+  WebSocket route (HC-60, HC-61 and HC-63 in `pdtgct/vllm-omni-notes`
+  `docs/topics/hill-climb-findings.md`). Each of those results is from one pod type.
+- A requested floor does not guarantee the achieved clock. Thermal and power limits still apply,
+  and hyperthread siblings share a core's clock. Other hosts, other CPU vendors, `intel_pstate` in
+  active mode and virtual machines whose host sets the clock are not measured.
 
 ## Troubleshooting
 
@@ -1365,12 +1432,8 @@ which only a client that bypasses the plugin's packer and processor can send.
     milliseconds and a fraction `stop_threshold`; its comment states the end-of-utterance condition
     as that fraction of the window's acoustic-model output having non-blank tokens, says the decoder
     is then reset, and gives no value for either field. This detector reads the condition as a blank
-    fraction and uses 0.98: both the reading and the value come from measured behaviour of the
-    public Speech NIM. With that reading and value and every label counted, the harness experiment
-    `experiments/2026-12-13-t6-nim-blackbox` (`replay/rev12_replay.py`) matches the NIM's finals on
-    42 of 63 separating runs; with the counted labels below, its detector matches 43 (the utterance
-    finals design, revision 12.2, E34, measured in the harness's
-    `experiments/2026-12-14-e2e-utterance-finals-a40/analysis/rev12-2/`); 0.5 mispredicts.
+    fraction and uses 0.98: both the reading and the value are this plugin's choice, made for
+    compatibility.
     On firing this plugin resets only the detector's window state (`hist`, `seen`, `has_label`),
     never the decoder or encoder state; the final-tail rule is also this plugin's choice. A Riva
     `stop_history` in milliseconds maps to the nearest whole 80 ms
@@ -1452,4 +1515,4 @@ Each item names a limit this manual states, the trigger that lifts it and what c
 - **Inverse text normalisation.** `verbatim_transcripts=false` changes no transcript. Trigger:
   inverse text normalisation is put in scope after v0.2.0rc2. Change: the stack applies NeMo text
   processing to each final's text when the field asks for it, with a rule that maps word strings
-  and times to the normalised text, and Transcript differences from the Speech NIM drops the item.
+  and times to the normalised text, and Transcript text rules drops the item.

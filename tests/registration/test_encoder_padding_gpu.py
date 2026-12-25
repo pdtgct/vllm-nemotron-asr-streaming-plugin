@@ -9,7 +9,10 @@ static graph wrapper. Buckets and the oracle are ``support.encoder_padding``'s.
 * (a) At 320 ms and ``max_num_seqs`` 64 with the default
   ``encoder_capture_sizes``, a served bucket of 5, 9, 17, 33 or 57 rows
   replays its padded CUDA graph with live rows equal, bit for bit, to the
-  eager transition at the padded size on the same rows and masked rows; NaN,
+  same encoder arm's uncaptured transition at the padded size on the same
+  rows and masked rows. ``eager-graphed`` also equals the eager transition
+  bit for bit. The compiled ``dense-graphed`` encoder rounds differently
+  from the eager one, so it stays within ``COMPILED_BOUND`` of it. NaN,
   +Inf, -Inf or random bits in the pad rows' floating-point inputs and caches
   leave them unchanged. The replay time of each bucket is recorded
   (``record_property``), not asserted, against the same bucket's replay at
@@ -46,6 +49,10 @@ pytestmark = [pytest.mark.gpu, pytest.mark.engine]
 
 #: (right context, cadence) of the five geometries.
 GEOMETRIES = ((0, "80ms"), (1, "160ms"), (3, "320ms"), (6, "560ms"), (13, "1120ms"))
+#: The largest difference allowed between the compiled and the eager encoder,
+#: as a fraction of the largest magnitude in the compared tensor. On an A40
+#: (2026-12-23) the largest was 1.9e-3 at FP16 and 3.4e-4 at FP32.
+COMPILED_BOUND = {"float16": 2**-7, "float32": 2**-10}
 #: REG-MEM-034's bucket sizes, on the sizes of ``max_num_seqs`` 512.
 INVARIANCE_ROWS = (3, 5, 9, 17, 33, 57, 100, 257)
 
@@ -87,10 +94,19 @@ def _replay_ms(execution, bucket, repeats=20):
 
 
 # @spec REG-MEM-031, REG-MEM-032
-def test_padded_cuda_replay_equals_eager_at_the_padded_size(
-    tmp_path, single_process_dist, monkeypatch, record_property
+@pytest.mark.parametrize("dtype", ("float16", "float32"))
+@pytest.mark.parametrize("arm", ("dense-graphed", "eager-graphed"))
+def test_padded_cuda_replay_equals_the_uncaptured_transition_at_the_padded_size(
+    tmp_path, single_process_dist, monkeypatch, record_property, arm, dtype
 ):
-    model, execution = _ready(tmp_path, right_context=3, max_num_seqs=64)
+    options = {
+        "encoder_execution_arm": arm,
+        "experimental_encoder_compute_dtype": dtype,
+    }
+    model, execution = _ready(
+        tmp_path, right_context=3, max_num_seqs=64, overrides=options
+    )
+    geometry = execution.warmup_geometries[0]
     sizes = tuple(execution.warmup_populations)
     assert sizes == encoder_capture_sizes(64, "vllm")
     poison: dict = {"kind": None, "n": 0}
@@ -106,7 +122,14 @@ def test_padded_cuda_replay_equals_eager_at_the_padded_size(
             reference = ep.padded_reference(model.core, bucket, size)
             poison.update(kind=None, n=n)
             clean = ep.served(execution, ep.clone_bucket(bucket))
-            ep.assert_equal(clean, reference, (n, size))
+            own = ep.uncaptured(execution, geometry, ep.clone_bucket(bucket))
+            ep.assert_equal(clean, own, (n, size, "uncaptured"))
+            if arm == "eager-graphed":
+                ep.assert_equal(clean, reference, (n, size, "eager"))
+            else:
+                worst = ep.max_relative_difference(clean, reference)
+                record_property(f"compiled_against_eager_n{n}", worst)
+                assert worst <= COMPILED_BOUND[dtype], (n, size, worst)
             for kind in ep.POISONS:
                 poison["kind"] = kind
                 dirty = ep.served(execution, ep.clone_bucket(bucket))
@@ -119,7 +142,7 @@ def test_padded_cuda_replay_equals_eager_at_the_padded_size(
         tmp_path,
         right_context=3,
         max_num_seqs=64,
-        overrides={"encoder_capture_sizes": "exact"},
+        overrides={**options, "encoder_capture_sizes": "exact"},
     )
     assert tuple(exact.warmup_populations) == encoder_capture_sizes(64, "exact")
     monkeypatch.setattr(

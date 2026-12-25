@@ -2,7 +2,7 @@
 
 Design: [transcription-design.md](transcription-design.md). Prefix `FILE`.
 
-Release scope: in v0.2.0rc1 and v0.2.0rc2 the model refuses core's transcription route on every
+Release scope: in v0.2.0rc1 to v0.2.0rc3 the model refuses core's transcription route on every
 core. Its `get_generation_prompt` raises `ValueError(FILE_TRANSCRIPTION_UNSUPPORTED)` for every
 request, before any check below, and the frontend serves files through the session factory's
 `transcribe_file` instead. The requirements in this file are the core-route design that would lift

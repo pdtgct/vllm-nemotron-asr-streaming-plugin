@@ -11,7 +11,7 @@ client sends audio. No released vLLM provides the interfaces the plugin needs. T
 the release core described below, a build of RFC 1's state layer with input-driven streams. On a
 build without the state layer or vllm#67583's model-state hooks, `register()` fails with a message
 that names what is missing. `register()` does not refuse the earlier stage 1 and stage 2 builds,
-which have both but no input-driven streams, by name, and v0.2.0rc2 is not supported on them.
+which have both but no input-driven streams, by name, and v0.2.0rc3 is not supported on them.
 
 ## Relation to complete-audio transcription in vLLM
 
@@ -47,19 +47,23 @@ includes RFC 3.
 
 ## Builds
 
-**The current release.** Plugin v0.2.0rc2 pairs with `vllm-riva-frontend` v0.5.0rc1 (commit
+**The current release.** Plugin v0.2.0rc3 pairs with `vllm-riva-frontend` v0.5.0rc1 (commit
 `6cd0a5c9e22971b560363959ed207922e72bcd7b`) and runs on the release core, `pdtgct/vllm` branch `stage2-d4-token-values-20261214` at
 `fab1cba8362a36f888c1fccd2c4e9f6c5b881782`. That core is RFC 1 persistent state, plus
 input-driven streams (D4), plus `token_values`
 ([vllm#74077](https://github.com/vllm-project/vllm/pull/74077)), plus RFC 2. It is built on the
 same upstream commit, `842f74fa8dff2c6792bd68b021c92d8fbf2b93bc`, as the builds below, so it
-installs over the same precompiled wheel. The previous release, v0.1.0b2, paired with frontend
-v0.4.0b3 and ran on the state-pool build. The stage 1 and stage 2 builds below are the earlier
+installs over the same precompiled wheel. The previous release, v0.2.0rc2, ran on the same core with the same frontend. v0.1.0b2 paired with
+frontend v0.4.0b3 and ran on the state-pool build. The stage 1 and stage 2 builds below are the earlier
 builds that most recorded measurements ran on; the evidence document marks each record with its
 build. One A40 round ran v0.2.0rc2's code on the release core
 ([evidence](docs/evidence.md#v020rc2-on-an-a40)), and a later A40 round ran the acceptance tiers there:
 tier 1 is achieved, tiers 2 and 5 are partly achieved, tier 3 is not met and tier 4 is
 inconclusive ([evidence](docs/evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)).
+Three A40 rounds on 2026-12-23 and 2026-12-24 (UTC) ran
+v0.2.0rc3's package code or, in the first, that code before one startup-check change ([evidence](docs/evidence.md#v020rc3-on-an-a40)):
+they compared the FP16 encoder with FP32 and tested isolation, recovery and starts, and ran no GPU acceptance
+tier.
 Earlier pre-release plugin builds also ran on it: `5b582ed` for the default encoder arm
 ([evidence](docs/evidence.md#default-encoder-arm-on-an-a40)) and the cuDNN precision round
 ([evidence](docs/evidence.md#cudnn-fp32-precision-and-repeatability-on-an-a40)), and `83a24c9` for the
@@ -70,7 +74,7 @@ Stage 1 and stage 2 are the earlier build targets. Stage 1 is `pdtgct/vllm` at `
 (branch `pstate-impl-20261122`) alone, called the target core: RFC 1's state layer with
 vllm#67583's model-state hooks and the state-group layout accessor
 `ModelState.state_group_layouts`, without input-driven streams. Stage 2 adds RFC 2 to it. Neither
-carries input-driven streams, so v0.2.0rc2 is not supported on stage 1 or stage 2; `register()`
+carries input-driven streams, so v0.2.0rc3 is not supported on stage 1 or stage 2; `register()`
 does not refuse them by name
 ([manual, Mismatched vLLM builds](docs/manual.md#mismatched-vllm-builds)). Most records in the
 evidence document were measured on them with earlier plugin revisions.
@@ -89,7 +93,8 @@ the CPU run of the frontend's seam conformance suite, qualified the factory for 
 with that frontend
 ([evidence](docs/evidence.md#tier-1-on-plugin-v020rc1-with-frontend-v050rc1)), and tier 1 passed
 again for v0.2.0rc2 with that frontend on the release core, with nothing skipped
-([evidence](docs/evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)). Two A40 rounds ran v0.2.0rc2 with v0.5.0rc1: the first replayed the NIM probes
+([evidence](docs/evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)). Tier 1 passed again for v0.2.0rc3 with the same frontend and core
+([evidence](docs/evidence.md#v020rc3-on-an-a40)). Two A40 rounds ran v0.2.0rc2 with v0.5.0rc1: the first replayed recorded requests
 ([evidence](docs/evidence.md#v020rc2-on-an-a40)), the second ran the GPU tiers
 ([evidence](docs/evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)). The
 qualification before these, a tier 1 run against v0.4.0b4 and an A40 stage 2 round, both of
@@ -99,7 +104,7 @@ qualification before these, a tier 1 run against v0.4.0b4 and an A40 stage 2 rou
 Through the frontend, the historical round exercised gRPC `StreamingRecognize`, which uses the
 factory, and gRPC `Recognize`, which then ran through the frontend's file path to core's
 transcription service. `Recognize` now runs through the session factory's `transcribe_file`. The
-v0.2.0rc2 round replayed the Speech NIM 1.5.1 probes over gRPC `StreamingRecognize` (143 runs) and
+v0.2.0rc2 round replayed a recorded set of requests over gRPC `StreamingRecognize` (143 runs) and
 the Riva Realtime WebSocket (155 runs) at 160 ms, each run ending OK
 ([evidence](docs/evidence.md#v020rc2-on-an-a40)). The tiers round exercised the frontend's file route
 and mixed concurrent traffic (streams beside a file request) at 320 ms
@@ -221,7 +226,8 @@ vllm serve nvidia/nemotron-3.5-asr-streaming-0.6b \
 ## Expected performance
 
 Every result in this section was measured with the encoder at FP32, not at the FP16 default
-([Encoder precision](docs/manual.md#encoder-precision)).
+([Encoder precision](docs/manual.md#encoder-precision)). The FP16 encoder's measurements at 160 ms are in the
+[v0.2.0rc3 record](docs/evidence.md#v020rc3-on-an-a40).
 
 On the release core, under the serve command above, tier 2's serving checks passed at 80, 160 and
 320 ms, and tier 4 (mixed load) at 320 ms is inconclusive with five of the ten blocks its rule needs
@@ -236,7 +242,7 @@ size at `--max-num-seqs 64`
 ([evidence](docs/evidence.md#second-round-split-limit-and-plain-default)). The v0.2.0rc2 round
 measured paced latency on the release core at 160 ms outside any tier
 ([evidence](docs/evidence.md#v020rc2-on-an-a40)).
-All figures below come from one serving run of the previous release, `v0.1.0b2`, on the earlier state-pool build (`hook-build-20261114b`, which carried
+All figures below come from one serving run of an earlier release, `v0.1.0b2`, on the earlier state-pool build (`hook-build-20261114b`, which carried
 the state pool and stream admission of vllm#67374 and #67375), on one NVIDIA A40 at FP32, at
 320 ms, in the hook configuration with `--max-num-seqs 64` and the default segment arms, with
 chunked prefill on, which that build's core turned on for the model

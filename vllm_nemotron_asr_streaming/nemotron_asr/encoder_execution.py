@@ -613,6 +613,17 @@ class _EncoderGraphEntry:
     def cache_storage(self) -> EncoderCacheStorage:
         return _cache_storage(self.caches)
 
+    def output_names(self) -> tuple[str, ...]:
+        """Names of ``output_tuple``'s tensors, in its order, for diagnostics."""
+        storage = self.cache_storage()
+        return (
+            "raw",
+            "conditioned",
+            *(f"channel[{i}]" for i in range(len(storage.channel))),
+            *(f"time[{i}]" for i in range(len(storage.time))),
+            *(f"valid[{i}]" for i in range(len(storage.valid))),
+        )
+
     def output_tuple(self) -> tuple[torch.Tensor, ...]:
         storage = self.cache_storage()
         return (
@@ -1307,18 +1318,8 @@ class ResolvedEncoderExecution:
         rows = torch.arange(population, dtype=torch.int64, device=entry.mel.device)
         storage = entry.cache_storage()
         for index, tensor in enumerate((entry.mel, *storage.channel, *storage.time)):
-            # Bound the values while varying both row and within-row position.
             # This runs outside capture and never replaces compiler-visible storage.
-            positions = torch.arange(tensor[0].numel(), device=tensor.device).reshape(
-                1, *tensor.shape[1:]
-            )
-            row_shape = (population,) + (1,) * (tensor.ndim - 1)
-            values = (
-                0.01 * (index + 1)
-                + rows.reshape(row_shape) * 0.1
-                + positions.remainder(97) * 0.001
-            )
-            tensor.copy_(values)
+            tensor.copy_(_seed_values(tensor.shape, index, tensor.device))
         valid = (
             torch.full_like(rows, self._history_frames)
             if variant == "full"
@@ -1527,19 +1528,103 @@ class ResolvedEncoderExecution:
     ) -> tuple[torch.Tensor, ...]:
         return tuple(tensor.clone() for tensor in output)
 
+    # @spec REG-MEM-040
     @staticmethod
+    def _assert_seed_outputs_finite(
+        key: tuple[int, int],
+        outputs: tuple[torch.Tensor, ...],
+        *,
+        variant: str,
+        names: tuple[str, ...],
+    ) -> None:
+        """Refuse a self-check whose own uncaptured run is not finite: NaN
+        equals nothing, so such a run cannot confirm a graph."""
+        counts = {
+            name: int((~torch.isfinite(tensor)).sum().item())
+            for name, tensor in zip(names, outputs, strict=True)
+        }
+        bad = [f"{name}: {count}" for name, count in counts.items() if count]
+        if bad:
+            raise RuntimeError(
+                "graphed encoder self-check cannot compare: the uncaptured "
+                f"transition gave non-finite values at key {key} (variant "
+                f"{variant}): " + "; ".join(bad)
+            )
+
+    @staticmethod
+    def _describe_graph_difference(
+        name: str, left: torch.Tensor, right: torch.Tensor
+    ) -> str:
+        """One tensor's difference, for the refusal message only.
+
+        The refusal rule stays ``torch.equal``; this text says where and how
+        the two sides differ, including non-finite values on either side
+        (``torch.equal`` treats NaN as unequal to itself)."""
+        if left.shape != right.shape or left.dtype != right.dtype:
+            return (
+                f"{name}: shape/dtype {tuple(left.shape)}/{left.dtype} against "
+                f"{tuple(right.shape)}/{right.dtype}"
+            )
+        if not (left.is_floating_point() or left.is_complex()):
+            differing = int((left != right).sum().item())
+            return f"{name}: {differing} of {left.numel()} elements differ"
+        lnf = ~torch.isfinite(left)
+        rnf = ~torch.isfinite(right)
+        both_nan = torch.isnan(left) & torch.isnan(right)
+        differing = int(((left != right) & ~both_nan).sum().item())
+        finite = ~(lnf | rnf)
+        if bool(finite.any().item()):
+            delta = (left[finite].double() - right[finite].double()).abs()
+            largest = float(delta.max().item())
+        else:
+            largest = float("nan")
+        return (
+            f"{name}: {differing} of {left.numel()} elements differ (NaN equal "
+            f"to NaN), largest finite abs difference {largest:.3e}, non-finite "
+            f"uncaptured {int(lnf.sum().item())}, graph {int(rnf.sum().item())}"
+        )
+
+    @classmethod
     def _assert_graph_equal(
+        cls,
         key: tuple[int, int],
         expected: tuple[torch.Tensor, ...],
         actual: tuple[torch.Tensor, ...],
+        *,
+        variant: str = "",
+        comparison: str = "",
+        names: tuple[str, ...] | None = None,
     ) -> None:
-        if len(expected) != len(actual) or any(
-            not torch.equal(left, right)
-            for left, right in zip(expected, actual, strict=True)
-        ):
+        if len(expected) != len(actual):
+            raise RuntimeError(
+                "graphed encoder capture/replay differs from uncaptured transition at "
+                f"key {key}: {len(actual)} outputs against {len(expected)}"
+            )
+        labels = (
+            names
+            if names is not None and len(names) == len(expected)
+            else tuple(f"output[{i}]" for i in range(len(expected)))
+        )
+        details = [
+            cls._describe_graph_difference(label, left, right)
+            for label, left, right in zip(labels, expected, actual, strict=True)
+            if not torch.equal(left, right)
+        ]
+        if details:
+            where = ", ".join(
+                part
+                for part in (
+                    f"variant {variant}" if variant else "",
+                    f"{comparison} against uncaptured" if comparison else "",
+                )
+                if part
+            )
             raise RuntimeError(
                 "graphed encoder capture/replay differs from uncaptured transition at "
                 f"key {key}"
+                + (f" ({where})" if where else "")
+                + ": "
+                + "; ".join(details)
             )
 
     def _capture_graph_entry(self, entry: _EncoderGraphEntry) -> None:
@@ -1551,6 +1636,9 @@ class ResolvedEncoderExecution:
             eager = self._snapshot_graph_entry(
                 self._call_graph_entry(entry, mode=runtime.eager_mode)
             )
+            self._assert_seed_outputs_finite(
+                entry.key, eager, variant=variant, names=entry.output_names()
+            )
             self._seed_graph_entry(entry, variant=variant)
             # Capture records work without executing it. Subsequent variants
             # reuse the same graph with changed contents and control values.
@@ -1560,12 +1648,26 @@ class ResolvedEncoderExecution:
             captured = self._snapshot_graph_entry(
                 self._call_graph_entry(entry, mode=runtime.graph_mode)
             )
-            self._assert_graph_equal(entry.key, eager, captured)
+            self._assert_graph_equal(
+                entry.key,
+                eager,
+                captured,
+                variant=variant,
+                comparison="captured",
+                names=entry.output_names(),
+            )
             self._seed_graph_entry(entry, variant=variant)
             replayed = self._snapshot_graph_entry(
                 self._call_graph_entry(entry, mode=runtime.graph_mode)
             )
-            self._assert_graph_equal(entry.key, eager, replayed)
+            self._assert_graph_equal(
+                entry.key,
+                eager,
+                replayed,
+                variant=variant,
+                comparison="replayed",
+                names=entry.output_names(),
+            )
 
     def _record_memory_diagnostic(
         self, device: torch.device, *, stage: str, key: tuple[int, int] | None = None
@@ -1964,6 +2066,34 @@ def execute_encoder_transition(
         conditioned.new_zeros(()),
     )
     return encoded, conditioned
+
+
+#: The range of the self-check inputs over the rows of a population. A range
+#: that grows with the population overflows the FP16 encoder: with rows 0.1
+#: apart, 256 rows gave finite outputs and 320 rows did not.
+_SEED_ROW_SPAN = 3.2
+
+
+# @spec REG-MEM-040
+def _seed_values(
+    shape: torch.Size, index: int, device: torch.device | str
+) -> torch.Tensor:
+    """The self-check's values for input ``index``: below 4 at any row count for
+    a card of up to 34 encoder layers, and different by input, by row and by
+    position within a row. Near rows differ in the phase of the position
+    pattern, so that they stay apart at FP16 when the row step is small."""
+    population = int(shape[0])
+    rows = torch.arange(population, device=device)
+    positions = torch.arange(shape[1:].numel(), device=device)
+    phase = positions.reshape(1, *shape[1:]) + 13 * rows.reshape(
+        population, *(1,) * (len(shape) - 1)
+    )
+    return (
+        0.01 * (index + 1)
+        + rows.reshape(population, *(1,) * (len(shape) - 1))
+        * (_SEED_ROW_SPAN / population)
+        + phase.remainder(97) * 0.001
+    )
 
 
 def _compile_reading(read: Callable[[], Any]) -> str:

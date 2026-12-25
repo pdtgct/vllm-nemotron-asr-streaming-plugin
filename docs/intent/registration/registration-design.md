@@ -39,9 +39,8 @@ mode below do not exist and core rejects `--config-format nemotron_asr_streaming
    through which a state layer declares a KV-cache group that its tokens cannot rebuild;
    `MambaAttentionBackendEnum` has the member `PERSISTENT_STATE`;
    and `vllm.model_executor.models.interfaces` defines `SupportsPersistentState` with the setting
-   `persistent_state_stream_mode`. v0.2.0rc2 checks every item but the last; the check of
-   `persistent_state_stream_mode`, which would refuse stage 1 and stage 2 cores by name, waits for
-   the next plugin release (README, Future roadmap). The core-route design (the `transcription`
+   `persistent_state_stream_mode`. v0.2.0rc3 checks every item but the last; the check of
+   `persistent_state_stream_mode`, which would refuse stage 1 and stage 2 cores by name, waits for a later plugin release (README, Future roadmap). The core-route design (the `transcription`
    design) would add `SpeechToTextConfig`'s field `stream_chunk_samples`, which the release core
    lacks. None of these checks
    imports a model class module. A missing item raises, naming each and stating that the plugin
@@ -703,10 +702,13 @@ seconds, Dynamo's compile times, the Inductor and AOT-autograd cache hits and mi
 generated kernel count and Inductor's compile threads (a reading this torch lacks logs as
 unavailable). Each
 captured graph is checked at startup, bit for bit, against the compiled frame it captures at the
-same size. Batch-invariant mode adds selective decomposition, which keeps eager pointwise
+same size. The check's inputs stay within a fixed range at every row count, so that they do not
+overflow the FP16 encoder, and a check whose uncaptured run is not finite fails startup, because
+such a run cannot confirm a graph (REG-MEM-040). Batch-invariant mode adds selective decomposition, which keeps eager pointwise
 rounding (PORT-PREC-026); outside it Inductor fuses as it does by default, so the frames'
 kernels may round differently from the eager transition's, and transcript equality with
-`eager-graphed` is a GPU-tier comparison, not a startup check.
+`eager-graphed` is a GPU-tier comparison, not a startup check. A GPU test also bounds the
+difference between the compiled and the eager encoder's outputs.
 
 ### Encoder capture sizes
 
@@ -1423,12 +1425,7 @@ repository) defines, for `EndpointingConfig`, a window of `stop_history` millise
 `stop_threshold`; its comment states the end-of-utterance condition as that fraction of the window's
 acoustic-model output having non-blank tokens, says the decoder is then reset, and gives no value
 for either field. This detector reads the condition as a blank fraction and uses 0.98: both the
-reading and the value come from measured behaviour of the public Speech NIM. With that reading and
-value and every label counted, the harness experiment `experiments/2026-12-13-t6-nim-blackbox`
-(`replay/rev12_replay.py`) matches the NIM's finals on 42 of 63 separating runs; with the counted
-labels below, its detector matches 43 (the utterance finals design, revision 12.2, E34, measured in
-the harness's `experiments/2026-12-14-e2e-utterance-finals-a40/analysis/rev12-2/`); 0.5
-mispredicts. On firing this plugin resets only the
+reading and the value are this plugin's choice, made for compatibility. On firing this plugin resets only the
 detector's window state (`hist`, `seen`, `has_label`), never the decoder or encoder state; the
 final-tail rule is also this plugin's choice. The
 rule is restated for one unit at a time (PORT-SEG-002); NeMo's cache-aware RNN-T streaming (public
@@ -1440,10 +1437,8 @@ opening marks count. The punctuation set is NeMo's model set (public NVIDIA-NeMo
 character of Unicode category P in a vocabulary piece that is not a special token and that NeMo
 does not skip (no leading `▁`), minus the apostrophe. A punctuation label is a piece that, with a
 leading `▁` removed, consists of one or more marks of the set (`...` is one); an opening mark is
-`¿`, `¡` or a character of Unicode category Ps or Pi. The public Speech NIM's sentence mark does
-not delay its end of utterance, and with these labels blank the window rule matches one more
-separating run of the harness replay (43 of 63, the utterance finals design, revision 12.2, E34) and
-loses none. The model builds the per-ID table
+`¿`, `¡` or a character of Unicode category Ps or Pi. Punctuation labels without an
+opening mark count as blank, so that a sentence mark does not delay the end of an utterance. The model builds the per-ID table
 once per vocabulary when it is constructed (REG-STATE-025): it reads the served tokenizer's `tokenizer.json` (the
 tokenizer path and revision of the model configuration, through `transformers.utils.cached_file`
 and the `tokenizers` library, no vLLM symbol), refuses a tokenizer without that file or with fewer
