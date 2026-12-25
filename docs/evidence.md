@@ -1516,9 +1516,10 @@ registered with vLLM yet.
 - `R = 0` is refused. In NeMo's trace at `(70, 2, 0)` on all 28 clips, the scalar counter keeps the
   newest chunk as right context on every non-final call (1,379 calls), while the per-row counter
   moves it into the chunk. The trim follows the scalar count and the decode length the per-row count:
-  the first chunk is decoded twice, each later non-final call decodes the chunk before the newest,
-  and the final call decodes one or two frames of the previous chunk again (18 and 10 clips) and
-  never the last ones.
+  the first chunk is decoded twice, and each later non-final call decodes the chunk before the
+  newest. The final call starts at the lagging scalar trim and runs for the per-row length: it
+  overlaps the previous decode by one frame (16 clips), two frames (1 clip) or none (11 clips), and
+  in all 28 clips the last two encoder frames are never decoded.
 - Not covered: batches above 1, serving through vLLM, GPU and compiled execution.
 
 ## Owed

@@ -245,6 +245,27 @@ def test_live_drain_right_after_the_first_input(geometry) -> None:
     _drain_matches_file(model, g, torch.randn(g.first_call_samples, generator=gen))
 
 
+@pytest.mark.parametrize("geometry", [(70, 2, 2), (70, 7, 7), (70, 13, 13)])
+def test_live_drain_after_the_window_fills(geometry) -> None:
+    """OR-7b: end of stream on a call boundary after samples have started to
+    leave the window on the left."""
+    model = _model()
+    model.joint = _ByFrame(model.cfg.vocab_size + 1)
+    g = B.Geometry(*geometry)
+    gen = torch.Generator().manual_seed(2)
+    n = g.first_call_samples + 5 * g.window_samples // g.chunk_samples * g.chunk_samples
+    assert n > 2 * g.window_samples
+    _drain_matches_file(model, g, torch.randn(n, generator=gen))
+
+
+def test_packers_refuse_a_zero_chunk() -> None:
+    g = B.Geometry(70, 0, 7)
+    with pytest.raises(ValueError):
+        B.frame_file(10 * F, g)
+    with pytest.raises(ValueError):
+        B.LivePacker(g)
+
+
 def test_live_drain_decodes_right_context_once() -> None:
     """OR-7b frame counts: an empty final call after an exact boundary decodes
     exactly R frames and advances the decoded frames by R."""

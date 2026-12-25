@@ -284,11 +284,18 @@ def buffered_call(
 # ------------------------------------------------------------------- packing
 
 
+def _require_positive_chunk(geometry: Geometry) -> None:
+    # A zero chunk would never advance; refuse it before packing any audio.
+    if geometry.chunk <= 0:
+        raise ValueError(f"chunk {geometry.chunk} is not positive")
+
+
 def frame_file(n_samples: int, geometry: Geometry) -> list[tuple[int, int, bool]]:
     """``(start, end, final)`` sample ranges of a whole file's calls, as NeMo's
     script frames them: the first call ``C + R`` frames, then ``C`` each, the
     call that reaches the end of the file final (so a file that ends on a call
     boundary decodes its right context in that call)."""
+    _require_positive_chunk(geometry)
     calls = []
     start, end = 0, min(geometry.first_call_samples, n_samples)
     while start < n_samples:
@@ -307,6 +314,7 @@ class LivePacker:
     """
 
     def __init__(self, geometry: Geometry) -> None:
+        _require_positive_chunk(geometry)
         self.geometry = geometry
         self._held = torch.zeros(0)
         self._started = False
