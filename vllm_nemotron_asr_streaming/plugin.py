@@ -53,8 +53,11 @@ def register() -> None:
         CONFIG_FORMAT,
         LAZY_MODEL,
         OFFLINE_ARCHITECTURE,
+        PARAKEET_ARCHITECTURE,
+        PARAKEET_LAZY_MODEL,
         TOKENIZER_MODE,
     )
+    from .parakeet_unified.streaming_config import ParakeetUnifiedStreamingConfig
     from .streaming_config import Nemotron3_5AsrStreamingConfig
 
     if ARCHITECTURE == OFFLINE_ARCHITECTURE:
@@ -72,6 +75,15 @@ def register() -> None:
     ):
         ModelRegistry.register_model(ARCHITECTURE, LAZY_MODEL)
     MODELS_CONFIG_MAP[ARCHITECTURE] = Nemotron3_5AsrStreamingConfig
+    for key, target in ((PARAKEET_ARCHITECTURE, PARAKEET_LAZY_MODEL),):
+        module_name, _, class_name = target.partition(":")
+        registered = ModelRegistry.models.get(key)
+        if (
+            getattr(registered, "module_name", None) != module_name
+            or getattr(registered, "class_name", None) != class_name
+        ):
+            ModelRegistry.register_model(key, target)
+    MODELS_CONFIG_MAP[PARAKEET_ARCHITECTURE] = ParakeetUnifiedStreamingConfig
 
     parsers = transformers_config._CONFIG_FORMAT_TO_CONFIG_PARSER
     if parsers.get(CONFIG_FORMAT) is not NemotronAsrStreamingConfigParser:
@@ -102,5 +114,6 @@ def register() -> None:
             f"streaming registration changed the offline config hook "
             f"{OFFLINE_ARCHITECTURE!r}"
         )
-    if ModelRegistry.models.get(ARCHITECTURE) is None:
-        raise RuntimeError(f"{ARCHITECTURE!r} was not registered")
+    for key in (ARCHITECTURE, PARAKEET_ARCHITECTURE):
+        if ModelRegistry.models.get(key) is None:
+            raise RuntimeError(f"{key!r} was not registered")

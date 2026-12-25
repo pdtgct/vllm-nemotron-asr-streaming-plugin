@@ -42,7 +42,7 @@ from vllm.v1.engine.exceptions import (
     StreamAdmissionError,
 )
 
-from vllm_nemotron_asr_streaming.identity import ARCHITECTURE
+from vllm_nemotron_asr_streaming.identity import ARCHITECTURE, PARAKEET_ARCHITECTURE
 from vllm_nemotron_asr_streaming.locales import default_locale
 from vllm_nemotron_asr_streaming.lookahead import geometry_index, served_lookahead
 
@@ -764,40 +764,15 @@ class StreamingSessionFactory:
             )
         if locale not in self._locale_table:
             raise SessionRefused("locale", f"locale {locale!r} is not served")
-        frame_ms = self._frames.frame_ms
-        window = resolve_window(
-            endpointing, default_frames=self.default_window_frames, frame_ms=frame_ms
+        lease = self._make_lease(
+            locale=locale,
+            endpointing=endpointing,
+            word_time_offsets=word_time_offsets,
+            punctuation_cleanup=punctuation_cleanup,
+            strip_punctuation=strip_punctuation,
+            leading_space=leading_space,
         )
-        words = bool(word_time_offsets)
-        segmenter = Segmenter(
-            self._vocabulary,
-            eou_id=self._eou_token_id,
-            frame_ms=frame_ms,
-            frame_samples=self._frames.frame_samples,
-            words=words,
-            cleanup=bool(punctuation_cleanup),
-            strip=bool(strip_punctuation),
-            leading_space=bool(leading_space),
-            run_keep=self._punct_run_keep,
-            confidence_column=self._confidence_column,
-            frame_column=self._frame_column,
-        )
-        caller_id = str(uuid.uuid4())
-        lease = SessionLease(
-            self,
-            caller_id,
-            Packer(
-                right_context=self._right_context,
-                geometry_index=self._geometry_index,
-                locale_row=self._locale_table[locale],
-                carrier_token_id=self._carrier_token_id,
-                clock_ms=wall_clock_ms,
-            ),
-            locale,
-            segmenter,
-            TimeBase(self._frames),
-            stream_extra_args(window=window, word_time_offsets=words),
-        )
+        caller_id = lease.caller_id
         self.sessions[caller_id] = lease
         task = asyncio.ensure_future(lease._run())
         lease.task = task
@@ -836,6 +811,68 @@ class StreamingSessionFactory:
             raise SessionRefused("capacity", str(error)) from error
         reason = "engine_dead" if isinstance(error, EngineDeadError) else "abnormal_end"
         raise SessionFailed(reason, f"the stream ended before admission: {reason}")
+
+    def _segmenter(
+        self,
+        *,
+        word_time_offsets: bool,
+        punctuation_cleanup: bool,
+        strip_punctuation: bool,
+        leading_space: bool,
+    ) -> Segmenter:
+        return Segmenter(
+            self._vocabulary,
+            eou_id=self._eou_token_id,
+            frame_ms=self._frames.frame_ms,
+            frame_samples=self._frames.frame_samples,
+            words=bool(word_time_offsets),
+            cleanup=bool(punctuation_cleanup),
+            strip=bool(strip_punctuation),
+            leading_space=bool(leading_space),
+            run_keep=self._punct_run_keep,
+            confidence_column=self._confidence_column,
+            frame_column=self._frame_column,
+        )
+
+    def _make_lease(
+        self,
+        *,
+        locale: str,
+        endpointing: Any,
+        word_time_offsets: bool,
+        punctuation_cleanup: bool,
+        strip_punctuation: bool,
+        leading_space: bool,
+    ) -> SessionLease:
+        """A new lease for ``open``: its packer, segmenter and time base. Any
+        refusal here leaves the factory unchanged."""
+        window = resolve_window(
+            endpointing,
+            default_frames=self.default_window_frames,
+            frame_ms=self._frames.frame_ms,
+        )
+        words = bool(word_time_offsets)
+        segmenter = self._segmenter(
+            word_time_offsets=words,
+            punctuation_cleanup=punctuation_cleanup,
+            strip_punctuation=strip_punctuation,
+            leading_space=leading_space,
+        )
+        return SessionLease(
+            self,
+            str(uuid.uuid4()),
+            Packer(
+                right_context=self._right_context,
+                geometry_index=self._geometry_index,
+                locale_row=self._locale_table[locale],
+                carrier_token_id=self._carrier_token_id,
+                clock_ms=wall_clock_ms,
+            ),
+            locale,
+            segmenter,
+            TimeBase(self._frames),
+            stream_extra_args(window=window, word_time_offsets=words),
+        )
 
     # @spec SESS-FILE-001, SESS-FILE-002, SESS-FILE-003, SESS-FILE-004
     async def transcribe_file(
@@ -1088,7 +1125,7 @@ def create_session_factory(engine_client: Any, model_config: Any):
         getattr(model_config, "architecture", None)
         or (list(model_config.architectures)[0])
     )
-    if architecture != ARCHITECTURE:
+    if architecture not in (ARCHITECTURE, PARAKEET_ARCHITECTURE):
         return None
     if not callable(getattr(engine_client, "generate", None)):
         raise TypeError("the engine client has no callable generate()")
@@ -1103,7 +1140,14 @@ def create_session_factory(engine_client: Any, model_config: Any):
             "the served model declares no token_values columns; the session "
             f"needs {VALUE_COLUMNS!r} (a core with token_values is required)"
         )
-    return StreamingSessionFactory(
+    factory_cls: Any = StreamingSessionFactory
+    if architecture == PARAKEET_ARCHITECTURE:
+        from vllm_nemotron_asr_streaming.parakeet_unified.session import (
+            ParakeetSessionFactory,
+        )
+
+        factory_cls = ParakeetSessionFactory
+    return factory_cls(
         engine_client,
         model_config.hf_config,
         vocabulary=_vocabulary(model_config),

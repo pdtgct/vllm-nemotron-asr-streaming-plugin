@@ -49,8 +49,16 @@ The child reads a JSON request and writes a JSON reply:
   together and stepped until none is unfinished; a request is ``{"id",
   "seconds", "seed"}``, seeded noise at 16 kHz through the model's file
   prompt; ``reads["finished"]`` lists ``[request ID, finish reason]`` per
-  terminal output); ``inject`` (see the patch); ``env`` (environment
-  variables the child sets before it imports vLLM).
+  terminal output); ``streams`` (mode ``"async"``: after the reads, phase
+  by phase, each phase's streams run concurrently; a stream is ``{"id",
+  "audio", "geometry"}``, a 16 kHz file packed as a whole file at that
+  Parakeet Unified geometry index and fed as one input-driven stream
+  (``served_clients.stream_units``), or ``{"id", "audio", "realtime":
+  true}``, fed on core's realtime path (``served_clients.transcribe_stream``);
+  ``reads["streams"]`` holds each stream's result by ID); ``after_reads``
+  (mode ``"async"``: names in :data:`READS`, run after the streams);
+  ``inject`` (see the patch); ``env`` (environment variables the child sets
+  before it imports vLLM).
 * reply: ``ok``; ``error`` (every message in the failure's chain, its types
   and its formatted traceback) when the engine did not start or a phase
   raised; ``reads``; ``records`` (every record the
@@ -100,6 +108,8 @@ READS: dict[str, Callable[[Any], Any] | str] = {
         "vllm_nemotron_asr_streaming.nemotron_asr.transaction_graph"
         ":transaction_graph_counters"
     ),
+    "parakeet_record_steps": "support.parakeet_steps:install",
+    "parakeet_steps": "support.parakeet_steps:read",
 }
 
 
@@ -227,11 +237,73 @@ def _start_async(request: dict[str, Any], reply: dict[str, Any]) -> Any:
             reply["ok"] = True
             for name in request.get("reads", ()):
                 reply["reads"][name] = await llm.collective_rpc(_reader(name))
+            await _run_streams(llm, request.get("streams") or (), reply)
+            for name in request.get("after_reads", ()):
+                reply["reads"][name] = await llm.collective_rpc(_reader(name))
         finally:
             llm.shutdown()
 
     asyncio.run(run())
     return None
+
+
+async def _run_streams(llm: Any, phases: Any, reply: dict[str, Any]) -> None:
+    """See ``streams`` in the module docstring."""
+    if not phases:
+        return
+    import asyncio
+
+    import numpy as np
+    import soundfile
+
+    from support import served_clients
+
+    hf_config = llm.model_config.hf_config
+    results: dict[str, Any] = {}
+    reply["reads"]["streams"] = results
+
+    def samples_of(spec: dict[str, Any]) -> np.ndarray:
+        audio, rate = soundfile.read(spec["audio"], dtype="float32")
+        if rate != 16000:
+            raise ValueError(f"{spec['audio']} is at {rate} Hz, not 16000")
+        return np.asarray(audio, dtype=np.float32)
+
+    async def run(spec: dict[str, Any]) -> Any:
+        samples = samples_of(spec)
+        if spec.get("realtime"):
+            from vllm_nemotron_asr_streaming.parakeet_unified.serving_model import (
+                ParakeetUnifiedForRNNT,
+            )
+
+            done = await served_clients.transcribe_stream(
+                llm, samples, model_cls=ParakeetUnifiedForRNNT
+            )
+            return {
+                "text": done.text,
+                "token_ids": done.token_ids,
+                "finish_reason": done.finish_reason,
+            }
+        from vllm_nemotron_asr_streaming.parakeet_unified.buffered import Geometry
+        from vllm_nemotron_asr_streaming.parakeet_unified.packer import (
+            ParakeetPacker,
+        )
+        from vllm_nemotron_asr_streaming.parakeet_unified.serving_config import (
+            GEOMETRY_TABLE,
+        )
+
+        index = int(spec["geometry"])
+        packer = ParakeetPacker(
+            geometry=Geometry(*GEOMETRY_TABLE[index]),
+            geometry_index=index,
+            carrier_token_id=int(hf_config.audio_chunk_token_id),
+        )
+        units = packer.pack_file(samples)
+        return await served_clients.stream_units(llm, units, spec["id"])
+
+    for phase in phases:
+        outcomes = await asyncio.gather(*(run(spec) for spec in phase))
+        for spec, outcome in zip(phase, outcomes, strict=True):
+            results[spec["id"]] = outcome
 
 
 def _record_add_request(reply: dict[str, Any]) -> None:

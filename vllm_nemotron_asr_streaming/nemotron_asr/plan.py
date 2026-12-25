@@ -46,6 +46,7 @@ import itertools
 import math
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field, fields
+from typing import Any
 
 import torch
 
@@ -120,8 +121,13 @@ def resolve_row_envelope_header(
     mm_features: Sequence[object],
     scheduled_encoder_input_ids: Sequence[int],
     carrier_width: int,
-) -> tuple[float, ...] | None:
+    with_width: bool = False,
+) -> Any:
     """Resolve one row's host CHUNK header independently of cache state.
+
+    With ``with_width`` the result is ``(header, width)``: the header and the
+    envelope item's own width in values, before ``embed_multimodal`` pads it
+    to the carrier row (``(None, None)`` for a row with no envelope).
 
     ``scheduled_encoder_input_ids`` names encoder cache misses/new compute,
     not every semantically present multimodal feature. The scheduled CPU
@@ -193,8 +199,9 @@ def resolve_row_envelope_header(
     if contract:
         raise ValueError("; ".join(contract))
     if envelope is None:
-        return None
-    return tuple(float(value) for value in envelope[:ENVELOPE_HEADER_SLOTS].tolist())
+        return (None, None) if with_width else None
+    header = tuple(float(value) for value in envelope[:ENVELOPE_HEADER_SLOTS].tolist())
+    return (header, int(envelope.shape[0])) if with_width else header
 
 
 def _envelope_payload(

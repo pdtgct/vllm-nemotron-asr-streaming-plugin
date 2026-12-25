@@ -27,7 +27,7 @@ follow is not settled.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 
@@ -182,6 +182,8 @@ class CallRecord:
     trim: int
     n_decode: int
     labels: list[int]
+    #: Each label's frame, relative to the call's first decoded frame.
+    frames: list[int] = field(default_factory=list)
 
 
 @torch.no_grad()
@@ -261,7 +263,8 @@ def buffered_call(
         c=page["pred_c"].unsqueeze(1).clone(),
         last_label=page["last_label"].clone(),
     )
-    labels, state = model.decode(frames, state)
+    label_frames: list[int] = []
+    labels, state = model.decode(frames, state, label_frames)
     page["pred_h"].copy_(state.h[:, 0])
     page["pred_c"].copy_(state.c[:, 0])
     page["last_label"].copy_(state.last_label)
@@ -278,10 +281,47 @@ def buffered_call(
         trim=trim,
         n_decode=n_decode,
         labels=labels,
+        frames=label_frames,
     )
 
 
 # ------------------------------------------------------------------- packing
+
+
+def plan_call(
+    geometry: Geometry,
+    ring: int,
+    left: int,
+    n_new: int,
+    final: bool,
+    *,
+    hop: int = 160,
+    subsampling_factor: int = 8,
+) -> tuple[int, int, int]:
+    """``(ring, left, frames decoded)`` after one call, in integers: the
+    counters as :func:`buffered_call` moves them, and the decoded frames from
+    the mel and subsampling lengths the model uses. The session's packer uses
+    this to time a unit's labels without reading the page."""
+    right = geometry.right_samples if ring else 0
+    chunk = ring - left - right
+    left += chunk
+    right += n_new
+    if final:
+        chunk, right = right, 0
+    else:
+        chunk, right = geometry.chunk_samples, right - geometry.chunk_samples
+    extra = max(left + chunk + right - geometry.window_samples, 0)
+    left -= extra
+    ring = ring - extra + n_new
+    if ring == 0:
+        return 0, left, 0
+    if not final:
+        return ring, left, geometry.chunk
+    n_enc = ring // hop
+    stages = subsampling_factor.bit_length() - 1
+    for _ in range(stages):
+        n_enc = (n_enc - 1) // 2 + 1
+    return ring, left, n_enc - left // SAMPLES_PER_FRAME
 
 
 def _require_positive_chunk(geometry: Geometry) -> None:

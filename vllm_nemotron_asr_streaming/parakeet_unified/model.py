@@ -121,11 +121,20 @@ class ParakeetUnifiedOffline(nn.Module):
 
     @torch.no_grad()
     def decode(
-        self, enc: torch.Tensor, state: DecodeState
+        self,
+        enc: torch.Tensor,
+        state: DecodeState,
+        frames: list[int] | None = None,
     ) -> tuple[list[int], DecodeState]:
-        """Greedy labels for ``enc`` ``[T, d_model]``, from and to carried state."""
+        """Greedy labels for ``enc`` ``[T, d_model]``, from and to carried state;
+        each label's frame index is appended to ``frames`` when given."""
         return greedy_decode_chunk(
-            enc, self.predictor, self.joint, state, max_symbols=self.cfg.max_symbols
+            enc,
+            self.predictor,
+            self.joint,
+            state,
+            max_symbols=self.cfg.max_symbols,
+            frames=frames,
         )
 
     @torch.no_grad()

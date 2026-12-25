@@ -67,4 +67,8 @@ def __getattr__(name: str) -> Any:
         from .model import Nemotron3_5AsrStreamingForRNNT
 
         return Nemotron3_5AsrStreamingForRNNT
+    if name == "ParakeetUnifiedForRNNT":
+        from .parakeet_unified.serving_model import ParakeetUnifiedForRNNT
+
+        return ParakeetUnifiedForRNNT
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
