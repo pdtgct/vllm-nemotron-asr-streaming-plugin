@@ -155,6 +155,7 @@ def test_fp16_storage_is_bitwise_equal_to_fp32_storage():
     assert wide.channel.abs().sum() > 0
 
 
+@pytest.mark.engine
 @pytest.mark.parametrize("state", ("float16", "float32"))
 def test_a_captured_chunk_accepts_either_storage(monkeypatch, tmp_path, state):
     """The encoder outputs a diagnostic capture records are at the activation

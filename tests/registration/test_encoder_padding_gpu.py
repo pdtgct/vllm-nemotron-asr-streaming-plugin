@@ -158,14 +158,24 @@ def test_padded_cuda_replay_equals_the_uncaptured_transition_at_the_padded_size(
     print("replay ms (n: padded under vllm, at n under exact):", timings)
 
 
+def _cloned_families(bucket):
+    """Copies of a bucket's attention and convolution caches, one per layer."""
+    storage = bucket["caches"].graph_storage()
+    return {
+        "attention": [t.clone() for t in storage.channel],
+        "convolution": [t.clone() for t in storage.time],
+    }
+
+
 # @spec REG-VAL-012
 def test_the_compiled_fp16_encoder_writes_only_fp16_values_to_fp32_caches(
     tmp_path, single_process_dist, record_property
 ):
     """With FP32 storage, every cache value the served compiled FP16 encoder
     writes is exactly an FP16 value, so storing the caches at FP16 loses
-    nothing. The compiler's fusion could keep an unrounded intermediate, so
-    the eager CPU equality test does not cover this arm."""
+    nothing, and it writes every layer's attention and convolution cache. The
+    compiler's fusion could keep an unrounded intermediate, so the eager CPU
+    equality test does not cover this arm."""
     _, execution = _ready(
         tmp_path,
         right_context=3,
@@ -176,14 +186,13 @@ def test_the_compiled_fp16_encoder_writes_only_fp16_values_to_fp32_caches(
             "experimental_encoder_state_dtype": "float32",
         },
     )
-    written = 0
     for n in (1, 5, 33, 64):
         with torch.inference_mode():
             bucket = ep.make_bucket(execution, n, seed=n, partial=bool(n % 2))
             for tensor in ep.float_caches(bucket["caches"].graph_storage()):
                 assert tensor.dtype == torch.float32
                 tensor.copy_(tensor.half())
-            before = ep.cache_rows(bucket["caches"])
+            before = _cloned_families(bucket)
             for step in range(3):
                 execution.transition(**bucket)
                 for index, tensor in enumerate(
@@ -191,12 +200,11 @@ def test_the_compiled_fp16_encoder_writes_only_fp16_values_to_fp32_caches(
                 ):
                     lost = int((tensor.half().float() != tensor).sum())
                     assert lost == 0, (n, step, index, lost)
-            after = ep.cache_rows(bucket["caches"])
-            written += sum(
-                int((a != b).sum()) for a, b in zip(before, after, strict=True)
-            )
-    record_property("changed_cache_values", written)
-    assert written > 0
+            for family, after in _cloned_families(bucket).items():
+                for layer, pair in enumerate(zip(before[family], after, strict=True)):
+                    changed = int((pair[0] != pair[1]).sum())
+                    assert changed > 0, (n, family, layer)
+                    record_property(f"changed_{family}_n{n}_layer{layer}", changed)
 
 
 _INVARIANCE_CHILD = """

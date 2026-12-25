@@ -159,9 +159,9 @@ vllm serve nvidia/nemotron-3.5-asr-streaming-0.6b \
   not a default: it runs the model's own capture path, and the
   [user manual's Serving configurations](docs/manual.md#serving-configurations) says how to select
   it.
-- The encoder computes at FP16 and stores its attention and convolution state at FP16 (the
-  FP16 state is on `main`; v0.2.0rc3 stores it at FP32); the rest of the model runs at FP32. No acceptance tier covers the FP16 encoder yet. Every tier result and
-  figure in this README, including those given for "this command" or "the serve command above", was
+- The encoder computes at FP16 and stores its attention and convolution state at FP16 (the FP16
+  state is on `main`; v0.2.0rc3 stores it at FP32); the rest of the model runs at FP32. No
+  acceptance tier covers the FP16 encoder yet. Every tier result and figure in this README, including those given for "this command" or "the serve command above", was
   measured with the encoder at FP32. To serve that way, add
   `--hf-overrides '{"experimental_encoder_compute_dtype": "float32"}'`
   ([manual](docs/manual.md#encoder-precision)).
