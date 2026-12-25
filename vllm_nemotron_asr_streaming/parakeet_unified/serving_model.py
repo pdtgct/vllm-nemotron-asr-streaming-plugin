@@ -154,8 +154,8 @@ class ParakeetUnifiedModelState(NemotronASRModelState):
         return dict(views)
 
     def retire_stream(self, req_id: str) -> None:
-        # The model keeps nothing per stream outside the page.
-        del req_id
+        # The model keeps nothing per stream outside the page but its owner.
+        self.model.release_slot(req_id)
 
 
 @MULTIMODAL_REGISTRY.register_processor(
@@ -232,6 +232,9 @@ class ParakeetUnifiedForRNNT(nn.Module, SupportsTranscription, SupportsPersisten
         self._execution_memory_failed = False
         #: The profile step's figures, for its oracle (OR-16).
         self.profile_shape: dict[str, Any] | None = None
+        #: Each bound page's live stream, by slot: a page belongs to one
+        #: stream from its first step until the stream retires.
+        self._slot_owners: dict[int, str] = {}
 
     # -------------------------------------------------------------- weights
 
@@ -423,6 +426,7 @@ class ParakeetUnifiedForRNNT(nn.Module, SupportsTranscription, SupportsPersisten
         state_batch = projection.state_batch
         if state_batch is None:
             raise RuntimeError("the projection carries no state views")
+        self._claim_slots(projection.bindings)
         state_batch.initialize_fresh_pages()
         row_ids, row_embeds, _ = self._rows_by_position(
             input_ids, inputs_embeds, projection.input_batch
@@ -437,6 +441,31 @@ class ParakeetUnifiedForRNNT(nn.Module, SupportsTranscription, SupportsPersisten
             return output
         self._run_step(projection, slot, row_ids, row_embeds, req_ids)
         return output
+
+    def _claim_slots(self, bindings: Any) -> None:
+        """Refuse, before any page is initialized or read, a step that binds
+        one request twice, one page to two requests, or a live stream's page
+        to another request; then record each page's stream."""
+        ids = [b.request_id for b in bindings]
+        if len(set(ids)) != len(ids):
+            raise ValueError(f"a request appears twice in one step: {ids}")
+        slots = [int(b.slot_id) for b in bindings]
+        if len(set(slots)) != len(slots):
+            raise ValueError(f"a page is bound to two requests in one step: {slots}")
+        for binding, slot in zip(bindings, slots, strict=True):
+            owner = self._slot_owners.get(slot)
+            if owner is not None and owner != binding.request_id:
+                raise ValueError(
+                    f"block {slot} is already owned by {owner!r}, not "
+                    f"{binding.request_id!r}: duplicate ownership"
+                )
+        for binding, slot in zip(bindings, slots, strict=True):
+            self._slot_owners[slot] = binding.request_id
+
+    def release_slot(self, req_id: str) -> None:
+        """Forget ``req_id``'s page: its stream has retired."""
+        for slot in [s for s, r in self._slot_owners.items() if r == req_id]:
+            del self._slot_owners[slot]
 
     @torch.inference_mode()
     def _run_step(
@@ -541,11 +570,10 @@ class ParakeetUnifiedForRNNT(nn.Module, SupportsTranscription, SupportsPersisten
             counts.index_copy_(0, rows_dev, staged.num_labels.to(torch.int32))
             status.index_copy_(0, rows_dev, staged.status)
         is_failed = status != 0
-        # A failed row reports no label, except that a row over the bound
-        # keeps its count, above the bound, so core sees the overflow.
-        counts = torch.where(
-            is_failed & (counts <= bound), torch.zeros_like(counts), counts
-        )
+        # A failed row reports no label, except that an overflowed row keeps
+        # its count, above the bound, so core sees the overflow.
+        overflowed = (status & ROW_STATUS_BURST_OVERFLOW) != 0
+        counts = torch.where(is_failed & ~overflowed, torch.zeros_like(counts), counts)
         labels.masked_fill_(is_failed.unsqueeze(1), 0)
         values.masked_fill_(is_failed.view(-1, 1, 1), 0.0)
         values[:, :, CONFIDENCE_COLUMN] = torch.where(

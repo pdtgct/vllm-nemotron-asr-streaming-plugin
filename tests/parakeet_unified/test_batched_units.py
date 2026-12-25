@@ -185,3 +185,49 @@ def test_a_changed_geometry_and_input_after_the_end_fail() -> None:
         torch.tensor([True]),
     )
     assert int(staged.status[0]) & BT.STATUS_ENDED
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), 1e30])
+def test_non_finite_audio_fails_only_its_row_and_persists(bad) -> None:
+    """A NaN, an infinity or a sample so large the features overflow, in a
+    row's valid audio, fails that row as non-finite whatever the decoder
+    state; its page keeps everything but FLAG_FAILED, its next call fails,
+    and the neighbour is unaffected."""
+    g = B.Geometry(70, 2, 2)
+    model = _model()
+    pools, _ = _pools(model.cfg, 3)
+    first = torch.randn(2, g.first_call_samples) * 0.1
+    first[1, 100] = bad
+    before = {name: view[2].clone() for name, view in pools.items()}
+    staged = BT.stage(
+        model,
+        g,
+        pools,
+        torch.tensor([1, 2]),
+        first,
+        torch.tensor([g.first_call_samples] * 2),
+        torch.tensor([False, False]),
+    )
+    assert int(staged.status[0]) == 0
+    assert int(staged.status[1]) & BT.STATUS_NONFINITE
+    BT.commit(pools, staged)
+    for name, view in pools.items():
+        assert torch.isfinite(view.float()).all(), name
+        if name == "counters":
+            want = before[name].clone()
+            want[B.FLAGS] |= BT.FLAG_FAILED
+            assert torch.equal(view[2], want)
+        else:
+            assert torch.equal(view[2], before[name]), name
+    later = torch.randn(2, g.chunk_samples) * 0.1
+    staged = BT.stage(
+        model,
+        g,
+        pools,
+        torch.tensor([1, 2]),
+        later,
+        torch.tensor([g.chunk_samples] * 2),
+        torch.tensor([False, False]),
+    )
+    assert int(staged.status[0]) == 0
+    assert int(staged.status[1]) & BT.STATUS_STREAM_FAILED

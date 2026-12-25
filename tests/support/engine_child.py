@@ -56,7 +56,10 @@ The child reads a JSON request and writes a JSON reply:
   (``served_clients.stream_units``), or ``{"id", "audio", "realtime":
   true}``, fed on core's realtime path (``served_clients.transcribe_stream``);
   ``reads["streams"]`` holds each stream's result by ID); ``after_reads``
-  (mode ``"async"``: names in :data:`READS`, run after the streams);
+  (mode ``"async"``: names run after the streams; in mode ``"async"`` a
+  name of ``reads`` or ``after_reads`` not in :data:`READS` is a method of
+  the engine's worker extension, ``settings["worker_extension_cls"]``,
+  called by name; every result is the list of the workers' results);
   ``inject`` (see the patch); ``env`` (environment variables the child sets
   before it imports vLLM).
 * reply: ``ok``; ``error`` (every message in the failure's chain, its types
@@ -108,8 +111,6 @@ READS: dict[str, Callable[[Any], Any] | str] = {
         "vllm_nemotron_asr_streaming.nemotron_asr.transaction_graph"
         ":transaction_graph_counters"
     ),
-    "parakeet_record_steps": "support.parakeet_steps:install",
-    "parakeet_steps": "support.parakeet_steps:read",
 }
 
 
@@ -120,6 +121,13 @@ def _reader(name: str) -> Callable[[Any], Any]:
         module, _, function = read.partition(":")
         return getattr(importlib.import_module(module), function)
     return read
+
+
+def _target(name: str) -> Callable[[Any], Any] | str:
+    """A read of :data:`READS`, or else a worker method of the engine's
+    worker extension, called by name (mode ``"async"``: core's serializer
+    refuses a function unless insecure serialization is on)."""
+    return _reader(name) if name in READS else name
 
 
 class _Records(logging.Handler):
@@ -236,10 +244,10 @@ def _start_async(request: dict[str, Any], reply: dict[str, Any]) -> Any:
         try:
             reply["ok"] = True
             for name in request.get("reads", ()):
-                reply["reads"][name] = await llm.collective_rpc(_reader(name))
+                reply["reads"][name] = await llm.collective_rpc(_target(name))
             await _run_streams(llm, request.get("streams") or (), reply)
             for name in request.get("after_reads", ()):
-                reply["reads"][name] = await llm.collective_rpc(_reader(name))
+                reply["reads"][name] = await llm.collective_rpc(_target(name))
         finally:
             llm.shutdown()
 

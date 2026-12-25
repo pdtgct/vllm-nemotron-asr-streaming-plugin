@@ -128,21 +128,34 @@ class ParakeetSessionLease(SessionLease):
         close. Returns the closed reports with text, the terminal one last."""
         with self._call("feed"):
             _check_samples(samples)
-            units = self._packer.pack_file(samples)
-        *body, final = units
+            units = self._packer.iter_file(samples)
         finals: list[SegmentReport] = []
-        for start in range(0, len(body), FILE_FEED_UNITS):
-            with self._call("feed"), self._io():
-                batch = body[start : start + FILE_FEED_UNITS]
-                await self._send([(u, _unit_frames(u)) for u in batch])
-                finals.extend(
-                    r for r in self._take_reports() if r.reason is not None and r.text
-                )
+        # Units are built as they are sent, at most FILE_FEED_UNITS held.
+        batch: list[ParakeetUnit] = []
+        for unit in units:
+            if unit.final_tail:
+                final = unit
+                break
+            batch.append(unit)
+            if len(batch) == FILE_FEED_UNITS:
+                await self._send_file_batch(batch, finals)
+                batch = []
+        if batch:
+            await self._send_file_batch(batch, finals)
         with self._call("flush"), self._io():
             terminal = await self._close_with(final)
         if terminal.text:
             finals.append(terminal)
         return finals
+
+    async def _send_file_batch(
+        self, batch: list[ParakeetUnit], finals: list[SegmentReport]
+    ) -> None:
+        with self._call("feed"), self._io():
+            await self._send([(u, _unit_frames(u)) for u in batch])
+            finals.extend(
+                r for r in self._take_reports() if r.reason is not None and r.text
+            )
 
 
 class ParakeetSessionFactory(StreamingSessionFactory):

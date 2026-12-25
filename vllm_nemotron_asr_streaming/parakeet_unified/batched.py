@@ -172,9 +172,19 @@ def stage(
         state,
         max_symbols=model.cfg.max_symbols,
     )
+    # A row is non-finite when anything it would store or report is: its
+    # window, the encoder frames it decodes, the decoder state, or the
+    # confidence of a label it emits.
     finite = torch.isfinite(out.state.h).all(dim=(0, 2)) & torch.isfinite(
         out.state.c
     ).all(dim=(0, 2))
+    finite &= torch.isfinite(window).all(dim=1)
+    decoded = t < lengths.unsqueeze(1)
+    finite &= (torch.isfinite(frames).all(dim=2) | ~decoded).all(dim=1)
+    emitted = torch.arange(out.token_confidence.shape[1], device=device).unsqueeze(
+        0
+    ) < out.token_lengths.unsqueeze(1)
+    finite &= (torch.isfinite(out.token_confidence) | ~emitted).all(dim=1)
     status |= (~finite).to(torch.int32) * STATUS_NONFINITE
 
     new_counters = counters.clone()

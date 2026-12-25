@@ -130,6 +130,23 @@ def serving_errors(config: ParakeetUnifiedServingConfig) -> list[str]:
         errors.append(f"hidden_size {config.hidden_size} is not {CARRIER_WIDTH}")
     if dict(config.prompt_dictionary) != {"en-US": 0}:
         errors.append("prompt_dictionary is not {'en-US': 0}")
+    if getattr(config, "num_prompts", None) != 1:
+        errors.append(f"num_prompts {getattr(config, 'num_prompts', None)} is not 1")
+    # The derived token IDs must follow the blank, whatever an override set.
+    blank = int(config.num_asr_labels)
+    derived = {
+        "blank_token_id": blank,
+        "vocab_size": blank + NUM_CONTROLS,
+        "eos_token_id": blank + _CONTROL_OFFSETS["park"],
+        "audio_chunk_token_id": blank + _CONTROL_OFFSETS["audio_chunk"],
+        "eou_token_id": blank + _CONTROL_OFFSETS["eou"],
+        "file_carrier_token_id": blank + _CONTROL_OFFSETS["file_carrier"],
+        "continuation_token_id": blank + _CONTROL_OFFSETS["continuation"],
+    }
+    for name, value in derived.items():
+        got = getattr(config, name, None)
+        if got != value:
+            errors.append(f"{name} {got} is not {value} (num_asr_labels {blank})")
     try:
         numerics = config.numerics()
     except (KeyError, TypeError, ValueError) as error:
@@ -142,6 +159,17 @@ def serving_errors(config: ParakeetUnifiedServingConfig) -> list[str]:
         )
     if numerics.n_layers != config.n_layers:
         errors.append(f"n_layers {config.n_layers} is not {numerics.n_layers}")
+    # OUTPUT_BOUND and the carrier assume 10 labels a frame and 1,280
+    # samples (80 ms at 16 kHz) a frame.
+    if numerics.max_symbols != 10:
+        errors.append(f"max_symbols {numerics.max_symbols} is not 10")
+    if numerics.sample_rate != 16000:
+        errors.append(f"sample_rate {numerics.sample_rate} is not 16000")
+    if numerics.hop_length * numerics.subsampling_factor != SAMPLES_PER_FRAME:
+        errors.append(
+            f"hop_length {numerics.hop_length} x subsampling_factor "
+            f"{numerics.subsampling_factor} is not {SAMPLES_PER_FRAME} samples"
+        )
     for left, chunk, right in GEOMETRY_TABLE:
         if (
             left not in numerics.trained_left

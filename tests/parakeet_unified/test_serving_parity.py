@@ -62,6 +62,33 @@ def test_conversion_keeps_every_tensor_and_the_tokenizer(converted):
     assert fast.encode(text).ids == sp.encode(text)
 
 
+@pytest.mark.skipif(not FRAMES, reason="PARAKEET_UNIFIED_FRAMES is not set")
+def test_served_tokenizer_decodes_reference_sequences(converted):
+    """OR-10, the sequence half: the tokenizer as served (the plugin's
+    tokenizer mode, control tokens special, park as EOS) decodes each
+    reference call sequence as the SentencePiece model does. The unknown
+    piece, ID 0, is special in the converted tokenizer, so core's
+    detokenizer drops it where SentencePiece renders `` ⁇ ``; no reference
+    sequence holds it."""
+    import sentencepiece as spm
+
+    from vllm_nemotron_asr_streaming.tokenizer_mode import (
+        NemotronAsrStreamingTokenizer,
+    )
+
+    served = NemotronAsrStreamingTokenizer.from_pretrained(str(converted))
+    assert served.eos_token_id == 1025 and len(served) == 1030
+    sp = spm.SentencePieceProcessor(model_file=str(converted / "tokenizer.model"))
+    checked = 0
+    for _, ref in _frame_sets():
+        ids = [i for call in torch.load(ref)["calls"] for i in call["labels"]]
+        assert 0 not in ids, ref
+        assert served.decode(ids, skip_special_tokens=True) == sp.decode(ids), ref
+        checked += 1
+    assert checked == 6
+    assert served.decode([0], skip_special_tokens=True) == ""
+
+
 def test_conversion_refuses_another_archive(tmp_path):
     from vllm_nemotron_asr_streaming.parakeet_unified import convert as C
 

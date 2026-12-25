@@ -13,7 +13,7 @@ so the segmenter's origin advances by decoded frames, not by samples received.
 from __future__ import annotations
 
 import uuid
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -152,23 +152,32 @@ class ParakeetPacker:
         return self._unit(held, final=True)
 
     def pack_file(self, samples: np.ndarray) -> list[ParakeetUnit]:
-        """A whole file's units, as NeMo's script frames it: the call that
-        reaches the end of the file is final, so a file that ends on a call
-        boundary sends no further unit."""
+        """A whole file's units, as NeMo's script frames it (see
+        :meth:`iter_file`)."""
+        return list(self.iter_file(samples))
+
+    def iter_file(self, samples: np.ndarray) -> Iterator[ParakeetUnit]:
+        """A whole file's units, one at a time, as NeMo's script frames it:
+        the call that reaches the end of the file is final, so a file that
+        ends on a call boundary sends no further unit. Each unit's carrier
+        row is built only when it is taken, so a long file never holds more
+        rows than its consumer keeps."""
         self._check_open()
         if self._started or self.buffered:
             raise ValueError("pack_file needs a fresh packer")
         audio = np.asarray(samples, dtype=np.float32).reshape(-1)
-        units, start = [], 0
+        self._closed = True
+        return self._file_units(audio)
+
+    def _file_units(self, audio: np.ndarray) -> Iterator[ParakeetUnit]:
+        start = 0
         while True:
             end = min(start + self.unit_samples(), audio.shape[0])
             final = end >= audio.shape[0]
-            units.append(self._unit(audio[start:end], final=final))
+            yield self._unit(audio[start:end], final=final)
             if final:
-                break
+                return
             start = end
-        self._closed = True
-        return units
 
 
 async def pack_realtime(

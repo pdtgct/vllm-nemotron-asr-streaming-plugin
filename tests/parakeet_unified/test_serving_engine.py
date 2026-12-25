@@ -337,6 +337,18 @@ def _device_failed(env, statuses, failed, labels, reference, bit):
     assert statuses["bad"] & bit, statuses
     assert labels["bad"] == [] and statuses["ok"] == 0
     assert labels["ok"] == reference[1]
+    # The raw sampler output of the failed row (row 0): labels and values
+    # zero; the count zero, except that an overflow keeps its count above
+    # the bound.
+    sampled = env.runner.sampler_log[-1]
+    if bit == ROW_STATUS_BURST_OVERFLOW:
+        assert int(sampled.num_sampled[0]) > int(env.model.row_bound)
+    else:
+        assert int(sampled.num_sampled[0]) == 0
+    assert int(sampled.sampled_token_ids[0].abs().sum()) == 0
+    values = getattr(sampled, "token_values", None)
+    if values is not None:
+        assert float(values[0].abs().sum()) == 0.0
     pages = _pages(env)
     assert int(pages["counters"][1][B.FLAGS]) & FLAG_FAILED
     # A successor input already delivered fails with the stream-failed bit.
@@ -345,6 +357,13 @@ def _device_failed(env, statuses, failed, labels, reference, bit):
     )
     assert "bad" in failed and statuses["bad"] & ROW_STATUS_STREAM_FAILED
     assert labels["bad"] == []
+    # The failed page is recycled: once the stream retires, a new stream on
+    # the same page starts clean and decodes as a fresh stream does.
+    env.state.remove_request("bad")
+    statuses, failed, labels = _step(env, {"next": (1, 0, _first(9))})
+    assert not failed and statuses["next"] == 0
+    assert labels["next"] == reference[0]
+    assert not int(pages["counters"][1][B.FLAGS]) & FLAG_FAILED
 
 
 def test_a_wrong_later_carrier_fails_on_the_device(tmp_path):
@@ -495,14 +514,21 @@ def test_forced_maximum_emission_reaches_the_sampler_untruncated(tmp_path):
         joint.bias.zero_()
         joint.bias[5] = 100.0
     wide = B.Geometry(*GEOMETRY_TABLE[WIDEST])
-    audio = _audio(4, 7)
+    # The live final call holds one sample short of a full chunk (a full
+    # chunk is sent as a non-final call): it decodes C + R frames, the most
+    # any call decodes, so it emits 10 x 26 = 260 labels.
+    audio = _audio(5, 7)[: wide.first_call_samples + 2 * wide.chunk_samples]
+    audio = np.concatenate([audio, _audio(2, 8)[: wide.chunk_samples - 1]])
     calls = _calls(audio, wide)
+    assert calls[-1][1] and len(calls[-1][0]) == wide.chunk_samples - 1
     reference = _reference(env, audio, wide)
     out = _run(env, {"a": (1, WIDEST, audio)})["a"]
     assert [c[0] for c in out] == [r[0] for r in reference]
     counts = [len(c[0]) for c in out]
+    assert counts[-1] == 10 * (wide.chunk + wide.right) == 260
+    assert all(labels == [5] * len(labels) for labels, *_ in out)
+    assert counts[:-1] == [10 * wide.chunk] * (len(counts) - 1)
     assert max(counts) <= int(env.model.row_bound) == 271
-    assert all(n % 10 == 0 and n > 0 for n in counts[:-1])
     assert len(calls) == len(out)
     assert env.runner.sampler_log[-1].sampled_token_ids.shape[1] == 271
 
@@ -519,3 +545,51 @@ def test_the_profile_step_runs_the_widest_shape(env):
         "decode_frames": 27,
         "labels_width": 270,
     }
+
+
+def test_step_recorder_records_geometries_rows_and_settings(env, monkeypatch):
+    """OR-15's worker reads (``support.parakeet_steps``) on the harness model:
+    every real step's staged geometries and row count, the profile call's
+    shape and the TF32 settings (peaks are 0 off CUDA)."""
+    from support import parakeet_steps
+
+    from vllm_nemotron_asr_streaming.parakeet_unified import batched
+
+    # the recorder replaces batched.stage; restore it after the test
+    monkeypatch.setattr(batched, "stage", batched.stage)
+    monkeypatch.setattr(parakeet_steps, "STEPS", [])
+    assert parakeet_steps.install(env.model)
+    narrow, wide = GEOMETRY_TABLE.index((70, 7, 7)), GEOMETRY_TABLE.index((70, 13, 13))
+    _run(env, {"a": (1, narrow, _audio(2.0, 1)), "b": (2, wide, _audio(3.0, 2))})
+    read = parakeet_steps.read(env.model)
+    assert read["steps"][0]["geometries"] == [[70, 7, 7], [70, 13, 13]]
+    assert read["steps"][0]["rows"] == 2
+    assert all(s["peak_bytes"] == 0 for s in read["steps"])
+    assert read["profile_shape"]["geometry"] == (70, 13, 13)
+    assert set(read["tf32"]) == {
+        "NVIDIA_TF32_OVERRIDE",
+        "matmul_allow_tf32",
+        "cudnn_allow_tf32",
+    }
+
+
+def test_a_live_streams_page_bound_to_another_request_is_refused(env):
+    """A step that binds a live stream's page to another request (a core
+    contract violation) is refused before any page is initialized; the live
+    stream's page is unchanged."""
+    _, failed, _ = _step(env, {"a": (1, 0, _first(1))})
+    assert not failed
+    pages = _pages(env)
+    before = {name: view.clone() for name, view in pages.items()}
+    with pytest.raises(ValueError, match="duplicate ownership"):
+        _step(env, {"b": (1, 0, _first(2))})
+    for name, view in pages.items():
+        assert torch.equal(view, before[name]), name
+
+
+def test_a_retired_streams_page_can_be_bound_again(env):
+    _, failed, _ = _step(env, {"a": (1, 0, _first(1))})
+    assert not failed
+    env.state.remove_request("a")
+    _, failed, _ = _step(env, {"b": (1, 0, _first(2))})
+    assert not failed

@@ -35,6 +35,7 @@ def settings(model_dir: Path, device_settings: dict | None = None) -> dict:
     return {
         "model": str(model_dir),
         "config_format": "nemotron_asr_streaming",
+        "tokenizer_mode": "nemotron_asr_streaming",
         "dtype": "float32",
         "enforce_eager": True,
         "async_scheduling": True,
@@ -42,6 +43,7 @@ def settings(model_dir: Path, device_settings: dict | None = None) -> dict:
         "max_num_seqs": 4,
         "enable_prefix_caching": False,
         "gpu_memory_utilization": 0.5,
+        "worker_extension_cls": "support.parakeet_steps.ParakeetSteps",
         **(device_settings or {}),
     }
 
@@ -76,13 +78,20 @@ def request(model_dir: Path, clips: list[dict], device_settings=None) -> dict:
         for g in GEOMETRIES
         for c in clips
     ]
+    # OR-16 on the GPU: max_num_seqs streams at the widest geometry at once,
+    # so that some step stages max_num_seqs full-window rows
+    wide = [
+        {"id": f"wide{n}-{c['id']}", "audio": c["path"], "geometry": index[g]}
+        for n, c in enumerate([*clips, clips[0]])
+        for g in (GEOMETRIES[1],)
+    ]
     realtime = [[{"id": "realtime", "audio": clips[0]["path"], "realtime": True}]]
     return {
         "mode": "async",
         "settings": settings(model_dir, device_settings),
         "env": {"NVIDIA_TF32_OVERRIDE": "0"},
         "reads": ["parakeet_record_steps"],
-        "streams": [together, *alone, *realtime],
+        "streams": [together, *alone, wide, *realtime],
         "after_reads": ["parakeet_steps"],
     }
 
@@ -99,6 +108,8 @@ def check(reply: dict, model_dir: Path, clips: list[dict], references: dict) -> 
             continue
         if stream_id.startswith("alone-"):
             _, name, clip_id = stream_id.split("-", 2)
+        elif stream_id.startswith("wide"):
+            name, clip_id = GEOMETRIES[1], stream_id.split("-", 1)[1]
         else:
             clip_id = stream_id[len("together-") :]
             position = [c["id"] for c in clips].index(clip_id)
@@ -106,14 +117,32 @@ def check(reply: dict, model_dir: Path, clips: list[dict], references: dict) -> 
         geometry_of[stream_id] = name
         expected = [call["labels"] for call in references[(clip_id, name)]["calls"]]
         served = [ids for ids, _ in result["reports"]]
+        # one completion report per unit (delta outputs): a merged report
+        # shows as a different number of reports
+        assert len(served) == len(expected), (stream_id, len(served), len(expected))
         assert served == expected, stream_id
         assert all(reason == "stop" for _, reason in result["reports"]), stream_id
         assert result["finish_reason"] == "stop", (stream_id, result)
         assert result["terminal"] == [], stream_id
-    steps = reply["reads"]["parakeet_steps"]["steps"]
-    mixed = [s for s in steps if len({tuple(g) for g in s}) > 1]
+    assert reply["reads"]["parakeet_record_steps"] == [True]
+    (read,) = reply["reads"]["parakeet_steps"]  # one worker
+    assert read["tf32"]["NVIDIA_TF32_OVERRIDE"] == "0", read["tf32"]
+    steps = read["steps"]
+    mixed = [s for s in steps if len({tuple(g) for g in s["geometries"]}) > 1]
     assert mixed, f"no step held both geometries: {steps}"
-    assert reply["reads"]["parakeet_steps"]["profile_shape"] is not None
+    assert read["profile_shape"] is not None
+    # OR-16: the profile call's peak covers every step's, including one that
+    # stages max_num_seqs rows at the profile geometry
+    profile = tuple(read["profile_shape"]["geometry"])
+    widest = [
+        s
+        for s in steps
+        if s["rows"] == read["profile_shape"]["rows"]
+        and all(tuple(g) == profile for g in s["geometries"])
+    ]
+    assert widest, f"no step staged {read['profile_shape']['rows']} widest rows"
+    assert read["profile_peak_bytes"] > 0
+    assert max(s["peak_bytes"] for s in steps) <= read["profile_peak_bytes"], read
     # realtime: the default geometry, live framing; text equals the
     # reference's detokenized labels
     tokenizer = Tokenizer.from_file(str(model_dir / "tokenizer.json"))
@@ -123,6 +152,14 @@ def check(reply: dict, model_dir: Path, clips: list[dict], references: dict) -> 
         for label in call["labels"]
     ]
     realtime = streams["realtime"]
+    # live framing equals file framing unless the clip ends on a call
+    # boundary (then live sends an empty final call)
+    import soundfile
+
+    length = soundfile.info(clips[0]["path"]).frames
+    first, chunk = (7 + 7) * 1280, 7 * 1280
+    assert length > first and (length - first) % chunk != 0, length
+    assert realtime["finish_reason"] == "stop", realtime
     assert realtime["token_ids"] == labels
     assert " ".join(realtime["text"].split()) == " ".join(
         tokenizer.decode(labels).split()

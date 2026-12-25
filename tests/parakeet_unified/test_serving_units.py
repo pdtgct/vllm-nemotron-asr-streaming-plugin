@@ -111,6 +111,27 @@ def test_live_packing_sizes_and_envelope():
         _packer().pad()
 
 
+def test_file_units_are_built_as_they_are_taken():
+    """A long file's carrier rows are built one unit at a time, so the
+    session holds at most one batch of them."""
+    packer = _packer((70, 1, 1))
+    built = []
+    make = packer._unit
+
+    def counting(*args, **kwargs):
+        built.append(1)
+        return make(*args, **kwargs)
+
+    packer._unit = counting
+    units = packer.iter_file(np.zeros(16000 * 60, dtype=np.float32))
+    assert built == []
+    next(units)
+    next(units)
+    assert len(built) == 2
+    with pytest.raises(ValueError, match="finished"):
+        packer.append(np.zeros(1, dtype=np.float32))
+
+
 def test_an_empty_close_is_one_final_unit():
     packer = _packer()
     g = B.Geometry(70, 7, 7)
@@ -360,3 +381,54 @@ def test_stream_driver_feeds_units_and_reads_reports(tmp_path):
         assert all(int(row[2]) == index for row in rows)
         assert [int(row[3]) for row in rows] == [0] * (len(rows) - 1) + [1]
         assert sum(int(row[1]) for row in rows) == 16000 * 3
+
+
+@pytest.mark.parametrize(
+    "override, field",
+    [
+        ({}, None),
+        ({"num_prompts": 2}, "num_prompts"),
+        ({"audio_chunk_token_id": 1027}, "audio_chunk_token_id"),
+        ({"eos_token_id": 1024}, "eos_token_id"),
+        ({"vocab_size": 1031}, "vocab_size"),
+        ({"blank_token_id": 1023}, "blank_token_id"),
+        ({"hidden_size": 17927}, "hidden_size"),
+        ({"precision": "float16"}, "precision"),
+        ({"default_geometry": [70, 7, 0]}, "default_geometry"),
+    ],
+)
+def test_serving_errors_refuse_overrides_that_break_the_serving_schema(override, field):
+    """``--hf-overrides`` sets attributes after the config is built; the
+    validator refuses any that break the derived token IDs, the one prompt
+    or the fixed numerical assumptions."""
+    from support import parakeet_harness as ph
+
+    from vllm_nemotron_asr_streaming.parakeet_unified.serving_config import (
+        ParakeetUnifiedServingConfig,
+        serving_errors,
+    )
+
+    config = ParakeetUnifiedServingConfig(
+        nemo_model_config=ph.tiny_nemo_config(), n_layers=2
+    )
+    for name, value in override.items():
+        setattr(config, name, value)
+    errors = serving_errors(config)
+    if field is None:
+        assert errors == []
+    else:
+        assert any(e.startswith(field) for e in errors), errors
+
+
+def test_serving_errors_refuse_another_emission_bound():
+    from support import parakeet_harness as ph
+
+    from vllm_nemotron_asr_streaming.parakeet_unified.serving_config import (
+        ParakeetUnifiedServingConfig,
+        serving_errors,
+    )
+
+    nemo = ph.tiny_nemo_config()
+    nemo["decoding"]["greedy"]["max_symbols"] = 12
+    errors = serving_errors(ParakeetUnifiedServingConfig(nemo_model_config=nemo))
+    assert any(e.startswith("max_symbols") for e in errors), errors

@@ -1,16 +1,26 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Step membership of the Parakeet Unified model, read on the worker through
-``collective_rpc`` (``support.engine_child``'s ``reads`` and ``after_reads``):
-:func:`install` records, for every real step after it, the geometry of each
-group the step stages; :func:`read` returns those records and the profile
-step's shape."""
+"""Step membership, memory peaks and numerics settings of the Parakeet
+Unified model, read on the worker: :class:`ParakeetSteps` is the engine's
+worker extension (core's ``worker_extension_cls``), and
+``support.engine_child``'s ``reads`` and ``after_reads`` call its methods by
+name through ``collective_rpc`` (core's message serializer sends a method
+name but refuses a function unless insecure serialization is on).
+
+:func:`install` runs the profile call once more on scratch pages and records
+its incremental peak, then records, for every real step after it, the
+geometry of each group the step stages, its row count and its incremental
+peak (OR-16: the profile call's peak covers every step's). :func:`read`
+returns those records, the profile step's shape and the worker's TF32
+settings."""
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
-#: Each real step's staged geometries, in staging order.
-STEPS: list[list[list[int]]] = []
+#: Each real step: its staged geometries in staging order, rows, peak bytes.
+STEPS: list[dict[str, Any]] = []
+PROFILE: dict[str, Any] = {}
 
 
 def _model(worker: Any) -> Any:
@@ -27,25 +37,47 @@ def _model(worker: Any) -> Any:
     raise RuntimeError("cannot reach the Parakeet Unified model")
 
 
+def _peak(device: Any, run: Any) -> tuple[Any, int]:
+    """``run()``'s result and the allocator's peak above what was allocated
+    when it started (0 off CUDA)."""
+    import torch
+
+    if device.type != "cuda":
+        return run(), 0
+    torch.cuda.synchronize(device)
+    torch.cuda.reset_peak_memory_stats(device)
+    base = torch.cuda.memory_allocated(device)
+    try:
+        return run(), 0
+    finally:
+        torch.cuda.synchronize(device)
+        PROFILE["_last"] = torch.cuda.max_memory_allocated(device) - base
+
+
 def install(worker: Any) -> bool:
     from vllm_nemotron_asr_streaming.parakeet_unified import batched
 
     model = _model(worker)
     if getattr(model, "_steps_recorded", False):
         return True
+    device = next(model.core.parameters()).device
+    _peak(device, lambda: model._run_profile_call(device))
+    PROFILE["peak_bytes"] = int(PROFILE.pop("_last", 0))
     stage, run_step = batched.stage, model._run_step
     current: dict[str, Any] = {"step": None}
 
     def recording_stage(core: Any, geometry: Any, *args: Any, **kwargs: Any) -> Any:
         if current["step"] is not None:
-            current["step"].append([int(v) for v in geometry])
+            current["step"]["geometries"].append(list(geometry.as_context()))
+            current["step"]["rows"] += int(args[1].shape[0])
         return stage(core, geometry, *args, **kwargs)
 
     def recording_run_step(*args: Any, **kwargs: Any) -> Any:
-        current["step"] = []
+        current["step"] = {"geometries": [], "rows": 0}
         try:
-            return run_step(*args, **kwargs)
+            return _peak(device, lambda: run_step(*args, **kwargs))[0]
         finally:
+            current["step"]["peak_bytes"] = int(PROFILE.pop("_last", 0))
             STEPS.append(current["step"])
             current["step"] = None
 
@@ -56,9 +88,27 @@ def install(worker: Any) -> bool:
 
 
 def read(worker: Any) -> dict[str, Any]:
+    import torch
+
     model = _model(worker)
     shape = getattr(model, "profile_shape", None)
     return {
         "steps": list(STEPS),
         "profile_shape": None if shape is None else dict(shape),
+        "profile_peak_bytes": PROFILE.get("peak_bytes"),
+        "tf32": {
+            "NVIDIA_TF32_OVERRIDE": os.environ.get("NVIDIA_TF32_OVERRIDE"),
+            "matmul_allow_tf32": bool(torch.backends.cuda.matmul.allow_tf32),
+            "cudnn_allow_tf32": bool(torch.backends.cudnn.allow_tf32),
+        },
     }
+
+
+class ParakeetSteps:
+    """The worker methods OR-15 calls by name."""
+
+    def parakeet_record_steps(self) -> bool:
+        return install(self)
+
+    def parakeet_steps(self) -> dict[str, Any]:
+        return read(self)
