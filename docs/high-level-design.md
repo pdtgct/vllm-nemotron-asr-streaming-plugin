@@ -628,8 +628,10 @@ endpoint) need stage 2.
    memory and KV blocks reported. A numerical mode is a precision policy and a batch-invariance
    setting. Tier 5 has two: FP32 (`--dtype float32`, `experimental_encoder_compute_dtype`
    `float32`) with batch-invariant mode off, and FP32 with it on (`VLLM_BATCH_INVARIANT=1`). The
-   default FP16 encoder (`experimental_encoder_compute_dtype` `float16`) is a third mode that no
-   tier 5 claim covers. A claim names its mode. In each of the two modes:
+   default FP16 encoder (`experimental_encoder_compute_dtype` `float16`), whose attention and
+   convolution state is stored at FP16 by default (`experimental_encoder_state_dtype` `float16`)
+   or at FP32, is a third mode that no tier 5 claim covers. A claim names its mode. In each of the
+   two modes:
    1. step outputs and resident state equal bit for bit for the same row plan on the
       qualification workload;
    2. the same on a mixed workload with files in flight on core's route;

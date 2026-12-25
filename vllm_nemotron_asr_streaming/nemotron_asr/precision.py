@@ -22,6 +22,10 @@ from typing import Final
 
 import torch
 
+from vllm_nemotron_asr_streaming.nemotron_asr.manifests import (
+    encoder_state_dtype_name,
+)
+
 TENSOR_CLASSES: Final = (
     "weights",
     "activations",
@@ -142,7 +146,23 @@ FP32_BRINGUP: Final = PrecisionPolicy({"*": "fp32"})
 FP16_ENCODER_EXPERIMENT: Final = PrecisionPolicy(
     {"*": "fp32", "encoder_compute": "fp16"}
 )
-"""The served default (REG-VAL-012); frontend, decoder and state stay FP32."""
+"""The FP16 encoder with every state stored at FP32; served where
+``experimental_encoder_state_dtype`` is ``"float32"`` (REG-VAL-012)."""
+
+FP16_ENCODER_STATE_EXPERIMENT: Final = PrecisionPolicy(
+    {
+        "*": "fp32",
+        "encoder_compute": "fp16",
+        "attention_cache": "fp16",
+        "conv_state": "fp16",
+    },
+    allow_sub_fp32_recurrent=True,
+)
+"""The served default (REG-VAL-012): the FP16 encoder with its attention and
+convolution state stored at FP16. Under ``FP16_ENCODER_EXPERIMENT``
+the encoder converts that state to FP16 whenever it reads it; this policy
+rounds it once, as it is written, in half the bytes. The frontend, decoder
+and predictor state stay FP32."""
 
 
 def resolve_precision_policy(hf_config: object) -> PrecisionPolicy:
@@ -153,12 +173,15 @@ def resolve_precision_policy(hf_config: object) -> PrecisionPolicy:
     policy; public selector spellings do not alias the internal dtype names.
     """
     selection = getattr(hf_config, "experimental_encoder_compute_dtype", None)
+    state = encoder_state_dtype_name(hf_config)
     if selection is None:
         return FP32_BRINGUP
     if isinstance(selection, str):
         if selection == "float32":
             return FP32_BRINGUP
         if selection == "float16":
+            if state == "float16":
+                return FP16_ENCODER_STATE_EXPERIMENT
             return FP16_ENCODER_EXPERIMENT
     raise ValueError(
         "experimental_encoder_compute_dtype must be None (null), 'float32' or "

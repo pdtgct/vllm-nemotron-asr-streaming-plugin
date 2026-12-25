@@ -191,6 +191,10 @@ def pre_encode_prefix_frames(right_context: int) -> int:
 #: state manifest).
 PRECISION_POLICY_ID = "fp32-bringup-v1"
 
+#: The state manifest's precision-policy identity where the encoder's attention
+#: and convolution state is stored at FP16 (:func:`encoder_state_dtype_name`).
+FP16_ENCODER_STATE_POLICY_ID = "fp16-encoder-state-v1"
+
 #: Session limits, the PORT-INT-002 inputs. A stream's position is its
 #: page's int64 input counter, never an envelope header value (Input-driven
 #: streams, Sequence rule; slot 5 of the header is reserved), so no header
@@ -244,7 +248,35 @@ def manifest_hash(obj: Any) -> str:
     return f"sha256:{digest}"
 
 
-_DTYPE_BYTES = {"float32": 4, "int32": 4, "int64": 8}
+_DTYPE_BYTES = {"float32": 4, "float16": 2, "int32": 4, "int64": 8}
+
+
+def encoder_state_dtype_name(config: Any) -> str:
+    """The dtype name of the encoder's attention and convolution state.
+
+    ``experimental_encoder_state_dtype`` ``"float16"`` is valid only with
+    ``experimental_encoder_compute_dtype`` ``"float16"``: under that
+    policy the encoder converts its attention and convolution state to
+    FP16 whenever it reads it. FP16 storage rounds a value when it is
+    written instead, and takes half the bytes. The model-configuration
+    hook writes the served value (REG-VAL-012). Omitted, null or
+    ``"float32"`` is the published FP32 page.
+    """
+    selection = getattr(config, "experimental_encoder_state_dtype", None)
+    if selection is None or selection == "float32":
+        return "float32"
+    if selection != "float16":
+        raise ValueError(
+            "experimental_encoder_state_dtype must be None (null), 'float32' "
+            f"or 'float16'; got {selection!r}"
+        )
+    if getattr(config, "experimental_encoder_compute_dtype", None) != "float16":
+        raise ValueError(
+            "experimental_encoder_state_dtype 'float16' requires "
+            "experimental_encoder_compute_dtype 'float16'"
+        )
+    return "float16"
+
 
 _INIT_VOCABULARY = frozenset(
     {"zeros", "blank_label", "admitted_prompt", "admitted_geometry"}
@@ -263,15 +295,17 @@ def author_state_manifest(config: Any) -> dict[str, Any]:
     """Author the state manifest (PORT-WGT-004).
 
     Schema (``"schema": "state-manifest-v1"``): ``{"schema": ...,
-    "precision_policy": PRECISION_POLICY_ID, "entries": [{"name",
+    "precision_policy": PRECISION_POLICY_ID or, with the encoder state at
+    float16, FP16_ENCODER_STATE_POLICY_ID, "entries": [{"name",
     "shape", "dtype", "init"}, ...], "total_page_bytes": int}``.
     ``entries`` enumerate the per-session resumable state exactly
     (PORT-STATE-001), in this order:
 
     - per encoder layer ``i`` in ``range(config.n_layers)``:
       ``encoder.layers.{i}.window.channel`` ``[att_context_left,
-      d_model]`` float32 zeros; ``encoder.layers.{i}.conv.time``
-      ``[d_model, conv_kernel - 1]`` float32 zeros;
+      d_model]`` zeros; ``encoder.layers.{i}.conv.time``
+      ``[d_model, conv_kernel - 1]`` zeros, both float32 unless
+      :func:`encoder_state_dtype_name` selects float16;
       ``encoder.layers.{i}.window.valid`` ``[1]`` int32 zeros;
     - ``frontend.raw_tail`` ``[FRONTEND_CONSTANTS["raw_tail_capacity"]]``
       float32 zeros; ``frontend.mel_tail`` ``[n_mels, MEL_TAIL_CAPACITY]``
@@ -296,7 +330,8 @@ def author_state_manifest(config: Any) -> dict[str, Any]:
     ``init`` vocabulary: ``"zeros"`` | ``"blank_label"`` |
     ``"admitted_prompt"`` | ``"admitted_geometry"``.
     ``total_page_bytes`` is the exact sum over entries (the A8 pin:
-    6,307,720 for the published checkpoint's geometry).
+    6,307,720 for the published checkpoint's geometry, or 3,161,992 with the
+    encoder state at float16).
 
     Args:
         config: the checkpoint's ``NemotronASRConfig`` (or equivalent),
@@ -309,12 +344,13 @@ def author_state_manifest(config: Any) -> dict[str, Any]:
 
     """
     entries: list[dict[str, Any]] = []
+    encoder_state = encoder_state_dtype_name(config)
     for i in range(config.n_layers):
         entries.append(
             {
                 "name": f"encoder.layers.{i}.window.channel",
                 "shape": [config.att_context_left, config.d_model],
-                "dtype": "float32",
+                "dtype": encoder_state,
                 "init": "zeros",
             }
         )
@@ -322,7 +358,7 @@ def author_state_manifest(config: Any) -> dict[str, Any]:
             {
                 "name": f"encoder.layers.{i}.conv.time",
                 "shape": [config.d_model, config.conv_kernel - 1],
-                "dtype": "float32",
+                "dtype": encoder_state,
                 "init": "zeros",
             }
         )
@@ -412,7 +448,9 @@ def author_state_manifest(config: Any) -> dict[str, Any]:
         )
     return {
         "schema": "state-manifest-v1",
-        "precision_policy": PRECISION_POLICY_ID,
+        "precision_policy": FP16_ENCODER_STATE_POLICY_ID
+        if encoder_state == "float16"
+        else PRECISION_POLICY_ID,
         "entries": entries,
         "total_page_bytes": sum(_entry_bytes(e) for e in entries),
     }

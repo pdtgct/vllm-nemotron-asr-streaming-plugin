@@ -26,6 +26,7 @@ from vllm_nemotron_asr_streaming.nemotron_asr.manifests import (
 
 _DTYPES: dict[str, torch.dtype] = {
     "float32": torch.float32,
+    "float16": torch.float16,
     "int32": torch.int32,
     "int64": torch.int64,
 }

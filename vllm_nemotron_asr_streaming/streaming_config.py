@@ -58,37 +58,62 @@ def _decode_option_errors(hf_config: Any) -> list[str]:
 #: The encoder's compute precision setting.
 ENCODER_COMPUTE_DTYPE = "experimental_encoder_compute_dtype"
 
+#: The storage precision setting of the encoder's attention and convolution state.
+ENCODER_STATE_DTYPE = "experimental_encoder_state_dtype"
+
 
 # @spec REG-VAL-012, REG-VAL-013
 def _resolve_encoder_precision(hf_config: Any) -> list[str]:
-    """Write the encoder's compute dtype into the served configuration, and
-    return the refusals.
+    """Write the encoder's compute dtype and the dtype that stores its
+    attention and convolution state into the served configuration, and return
+    the refusals.
 
-    An absent or null dtype becomes ``float16``, or ``float32`` in vLLM's
-    batch-invariant mode, whose results on this plugin are recorded at FP32
-    only. Every later reader, in every process, sees the resolved value. A
-    configuration that never passes this hook keeps the FP32 reference.
+    An absent or null compute dtype becomes ``float16``, or ``float32`` in
+    vLLM's batch-invariant mode, whose results on this plugin are recorded at
+    FP32 only. An absent or null state dtype follows the compute dtype: an FP16
+    encoder reads that state at FP16 whatever stores it, while an FP32
+    encoder's state would lose precision at FP16, so that pair is refused. Every
+    later reader, in every process, sees the resolved values. A configuration
+    that never passes this hook keeps the FP32 reference.
     """
-    given = getattr(hf_config, ENCODER_COMPUTE_DTYPE, None)
-    if given is not None and given not in ("float16", "float32"):
-        return [
-            f"{ENCODER_COMPUTE_DTYPE} {given!r} is not supported for this model: "
-            f'set {ENCODER_COMPUTE_DTYPE} to "float16" or "float32" in '
-            "--hf-overrides"
-        ]
-    compute = given
+    given = {
+        name: getattr(hf_config, name, None)
+        for name in (ENCODER_COMPUTE_DTYPE, ENCODER_STATE_DTYPE)
+    }
+    errors = [
+        f"{name} {value!r} is not supported for this model: "
+        f'set {name} to "float16" or "float32" in --hf-overrides'
+        for name, value in given.items()
+        if value is not None and value not in ("float16", "float32")
+    ]
+    if errors:
+        return errors
+    compute = given[ENCODER_COMPUTE_DTYPE]
     if compute is None:
         # The same reading of the variable as installed_batch_invariant_mode.
         batch_invariant = bool(int(os.getenv("VLLM_BATCH_INVARIANT", "0")))
         compute = "float32" if batch_invariant else "float16"
+    state = given[ENCODER_STATE_DTYPE]
+    if state is None:
+        state = compute
+    if state == "float16" and compute == "float32":
+        return [
+            f"{ENCODER_STATE_DTYPE} 'float16' needs the FP16 encoder, and this "
+            f"server's encoder computes at float32: remove {ENCODER_STATE_DTYPE}, "
+            f'or set {ENCODER_COMPUTE_DTYPE} to "float16" in --hf-overrides'
+        ]
     setattr(hf_config, ENCODER_COMPUTE_DTYPE, compute)
+    setattr(hf_config, ENCODER_STATE_DTYPE, state)
     logger.info(
-        "Encoder precision for %s: compute %s%s. Set %s in --hf-overrides to "
-        '"float16" or "float32" to change it.',
+        "Encoder precision for %s: compute %s%s, stored state %s%s. Set %s or %s "
+        'in --hf-overrides to "float16" or "float32" to change them.',
         ARCHITECTURE,
         compute,
-        "" if given is not None else " (default)",
+        "" if given[ENCODER_COMPUTE_DTYPE] is not None else " (default)",
+        state,
+        "" if given[ENCODER_STATE_DTYPE] is not None else " (default)",
         ENCODER_COMPUTE_DTYPE,
+        ENCODER_STATE_DTYPE,
     )
     return []
 

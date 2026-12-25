@@ -195,17 +195,16 @@ def uncaptured(
 def poison_(tensor: torch.Tensor, kind: str, generator: torch.Generator) -> None:
     """Overwrite ``tensor`` with NaN, +Inf, -Inf or random bits."""
     if kind == "bits":
-        if tensor.dtype == torch.float32:
-            bits = torch.randint(
-                -(2**31),
-                2**31 - 1,
-                tensor.shape,
-                dtype=torch.int32,
-                generator=generator,
-            )
-            tensor.view(torch.int32).copy_(bits.to(tensor.device))
-        else:
-            tensor.fill_(float("nan"))
+        integer = {torch.float32: torch.int32, torch.float16: torch.int16}[tensor.dtype]
+        limits = torch.iinfo(integer)
+        bits = torch.randint(
+            limits.min,
+            limits.max + 1,
+            tensor.shape,
+            dtype=integer,
+            generator=generator,
+        )
+        tensor.view(integer).copy_(bits.to(tensor.device))
     else:
         tensor.fill_(float(kind))
 

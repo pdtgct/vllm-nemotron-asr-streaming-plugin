@@ -30,7 +30,9 @@ else:
     _TRITON_LOAD_ERROR = None
 
 _MAX_BLOCK_SIZE: Final = 1024
-_CUDA_DTYPES: Final = frozenset((torch.float32, torch.int32, torch.int64))
+# The kernel copies elements without arithmetic, so it is dtype-generic; float16
+# carries the FP16 encoder state (experimental_encoder_state_dtype).
+_CUDA_DTYPES: Final = frozenset((torch.float32, torch.float16, torch.int32, torch.int64))
 #: Compute capabilities the CUDA masked scatter is qualified on — the
 #: complete SM8x (Ampere/Ada) set plus Turing SM75, each validated by a
 #: live serving round (SM75 qualified 2026-08-05 on a T4: warmup

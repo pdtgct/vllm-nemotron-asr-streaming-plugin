@@ -158,6 +158,72 @@ def test_padded_cuda_replay_equals_the_uncaptured_transition_at_the_padded_size(
     print("replay ms (n: padded under vllm, at n under exact):", timings)
 
 
+# @spec REG-VAL-012
+def test_fp16_storage_against_fp32_storage_in_the_compiled_fp16_encoder(
+    tmp_path, single_process_dist, record_property
+):
+    """The compiled FP16 encoder can write an unrounded result to an FP32
+    cache, because the compiler's fusion skips the rounding, and rounds it when
+    a later chunk reads it; an FP16 cache rounds it as it is written. Over four
+    chunks from the same caches, the outputs under the two storages are equal,
+    and so are the FP32 caches rounded to FP16 and the FP16 caches, as they
+    were on an A40 (2026-12-25). The largest relative difference and the number
+    of unrounded values in the FP32 caches are recorded."""
+    arms = {}
+    for storage in ("float32", "float16"):
+        torch.manual_seed(0)
+        model, execution = _ready(
+            tmp_path / storage,
+            right_context=3,
+            max_num_seqs=64,
+            overrides={
+                "encoder_execution_arm": "dense-graphed",
+                "experimental_encoder_compute_dtype": "float16",
+                "experimental_encoder_state_dtype": storage,
+            },
+        )
+        arms[storage] = (model, execution)
+    (wide_model, wide), (narrow_model, narrow) = arms["float32"], arms["float16"]
+    for a, b in zip(wide_model.parameters(), narrow_model.parameters(), strict=True):
+        assert torch.equal(a, b)
+    results = {}
+    for n in (1, 5, 33, 64):
+        with torch.inference_mode():
+            buckets = [
+                ep.make_bucket(e, n, seed=n, partial=bool(n % 2))
+                for e in (wide, narrow)
+            ]
+            caches = [ep.float_caches(b["caches"].graph_storage()) for b in buckets]
+            for a, b in zip(*caches, strict=True):
+                assert (a.dtype, b.dtype) == (torch.float32, torch.float16)
+                a.copy_(b)
+            before = [t.clone() for t in caches[1]]
+            generator = torch.Generator().manual_seed(n)
+            differing = unrounded = 0
+            worst = 0.0
+            for _ in range(4):
+                mel = torch.randn(buckets[0]["mel"].shape, generator=generator)
+                for bucket in buckets:
+                    bucket["mel"].copy_(mel)
+                left = wide.transition(**buckets[0])
+                right = narrow.transition(**buckets[1])
+                unrounded += sum(int((t.half().float() != t).sum()) for t in caches[0])
+                left = (*left, *(t.half() for t in caches[0]))
+                right = (*right, *caches[1])
+                differing += sum(
+                    int((a != b).sum()) for a, b in zip(left, right, strict=True)
+                )
+                worst = max(worst, ep.max_relative_difference(left, right))
+            # Every layer's attention and convolution cache is written.
+            for index, (a, b) in enumerate(zip(before, caches[1], strict=True)):
+                assert not torch.equal(a, b), (n, index)
+        results[n] = {"differing": differing, "worst": worst, "unrounded": unrounded}
+        for name, value in results[n].items():
+            record_property(f"{name}_n{n}", value)
+    print("FP16 against FP32 storage, by rows:", results)
+    assert all(r["differing"] == 0 for r in results.values()), results
+
+
 _INVARIANCE_CHILD = """
 import os
 os.environ["VLLM_BATCH_INVARIANT"] = {setting!r}

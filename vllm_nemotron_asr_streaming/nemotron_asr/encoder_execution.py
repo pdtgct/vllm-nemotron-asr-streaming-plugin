@@ -374,6 +374,8 @@ def _validate_transition_tensor_contract(
     mel_lengths: torch.Tensor | None = None,
     *,
     runner_device: torch.device,
+    channel_dtype: torch.dtype = torch.float32,
+    time_dtype: torch.dtype = torch.float32,
 ) -> None:
     expected_dtypes = {
         "mel": torch.float32,
@@ -399,7 +401,12 @@ def _validate_transition_tensor_contract(
             raise ValueError(
                 f"encoder transition tensor {name} must use strided layout"
             )
-        expected_dtype = expected_dtypes.get(name, torch.float32)
+        if name.startswith("caches.channel["):
+            expected_dtype = channel_dtype
+        elif name.startswith("caches.time["):
+            expected_dtype = time_dtype
+        else:
+            expected_dtype = expected_dtypes.get(name, torch.float32)
         if tensor.dtype != expected_dtype:
             raise ValueError(
                 f"encoder transition tensor {name} must use {expected_dtype}"
@@ -2599,6 +2606,8 @@ def build_encoder_execution(
                 prompt_index,
                 mel_lengths,
                 runner_device=execution._runner_device,
+                channel_dtype=execution._core.policy.dtype_for("attention_cache"),
+                time_dtype=execution._core.policy.dtype_for("conv_state"),
             )
             # A compiled arm's frames are counted and budgeted inside
             # ``dynamic_transition``.
