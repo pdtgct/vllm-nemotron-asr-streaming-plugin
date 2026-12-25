@@ -16,9 +16,11 @@ an HF tokenizer built from the archive's SentencePiece model,
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import hashlib
 import json
 import tarfile
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -55,19 +57,91 @@ def _sentencepiece_bytes(path: str | Path) -> bytes:
         return handle.read()
 
 
+# The three ModelProto fields the conversion reads, by their numbers in
+# SentencePiece's public sentencepiece_model.proto. They are read from the
+# wire format directly: the package's generated module refuses to load when
+# the installed protobuf runtime is older than the one it was generated for.
+_TRAINER_SPEC, _NORMALIZER_SPEC = 2, 3  # ModelProto
+_MODEL_TYPE, _BYTE_FALLBACK = 3, 35  # TrainerSpec
+_PRECOMPILED_CHARSMAP = 2  # NormalizerSpec
+_UNIGRAM, _BPE = 1, 2  # TrainerSpec.ModelType; UNIGRAM is the default
+
+
+@dataclasses.dataclass(frozen=True)
+class _ModelSpec:
+    model_type: int
+    byte_fallback: bool
+    precompiled_charsmap: bytes
+
+
+def _varint(buf: bytes, at: int) -> tuple[int, int]:
+    value = shift = 0
+    while True:
+        if at >= len(buf) or shift > 63:
+            raise ValueError("the SentencePiece model is malformed")
+        byte = buf[at]
+        at += 1
+        value |= (byte & 0x7F) << shift
+        if not byte & 0x80:
+            return value, at
+        shift += 7
+
+
+def _fields(buf: bytes) -> Iterator[tuple[int, int | bytes]]:
+    """(field number, value) of each field of one protobuf message: an int
+    for a varint, bytes for a length-delimited or fixed-width field."""
+    at = 0
+    while at < len(buf):
+        key, at = _varint(buf, at)
+        number, wire = key >> 3, key & 7
+        if wire == 0:
+            value, at = _varint(buf, at)
+            yield number, value
+            continue
+        if wire == 2:
+            size, at = _varint(buf, at)
+        elif wire in (1, 5):
+            size = 8 if wire == 1 else 4
+        else:
+            raise ValueError("the SentencePiece model is malformed")
+        if at + size > len(buf):
+            raise ValueError("the SentencePiece model is malformed")
+        yield number, buf[at : at + size]
+        at += size
+
+
+def _model_spec(model_bytes: bytes) -> _ModelSpec:
+    # A repeated embedded message merges, so its occurrences concatenate; a
+    # repeated scalar keeps its last value.
+    parts: dict[int, bytes] = {_TRAINER_SPEC: b"", _NORMALIZER_SPEC: b""}
+    for number, value in _fields(model_bytes):
+        if number in parts and isinstance(value, bytes):
+            parts[number] += value
+    trainer = dict(_fields(parts[_TRAINER_SPEC]))
+    normalizer = dict(_fields(parts[_NORMALIZER_SPEC]))
+    model_type = trainer.get(_MODEL_TYPE, _UNIGRAM)
+    byte_fallback = trainer.get(_BYTE_FALLBACK, 0)
+    charsmap = normalizer.get(_PRECOMPILED_CHARSMAP, b"")
+    if not (
+        isinstance(model_type, int)
+        and isinstance(byte_fallback, int)
+        and isinstance(charsmap, bytes)
+    ):
+        raise ValueError("the SentencePiece model is malformed")
+    return _ModelSpec(model_type, bool(byte_fallback), charsmap)
+
+
 def build_tokenizer(model_bytes: bytes) -> Any:
     """An HF ``tokenizers`` BPE tokenizer equal to the SentencePiece model:
     the same pieces at the same IDs, the same merges, the same normalizer and
     word-boundary handling."""
     import sentencepiece as spm
-    from sentencepiece import sentencepiece_model_pb2 as model_pb2
     from tokenizers import Tokenizer, decoders, models, normalizers, pre_tokenizers
 
-    proto = model_pb2.ModelProto()
-    proto.ParseFromString(model_bytes)
-    if proto.trainer_spec.model_type != model_pb2.TrainerSpec.BPE:
+    spec = _model_spec(model_bytes)
+    if spec.model_type != _BPE:
         raise ValueError("the SentencePiece model is not BPE")
-    if proto.trainer_spec.byte_fallback:
+    if spec.byte_fallback:
         raise ValueError("byte fallback is not supported")
     processor = spm.SentencePieceProcessor(model_proto=model_bytes)
     unk = processor.id_to_piece(processor.unk_id())
@@ -75,7 +149,7 @@ def build_tokenizer(model_bytes: bytes) -> Any:
     tokenizer = Tokenizer(
         models.BPE(vocab=vocab, merges=merges, unk_token=unk, fuse_unk=True)
     )
-    charsmap = proto.normalizer_spec.precompiled_charsmap
+    charsmap = spec.precompiled_charsmap
     steps = [normalizers.Precompiled(charsmap)] if charsmap else []
     steps.append(normalizers.Replace(" ", "▁"))
     tokenizer.normalizer = normalizers.Sequence(steps)
