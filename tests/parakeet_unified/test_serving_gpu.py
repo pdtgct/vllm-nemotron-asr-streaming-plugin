@@ -85,13 +85,26 @@ def request(model_dir: Path, clips: list[dict], device_settings=None) -> dict:
         for n, c in enumerate([*clips, clips[0]])
         for g in (GEOMETRIES[1],)
     ]
+    # OR-16 with full windows: four streams long enough (each clip played
+    # four times, 8.9 s or more) that their windows (7.68 s) fill at the
+    # widest geometry and stay full for several steps
+    memory = [
+        {
+            "id": f"mem{n}-{c['id']}",
+            "audio": c["path"],
+            "geometry": index[g],
+            "repeat": 4,
+        }
+        for n, c in enumerate([*clips, clips[0]])
+        for g in (GEOMETRIES[1],)
+    ]
     realtime = [[{"id": "realtime", "audio": clips[0]["path"], "realtime": True}]]
     return {
         "mode": "async",
         "settings": settings(model_dir, device_settings),
         "env": {"NVIDIA_TF32_OVERRIDE": "0"},
         "reads": ["parakeet_record_steps"],
-        "streams": [together, *alone, wide, *realtime],
+        "streams": [together, *alone, wide, memory, *realtime],
         "after_reads": ["parakeet_steps"],
     }
 
@@ -105,6 +118,12 @@ def check(reply: dict, model_dir: Path, clips: list[dict], references: dict) -> 
     geometry_of = {}
     for stream_id, result in streams.items():
         if stream_id == "realtime":
+            continue
+        if stream_id.startswith("mem"):
+            # no reference: the stream must end normally
+            assert result["reports"], stream_id
+            assert all(reason == "stop" for _, reason in result["reports"]), stream_id
+            assert result["finish_reason"] == "stop", (stream_id, result)
             continue
         if stream_id.startswith("alone-"):
             _, name, clip_id = stream_id.split("-", 2)
@@ -126,6 +145,8 @@ def check(reply: dict, model_dir: Path, clips: list[dict], references: dict) -> 
         assert result["terminal"] == [], stream_id
     assert reply["reads"]["parakeet_record_steps"] == [True]
     (read,) = reply["reads"]["parakeet_steps"]  # one worker
+    # The override disables TF32 in cuBLAS and cuDNN whatever torch's flags
+    # say; the flags are recorded only.
     assert read["tf32"]["NVIDIA_TF32_OVERRIDE"] == "0", read["tf32"]
     steps = read["steps"]
     mixed = [s for s in steps if len({tuple(g) for g in s["geometries"]}) > 1]
@@ -141,6 +162,10 @@ def check(reply: dict, model_dir: Path, clips: list[dict], references: dict) -> 
         and all(tuple(g) == profile for g in s["geometries"])
     ]
     assert widest, f"no step staged {read['profile_shape']['rows']} widest rows"
+    rows = read["profile_shape"]["rows"]
+    assert any(s["full_rows"] == rows for s in widest), (
+        f"no step staged {rows} widest rows with full windows"
+    )
     assert read["profile_peak_bytes"] > 0
     assert max(s["peak_bytes"] for s in steps) <= read["profile_peak_bytes"], read
     # realtime: the default geometry, live framing; text equals the

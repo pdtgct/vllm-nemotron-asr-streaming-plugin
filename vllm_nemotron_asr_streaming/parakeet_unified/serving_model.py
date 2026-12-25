@@ -154,8 +154,11 @@ class ParakeetUnifiedModelState(NemotronASRModelState):
         return dict(views)
 
     def retire_stream(self, req_id: str) -> None:
-        # The model keeps nothing per stream outside the page but its owner.
-        self.model.release_slot(req_id)
+        # The model keeps nothing per stream outside the page but its owner:
+        # keep only the live requests' pages, as the cache-aware registry
+        # prunes against the live set.
+        del req_id
+        self.model.keep_slot_owners(set(self._requests))
 
 
 @MULTIMODAL_REGISTRY.register_processor(
@@ -462,9 +465,9 @@ class ParakeetUnifiedForRNNT(nn.Module, SupportsTranscription, SupportsPersisten
         for binding, slot in zip(bindings, slots, strict=True):
             self._slot_owners[slot] = binding.request_id
 
-    def release_slot(self, req_id: str) -> None:
-        """Forget ``req_id``'s page: its stream has retired."""
-        for slot in [s for s, r in self._slot_owners.items() if r == req_id]:
+    def keep_slot_owners(self, live: set[str]) -> None:
+        """Forget every page whose stream is not in ``live``."""
+        for slot in [s for s, r in self._slot_owners.items() if r not in live]:
             del self._slot_owners[slot]
 
     @torch.inference_mode()

@@ -8,8 +8,11 @@ name but refuses a function unless insecure serialization is on).
 
 :func:`install` runs the profile call once more on scratch pages and records
 its incremental peak, then records, for every real step after it, the
-geometry of each group the step stages, its row count and its incremental
-peak (OR-16: the profile call's peak covers every step's). :func:`read`
+geometry of each group the step stages, its row count, how many rows hold a
+full window after it and its incremental peak. OR-16: the profile call's
+peak covers every step's; a step's peak covers its staged groups and commit
+(``_run_step``), not the row lookup or output buffers around it.
+:func:`read`
 returns those records, the profile step's shape and the worker's TF32
 settings."""
 
@@ -67,13 +70,23 @@ def install(worker: Any) -> bool:
     current: dict[str, Any] = {"step": None}
 
     def recording_stage(core: Any, geometry: Any, *args: Any, **kwargs: Any) -> Any:
-        if current["step"] is not None:
-            current["step"]["geometries"].append(list(geometry.as_context()))
-            current["step"]["rows"] += int(args[1].shape[0])
-        return stage(core, geometry, *args, **kwargs)
+        from vllm_nemotron_asr_streaming.parakeet_unified.buffered import (
+            RING_SAMPLES,
+        )
+
+        staged = stage(core, geometry, *args, **kwargs)
+        step = current["step"]
+        if step is not None:
+            step["geometries"].append(list(geometry.as_context()))
+            step["rows"] += int(args[1].shape[0])
+            # rows whose window is full after this call (a host read, here
+            # only)
+            full = staged.counters[:, RING_SAMPLES] == geometry.window_samples
+            step["full_rows"] += int(full.sum())
+        return staged
 
     def recording_run_step(*args: Any, **kwargs: Any) -> Any:
-        current["step"] = {"geometries": [], "rows": 0}
+        current["step"] = {"geometries": [], "rows": 0, "full_rows": 0}
         try:
             return _peak(device, lambda: run_step(*args, **kwargs))[0]
         finally:

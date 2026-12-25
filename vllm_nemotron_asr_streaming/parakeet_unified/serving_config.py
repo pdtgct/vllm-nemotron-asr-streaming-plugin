@@ -165,6 +165,9 @@ def serving_errors(config: ParakeetUnifiedServingConfig) -> list[str]:
         errors.append(f"max_symbols {numerics.max_symbols} is not 10")
     if numerics.sample_rate != 16000:
         errors.append(f"sample_rate {numerics.sample_rate} is not 16000")
+    # plan_call's length arithmetic assumes the checkpoint's centred STFT.
+    if numerics.n_fft != 512:
+        errors.append(f"n_fft {numerics.n_fft} is not 512")
     if numerics.hop_length * numerics.subsampling_factor != SAMPLES_PER_FRAME:
         errors.append(
             f"hop_length {numerics.hop_length} x subsampling_factor "

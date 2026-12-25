@@ -420,6 +420,24 @@ def test_serving_errors_refuse_overrides_that_break_the_serving_schema(override,
         assert any(e.startswith(field) for e in errors), errors
 
 
+def test_serving_errors_refuse_another_fft_size():
+    """plan_call's frame counts assume the checkpoint's 512-point centred
+    STFT; 513 points need the same filterbank bins but frame differently."""
+    from support import parakeet_harness as ph
+
+    from vllm_nemotron_asr_streaming.parakeet_unified.serving_config import (
+        ParakeetUnifiedServingConfig,
+        serving_errors,
+    )
+
+    nemo = ph.tiny_nemo_config()
+    nemo["preprocessor"]["n_fft"] = 513
+    errors = serving_errors(
+        ParakeetUnifiedServingConfig(nemo_model_config=nemo, n_layers=2)
+    )
+    assert any(e.startswith("n_fft") for e in errors), errors
+
+
 def test_serving_errors_refuse_another_emission_bound():
     from support import parakeet_harness as ph
 

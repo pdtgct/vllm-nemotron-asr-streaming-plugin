@@ -51,7 +51,8 @@ The child reads a JSON request and writes a JSON reply:
   prompt; ``reads["finished"]`` lists ``[request ID, finish reason]`` per
   terminal output); ``streams`` (mode ``"async"``: after the reads, phase
   by phase, each phase's streams run concurrently; a stream is ``{"id",
-  "audio", "geometry"}``, a 16 kHz file packed as a whole file at that
+  "audio", "geometry"}`` (and optionally ``"repeat"``, the file played that
+  many times end to end), a 16 kHz file packed as a whole file at that
   Parakeet Unified geometry index and fed as one input-driven stream
   (``served_clients.stream_units``), or ``{"id", "audio", "realtime":
   true}``, fed on core's realtime path (``served_clients.transcribe_stream``);
@@ -274,7 +275,8 @@ async def _run_streams(llm: Any, phases: Any, reply: dict[str, Any]) -> None:
         audio, rate = soundfile.read(spec["audio"], dtype="float32")
         if rate != 16000:
             raise ValueError(f"{spec['audio']} is at {rate} Hz, not 16000")
-        return np.asarray(audio, dtype=np.float32)
+        # ``repeat``: the file played that many times end to end
+        return np.tile(np.asarray(audio, dtype=np.float32), int(spec.get("repeat", 1)))
 
     async def run(spec: dict[str, Any]) -> Any:
         samples = samples_of(spec)
