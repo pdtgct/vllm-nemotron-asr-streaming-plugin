@@ -11,6 +11,7 @@ configuration hook writes, is in ``test_encoder_precision_default.py``.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -46,6 +47,12 @@ def _config(compute=None, state=None) -> NemotronASRConfig:
     if state is not None:
         config.experimental_encoder_state_dtype = state
     return config
+
+
+def _same_bits(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Equal bit patterns, which also tells -0.0 from 0.0."""
+    integer = {torch.float32: torch.int32, torch.float16: torch.int16}[a.dtype]
+    return a.dtype == b.dtype and torch.equal(a.view(integer), b.view(integer))
 
 
 def test_an_unresolved_selector_keeps_the_published_page():
@@ -92,6 +99,8 @@ def test_fp16_page_halves_only_the_encoder_state():
         assert a["name"] == b["name"] and a["shape"] == b["shape"]
         encoder_state = a["name"].endswith((".window.channel", ".conv.time"))
         assert b["dtype"] == ("float16" if encoder_state else a["dtype"])
+    assert base["precision_policy"] == "fp32-bringup-v1"
+    assert half["precision_policy"] == "fp16-encoder-state-v1"
     layout = build_nemotron_state_layout(_config("float16", "float16"))
     assert layout.page_size_bytes == half["total_page_bytes"]
 
@@ -139,8 +148,45 @@ def test_fp16_storage_is_bitwise_equal_to_fp32_storage():
         with torch.inference_mode():
             y_wide = stream_step(encoder, mel, wide, **kwargs)
             y_narrow = stream_step(encoder, mel, narrow, **kwargs)
-        assert torch.equal(y_wide, y_narrow)
-        assert torch.equal(wide.channel, narrow.channel.float())
-        assert torch.equal(wide.time, narrow.time.float())
+        assert _same_bits(y_wide, y_narrow)
+        assert _same_bits(wide.channel, narrow.channel.float())
+        assert _same_bits(wide.time, narrow.time.float())
         assert torch.equal(wide.valid, narrow.valid)
     assert wide.channel.abs().sum() > 0
+
+
+@pytest.mark.parametrize("state", ("float16", "float32"))
+def test_a_captured_chunk_accepts_either_storage(monkeypatch, tmp_path, state):
+    """The encoder outputs a diagnostic capture records are at the activation
+    dtype, not at the dtype that stores the caches."""
+    from support import model_harness as h
+    from support import txg_api as api
+    from support import txg_steps as steps
+    from support import txgcap_harness as t
+
+    env = t.build_off(
+        monkeypatch,
+        tmp_path,
+        overrides={
+            "experimental_encoder_compute_dtype": "float16",
+            "experimental_encoder_state_dtype": state,
+        },
+    )
+    env.runner.profile_run(core_embeds=False)
+    env.runner.bind_pool(h.real_bindings(h.model_spec(env.model), capacity=8))
+    advance = api.advance_module()
+    real = advance.advance_chunk_bucket
+    captured = []
+
+    def bucket(core, env_rows, state_batch, **kwargs):
+        out = real(core, env_rows, state_batch, **{**kwargs, "capture": True})
+        captured.append((state_batch.channel[0].dtype, out.result.captures))
+        # The serving transaction takes no captures.
+        return replace(out, result=replace(out.result, captures=None))
+
+    monkeypatch.setattr(advance, "advance_chunk_bucket", bucket)
+    steps.token_step(env.runner, t.stream_unit(env, "c1"), handles={"c1": 1})
+    ((stored, captures),) = captured
+    assert stored == getattr(torch, state)
+    assert captures.encoder_raw.dtype == torch.float32
+    assert captures.encoder_conditioned.dtype == torch.float32

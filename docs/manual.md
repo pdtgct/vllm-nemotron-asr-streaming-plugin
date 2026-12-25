@@ -605,8 +605,9 @@ graphs ([Transaction graphs (opt-in)](#transaction-graphs-opt-in)) as the replac
 
 ### Encoder precision
 
-The encoder computes at FP16, and its attention and convolution state is stored at FP16. The rest of
-the model, all other stored state and `--dtype` stay at FP32. To compute the encoder and store its
+The encoder computes at FP16, and its attention and convolution state is stored at FP16. The FP16
+state is on `main` and will be in the release after v0.2.0rc3; v0.2.0rc3 stores that state at FP32.
+The rest of the model, all other stored state and `--dtype` stay at FP32. To compute the encoder and store its
 state at FP32, as v0.2.0rc2 does by default, add this to the serve command:
 
 ```bash

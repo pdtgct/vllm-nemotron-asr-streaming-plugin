@@ -2268,7 +2268,9 @@ def advance_chunk_bucket(
                 capture_geometry.out_width,
                 int(state.channel[0].shape[2]),
             ),
-            state.channel[0].dtype,
+            # The encoder returns its outputs at the activation dtype, whatever
+            # dtype stores its caches.
+            core.policy.dtype_for("activations"),
         )
         if capture_geometry is not None
         else None,

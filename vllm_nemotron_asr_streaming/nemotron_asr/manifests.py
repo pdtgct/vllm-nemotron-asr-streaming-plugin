@@ -191,6 +191,10 @@ def pre_encode_prefix_frames(right_context: int) -> int:
 #: state manifest).
 PRECISION_POLICY_ID = "fp32-bringup-v1"
 
+#: The state manifest's precision-policy identity where the encoder's attention
+#: and convolution state is stored at FP16 (:func:`encoder_state_dtype_name`).
+FP16_ENCODER_STATE_POLICY_ID = "fp16-encoder-state-v1"
+
 #: Session limits, the PORT-INT-002 inputs. A stream's position is its
 #: page's int64 input counter, never an envelope header value (Input-driven
 #: streams, Sequence rule; slot 5 of the header is reserved), so no header
@@ -273,6 +277,7 @@ def encoder_state_dtype_name(config: Any) -> str:
         )
     return "float16"
 
+
 _INIT_VOCABULARY = frozenset(
     {"zeros", "blank_label", "admitted_prompt", "admitted_geometry"}
 )
@@ -290,7 +295,8 @@ def author_state_manifest(config: Any) -> dict[str, Any]:
     """Author the state manifest (PORT-WGT-004).
 
     Schema (``"schema": "state-manifest-v1"``): ``{"schema": ...,
-    "precision_policy": PRECISION_POLICY_ID, "entries": [{"name",
+    "precision_policy": PRECISION_POLICY_ID or, with the encoder state at
+    float16, FP16_ENCODER_STATE_POLICY_ID, "entries": [{"name",
     "shape", "dtype", "init"}, ...], "total_page_bytes": int}``.
     ``entries`` enumerate the per-session resumable state exactly
     (PORT-STATE-001), in this order:
@@ -324,7 +330,8 @@ def author_state_manifest(config: Any) -> dict[str, Any]:
     ``init`` vocabulary: ``"zeros"`` | ``"blank_label"`` |
     ``"admitted_prompt"`` | ``"admitted_geometry"``.
     ``total_page_bytes`` is the exact sum over entries (the A8 pin:
-    6,307,720 for the published checkpoint's geometry).
+    6,307,720 for the published checkpoint's geometry, or 3,161,992 with the
+    encoder state at float16).
 
     Args:
         config: the checkpoint's ``NemotronASRConfig`` (or equivalent),
@@ -441,7 +448,9 @@ def author_state_manifest(config: Any) -> dict[str, Any]:
         )
     return {
         "schema": "state-manifest-v1",
-        "precision_policy": PRECISION_POLICY_ID,
+        "precision_policy": FP16_ENCODER_STATE_POLICY_ID
+        if encoder_state == "float16"
+        else PRECISION_POLICY_ID,
         "entries": entries,
         "total_page_bytes": sum(_entry_bytes(e) for e in entries),
     }
