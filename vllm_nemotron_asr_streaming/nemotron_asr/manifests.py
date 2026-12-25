@@ -250,12 +250,13 @@ _DTYPE_BYTES = {"float32": 4, "float16": 2, "int32": 4, "int64": 8}
 def encoder_state_dtype_name(config: Any) -> str:
     """The dtype name of the encoder's attention and convolution state.
 
-    ``experimental_encoder_state_dtype`` is an opt-in startup selector,
-    valid only with ``experimental_encoder_compute_dtype`` ``"float16"``.
-    Under that policy every value the encoder writes to its attention
-    and convolution state is an FP16 result widened to FP32, so FP16
-    storage holds the same values in half the bytes. Omitted, null or
-    ``"float32"`` keeps the published FP32 page.
+    ``experimental_encoder_state_dtype`` ``"float16"`` is valid only with
+    ``experimental_encoder_compute_dtype`` ``"float16"``: under that
+    policy every value the encoder writes to its attention and
+    convolution state is an FP16 result, so FP16 storage holds the same
+    values as FP32 storage in half the bytes. The model-configuration
+    hook writes the served value (REG-VAL-012). Omitted, null or
+    ``"float32"`` is the published FP32 page.
     """
     selection = getattr(config, "experimental_encoder_state_dtype", None)
     if selection is None or selection == "float32":

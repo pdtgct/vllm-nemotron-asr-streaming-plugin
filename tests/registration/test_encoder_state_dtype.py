@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The opt-in FP16 encoder state (``experimental_encoder_state_dtype``).
+"""The FP16 encoder state (``experimental_encoder_state_dtype``).
 
 Under the FP16 encoder policy every value the encoder writes to its
 attention and convolution state is an FP16 result widened to FP32, so FP16
 storage carries the same values in half the bytes. These tests pin the
-selector, the page it authors, and the encoder's bitwise equality between
-the two storages.
+selector as the model reads it, the page it authors, and the encoder's
+bitwise equality between the two storages. The served default, which the
+configuration hook writes, is in ``test_encoder_precision_default.py``.
 """
 
 from __future__ import annotations
@@ -47,12 +48,10 @@ def _config(compute=None, state=None) -> NemotronASRConfig:
     return config
 
 
-def test_selector_defaults_to_the_published_page():
+def test_an_unresolved_selector_keeps_the_published_page():
     for config in (_config(), _config("float16"), _config("float16", "float32")):
         assert encoder_state_dtype_name(config) == "float32"
-    assert author_state_manifest(_config("float16")) == author_state_manifest(
-        _config()
-    )
+    assert author_state_manifest(_config("float16")) == author_state_manifest(_config())
 
 
 def test_selector_requires_the_fp16_encoder():
@@ -84,6 +83,11 @@ def test_fp16_page_halves_only_the_encoder_state():
         + config.d_model * (config.conv_kernel - 1)
     )
     assert base["total_page_bytes"] - half["total_page_bytes"] == 2 * encoder_elements
+    # The published checkpoint's two page sizes, which the user manual states.
+    assert (half["total_page_bytes"], base["total_page_bytes"]) == (
+        3_161_992,
+        6_307_720,
+    )
     for a, b in zip(base["entries"], half["entries"], strict=True):
         assert a["name"] == b["name"] and a["shape"] == b["shape"]
         encoder_state = a["name"].endswith((".window.channel", ".conv.time"))
@@ -99,7 +103,11 @@ def test_fp16_storage_is_bitwise_equal_to_fp32_storage():
     torch.manual_seed(0)
     encoder = (
         FastConformerEncoder(
-            feat_in=128, d_model=64, d_ff=128, n_layers=2, n_heads=4,
+            feat_in=128,
+            d_model=64,
+            d_ff=128,
+            n_layers=2,
+            n_heads=4,
             subsampling_channels=16,
         )
         .eval()
@@ -109,8 +117,13 @@ def test_fp16_storage_is_bitwise_equal_to_fp32_storage():
 
     def caches(dtype):
         return StreamingCaches(
-            n_layers=2, batch=batch, d_model=64, left_context=56, conv_kernel=9,
-            device=torch.device("cpu"), dtype=dtype,
+            n_layers=2,
+            batch=batch,
+            d_model=64,
+            left_context=56,
+            conv_kernel=9,
+            device=torch.device("cpu"),
+            dtype=dtype,
         )
 
     wide, narrow = caches(torch.float32), caches(torch.float16)

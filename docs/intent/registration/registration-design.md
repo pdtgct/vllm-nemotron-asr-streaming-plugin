@@ -1537,8 +1537,9 @@ caches (`encoder.layers.*`), `frontend.raw_tail`, `frontend.mel_tail`, the label
 `decode.layers.0.replay.queue`, a seven-field `int32` book, `int32` padding when it is not empty,
 eight `int64` frontend counters, the predictor's `h` and `c` (`predictor.layers.0.lstm_state.*`)
 and the three-field `int64` endpoint book `endpoint.book.{hist, seen, has_label}`, schema v3
-(Endpoint policy), 24 bytes that start 8-byte aligned and end the page (the published checkpoint's
-page is 6,307,720 bytes):
+(Endpoint policy), 24 bytes that start 8-byte aligned and end the page. The published checkpoint's page is
+3,161,992 bytes with the encoder layer caches at FP16, the served default, and 6,307,720 bytes
+with them at FP32 (Implementation notes, Precision):
 - **Book.** `decode.layers.0.replay.book.{queue_head, queue_length, last_label, prompt, geometry,
   pending_echo, expected_label}` at book indices 0 to 6: `last_label` is predictor state,
   initialized to the blank label; `prompt` is the admitted prompt row and `geometry` the admitted
@@ -1822,12 +1823,17 @@ adding it here and to the import-time check.
   rule of runner configurations (Runner configurations), which the configuration hook, the model
   state's construction and model construction call; no other module judges a runner mode.
 - **Precision.** The supported deployment runs at float32 (`--dtype float32`); the model's
-  precision check at load refuses any other dtype. Within it the encoder computes at FP16 by default;
-  the frontend, the predictor, the joint and all persistent state stay at FP32.
-  `experimental_encoder_compute_dtype` set to `float32` turns it off. The configuration hook writes the
-  resolved value into the served configuration (REG-VAL-012), as it does for the server's geometry,
-  so the precision policy and every process read the same value, and code that builds a model
-  without the hook keeps the FP32 reference. Batch-invariant mode keeps FP32 by default: this
+  precision check at load refuses any other dtype. Within it the encoder computes at FP16 by default,
+  and its attention and convolution state is stored at FP16; the frontend, the predictor, the joint
+  and all other persistent state stay at FP32. `experimental_encoder_compute_dtype` set to `float32`
+  returns both to FP32, and `experimental_encoder_state_dtype` set to `float32` returns the stored
+  state alone. Every value the FP16 encoder writes to that state is an FP16 result, so FP16 storage
+  holds the same values as FP32 storage, in half the bytes and without a cast of the whole cache in
+  each layer. An FP32 encoder's state would lose precision at FP16, so that pair is refused
+  (REG-VAL-013). The configuration hook writes the
+  resolved values into the served configuration (REG-VAL-012), as it does for the server's geometry,
+  so the precision policy, core's page size and every process read the same values, and code that
+  builds a model without the hook keeps the FP32 reference. Batch-invariant mode keeps FP32 by default: this
   plugin's records of that mode are at FP32.
 
 ## Decisions & Alternatives

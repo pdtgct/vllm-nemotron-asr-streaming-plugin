@@ -31,7 +31,7 @@ else:
 
 _MAX_BLOCK_SIZE: Final = 1024
 # The kernel copies elements without arithmetic, so it is dtype-generic; float16
-# carries the opt-in FP16 encoder state (experimental_encoder_state_dtype).
+# carries the FP16 encoder state (experimental_encoder_state_dtype).
 _CUDA_DTYPES: Final = frozenset((torch.float32, torch.float16, torch.int32, torch.int64))
 #: Compute capabilities the CUDA masked scatter is qualified on — the
 #: complete SM8x (Ampere/Ada) set plus Turing SM75, each validated by a

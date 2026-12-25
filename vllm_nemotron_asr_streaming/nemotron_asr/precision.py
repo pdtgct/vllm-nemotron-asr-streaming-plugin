@@ -146,7 +146,8 @@ FP32_BRINGUP: Final = PrecisionPolicy({"*": "fp32"})
 FP16_ENCODER_EXPERIMENT: Final = PrecisionPolicy(
     {"*": "fp32", "encoder_compute": "fp16"}
 )
-"""The served default (REG-VAL-012); frontend, decoder and state stay FP32."""
+"""The FP16 encoder with every state stored at FP32; served where
+``experimental_encoder_state_dtype`` is ``"float32"`` (REG-VAL-012)."""
 
 FP16_ENCODER_STATE_EXPERIMENT: Final = PrecisionPolicy(
     {
@@ -157,7 +158,7 @@ FP16_ENCODER_STATE_EXPERIMENT: Final = PrecisionPolicy(
     },
     allow_sub_fp32_recurrent=True,
 )
-"""Unqualified experiment: the FP16 encoder with its attention and
+"""The served default (REG-VAL-012): the FP16 encoder with its attention and
 convolution state stored at FP16. Under ``FP16_ENCODER_EXPERIMENT`` every
 value written to that state is an FP16 result widened to FP32, so this
 policy stores the same values in half the bytes; the frontend, decoder

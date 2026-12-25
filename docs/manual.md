@@ -598,20 +598,32 @@ graphs ([Transaction graphs (opt-in)](#transaction-graphs-opt-in)) as the replac
 
 ### Encoder precision
 
-The encoder computes at FP16. The rest of the model, all stored state and `--dtype` stay at FP32.
-To compute the encoder at FP32, as v0.2.0rc2 does by default, add this to the serve command:
+The encoder computes at FP16, and its attention and convolution state is stored at FP16. The rest of
+the model, all other stored state and `--dtype` stay at FP32. To compute the encoder and store its
+state at FP32, as v0.2.0rc2 does by default, add this to the serve command:
 
 ```bash
 --hf-overrides '{"experimental_encoder_compute_dtype": "float32"}'
 ```
 
-A server takes one `--hf-overrides` object, so merge the key with any others. A `null`
-value selects the default, and values other than `"float16"` and `"float32"` are refused. The server
-logs the setting at startup, on a line that begins `Encoder precision for`.
+To keep the FP16 encoder and store its state at FP32, as v0.2.0rc3 does by default, set the state's
+precision alone:
 
+```bash
+--hf-overrides '{"experimental_encoder_state_dtype": "float32"}'
+```
+
+A server takes one `--hf-overrides` object, so merge the keys with any others. A `null`
+value selects the default, and values other than `"float16"` and `"float32"` are refused, as is FP16
+state with an FP32 encoder. The server logs both settings at startup, on a line that begins
+`Encoder precision for`.
+
+- FP16 state holds the same values as FP32 state, because every value the FP16 encoder writes to it is
+  an FP16 result. A state page takes 3,161,992 bytes instead of 6,307,720, so the same KV cache
+  budget holds about twice as many streams' state.
 - The FP16 encoder's outputs are not bit-identical to the FP32 encoder's, so a transcript can differ.
-- With `VLLM_BATCH_INVARIANT=1` the default is FP32, where the plugin's batch-invariance records were
-  made.
+- With `VLLM_BATCH_INVARIANT=1` the default is FP32 for both, where the plugin's batch-invariance
+  records were made.
 - The results in the [evidence document](evidence.md) for v0.2.0rc2 and earlier are at FP32, and no
   acceptance tier covers the FP16 encoder yet.
 
@@ -1201,7 +1213,8 @@ failed start names every problem. The message begins with one of these prefixes:
 | `encoder_capture_sizes ... is not supported for this model` | an unknown value | set `encoder_capture_sizes` `"vllm"` or `"exact"` |
 | `chunk_bucket_graph_populations is not supported for this model` | the retired key with a non-empty value | remove it; transaction graphs (`transaction_graph_populations`) replace CHUNK-bucket graphs |
 | `experimental_decode_gate ... is not supported for this model` (or `experimental_decode_compile`) | the value is not a boolean, for example `"false"` in quotes | set the option to `true` or `false` |
-| `experimental_encoder_compute_dtype ... is not supported for this model` | a value other than `"float16"` or `"float32"` | set one of the two, or remove the key |
+| `experimental_encoder_compute_dtype ... is not supported for this model` (or `experimental_encoder_state_dtype`) | a value other than `"float16"` or `"float32"` | set one of the two, or remove the key |
+| `experimental_encoder_state_dtype 'float16' needs the FP16 encoder` | FP16 state with an encoder that computes at FP32, set or by `VLLM_BATCH_INVARIANT=1` | remove the key, or set `experimental_encoder_compute_dtype` to `"float16"` |
 | `experimental_decode_compile and experimental_decode_gate cannot both be set` | both are on | remove one of them |
 | `encoder_population_bucketing is not supported for this model` | the retired key | remove it; `encoder_capture_sizes` selects the sizes |
 | `prefix caching must be False` | set explicitly on | remove the setting |
