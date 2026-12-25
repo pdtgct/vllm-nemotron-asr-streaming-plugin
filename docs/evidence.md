@@ -54,6 +54,7 @@ the record states; the README's current serve command sets neither flag.
 - [Labels against NeMo's cache-aware inference pipeline](#labels-against-nemos-cache-aware-inference-pipeline)
 - [Acceptance tiers on v0.2.0rc2 and the release core](#acceptance-tiers-on-v020rc2-and-the-release-core)
 - [v0.2.0rc3 on an A40](#v020rc3-on-an-a40)
+- [Parakeet Unified offline numerics against NeMo](#parakeet-unified-offline-numerics-against-nemo)
 - [Owed](#owed)
 - [Historical entries](#historical-entries)
 - [Future roadmap](#future-roadmap)
@@ -1449,6 +1450,22 @@ API servers and the opt-in decode gate. Final latency is client-observed on core
 Evidence: `pdtgct/nemotron-omni-port` `main`, `experiments/2026-12-24-g160-factor-a40/`,
 `experiments/2026-12-23-g160-matched-a40/` (the matched round), `experiments/2026-12-24-plugin-rc3-release-a40/`,
 `experiments/2026-12-24-plugin-rc3-retest-a40/` and `experiments/2026-12-24-plugin-rc3-precision-a40/`.
+
+## Parakeet Unified offline numerics against NeMo
+
+This is development evidence for the Parakeet Unified port, not an acceptance claim: the model is
+not registered with vLLM, and no tier applies yet.
+
+- Build: plugin branch `parakeet-unified-offline`. Reference: NeMo `fa60262c18`, checkpoint
+  `nvidia/parakeet-unified-en-0.6b` revision `fe53cd88` (SHA-256 `ec23ed91…1da35b`), CPU, fp32,
+  batch 1, `greedy_batch` with `loop_labels` and `max_symbols` 10, set explicitly.
+- Clips: 22 LibriSpeech test-clean utterances (20 up to 20 s, 2 above), digests in the manifest.
+- Command: `tests/parakeet_unified` with `PARAKEET_UNIFIED_CKPT`, `_CLIPS` and `_REF` set;
+  references from `tests/parakeet_unified/make_nemo_reference.py`.
+- Result: 71 passed. Normalized features are bit-equal on every clip. Encoder valid frames differ
+  by at most 4.35e-6 (max abs) and 6.93e-7 (relative L2). Token ids are identical on all 22 clips.
+- Not covered: buffered streaming calls, carried decoder state against NeMo's, batches above 1,
+  GPU and compiled execution.
 
 ## Owed
 
