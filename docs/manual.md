@@ -626,9 +626,11 @@ value selects the default, and values other than `"float16"` and `"float32"` are
 state with an FP32 encoder. The server logs both settings at startup, on a line that begins
 `Encoder precision for`.
 
-- FP16 state holds the same values as FP32 state, because every value the FP16 encoder writes to it is
-  an FP16 result. A state page takes 3,161,992 bytes instead of 6,307,720, so the same KV cache
-  budget holds about twice as many streams' state.
+- The FP16 encoder converts this state to FP16 whenever it reads it. FP16 state is rounded once, when
+  it is written; the compiled encoder can write unrounded values to FP32 state, which are rounded
+  when a later chunk reads them.
+- A state page takes 3,161,992 bytes instead of 6,307,720, so the same KV cache budget holds about
+  twice as many streams' state.
 - The FP16 encoder's outputs are not bit-identical to the FP32 encoder's, so a transcript can differ.
 - With `VLLM_BATCH_INVARIANT=1` the default is FP32 for both, where the plugin's batch-invariance
   records were made.

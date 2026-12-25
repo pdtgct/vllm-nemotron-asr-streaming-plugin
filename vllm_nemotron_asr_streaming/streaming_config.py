@@ -71,8 +71,8 @@ def _resolve_encoder_precision(hf_config: Any) -> list[str]:
     An absent or null compute dtype becomes ``float16``, or ``float32`` in
     vLLM's batch-invariant mode, whose results on this plugin are recorded at
     FP32 only. An absent or null state dtype follows the compute dtype: an FP16
-    encoder writes only FP16 results to that state, so FP16 storage loses
-    nothing, and FP16 storage of an FP32 encoder's state is refused. Every
+    encoder reads that state at FP16 whatever stores it, while an FP32
+    encoder's state would lose precision at FP16, so that pair is refused. Every
     later reader, in every process, sees the resolved values. A configuration
     that never passes this hook keeps the FP32 reference.
     """

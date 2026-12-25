@@ -159,9 +159,9 @@ FP16_ENCODER_STATE_EXPERIMENT: Final = PrecisionPolicy(
     allow_sub_fp32_recurrent=True,
 )
 """The served default (REG-VAL-012): the FP16 encoder with its attention and
-convolution state stored at FP16. Under ``FP16_ENCODER_EXPERIMENT`` every
-value written to that state is an FP16 result widened to FP32, so this
-policy stores the same values in half the bytes; the frontend, decoder
+convolution state stored at FP16. Under ``FP16_ENCODER_EXPERIMENT``
+the encoder converts that state to FP16 whenever it reads it; this policy
+rounds it once, as it is written, in half the bytes. The frontend, decoder
 and predictor state stay FP32."""
 
 

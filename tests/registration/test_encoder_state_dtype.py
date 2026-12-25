@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """The FP16 encoder state (``experimental_encoder_state_dtype``).
 
-Under the FP16 encoder policy every value the encoder writes to its
-attention and convolution state is an FP16 result widened to FP32, so FP16
-storage carries the same values in half the bytes. These tests pin the
-selector as the model reads it, the page it authors, and the encoder's
-bitwise equality between the two storages. The served default, which the
-configuration hook writes, is in ``test_encoder_precision_default.py``.
+Every value the eager FP16 encoder writes to its attention and convolution
+state is an FP16 result, so its FP16 storage carries the same values in half
+the bytes. These tests pin the selector as the model reads it, the page it
+authors, and the eager encoder's bitwise equality between the two storages.
+The compiled encoder's comparison needs CUDA and is in
+``test_encoder_padding_gpu.py``; the served default, which the configuration
+hook writes, is in ``test_encoder_precision_default.py``.
 """
 
 from __future__ import annotations

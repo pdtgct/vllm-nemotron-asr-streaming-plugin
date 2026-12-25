@@ -1822,9 +1822,10 @@ adding it here and to the import-time check.
   and its attention and convolution state is stored at FP16; the frontend, the predictor, the joint
   and all other persistent state stay at FP32. `experimental_encoder_compute_dtype` set to `float32`
   returns both to FP32, and `experimental_encoder_state_dtype` set to `float32` returns the stored
-  state alone. Every value the FP16 encoder writes to that state is an FP16 result, so FP16 storage
-  holds the same values as FP32 storage, in half the bytes and without a cast of the whole cache in
-  each layer. An FP32 encoder's state would lose precision at FP16, so that pair is refused
+  state alone. The FP16 encoder reads that state at FP16 whatever stores it. FP16 storage therefore
+  moves a rounding from the read to the write: the compiled encoder's fusion can write unrounded values
+  to FP32 storage, and the eager encoder writes only FP16 results. It takes half the bytes and saves a
+  cast of the whole cache in each layer. An FP32 encoder's state would lose precision at FP16, so that pair is refused
   (REG-VAL-013). The configuration hook writes the
   resolved values into the served configuration (REG-VAL-012), as it does for the server's geometry,
   so the precision policy, core's page size and every process read the same values, and code that

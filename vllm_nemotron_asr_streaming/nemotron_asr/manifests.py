@@ -256,9 +256,9 @@ def encoder_state_dtype_name(config: Any) -> str:
 
     ``experimental_encoder_state_dtype`` ``"float16"`` is valid only with
     ``experimental_encoder_compute_dtype`` ``"float16"``: under that
-    policy every value the encoder writes to its attention and
-    convolution state is an FP16 result, so FP16 storage holds the same
-    values as FP32 storage in half the bytes. The model-configuration
+    policy the encoder converts its attention and convolution state to
+    FP16 whenever it reads it. FP16 storage rounds a value when it is
+    written instead, and takes half the bytes. The model-configuration
     hook writes the served value (REG-VAL-012). Omitted, null or
     ``"float32"`` is the published FP32 page.
     """
