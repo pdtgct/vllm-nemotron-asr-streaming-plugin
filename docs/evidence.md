@@ -56,6 +56,7 @@ the record states; the README's current serve command sets neither flag.
 - [v0.2.0rc3 on an A40](#v020rc3-on-an-a40)
 - [FP16 encoder state on an A40](#fp16-encoder-state-on-an-a40)
 - [Parakeet Unified offline numerics against NeMo](#parakeet-unified-offline-numerics-against-nemo)
+- [Parakeet Unified buffered streaming against NeMo](#parakeet-unified-buffered-streaming-against-nemo)
 - [Owed](#owed)
 - [Historical entries](#historical-entries)
 - [Future roadmap](#future-roadmap)
@@ -1490,6 +1491,36 @@ not registered with vLLM, and no tier applies yet.
   by at most 4.35e-6 (max abs) and 6.93e-7 (relative L2). Token ids are identical on all 22 clips.
 - Not covered: buffered streaming calls, carried decoder state against NeMo's, batches above 1,
   GPU and compiled execution.
+
+## Parakeet Unified buffered streaming against NeMo
+
+Development evidence for the buffered streaming call, not an acceptance claim: the model is not
+registered with vLLM yet.
+
+- Build: plugin branch `parakeet-unified-buffered`. Reference: NeMo `fa60262c18`, its buffered
+  RNN-T streaming loop at batch 1 with the attention context set to `[L, C, R]`, on the checkpoint
+  and decoding settings of the offline entry, CPU, fp32, a fresh model per geometry.
+- Clips: the 22 offline clips, and 6 edge clips: 1.0 s and 0.3 s (shorter than `C + R`), a length
+  that is not a multiple of 1,280 samples, a file that ends on a call boundary, 10 s of silence, and
+  clipped full-scale audio.
+- Geometries `(L, C, R)` in encoder frames: `(70, 7, 7)`, `(70, 1, 7)`, `(70, 2, 7)`, `(70, 13, 7)`,
+  `(70, 13, 13)` and `(70, 2, 2)`.
+- Command: `tests/parakeet_unified` with `PARAKEET_UNIFIED_BUFFERED` naming both clip sets and their
+  references from `tests/parakeet_unified/make_nemo_buffered_reference.py`.
+- Result: 266 passed (45 min on CPU), 168 of them buffered clip and geometry cases. Token ids are identical in all
+  168 cases, and so are each call's samples, encoder length, trimmed and decoded frames and labels.
+  The post-label decoder state and joint projection rebuilt from the page differ from NeMo's carried
+  state by at most 2.86e-6. A live stream that ends on a call boundary drains its right context in
+  one empty final call, and its tokens equal NeMo's file framing on that clip. The page is 501,824
+  bytes, sized for `(70, 13, 13)`, including the stream's stamped geometry.
+- `R = 0` is refused. In NeMo's trace at `(70, 2, 0)` on all 28 clips, the scalar counter keeps the
+  newest chunk as right context on every non-final call (1,379 calls), while the per-row counter
+  moves it into the chunk. The trim follows the scalar count and the decode length the per-row count:
+  the first chunk is decoded twice, and each later non-final call decodes the chunk before the
+  newest. The final call starts at the lagging scalar trim and runs for the per-row length: it
+  overlaps the previous decode by one frame (16 clips), two frames (1 clip) or none (11 clips), and
+  in all 28 clips the last two encoder frames are never decoded.
+- Not covered: batches above 1, serving through vLLM, GPU and compiled execution.
 
 ## Owed
 
