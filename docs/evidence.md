@@ -1507,14 +1507,18 @@ registered with vLLM yet.
   `(70, 13, 13)` and `(70, 2, 2)`.
 - Command: `tests/parakeet_unified` with `PARAKEET_UNIFIED_BUFFERED` naming both clip sets and their
   references from `tests/parakeet_unified/make_nemo_buffered_reference.py`.
-- Result: 256 passed, 168 of them buffered clip and geometry cases. Token ids are identical in all
+- Result: 266 passed (45 min on CPU), 168 of them buffered clip and geometry cases. Token ids are identical in all
   168 cases, and so are each call's samples, encoder length, trimmed and decoded frames and labels.
   The post-label decoder state and joint projection rebuilt from the page differ from NeMo's carried
   state by at most 2.86e-6. A live stream that ends on a call boundary drains its right context in
-  one empty final call, and its tokens equal NeMo's file framing on that clip. The page is 501,800
-  bytes, sized for `(70, 13, 13)`.
-- `R = 0` is refused. NeMo's trace at `(70, 2, 0)` shows its scalar counter keeping the newest chunk
-  as right context while its per-row counter moves it into the chunk, on every call of all 28 clips.
+  one empty final call, and its tokens equal NeMo's file framing on that clip. The page is 501,824
+  bytes, sized for `(70, 13, 13)`, including the stream's stamped geometry.
+- `R = 0` is refused. In NeMo's trace at `(70, 2, 0)` on all 28 clips, the scalar counter keeps the
+  newest chunk as right context on every non-final call (1,379 calls), while the per-row counter
+  moves it into the chunk. The trim follows the scalar count and the decode length the per-row count:
+  the first chunk is decoded twice, each later non-final call decodes the chunk before the newest,
+  and the final call decodes one or two frames of the previous chunk again (18 and 10 clips) and
+  never the last ones.
 - Not covered: batches above 1, serving through vLLM, GPU and compiled execution.
 
 ## Owed

@@ -127,8 +127,8 @@ def _blank(value: int):
 
 def build_state_layout(cfg: ParakeetUnifiedConfig) -> StateLayout:
     """The page: audio window, decoder state before the last label, the last
-    label (blank at the start) and the counters, sized for the largest
-    admitted geometry, fp32 state."""
+    label (blank at the start), the counters and the stream's geometry, sized
+    for the largest admitted geometry, fp32 state."""
     window = largest_geometry(cfg).window_samples
     hidden = (cfg.pred_layers, cfg.pred_hidden)
     entries = (
@@ -137,6 +137,8 @@ def build_state_layout(cfg: ParakeetUnifiedConfig) -> StateLayout:
         ("pred_c", hidden, torch.float32, _zeros, True),
         ("last_label", (1,), torch.int64, _blank(cfg.blank_id), cfg.blank_id == 0),
         ("counters", (4,), torch.int64, _zeros, True),
+        # (L, C, R) stamped by the first call; zero until then.
+        ("geometry", (3,), torch.int64, _zeros, True),
     )
     descriptors, offset = [], 0
     for name, shape, dtype, init, zero in entries:
@@ -194,19 +196,25 @@ def buffered_call(
     """Advance one stream by one call, reading and writing its page views.
 
     ``samples`` is the call's new audio: ``C + R`` frames' worth on the first
-    call, ``C`` frames' worth on later non-final calls, and anything up to
-    ``C + R`` frames' worth on the final call, including none (a live end of
-    stream that drains the retained right context).
+    call, ``C`` frames' worth on later non-final calls, and at most that on a
+    final call: up to ``C + R`` frames' worth if it is the first call, up to
+    ``C`` after it, including none (a live end of stream that drains the
+    retained right context). ``geometry`` must be admitted for the model and
+    stays the stream's geometry: the first call stamps it on the page and later
+    calls must name the same one. Every refusal leaves the page unchanged.
     """
+    admit_geometry(model.cfg, geometry)
     counters = page["counters"]
     if int(counters[FLAGS]) & FLAG_ENDED:
         raise ValueError("the stream has ended")
+    stamped = tuple(int(v) for v in page["geometry"])
+    started = int(counters[RING_SAMPLES]) > 0
+    if started and stamped != geometry.as_context():
+        raise ValueError(f"the stream's geometry is {stamped}, not {geometry}")
     n_new = int(samples.numel())
-    if n_new > geometry.first_call_samples:
-        raise ValueError(
-            f"{n_new} samples exceed chunk plus right context "
-            f"({geometry.first_call_samples})"
-        )
+    limit = geometry.chunk_samples if started else geometry.first_call_samples
+    if n_new > limit:
+        raise ValueError(f"{n_new} samples exceed this call's limit of {limit}")
     ring_samples = int(counters[RING_SAMPLES])
     left = int(counters[LEFT_SAMPLES])
     # After a non-final call the window ends with exactly R frames of right
@@ -234,6 +242,8 @@ def buffered_call(
     kept = torch.cat((window[extra:ring_samples], samples.to(window.dtype)))
     ring_samples = kept.numel()
     window[:ring_samples] = kept
+    window[ring_samples:] = 0  # nothing stale past the valid samples
+    page["geometry"].copy_(torch.tensor(geometry.as_context()))
     if ring_samples == 0:  # a stream that ended before any audio
         counters[FLAGS] |= FLAG_ENDED
         return CallRecord(n_new, final, (0, 0, 0), 0, 0, 0, [])

@@ -135,6 +135,10 @@ def test_buffered_parity(model, clips, ref, geometry, clip) -> None:
             want["n_decode"],
         )
         assert got.labels == want["labels"]
+        # Window counters and length, sample-accurate (for R > 0 NeMo's scalar
+        # and per-row counters agree).
+        assert got.context == tuple(want["scalar_ctx"]) == tuple(want["row_ctx"])
+        assert int(views["counters"][B.RING_SAMPLES]) == want["ring"]
         ids += got.labels
 
         # OR-5: rebuild NeMo's post-label state from the page.
@@ -144,22 +148,17 @@ def test_buffered_parity(model, clips, ref, geometry, clip) -> None:
             last, (views["pred_h"].unsqueeze(1), views["pred_c"].unsqueeze(1))
         )
         # NeMo carries the predictor output already projected into the joint.
-        projection = model.joint.pred(pred_out)
+        projection = model.joint.pred(pred_out).reshape(state["pred_out"].shape)
         assert int(last[0]) == state["label"]
         assert int(views["counters"][B.DECODED_FRAMES]) == state["decoded"]
-        for mine, theirs in ((h, state["h"]), (c, state["c"])):
-            assert mine.shape == theirs.shape
-        assert projection.numel() == state["pred_out"].numel()
-        diff = max(
-            (h - state["h"]).abs().max().item(),
-            (c - state["c"]).abs().max().item(),
-            (projection.reshape(-1) - state["pred_out"].reshape(-1)).abs().max().item(),
-        )
-        worst = max(worst, diff)
+        pairs = ((h, state["h"]), (c, state["c"]), (projection, state["pred_out"]))
+        for mine, theirs in pairs:
+            assert torch.isfinite(mine).all()
+            torch.testing.assert_close(mine, theirs, rtol=0, atol=STATE_MAX_ABS)
+            worst = max(worst, (mine - theirs).abs().max().item())
     print(
         f"BUFFERED {geometry} {clip['id']} calls={len(frames)} state_maxabs={worst:.2e}"
     )
-    assert worst <= STATE_MAX_ABS
     assert ids == expected["ids"]
 
 
@@ -177,9 +176,11 @@ def _exact_boundary_cases() -> list[tuple[Path, Path, dict]]:
 def test_live_end_on_an_exact_boundary(model, clips, ref, clip) -> None:
     """OR-7b on the checkpoint at (70, 7, 7): a live stream that ends on a call
     boundary sends every full chunk non-final, then an empty final call. That
-    call decodes exactly R frames, equal to a continuation decoded separately
-    from the stored window and decoder state, and here the live tokens equal
-    NeMo's file framing, which decodes the right context in the last full call."""
+    call decodes exactly R frames, the same labels as decoding the stored
+    window's last R frames from the stored decoder state, and the live tokens
+    equal NeMo's file framing, which decodes the right context in the last full
+    call. For R > 0 the two cannot differ: both decode the same window's
+    encoder output, split at a frame boundary."""
     from vllm_nemotron_asr_streaming.nemotron_asr.rnnt import DecodeState
     from vllm_nemotron_asr_streaming.parakeet_unified import buffered as B
 
