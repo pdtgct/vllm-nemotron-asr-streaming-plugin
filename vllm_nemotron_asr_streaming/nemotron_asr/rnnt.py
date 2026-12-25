@@ -141,8 +141,12 @@ def greedy_decode_chunk(
     state: DecodeState,
     *,
     max_symbols: int = MAX_SYMBOLS_PER_STEP,
+    frames: list[int] | None = None,
 ) -> tuple[list[int], DecodeState]:
     """Greedy label-looping decode over one chunk's encoder frames.
+
+    With ``frames``, the index of the frame that emitted each label is
+    appended to it, in label order.
 
     Reference (single-stream) semantics of NeMo's batched computer:
     per frame, emit up to ``max_symbols`` non-blank labels — each
@@ -174,6 +178,8 @@ def greedy_decode_chunk(
             if label == predictor.blank_id:
                 break
             emitted.append(label)
+            if frames is not None:
+                frames.append(t)
             last_label = torch.tensor(
                 [label], dtype=torch.long, device=enc_frames.device
             )

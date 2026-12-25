@@ -23,7 +23,7 @@ from typing import Any
 from vllm.transformers_utils.config_parser_base import ConfigParserBase
 from vllm.transformers_utils.repo_utils import get_hf_file_to_dict
 
-from .identity import ARCHITECTURE
+from .identity import ARCHITECTURE, PARAKEET_ARCHITECTURE
 from .lookahead import IMPLEMENTED_RIGHT_CONTEXTS
 from .nemotron_asr.configuration_nemotron_asr import NemotronASRConfig
 
@@ -303,6 +303,15 @@ class NemotronAsrStreamingConfigParser(ConfigParserBase):
             raise OSError(f"config.json not found for {model!r}")
         processor = _load_json("processor_config.json", model, revision)
 
+        if config.get("architectures") == [PARAKEET_ARCHITECTURE]:
+            # Parakeet Unified: its converter wrote the serving configuration;
+            # verify_and_update_model_config validates it after overrides.
+            from vllm_nemotron_asr_streaming.parakeet_unified.serving_config import (
+                ParakeetUnifiedServingConfig,
+            )
+
+            parakeet = copy.deepcopy(config)
+            return parakeet, ParakeetUnifiedServingConfig(**copy.deepcopy(parakeet))
         if "encoder_config" in config:
             translated = translate_card(config, processor or {})
         elif config.get("architectures") == [ARCHITECTURE]:

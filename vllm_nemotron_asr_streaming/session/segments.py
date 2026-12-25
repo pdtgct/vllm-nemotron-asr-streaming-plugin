@@ -131,6 +131,11 @@ class UnitFrames:
     #: ``None`` for an unpadded unit.
     padded_b: int | None = None
     final_tail: bool = False
+    #: The unit's labels count from the frames earlier units decoded, not
+    #: from the samples they carried: the stream frame of a label is the sum
+    #: of the earlier units' ``n_u`` plus its frame. For a model whose call
+    #: decodes frames that lag the samples it received.
+    decoded_origin: bool = False
 
 
 class _Segment:
@@ -226,6 +231,8 @@ class Segmenter:
         #: for a regular unpadded unit, ``m`` for a padded one, never its
         #: padding); never reset.
         self.processed_samples = 0
+        #: The frames earlier units decoded, for units with ``decoded_origin``.
+        self.decoded_frames = 0
         self._segment = _Segment()
         #: The stream has returned a closed report with non-empty text.
         self._spoken = False
@@ -255,7 +262,10 @@ class Segmenter:
         ids = [int(t) for t in token_ids]
         rows = self._rows(ids, token_values)
         vocab = self._vocab
-        base = self.processed_samples // self.frame_samples
+        if unit.decoded_origin:
+            base = self.decoded_frames
+        else:
+            base = self.processed_samples // self.frame_samples
         boundary = False
         for position, token in enumerate(ids):
             kind = vocab.kind(token)
@@ -288,6 +298,7 @@ class Segmenter:
         # A regular unpadded unit carries ``n_u · s`` samples; a padded unit
         # its ``m`` real samples; the final tail its valid samples.
         self.processed_samples += unit.real_samples
+        self.decoded_frames += unit.n_u
         if boundary and unit.padded_b is None and not unit.final_tail:
             if not self._empty():
                 return [self._close("model")]

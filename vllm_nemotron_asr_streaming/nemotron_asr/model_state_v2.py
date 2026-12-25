@@ -213,6 +213,7 @@ class StateBatch:
         bindings: tuple[RowBinding, ...],
         layout: StateLayout,
         n_layers: int,
+        project: Any = None,
     ):
         # The bound views; the state layer raises when core bound none.
         views = layer.component_pools
@@ -227,7 +228,12 @@ class StateBatch:
                 f"state slots {outside} are outside the bound pool of "
                 f"{num_blocks} blocks"
             )
-        self.pools = project_nemotron_state_pools(views, layout, n_layers=n_layers)
+        # ``project`` is the model state's ``project_state_pools`` hook; the
+        # cache-aware projection otherwise.
+        if project is None:
+            self.pools = project_nemotron_state_pools(views, layout, n_layers=n_layers)
+        else:
+            self.pools = project(views)
 
     def initialize_fresh_pages(self, staging: Any = None) -> None:
         """Initialize the pages of the step's fresh rows, as a newly taken
@@ -444,13 +450,41 @@ class NemotronASRModelState(ModelState):
             _mode_name(resolved),
         )
 
+    # -- architecture hooks ---------------------------------------------------
+    # Each default is the cache-aware model's behaviour; another architecture
+    # served through this model state overrides them.
+
+    def envelope_geometry_count(self) -> int:
+        """The geometry indices an envelope header may carry."""
+        return len(CADENCES)
+
+    def envelope_fault(
+        self, header: tuple[float, ...], item_width: int, is_first: bool
+    ) -> str | None:
+        """An architecture's own envelope rule beyond
+        ``check_envelope_header``, given the item's width before padding and
+        whether the row is the stream's first input; ``None`` when it holds."""
+        del header, item_width, is_first
+        return None
+
+    def project_state_pools(self, views: Any) -> Any:
+        """The step's typed pools from the state layer's bound views;
+        ``None`` keeps the cache-aware projection."""
+        del views
+        return None
+
+    def retire_stream(self, req_id: str) -> None:
+        """Drop the model's own record of a retired stream."""
+        del req_id
+        self.model._registry.prune(tuple(self._requests))
+
     # -- request lifetime (worker side) --------------------------------------
 
     def _retire(self, req_id: str) -> None:
         """Drop everything kept for ``req_id``: its record and its registry
         entry."""
         self._requests.pop(req_id, None)
-        self.model._registry.prune(tuple(self._requests))
+        self.retire_stream(req_id)
 
     # @spec REG-STATE-002, REG-STATE-007, REG-STATE-011, REG-STATE-015
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
@@ -679,7 +713,7 @@ class NemotronASRModelState(ModelState):
                     label_confidence(record.metadata)
                 if placeholder is None:
                     continue
-                header = resolve_row_envelope_header(
+                header, item_width = resolve_row_envelope_header(
                     # The host treats every unit row as a carrier row; the
                     # device checks the token.
                     scheduled_token_id=int(placeholder),
@@ -690,14 +724,18 @@ class NemotronASRModelState(ModelState):
                         req_id, ()
                     ),
                     carrier_width=carrier_width,
+                    with_width=True,
                 )
                 if header is not None:
                     check_envelope_header(
                         header,
                         req_id,
                         num_prompts=int(config.num_prompts),
-                        num_geometries=len(CADENCES),
+                        num_geometries=self.envelope_geometry_count(),
                     )
+                    fault = self.envelope_fault(header, item_width, start == 0)
+                    if fault is not None:
+                        raise RequestRowFault(f"envelope for {req_id!r}: {fault}")
                     headers[req_id] = header
             except RequestRowFault:
                 failed.add(req_id)
@@ -809,11 +847,17 @@ class NemotronASRModelState(ModelState):
                 for index, req_id in enumerate(req_ids)
             )
             # Refuses a slot outside the bound pages before any page is read.
+            project = None
+            if type(self).project_state_pools is not (
+                NemotronASRModelState.project_state_pools
+            ):
+                project = self.project_state_pools
             batch = StateBatch(
                 layer,
                 bindings,
                 self.model._state_spec,
                 int(self.model.config.n_layers),
+                project=project,
             )
             # The real step's output slot: the host counter advances once.
             slot = ring.take()
@@ -879,7 +923,9 @@ class NemotronASRModelState(ModelState):
         snapshot, self._snapshot = self._snapshot, None
         if snapshot is None or snapshot.dummy_run:
             return
-        self.model.consume_batch_stats()
+        consume = getattr(self.model, "consume_batch_stats", None)
+        if consume is not None:
+            consume()
         recorded: set[str] = set()
         for req_id in snapshot.planning_failed:
             record = self._requests.get(req_id)

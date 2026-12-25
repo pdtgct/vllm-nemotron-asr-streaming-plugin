@@ -114,7 +114,11 @@ def stream_clip(model, samples: torch.Tensor, geometry: tuple[int, int, int]):
         enc = enc[:, ctx.left :]
         n_decode = torch.where(last_batch, enc_len - ctx_b.left, ctx_b.chunk)
         chunk_hyps, state = computer(x=enc, out_len=n_decode, prev_batched_state=state)
-        emitted = chunk_hyps.transcript[0, : int(chunk_hyps.current_lengths[0])]
+        count = int(chunk_hyps.current_lengths[0])
+        emitted = chunk_hyps.transcript[0, :count]
+        # Each label's frame, from the hypothesis' timestamps: relative to
+        # the call's first decoded frame.
+        emitted_frames = chunk_hyps.timestamps[0, :count]
         if hyps is None:
             hyps = chunk_hyps
         else:
@@ -132,6 +136,7 @@ def stream_clip(model, samples: torch.Tensor, geometry: tuple[int, int, int]):
                 "trim": int(ctx.left),
                 "n_decode": int(n_decode[0]),
                 "labels": [int(t) for t in emitted],
+                "frames": [int(t) for t in emitted_frames],
                 "state": _state_dict(state),
             }
         )
