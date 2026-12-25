@@ -324,6 +324,48 @@ def test_transcribe_file_sends_exactly_one_final_unit(carrier_rows):
     assert int(rows[-1][1]) == g.chunk_samples
 
 
+def test_a_packing_failure_after_a_sent_batch_fails_the_lease(
+    carrier_rows, monkeypatch
+):
+    """A unit that cannot be built after a batch has been sent fails the
+    lease with ``rejected_input`` and requests the task's cancellation."""
+    from support.fake_engine import Finish, Park
+
+    from vllm_nemotron_asr_streaming.parakeet_unified import packer as packer_mod
+    from vllm_nemotron_asr_streaming.parakeet_unified.session import FILE_FEED_UNITS
+    from vllm_nemotron_asr_streaming.session.errors import SessionFailed
+    from vllm_nemotron_asr_streaming.session.factory import FAILED
+
+    original = packer_mod.ParakeetPacker.iter_file
+
+    def failing(self, samples):
+        for i, unit in enumerate(original(self, samples)):
+            if i == FILE_FEED_UNITS:
+                raise ValueError("injected packing failure")
+            yield unit
+
+    monkeypatch.setattr(packer_mod.ParakeetPacker, "iter_file", failing)
+    engine = _engine([])
+    engine.default = Park(())
+    engine.close_outcome = Finish()
+    factory, _ = _factory(engine)
+    g = B.Geometry(70, 7, 7)
+    n = g.first_call_samples + (2 * FILE_FEED_UNITS) * g.chunk_samples
+
+    async def run():
+        lease = await factory.open(locale="en-US")
+        with pytest.raises(SessionFailed) as info:
+            await lease.transcribe(np.zeros(n, dtype=np.float32))
+        assert info.value.reason == "rejected_input"
+        assert isinstance(info.value.__cause__, ValueError)
+        assert lease.state == FAILED
+        assert lease._cancel_requested
+        assert len(engine.inputs) == FILE_FEED_UNITS
+        await lease.release()
+
+    asyncio.run(run())
+
+
 def test_stream_driver_feeds_units_and_reads_reports(tmp_path):
     """OR-15's driver (``engine_child._run_streams``) on a fake engine: each
     stream packs its file at its geometry and sends every unit; the reports

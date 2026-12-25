@@ -130,20 +130,25 @@ class ParakeetSessionLease(SessionLease):
             _check_samples(samples)
             units = self._packer.iter_file(samples)
         finals: list[SegmentReport] = []
-        # Units are built as they are sent, at most FILE_FEED_UNITS held, and
-        # inside the feed call, so a unit that cannot be built fails the
-        # lease as any feed does.
+        # Units are built as they are sent, at most FILE_FEED_UNITS held; a
+        # unit that cannot be built fails the lease and cancels its task.
         final = None
         while final is None:
             with self._call("feed"), self._io():
                 batch: list[ParakeetUnit] = []
-                for unit in units:
-                    if unit.final_tail:
-                        final = unit
-                        break
-                    batch.append(unit)
-                    if len(batch) == FILE_FEED_UNITS:
-                        break
+                try:
+                    for unit in units:
+                        if unit.final_tail:
+                            final = unit
+                            break
+                        batch.append(unit)
+                        if len(batch) == FILE_FEED_UNITS:
+                            break
+                except Exception as error:
+                    # Units already sent are outstanding in the engine: fail
+                    # the lease and cancel its task, as a rejected feed does.
+                    self._fail_and_cancel("rejected_input")
+                    raise self._failure() from error
                 if batch:
                     await self._send([(u, _unit_frames(u)) for u in batch])
                     finals.extend(
