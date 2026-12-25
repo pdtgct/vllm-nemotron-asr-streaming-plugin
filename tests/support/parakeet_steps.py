@@ -117,8 +117,53 @@ def read(worker: Any) -> dict[str, Any]:
     }
 
 
+def graph_report(worker: Any) -> dict[str, Any]:
+    """What the graphed runner did, read without touching its recordings: the
+    arm, the cells, the dispatch records (one per real step: its groups'
+    geometry, rows, capture size and whether each replayed) and the
+    counters. Nothing here runs on the device."""
+    model = _model(worker)
+    graphs = model._graphs
+    return {
+        "arm": graphs.arm,
+        "cells": sorted(repr(key) for key in graphs._cells),
+        "expected_cells": sorted(repr(key) for key in graphs.expected_cells()),
+        "counters": dict(graphs.counters),
+        "replays": {repr(key): int(n) for key, n in graphs.replays.items()},
+        "dispatch": [dict(record) for record in graphs.dispatch],
+        "sizes": graphs.sizes_report(),
+        "capture_sizes": list(graphs.sizes),
+        "tf32": {
+            "NVIDIA_TF32_OVERRIDE": os.environ.get("NVIDIA_TF32_OVERRIDE"),
+            "matmul_allow_tf32": bool(
+                __import__("torch").backends.cuda.matmul.allow_tf32
+            ),
+        },
+    }
+
+
 class ParakeetSteps:
-    """The worker methods OR-15 calls by name."""
+    """The worker methods OR-15 and OR-9c call by name."""
+
+    def parakeet_graph_report(self) -> dict[str, Any]:
+        return graph_report(self)
+
+    def parakeet_record_graph_history(self) -> bool:
+        """OR-9c: record each step's rows and device statuses from now on."""
+        from support import parakeet_graph_checks
+
+        return parakeet_graph_checks.install_history(_model(self))
+
+    def parakeet_graph_history(self) -> dict[str, Any]:
+        from support import parakeet_graph_checks
+
+        return parakeet_graph_checks.read_history(_model(self))
+
+    def parakeet_graph_replay_check(self) -> dict[str, Any]:
+        """OR-9d: test-only cells over scratch pools, eager against replay."""
+        from support import parakeet_graph_checks
+
+        return parakeet_graph_checks.replay_check(_model(self))
 
     def parakeet_record_steps(self) -> bool:
         return install(self)

@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Configuration hooks of the Parakeet Unified architecture.
 
-Step 3a serves this architecture as an eager reference path: the runner check
-refuses any configuration without ``--enforce-eager`` until CUDA-graph capture
-over window-length buckets (step 3b) lands. The engine refusals shared with the
-cache-aware architecture (``engine_flags.check_engine_config``) apply as they
-are.
+Without ``--enforce-eager`` the architecture serves hook-captured graphs: core's
+compilation and graphs stay off, and the model's capture hook records the
+step. The runner refusals are the cache-aware architecture's
+(``engine_flags.runner_mode_refusals``), and ``--enforce-eager`` stays the
+eager reference path. The engine refusals shared with the cache-aware
+architecture (``engine_flags.check_engine_config``) apply as they are.
 """
 
 from __future__ import annotations
@@ -30,13 +31,12 @@ _CACHE_AWARE_GRAPH_KEYS = (
 
 
 def runner_errors(vllm_config: Any) -> list[str]:
+    """The runner configuration's refusals: the shared hook-stage conditions
+    (empty under ``--enforce-eager``) and the cache-aware graph keys."""
+    from vllm_nemotron_asr_streaming.engine_flags import runner_mode_refusals
+
     model_config = vllm_config.model_config
-    errors = []
-    if not getattr(model_config, "enforce_eager", False):
-        errors.append(
-            "--enforce-eager is required: this architecture's CUDA-graph "
-            "capture (window-length buckets, step 3b) is not implemented yet"
-        )
+    errors = runner_mode_refusals(vllm_config, stage="hook")
     hf_config = model_config.hf_config
     for key in _CACHE_AWARE_GRAPH_KEYS:
         if getattr(hf_config, key, None) not in (None, False):
@@ -61,7 +61,9 @@ class ParakeetUnifiedStreamingConfig(VerifyAndUpdateConfig):
         )
 
         hf_config = model_config.hf_config
-        errors = serving_errors(hf_config)
+        errors = serving_errors(
+            hf_config, enforce_eager=bool(getattr(model_config, "enforce_eager", False))
+        )
         smallest = 2 + OUTPUT_BOUND
         max_model_len = getattr(model_config, "max_model_len", None)
         if isinstance(max_model_len, int) and max_model_len < smallest:

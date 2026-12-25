@@ -1,0 +1,155 @@
+# SPDX-License-Identifier: Apache-2.0
+"""OR-9b, engine half: streams served through the graphed runner on the CPU
+(core's startup order, the stand-in graph driver) give the labels and frames
+of step 2's buffered call, as the eager runner of step 3a does."""
+
+from __future__ import annotations
+
+import pytest
+
+torch = pytest.importorskip("torch")
+pytest.importorskip("vllm")
+
+from parakeet_unified.test_serving_engine import (  # noqa: E402
+    _audio,
+    _reference,
+    _run,
+)
+from support.parakeet_graph_env import build_graphed  # noqa: E402
+
+from vllm_nemotron_asr_streaming.parakeet_unified import buffered as B  # noqa: E402
+from vllm_nemotron_asr_streaming.parakeet_unified.serving_config import (  # noqa: E402
+    GEOMETRY_TABLE,
+)
+
+pytestmark = pytest.mark.engine
+
+NARROW = GEOMETRY_TABLE.index((70, 1, 1))
+WIDE = GEOMETRY_TABLE.index((70, 2, 2))
+OTHER = GEOMETRY_TABLE.index((70, 7, 7))
+
+
+def _streams():
+    return {
+        "a": (1, NARROW, _audio(1.6, 1)),
+        "b": (2, WIDE, _audio(2.0, 2)),
+        "c": (3, NARROW, _audio(1.2, 3)),
+    }
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_graphed_streams_equal_the_buffered_call(
+    tmp_path, monkeypatch, async_scheduling
+):
+    env = build_graphed(
+        monkeypatch,
+        tmp_path,
+        keys={"captured_geometries": [NARROW, WIDE]},
+        async_scheduling=async_scheduling,
+    )
+    env.core.startup(warmup=True)
+    streams = _streams()
+    served = _run(env, streams)
+    for request, (_, geometry, audio) in streams.items():
+        reference = _reference(env, audio, B.Geometry(*GEOMETRY_TABLE[geometry]))
+        assert [s[0] for s in served[request]] == [r[0] for r in reference], request
+        assert [s[1] for s in served[request]] == [r[1] for r in reference], request
+    assert any(call[0] for calls in served.values() for call in calls)
+    assert env.graphs.counters["eager-steps"] == 0
+    assert env.graphs.counters["uncaptured-geometry"] == 0
+    assert sum(env.graphs.replays.values()) > 0
+
+
+def test_an_uncaptured_geometry_runs_eagerly_and_is_counted(tmp_path, monkeypatch):
+    env = build_graphed(monkeypatch, tmp_path, keys={"captured_geometries": [NARROW]})
+    env.core.startup(warmup=True)
+    audio = _audio(1.5, 4)
+    served = _run(env, {"a": (1, OTHER, audio)})["a"]
+    reference = _reference(env, audio, B.Geometry(*GEOMETRY_TABLE[OTHER]))
+    assert [s[0] for s in served] == [r[0] for r in reference]
+    assert env.graphs.counters["uncaptured-geometry"] > 0
+
+
+def test_the_replay_check_passes_on_the_stand_in_driver(tmp_path, monkeypatch):
+    """OR-9d's worker code on the CPU: scratch cells recorded by the stand-in
+    driver, the sequence run eagerly over one pool set and by replay over the
+    other, every comparison made."""
+    from support import parakeet_graph_checks as checks
+
+    env = build_graphed(monkeypatch, tmp_path, keys={"captured_geometries": [WIDE]})
+    env.core.startup(warmup=True)
+    before = dict(env.graphs.counters), set(env.graphs._cells)
+    # both sides run the same functions at the same padded sizes: bit for bit
+    result = checks.replay_check(env.model)
+    assert result["ok"], result["problems"]
+    assert result["max_float_diff"] == 0.0
+    steps = {s["name"]: s for s in result["observed"]["steps"]}
+    assert list(steps) == ["pad", "larger", "smaller", "fallback", "changed"]
+    pad = steps["pad"]["groups"][0]
+    assert pad[3] and pad[2] > pad[1]  # replayed above its row count
+    assert sorted(g[3] for g in steps["fallback"]["groups"]) == [False, True]
+    assert all(s["commit"][1] for s in steps.values())
+    # the serving graphs are untouched: no counter moved, no cell changed
+    assert (dict(env.graphs.counters), set(env.graphs._cells)) == before
+
+
+def test_the_replay_check_notices_a_store_to_a_page_the_step_does_not_name(
+    tmp_path, monkeypatch
+):
+    from support import parakeet_graph_checks as checks
+
+    from vllm_nemotron_asr_streaming.parakeet_unified import graphs
+
+    env = build_graphed(monkeypatch, tmp_path, keys={"captured_geometries": [WIDE]})
+    env.core.startup(warmup=True)
+    # a commit that stores one extra value into block 0 of a pool
+    original = graphs.commit_call
+
+    def storing(pools, buf, n):
+        original(pools, buf, n)
+        pools["counters"][0, 0] += 1
+
+    monkeypatch.setattr(graphs, "commit_call", storing)
+    result = checks.replay_check(env.model)
+    assert not result["ok"]
+    assert any("block 0" in p or "does not name" in p for p in result["problems"])
+
+
+def test_the_step_history_records_rows_and_statuses(tmp_path, monkeypatch):
+    from support import parakeet_graph_checks as checks
+
+    env = build_graphed(
+        monkeypatch,
+        tmp_path,
+        keys={"captured_geometries": [NARROW, WIDE]},
+        async_scheduling=True,
+    )
+    env.core.startup(warmup=True)
+    assert checks.install_history(env.model) is True
+    assert checks.install_history(env.model) is True  # once
+    _run(env, _streams())
+    meta, status, state = env.model._history
+    history = checks.read_history(env.model)
+    assert history["overflow"] is False and history["steps"]
+    for step, record in zip(history["steps"], env.graphs.dispatch, strict=True):
+        assert step["step"] == record["step"]
+        assert step["ring_slot"] == record["ring_slot"]
+        assert all(row["status"] == 0 for row in step["rows"])
+        assert all(row["generation"] >= 0 for row in step["rows"])
+    names = {row["request"] for step in history["steps"] for row in step["rows"]}
+    assert names == {"a", "b", "c"}
+    assert {step["ring_slot"] for step in history["steps"]} == {0, 1}
+
+
+def test_a_history_beyond_its_buffer_is_a_wrap(tmp_path, monkeypatch):
+    from support import parakeet_graph_checks as checks
+
+    monkeypatch.setattr(checks, "HISTORY_STEPS", 2)
+    env = build_graphed(monkeypatch, tmp_path, keys={"captured_geometries": [NARROW]})
+    env.core.startup(warmup=True)
+    checks.install_history(env.model)
+    _run(env, {"a": (1, NARROW, _audio(2.0, 1))})
+    history = checks.read_history(env.model)
+    assert history["overflow"] is True and len(history["steps"]) > 2
+    verdict = checks.evaluate_failure_stream(history, "a")
+    assert any("wrapped" in p for p in verdict["problems"])

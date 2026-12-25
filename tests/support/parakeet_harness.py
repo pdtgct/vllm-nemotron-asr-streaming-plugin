@@ -154,11 +154,13 @@ def build_vllm_config(
 ) -> Any:
     from vllm.config import (
         CacheConfig,
+        CompilationConfig,
         DeviceConfig,
         ModelConfig,
         SchedulerConfig,
         VllmConfig,
     )
+    from vllm.config.compilation import CompilationMode, CUDAGraphMode
 
     from vllm_nemotron_asr_streaming import register
 
@@ -171,10 +173,17 @@ def build_vllm_config(
         dtype="float32",
         max_model_len=2048,
     )
+    # The hook configuration (REG-ENG-005): core compiles and captures nothing.
+    compilation: dict[str, Any] = {}
+    if not enforce_eager:
+        compilation["compilation_config"] = CompilationConfig(
+            mode=CompilationMode.NONE, cudagraph_mode=CUDAGraphMode.NONE
+        )
     return VllmConfig(
         model_config=model_config,
         device_config=DeviceConfig(device=device),
         cache_config=CacheConfig(enable_prefix_caching=False),
+        **compilation,
         scheduler_config=SchedulerConfig.default_factory(
             async_scheduling=False,
             max_num_seqs=max_num_seqs,
