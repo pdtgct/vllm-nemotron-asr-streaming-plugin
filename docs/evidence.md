@@ -55,6 +55,7 @@ the record states; the README's current serve command sets neither flag.
 - [Acceptance tiers on v0.2.0rc2 and the release core](#acceptance-tiers-on-v020rc2-and-the-release-core)
 - [v0.2.0rc3 on an A40](#v020rc3-on-an-a40)
 - [FP16 encoder state on an A40](#fp16-encoder-state-on-an-a40)
+- [Parakeet Unified offline numerics against NeMo](#parakeet-unified-offline-numerics-against-nemo)
 - [Owed](#owed)
 - [Historical entries](#historical-entries)
 - [Future roadmap](#future-roadmap)
@@ -1465,13 +1466,30 @@ default precisions unless stated.
   preemption, error or transaction-graph fallback. Word-error rate on the 600 LibriSpeech test-clean utterances was 3.02 and 3.03 %.
 - **FP16 against FP32 storage in the compiled encoder, equal**, on `f1b5bf15af67944b6b70883a00a7345152e48dac`: with a two-layer encoder of random
   weights at 320 ms, four chunks at 1, 5, 33 and 64 rows gave equal outputs, and equal caches once the FP32 ones were rounded to FP16.
-  The FP32 caches did hold unrounded values. A first version of this test expected none and failed on `268cdf8`.
+  The FP32 caches did hold unrounded values. A first version of this test expected none and failed on `268cdf8`: after one chunk at
+  one row, all 6,144 new values (6 frames of width 1,024) in the first layer's attention cache were unrounded.
 - **Latency, exploratory**, on earlier builds of the option at 256 sessions: with the EngineCore process pinned to one CPU, four servers
   per setting on one machine, final latency p50 was 40.7 ms with FP16 state and 44.4 ms with FP32. Without the pin there was no gain: 106.3
   against 102.1 ms, within the variation between servers.
 
 Evidence: `experiments/2026-12-25-fp16-state-default-a40/`, `experiments/2026-12-25-fp16-state-default-2-a40/` and
 `experiments/2026-12-25-fp16-state-default-3-a40/`.
+
+## Parakeet Unified offline numerics against NeMo
+
+This is development evidence for the Parakeet Unified port, not an acceptance claim: the model is
+not registered with vLLM, and no tier applies yet.
+
+- Build: plugin branch `parakeet-unified-offline`. Reference: NeMo `fa60262c18`, checkpoint
+  `nvidia/parakeet-unified-en-0.6b` revision `fe53cd88` (SHA-256 `ec23ed91…1da35b`), CPU, fp32,
+  batch 1, `greedy_batch` with `loop_labels` and `max_symbols` 10, set explicitly.
+- Clips: 22 LibriSpeech test-clean utterances (20 up to 20 s, 2 above), digests in the manifest.
+- Command: `tests/parakeet_unified` with `PARAKEET_UNIFIED_CKPT`, `_CLIPS` and `_REF` set;
+  references from `tests/parakeet_unified/make_nemo_reference.py`.
+- Result: 71 passed. Normalized features are bit-equal on every clip. Encoder valid frames differ
+  by at most 4.35e-6 (max abs) and 6.93e-7 (relative L2). Token ids are identical on all 22 clips.
+- Not covered: buffered streaming calls, carried decoder state against NeMo's, batches above 1,
+  GPU and compiled execution.
 
 ## Owed
 
