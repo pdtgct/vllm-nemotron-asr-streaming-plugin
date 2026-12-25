@@ -65,6 +65,9 @@ _TRAINER_SPEC, _NORMALIZER_SPEC = 2, 3  # ModelProto
 _MODEL_TYPE, _BYTE_FALLBACK = 3, 35  # TrainerSpec
 _PRECOMPILED_CHARSMAP = 2  # NormalizerSpec
 _UNIGRAM, _BPE = 1, 2  # TrainerSpec.ModelType; UNIGRAM is the default
+_MODEL_TYPES = (1, 2, 3, 4)  # UNIGRAM, BPE, WORD, CHAR
+_VARINT, _LENGTH = 0, 2  # wire types
+_MAX_FIELD = (1 << 29) - 1
 
 
 @dataclasses.dataclass(frozen=True)
@@ -74,11 +77,15 @@ class _ModelSpec:
     precompiled_charsmap: bytes
 
 
+def _malformed() -> ValueError:
+    return ValueError("the SentencePiece model is malformed")
+
+
 def _varint(buf: bytes, at: int) -> tuple[int, int]:
     value = shift = 0
     while True:
         if at >= len(buf) or shift > 63:
-            raise ValueError("the SentencePiece model is malformed")
+            raise _malformed()
         byte = buf[at]
         at += 1
         value |= (byte & 0x7F) << shift
@@ -87,48 +94,69 @@ def _varint(buf: bytes, at: int) -> tuple[int, int]:
         shift += 7
 
 
-def _fields(buf: bytes) -> Iterator[tuple[int, int | bytes]]:
-    """(field number, value) of each field of one protobuf message: an int
-    for a varint, bytes for a length-delimited or fixed-width field."""
+def _fields(buf: bytes) -> Iterator[tuple[int, int, int | bytes]]:
+    """(field number, wire type, value) of each field of one protobuf
+    message: an int for a varint, bytes for a length-delimited or
+    fixed-width field."""
     at = 0
     while at < len(buf):
         key, at = _varint(buf, at)
         number, wire = key >> 3, key & 7
-        if wire == 0:
+        if not 1 <= number <= _MAX_FIELD:
+            raise _malformed()
+        if wire == _VARINT:
             value, at = _varint(buf, at)
-            yield number, value
+            yield number, wire, value
             continue
-        if wire == 2:
+        if wire == _LENGTH:
             size, at = _varint(buf, at)
         elif wire in (1, 5):
             size = 8 if wire == 1 else 4
         else:
-            raise ValueError("the SentencePiece model is malformed")
+            raise _malformed()
         if at + size > len(buf):
-            raise ValueError("the SentencePiece model is malformed")
-        yield number, buf[at : at + size]
+            raise _malformed()
+        yield number, wire, buf[at : at + size]
         at += size
 
 
+def _field(number: int, wire: int, value: int | bytes, expected: int) -> int | bytes:
+    """A known field's value; a known field with another wire type is
+    refused (stricter than protobuf, which would keep it as unknown)."""
+    if wire != expected:
+        raise _malformed()
+    return value
+
+
 def _model_spec(model_bytes: bytes) -> _ModelSpec:
-    # A repeated embedded message merges, so its occurrences concatenate; a
-    # repeated scalar keeps its last value.
-    parts: dict[int, bytes] = {_TRAINER_SPEC: b"", _NORMALIZER_SPEC: b""}
-    for number, value in _fields(model_bytes):
-        if number in parts and isinstance(value, bytes):
-            parts[number] += value
-    trainer = dict(_fields(parts[_TRAINER_SPEC]))
-    normalizer = dict(_fields(parts[_NORMALIZER_SPEC]))
-    model_type = trainer.get(_MODEL_TYPE, _UNIGRAM)
-    byte_fallback = trainer.get(_BYTE_FALLBACK, 0)
-    charsmap = normalizer.get(_PRECOMPILED_CHARSMAP, b"")
-    if not (
-        isinstance(model_type, int)
-        and isinstance(byte_fallback, int)
-        and isinstance(charsmap, bytes)
-    ):
-        raise ValueError("the SentencePiece model is malformed")
-    return _ModelSpec(model_type, bool(byte_fallback), charsmap)
+    """The three fields, as protobuf's proto2 parse gives them: each
+    occurrence of an embedded message is parsed on its own and merged into
+    the earlier ones; a scalar keeps its last value; an enum value outside
+    the enum leaves the field as it was."""
+    model_type, byte_fallback, charsmap = _UNIGRAM, False, b""
+    for number, wire, value in _fields(model_bytes):
+        if number == _TRAINER_SPEC:
+            spec = _field(number, wire, value, _LENGTH)
+            assert isinstance(spec, bytes)
+            for inner, inner_wire, inner_value in _fields(spec):
+                if inner == _MODEL_TYPE:
+                    kind = _field(inner, inner_wire, inner_value, _VARINT)
+                    if kind in _MODEL_TYPES:
+                        assert isinstance(kind, int)
+                        model_type = kind
+                elif inner == _BYTE_FALLBACK:
+                    byte_fallback = bool(
+                        _field(inner, inner_wire, inner_value, _VARINT)
+                    )
+        elif number == _NORMALIZER_SPEC:
+            spec = _field(number, wire, value, _LENGTH)
+            assert isinstance(spec, bytes)
+            for inner, inner_wire, inner_value in _fields(spec):
+                if inner == _PRECOMPILED_CHARSMAP:
+                    got = _field(inner, inner_wire, inner_value, _LENGTH)
+                    assert isinstance(got, bytes)
+                    charsmap = got
+    return _ModelSpec(model_type, byte_fallback, charsmap)
 
 
 def build_tokenizer(model_bytes: bytes) -> Any:

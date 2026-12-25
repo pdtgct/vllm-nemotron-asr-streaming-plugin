@@ -67,6 +67,50 @@ def test_a_repeated_trainer_spec_merges():
     )
 
 
+@pytest.mark.parametrize(
+    "data",
+    [
+        # a truncated first trainer_spec that a second one would complete
+        bytes.fromhex("120118120102"),
+        # field number zero, at the top level and inside trainer_spec
+        bytes.fromhex("0000"),
+        bytes.fromhex("12020000"),
+    ],
+)
+def test_input_the_generated_module_rejects_is_refused(data):
+    pb2 = _pb2()
+    from google.protobuf.message import DecodeError
+
+    with pytest.raises(DecodeError):
+        pb2.ModelProto().ParseFromString(data)
+    with pytest.raises(ValueError, match="malformed"):
+        C._model_spec(data)
+
+
+def test_an_unknown_model_type_leaves_the_known_one():
+    pb2 = _pb2()
+    data = bytes.fromhex("1204") + bytes.fromhex("18021863")  # BPE, then 99
+    proto = pb2.ModelProto()
+    proto.ParseFromString(data)
+    assert proto.trainer_spec.model_type == C._BPE
+    assert C._model_spec(data).model_type == C._BPE
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        # precompiled_charsmap as a fixed32, model_type as a string
+        bytes.fromhex("1a05") + bytes.fromhex("1541424344"),
+        bytes.fromhex("1203") + bytes.fromhex("1a0102"),
+        # trainer_spec as a varint
+        bytes.fromhex("1002"),
+    ],
+)
+def test_a_known_field_with_another_wire_type_is_refused(data):
+    with pytest.raises(ValueError, match="malformed"):
+        C._model_spec(data)
+
+
 @pytest.mark.parametrize("data", [b"\x80", b"\x12\x05ab", b"\x13"])
 def test_a_malformed_model_is_refused(data):
     with pytest.raises(ValueError, match="malformed"):
