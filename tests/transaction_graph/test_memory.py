@@ -859,7 +859,8 @@ def test_capture_record_figures_are_consistent_on_cuda(on_cuda):
         rec[Record.SERVING][Record.CALL_TOTAL]
         <= rec[Record.PROFILING][Record.CALL_TOTAL]
     )
-    assert rec[Record.KEPT] >= 0
+    # Freeing the profiling KV cache before the reading would put it far below 0.
+    assert rec[Record.KEPT] > -MARGIN_BYTES
     assert rec[Record.HELD] == (
         rec[Record.KEPT] + rec[Record.SERVING][Record.CALL_TOTAL]
     )

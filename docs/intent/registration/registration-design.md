@@ -982,10 +982,12 @@ capture line's retained figure is the span of the call's segment-graph part.
   charge is aggregate. Part of what the profiling call took is not returned by its release, and the
   serving call's reading leaves that part out. `clear_cudagraphs` therefore ends with one more
   reading, taken after everything the call created is released and while the profiling KV cache still
-  exists: the **kept** memory is the free memory at the start of the profiling call less that reading,
-  never below 0. The serving capture line reports it with the sum of kept and serving, and when that
-  sum exceeds the profiling call's retained bytes, one WARNING gives the figures and the remedies and
-  startup continues (`transaction-graph` design, Graph memory, for what was measured).
+  exists: the **kept** memory is the free memory at the start of the profiling call less that reading.
+  This relies on core calling the hook before it frees that cache. The figure is not clamped, so a
+  value far below 0 shows that the order changed. The serving capture line reports it with the sum of
+  kept and serving, and when that sum exceeds the profiling call's retained bytes, one WARNING gives
+  the figures and the remedies and startup continues (`transaction-graph` design, Graph memory, for
+  what was measured).
 - **When core's estimate does not run.** At the serving capture the model decides from the
   worker's effective cache configuration whether a profiling capture was required: exactly when
   the effective `kv_cache_memory_bytes` is unset or 0, `VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS`

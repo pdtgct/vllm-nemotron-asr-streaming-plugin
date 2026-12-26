@@ -442,7 +442,13 @@ FIRST_RUN_FIGURES = (
     "transient_peak",
     "capture_seconds",
 )
-FIRST_RUN_TOP = ("margin_bytes", "margin_charge", "absorbed_rounding")
+FIRST_RUN_TOP = (
+    "margin_bytes",
+    "margin_charge",
+    "profiling_kept",
+    "kept_and_serving",
+    "absorbed_rounding",
+)
 CALIBRATION_IDENTITY = (
     "checkpoint_revision",
     "plugin_version",

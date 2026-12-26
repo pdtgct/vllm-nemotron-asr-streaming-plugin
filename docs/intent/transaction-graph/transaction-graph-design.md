@@ -740,7 +740,7 @@ graphs. The serving reading leaves that memory out, so the comparison above cann
 
 The model therefore reads free memory once more in `clear_cudagraphs`, after both graph families and
 the margin are released and while the profiling KV cache still exists. The **kept** memory is the
-free memory at the start of the profiling call less that reading, never below 0. The two families
+free memory at the start of the profiling call less that reading. The two families
 share core's graph pool and one call, so it is one figure for the call, added to the serving call
 total once and to neither family's own total. When `kept + serving` exceeds the profiling call total,
 the model logs one WARNING with the figures and the remedies, and startup continues.

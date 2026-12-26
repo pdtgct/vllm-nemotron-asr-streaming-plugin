@@ -99,14 +99,13 @@ def retained(before: int | None, after: int | None) -> int | None:
 # @spec REG-MEM-027
 def kept_memory(device: torch.device, free_before: int | None) -> int | None:
     """What a profiling capture took and its release did not return: the free
-    memory when the capture began, ``free_before``, less one reading now, never
-    below 0 (``None`` when either is unavailable). Call it once, after the
-    graphs and buffers of every graph family and the margin are released, and
-    while the profiling KV cache, which both readings include, still exists."""
-    if free_before is None:
-        return None
-    kept = retained(free_before, free_memory(device))
-    return None if kept is None else max(kept, 0)
+    memory when the capture began, ``free_before``, less one reading now
+    (``None`` when either is unavailable). Call it once, after the graphs and
+    buffers of every graph family and the margin are released, and while the
+    profiling KV cache, which both readings include, still exists: core calls
+    ``clear_cudagraphs`` before it frees that cache. A result far below 0 means
+    that order changed, so it is reported as measured."""
+    return retained(free_before, free_memory(device))
 
 
 def _cuda_device(device: torch.device) -> torch.device | None:
@@ -454,7 +453,8 @@ class HeldMemory:
             "its memory budget by the excess. Remedies: leave the excess free "
             "with a lower --gpu-memory-utilization (a smaller "
             "--num-gpu-blocks-override when that is set); or a fixed "
-            "--kv-cache-memory-bytes that leaves room for kept plus serving",
+            "--kv-cache-memory-bytes that leaves room for kept plus serving, "
+            "without --num-gpu-blocks-override, which would replace it",
             name,
             format_bytes(self.kept),
             format_bytes(self.serving_total),

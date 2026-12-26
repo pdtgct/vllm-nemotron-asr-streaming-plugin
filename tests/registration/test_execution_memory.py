@@ -3744,18 +3744,19 @@ def test_kept_plus_serving_over_the_profiling_total_warns_and_starts(
         assert _names_amount(warnings[0], value), (value, warnings[0])
     assert "--gpu-memory-utilization" in warnings[0]
     assert "--kv-cache-memory-bytes" in warnings[0]
+    assert "without --num-gpu-blocks-override" in warnings[0]
     assert len(env.graphs.captured()) == expected
     env.state.post_warmup()
 
 
 @pytest.mark.parametrize("free", [100, 90, 120], ids=["none", "some", "freed"])
 # @spec REG-MEM-027
-def test_kept_memory_is_never_below_zero(free, monkeypatch):
+def test_kept_memory_is_reported_as_measured(free, monkeypatch):
     from vllm_nemotron_asr_streaming.nemotron_asr import graph_memory
 
     monkeypatch.setattr(graph_memory, "free_memory", lambda device: free)
     device = torch.device("cpu")
-    assert graph_memory.kept_memory(device, 100) == max(100 - free, 0)
+    assert graph_memory.kept_memory(device, 100) == 100 - free
     assert graph_memory.kept_memory(device, None) is None
 
 
