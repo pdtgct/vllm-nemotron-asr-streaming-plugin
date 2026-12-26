@@ -7,7 +7,10 @@ tables and the two below hold the same names."""
 
 from __future__ import annotations
 
+import dataclasses
+import dis
 import importlib
+import inspect
 import re
 from pathlib import Path
 
@@ -65,7 +68,7 @@ RUNTIME = {
     ),
     "nemotron_asr.model_state_v2": ("NemotronASRModelState",),
     "nemotron_asr.nemotron_asr": ("NemotronASRForRNNT",),
-    "nemotron_asr.output_ring": ("core_carries_token_values",),
+    "nemotron_asr.output_ring": ("RingSampler", "core_carries_token_values"),
     "nemotron_asr.plan": ("RequestRowFault",),
     "nemotron_asr.processor": (
         "FILE_HEADER_KEY",
@@ -133,12 +136,29 @@ PIN_PROTECTED = {
         "get_generation_prompt",
         "get_speech_to_text_config",
     ),
+    "nemotron_asr.model_state_v2": ("_Request", "_Screen"),
     "nemotron_asr.model_state_v2:NemotronASRModelState": (
+        "_request_shape_fault",
+        "_requests",
+        "_ring",
+        "_row_features",
+        "_screen_rows",
+        "_snapshot",
+        "custom_sampler",
         "envelope_fault",
         "envelope_geometry_count",
+        "get_supported_generation_tasks",
         "project_state_pools",
         "retire_stream",
     ),
+    "nemotron_asr.model_state_v2:_Request": ("fault", "metadata", "planning_failed"),
+    "nemotron_asr.model_state_v2:_Screen": (
+        "encoder_inputs",
+        "failed",
+        "headers",
+        "input_batch",
+    ),
+    "nemotron_asr.model_state_v2:ProjectionSnapshot": ("stream_headers",),
 }
 
 LAYOUT = Path(__file__).resolve().parents[2] / "docs" / "implementation-layout.md"
@@ -149,6 +169,21 @@ def _owner(path: str):
     module, _, attribute = path.partition(":")
     owner = importlib.import_module(f"{PKG}.{module}")
     return getattr(owner, attribute) if attribute else owner
+
+
+def _has(owner, name: str) -> bool:
+    """Whether ``owner`` has the attribute, or its instances do: a dataclass
+    field, or a name the class's ``__init__`` assigns."""
+    if hasattr(owner, name):
+        return True
+    if dataclasses.is_dataclass(owner):
+        return name in {field.name for field in dataclasses.fields(owner)}
+    if not inspect.isclass(owner):
+        return False
+    return any(
+        instruction.opname == "STORE_ATTR" and instruction.argval == name
+        for instruction in dis.get_instructions(owner.__init__)
+    )
 
 
 def _pairs(table):
@@ -191,7 +226,12 @@ def test_the_string_registered_target_resolves(target):
 @pytest.mark.parametrize(("owner", "name"), _pairs(PIN_PROTECTED))
 def test_the_listed_pin_protected_name_exists(owner, name):
     """Not a promise: when this fails, update both lists with the change."""
-    assert hasattr(_owner(owner), name)
+    assert _has(_owner(owner), name)
+
+
+def test_a_name_that_is_gone_is_found_missing():
+    for owner in PIN_PROTECTED:
+        assert not _has(_owner(owner), "_no_such_name")
 
 
 @pytest.mark.parametrize(
