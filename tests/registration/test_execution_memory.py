@@ -3683,6 +3683,101 @@ def test_serving_capture_over_the_profiling_total_fails_startup(hook):
     )
 
 
+def _kept_warnings(captured_logs):
+    return [
+        r.getMessage()
+        for r in _plugin_records(captured_logs, logging.WARNING)
+        if "more graph memory than" in r.getMessage()
+    ]
+
+
+# @spec REG-MEM-021, REG-MEM-022, REG-MEM-027
+def test_memory_the_profiling_capture_kept_is_reported_with_the_serving_total(
+    hook, captured_logs
+):
+    """The first capture takes 930 MiB that its release does not return. The
+    serving line names it and the sum, which is within the profiling total."""
+    env = hook()
+    kept = 930 << 20
+    env.fake.first_capture_kept = kept
+    _startup(env)
+    serving = expected_entries(env) * env.fake.per_segment_graph
+    assert env.model._profiling_figures["kept"] == kept
+    assert env.model._profiling_figures["call_total"] >= kept + serving
+    lines = [
+        r.getMessage()
+        for r in _plugin_records(captured_logs, logging.INFO)
+        if r.getMessage().startswith("Nemotron segment graphs:")
+    ]
+    assert not _names_amount(lines[0], kept), lines[0]
+    for value in (kept, serving, kept + serving):
+        assert _names_amount(lines[-1], value), (value, lines[-1])
+    assert _kept_warnings(captured_logs) == []
+    # A release with nothing of the profiling capture left reads nothing.
+    reads = len(env.fake.readings)
+    env.state.clear_cudagraphs()
+    assert len(env.fake.readings) == reads
+    assert env.model._profiling_figures["kept"] == kept
+
+
+# @spec REG-MEM-022, REG-MEM-027
+def test_kept_plus_serving_over_the_profiling_total_warns_and_starts(
+    hook, captured_logs
+):
+    """Each serving graph retains 1 MiB more. The serving total alone is far
+    below the profiling total, but with the kept memory it is above: one
+    WARNING with both figures and the remedy, and the worker is ready."""
+    env = hook()
+    kept = 930 << 20
+    env.fake.first_capture_kept = kept
+    _startup(env, serve=False)
+    pool(env)
+    env.fake.per_segment_graph += 1 << 20
+    _capture(env, profile_only=False)
+    expected = expected_entries(env)
+    profiling = env.model._profiling_figures["call_total"]
+    serving = expected * env.fake.per_segment_graph
+    assert serving < profiling < kept + serving
+    warnings = _kept_warnings(captured_logs)
+    assert len(warnings) == 1, warnings
+    for value in (kept, serving, kept + serving, profiling):
+        assert _names_amount(warnings[0], value), (value, warnings[0])
+    assert "--gpu-memory-utilization" in warnings[0]
+    assert "--kv-cache-memory-bytes" in warnings[0]
+    assert "without --num-gpu-blocks-override" in warnings[0]
+    assert len(env.graphs.captured()) == expected
+    env.state.post_warmup()
+
+
+@pytest.mark.parametrize("free", [100, 90, 120], ids=["none", "some", "freed"])
+# @spec REG-MEM-027
+def test_kept_memory_is_reported_as_measured(free, monkeypatch):
+    from vllm_nemotron_asr_streaming.nemotron_asr import graph_memory
+
+    monkeypatch.setattr(graph_memory, "free_memory", lambda device: free)
+    device = torch.device("cpu")
+    assert graph_memory.kept_memory(device, 100) == 100 - free
+    assert graph_memory.kept_memory(device, None) is None
+
+
+# @spec REG-MEM-027
+def test_held_memory_of_a_measured_start_is_within_its_profiling_total(caplog):
+    """930 MiB kept and 280 MiB serving against 1,274 MiB is no excess. One
+    MiB over is, and without a kept figure there is nothing to compare."""
+    from vllm_nemotron_asr_streaming.nemotron_asr.graph_memory import HeldMemory
+
+    mib = 1 << 20
+    held = HeldMemory(kept=930 * mib, serving_total=280 * mib)
+    assert held.total == 1210 * mib
+    held.warn_over(logging.getLogger(__name__), "graphs", 1274 * mib)
+    unmeasured = HeldMemory(kept=None, serving_total=280 * mib)
+    assert unmeasured.total is None and unmeasured.describe() == ""
+    unmeasured.warn_over(logging.getLogger(__name__), "graphs", 1 * mib)
+    assert caplog.records == []
+    held.warn_over(logging.getLogger(__name__), "graphs", 1209 * mib)
+    assert [r.levelno for r in caplog.records] == [logging.WARNING]
+
+
 # ---------------------------------------------------------------------------
 # REG-MEM-023: no profiling capture
 # ---------------------------------------------------------------------------
@@ -3755,6 +3850,10 @@ def test_an_unrequired_profiling_capture_warns_once_after_capture(
     message = warnings[0].getMessage()
     assert _names_amount(message, expected * env.fake.per_segment_graph), message
     assert reason.lower() in message.lower(), message
+    assert env.model._profiling_figures is None
+    assert not any(
+        "kept" in r.getMessage() for r in _plugin_records(captured_logs, logging.INFO)
+    )
 
 
 @pytest.mark.parametrize("case", list(_MEASURED))

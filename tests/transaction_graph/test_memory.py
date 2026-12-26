@@ -237,7 +237,71 @@ def test_record_keeps_profiling_figures_and_absorbed_rounding(on_cpu):
     rec = t.record(env)
     serving = rec[Record.SERVING][Record.CALL_TOTAL]
     profiling = rec[Record.PROFILING][Record.CALL_TOTAL]
+    assert rec[Record.KEPT] == 0 and rec[Record.HELD] == serving
     assert rec[Record.ABSORBED] == serving - (profiling - rec[Record.CHARGE])
+
+
+def two_families(run, *, kept, per_segment=MiB):
+    """A start through ``clear_cudagraphs`` whose segment graphs hold memory
+    of their own, and whose first capture takes ``kept`` bytes for good."""
+    run.env.fake.segment_graphs = run.env.graphs
+    run.env.fake.per_segment_graph = per_segment
+    run.env.fake.first_capture_kept = kept
+    return profiled(run)
+
+
+def kept_warnings(caplog):
+    return [
+        m
+        for m in _txg_records(caplog, logging.WARNING)
+        if "more graph memory than" in m
+    ]
+
+
+# @spec TXG-MEM-005, TXG-MEM-006, TXG-OBS-004
+def test_kept_memory_is_counted_once_over_both_graph_families(on_cpu, caplog):
+    """The first segment graph takes 930 MiB that the release of both
+    families does not return. It is added to the serving call total once, not
+    to the segment graphs' or the cells' own figures."""
+    kept = 930 * MiB
+    run = on_cpu(n=2, **ESTIMATE)
+    with caplog.at_level(logging.INFO):
+        env, core = two_families(run, kept=kept)
+        core.serving_capture()
+    rec = t.record(env)
+    serving = rec[Record.SERVING]
+    segments = MiB * env.graphs.live_graphs()
+    assert segments > 0
+    assert serving[Record.CALL_TOTAL] == segments + 2 * MiB
+    assert serving[Record.TXN_TOTAL] == 2 * MiB
+    assert rec[Record.KEPT] == kept
+    assert rec[Record.HELD] == kept + serving[Record.CALL_TOTAL]
+    assert rec[Record.ABSORBED] == 0
+    naming = [
+        m for m in _txg_records(caplog, logging.INFO) if t.mentions_bytes(m, kept)
+    ]
+    assert len(naming) == 1 and t.OPTION in naming[0], naming
+    assert t.mentions_bytes(naming[0], rec[Record.HELD]), naming
+    assert kept_warnings(caplog) == []
+
+
+# @spec TXG-MEM-005
+def test_kept_plus_serving_over_profiling_warns_and_starts(on_cpu, caplog):
+    kept = 930 * MiB
+    run = on_cpu(n=2, **ESTIMATE)
+    env, core = two_families(run, kept=kept)
+    env.fake.capture_cost = MARGIN_BYTES
+    with caplog.at_level(logging.WARNING):
+        core.serving_capture()
+    rec = t.record(env)
+    serving = rec[Record.SERVING][Record.CALL_TOTAL]
+    profiling = rec[Record.PROFILING][Record.CALL_TOTAL]
+    assert serving < profiling < kept + serving
+    warnings = kept_warnings(caplog)
+    assert len(warnings) == 1, warnings
+    for value in (kept, serving, kept + serving, profiling):
+        assert t.mentions_bytes(warnings[0], value), (value, warnings[0])
+    core.post_warmup()
 
 
 def profiling_figures_not_applicable(rec):
@@ -251,6 +315,8 @@ def profiling_figures_not_applicable(rec):
             Record.FREE_BEFORE,
             Record.FREE_AFTER,
             Record.CHARGE,
+            Record.KEPT,
+            Record.HELD,
             Record.ABSORBED,
         )
     }
@@ -793,7 +859,12 @@ def test_capture_record_figures_are_consistent_on_cuda(on_cuda):
         rec[Record.SERVING][Record.CALL_TOTAL]
         <= rec[Record.PROFILING][Record.CALL_TOTAL]
     )
-    assert rec[Record.ABSORBED] == rec[Record.SERVING][Record.CALL_TOTAL] - (
+    # Freeing the profiling KV cache before the reading would put it far below 0.
+    assert rec[Record.KEPT] > -MARGIN_BYTES
+    assert rec[Record.HELD] == (
+        rec[Record.KEPT] + rec[Record.SERVING][Record.CALL_TOTAL]
+    )
+    assert rec[Record.ABSORBED] == rec[Record.HELD] - (
         rec[Record.PROFILING][Record.CALL_TOTAL] - rec[Record.CHARGE]
     )
 

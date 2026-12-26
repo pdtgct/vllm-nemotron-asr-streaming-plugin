@@ -670,6 +670,9 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
         #: ``clear_cudagraphs`` (REG-MEM-021, REG-MEM-022); ``None`` until a
         #: profiling capture ran in this worker.
         self._profiling_figures: dict[str, Any] | None = None
+        #: The device and the free memory when the profiling capture began,
+        #: until ``clear_cudagraphs`` reads what that capture kept.
+        self._profiling_start: tuple[torch.device, int | None] | None = None
         #: The profiling capture's charged margin while transaction graphs
         #: are off (REG-MEM-020), held until ``clear_cudagraphs``.
         self._charged_margin: Any = None
@@ -1333,10 +1336,18 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
             # before the segment-graph part captures anything (TXG-MEM-002).
             binding.begin_capture(profile_only=profile_only, device=device)
         capture = PROFILING_CAPTURE if profile_only else SERVING_CAPTURE
+        kept = None
+        if not profile_only and self._profiling_figures is not None:
+            kept = self._profiling_figures.get("kept")
         try:
             call_free_before, segment_free_after, seconds = (
                 self._capture_segment_graphs(
-                    device, capture=capture, stream=stream, graph_pool=graph_pool
+                    device,
+                    capture=capture,
+                    stream=stream,
+                    graph_pool=graph_pool,
+                    # The transaction-graph part reports it with the call total.
+                    kept=kept if binding is None else None,
                 )
             )
             self._segment_graphs = capture
@@ -1352,6 +1363,7 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
                 segment_seconds=seconds,
                 requirement=requirement,
                 profiling_ran=self._profiling_figures is not None,
+                kept=kept,
                 state_group_layouts=state_group_layouts,
                 output_ring=output_ring,
             )
@@ -1363,6 +1375,8 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
                 self._end_profiling_call(call)
             else:
                 self._end_serving_call(call)
+            if profile_only:
+                self._profiling_start = (device, call_free_before)
         except Exception as error:
             self._discard_capture_call(stream, error)
             raise
@@ -1417,8 +1431,9 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
 
     def _end_serving_call(self, call: Any) -> None:
         """Transaction graphs off: compare the serving call with the profiling
-        call, or, when no profiling capture ran and none was required, warn
-        that the segment graphs were not charged to the budget."""
+        call, without and then with what the profiling call kept, or, when no
+        profiling capture ran and none was required, warn that the segment
+        graphs were not charged to the budget."""
         serving_total = call.segment_total
         figures = self._profiling_figures
         if figures is None:
@@ -1457,6 +1472,9 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
                 f"excess {graph_memory.format_bytes(excess)}. "
                 + self._capture_remedies(serving=True)
             )
+        graph_memory.HeldMemory(call.kept, serving_total).warn_over(
+            logger, "Nemotron segment graphs", profiling_total
+        )
 
     # @spec REG-MEM-017, TXG-LIFE-012
     def _discard_capture_call(self, stream: Any, error: BaseException) -> None:
@@ -1499,12 +1517,14 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
         capture: str,
         stream: Any,
         graph_pool: Any,
+        kept: int | None = None,
     ) -> tuple[int | None, int | None, float]:
         """Capture every segment graph for the server's geometry: the encoder
         at each encoder capture size, then the decoder at each tier, on
         ``stream`` into ``graph_pool`` (core's capture
-        hook) or core's own (``None``). Logs the capture line and returns the
-        free-memory readings around the capture and its time.
+        hook) or core's own (``None``). Logs the capture line, with what the
+        profiling capture ``kept`` when given, and returns the free-memory
+        readings around the capture and its time.
 
         A failure raises an error chained from the original that names the
         arms, the geometry, ``max_num_seqs``, the failing graph, what was
@@ -1551,10 +1571,12 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
             ) from error
         seconds = time.perf_counter() - started
         free_after = graph_memory.free_memory(device, stream)
+        retained = graph_memory.retained(free_before, free_after)
         logger.info(
-            "Nemotron segment graphs: %s; retained %s, capture time %.3f s",
+            "Nemotron segment graphs: %s; retained %s%s, capture time %.3f s",
             self._capture_identity(capture),
-            graph_memory.format_bytes(graph_memory.retained(free_before, free_after)),
+            graph_memory.format_bytes(retained),
+            graph_memory.HeldMemory(kept, retained).describe(),
             seconds,
         )
         self._log_graph_stand_in(device)
@@ -1705,7 +1727,9 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
         """Core's ``clear_cudagraphs``: release what the profiling capture
         created, the transaction-graph part first, then every segment graph,
         segment-graph buffer and the charged margin, keeping the profiling
-        figures as host integers. Tolerates nothing captured."""
+        figures as host integers. The two parts share core's graph pool, so
+        what they kept is read once, after both are released. Tolerates
+        nothing captured."""
         binding = getattr(self, "_transaction_graph_binding", None)
         try:
             if binding is not None:
@@ -1717,6 +1741,10 @@ class NemotronASRForRNNT(nn.Module, SupportsTranscription, SupportsPersistentSta
             if margin is not None:
                 margin.release()
                 self._charged_margin = None
+        start = getattr(self, "_profiling_start", None)
+        if start is not None:
+            self._profiling_start = None
+            self._profiling_figures["kept"] = graph_memory.kept_memory(*start)
 
     def post_warmup_hook(self) -> None:
         """Core's ``post_warmup``, before the worker serves, in either runner

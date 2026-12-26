@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Graph memory of a capture: the one implementation of the measurement, the
-charged margin, the required-capture predicate and the aggregate comparison
-(registration design, Segment-graph memory; REG-MEM-027).
+charged margin, the memory kept after a release, the required-capture predicate
+and the aggregate comparison (registration design, Segment-graph memory; REG-MEM-027).
 
 The segment-graph part of each capture uses it, and the transaction-graph part
 calls it for its own spans (TXG-MEM-001, TXG-MEM-004, TXG-MEM-005,
@@ -24,6 +24,7 @@ hooks, which run after core's memory-profiling window has exited.
 from __future__ import annotations
 
 import gc
+import logging
 import traceback
 from dataclasses import dataclass
 from typing import Any
@@ -93,6 +94,18 @@ def retained(before: int | None, after: int | None) -> int | None:
     if before is None or after is None:
         return None
     return before - after
+
+
+# @spec REG-MEM-027
+def kept_memory(device: torch.device, free_before: int | None) -> int | None:
+    """What a profiling capture took and its release did not return: the free
+    memory when the capture began, ``free_before``, less one reading now
+    (``None`` when either is unavailable). Call it once, after the graphs and
+    buffers of every graph family and the margin are released, and while the
+    profiling KV cache, which both readings include, still exists: core calls
+    ``clear_cudagraphs`` before it frees that cache. A result far below 0 means
+    that order changed, so it is reported as measured."""
+    return retained(free_before, free_memory(device))
 
 
 def _cuda_device(device: torch.device) -> torch.device | None:
@@ -367,6 +380,11 @@ class CaptureCall:
     requirement: ProfilingRequirement | None
     #: Whether a profiling capture ran in the worker before this call.
     profiling_ran: bool
+    #: What that profiling capture kept after its release
+    #: (:func:`kept_memory`), one figure for the whole call: the caller adds
+    #: it to the call total only, never to one graph family's. ``None`` for a
+    #: profiling call, or when none ran.
+    kept: int | None = None
     #: Reads core's ``ModelState.state_group_layouts`` now: the one way the
     #: transaction-graph part reaches the state pools, and only during this
     #: call (TXG-CAP-008, TXG-LIFE-003). ``None`` when the caller has none.
@@ -392,6 +410,60 @@ def serving_excess(serving_total: int | None, profiling_total: int | None) -> in
     return max(serving_total - profiling_total, 0)
 
 
+# @spec REG-MEM-027
+@dataclass(frozen=True)
+class HeldMemory:
+    """What the process holds for its graphs after a serving capture: what the
+    profiling capture ``kept``, which the serving capture's readings do not
+    show, plus the serving call's total. Without a kept figure (no profiling
+    capture ran, or nothing was measured) there is no sum to report."""
+
+    kept: int | None
+    serving_total: int | None
+
+    @property
+    def total(self) -> int | None:
+        if self.kept is None or self.serving_total is None:
+            return None
+        return self.kept + self.serving_total
+
+    def describe(self) -> str:
+        """The kept memory and the sum, to follow the serving total in a log
+        line; empty when there is no sum."""
+        if self.total is None:
+            return ""
+        return (
+            f" (kept from the profiling capture {format_bytes(self.kept)}, "
+            f"kept plus serving {format_bytes(self.total)})"
+        )
+
+    def warn_over(
+        self, log: logging.Logger, name: str, profiling_total: int | None
+    ) -> None:
+        """Log one WARNING when the sum exceeds the profiling call's total,
+        which is what core charged to the budget."""
+        excess = serving_excess(self.total, profiling_total)
+        if not excess:
+            return
+        log.warning(
+            "%s: the process holds more graph memory than the profiling capture "
+            "core charged to the budget: kept from the profiling capture %s plus "
+            "serving total %s is %s, profiling total %s (including the charged "
+            "margin), excess %s. Startup continues, but the process can exceed "
+            "its memory budget by the excess. Remedies: leave the excess free "
+            "with a lower --gpu-memory-utilization (a smaller "
+            "--num-gpu-blocks-override when that is set); or a fixed "
+            "--kv-cache-memory-bytes that leaves room for kept plus serving, "
+            "without --num-gpu-blocks-override, which would replace it",
+            name,
+            format_bytes(self.kept),
+            format_bytes(self.serving_total),
+            format_bytes(self.total),
+            format_bytes(profiling_total),
+            format_bytes(excess),
+        )
+
+
 __all__ = [
     "MARGIN_BYTES",
     "SIZING_BLOCK_COUNT",
@@ -400,12 +472,14 @@ __all__ = [
     "SIZING_PROFILED",
     "CaptureCall",
     "ChargedMargin",
+    "HeldMemory",
     "KvCacheSizing",
     "ProfilingRequirement",
     "allocate_margin",
     "begin_transient_peak",
     "format_bytes",
     "free_memory",
+    "kept_memory",
     "kv_cache_sizing",
     "profiling_requirement",
     "release_error_frames",

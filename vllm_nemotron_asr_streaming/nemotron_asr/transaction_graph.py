@@ -105,6 +105,8 @@ R_MARGIN = "margin_bytes"
 R_FREE_BEFORE = "margin_free_before"
 R_FREE_AFTER = "margin_free_after"
 R_CHARGE = "margin_charge"
+R_KEPT = "profiling_kept"
+R_HELD = "kept_and_serving"
 R_ABSORBED = "absorbed_rounding"
 R_EFFECTIVE = "effective_cache"
 R_REQUIRED = "profiling_required"
@@ -127,6 +129,8 @@ PROFILING_ONLY = (
     R_FREE_BEFORE,
     R_FREE_AFTER,
     R_CHARGE,
+    R_KEPT,
+    R_HELD,
     R_ABSORBED,
 )
 
@@ -629,6 +633,8 @@ class TransactionGraphBinding:
             R_FREE_BEFORE: None,
             R_FREE_AFTER: None,
             R_CHARGE: None,
+            R_KEPT: None,
+            R_HELD: None,
             R_ABSORBED: None,
             R_EFFECTIVE: None,
             R_REQUIRED: None,
@@ -1692,13 +1698,14 @@ class TransactionGraphBinding:
             self._finish_serving(call, figures)
         logger.info(
             "Nemotron transaction graphs (%s): the %s capture captured %d "
-            "cells at %s; call total %s, transaction total %s, transient "
+            "cells at %s; call total %s%s, transaction total %s, transient "
             "peak %s, capture time %.3f s",
             self._name(),
             capture,
             len(self.cells),
             self.label,
             graph_memory.format_bytes(figures[R_CALL_TOTAL]),
+            graph_memory.HeldMemory(call.kept, figures[R_CALL_TOTAL]).describe(),
             graph_memory.format_bytes(figures[R_TXN_TOTAL]),
             graph_memory.format_bytes(figures[R_PEAK]),
             figures[R_SECONDS],
@@ -1707,10 +1714,11 @@ class TransactionGraphBinding:
     # @spec TXG-MEM-005, TXG-MEM-008, TXG-MEM-018
     def _finish_serving(self, call: Any, figures: dict[str, Any]) -> None:
         """End a serving capture: the aggregate comparison with the
-        profiling call; with none, the measured-memory INFO line under the
-        effective extensible KV cache, whatever the budget or estimate
-        setting, and otherwise the uncharged-memory warning; and the plain
-        values post-warmup verification compares."""
+        profiling call, without and then with what that call kept; with none,
+        the measured-memory INFO line under the effective extensible KV
+        cache, whatever the budget or estimate setting, and otherwise the
+        uncharged-memory warning; and the plain values post-warmup
+        verification compares."""
         record = self._record
         serving_total = figures[R_CALL_TOTAL]
         profiling = record[PROFILING] if call.profiling_ran else None
@@ -1734,9 +1742,12 @@ class TransactionGraphBinding:
                     f"to the budget); a smaller largest population in {KEY}; or "
                     f"transaction graphs off (remove {KEY})"
                 )
-            if serving_total is not None and profiling_total is not None:
+            held = graph_memory.HeldMemory(call.kept, serving_total)
+            held.warn_over(logger, f"{KEY} ({self._name()})", profiling_total)
+            record[R_KEPT], record[R_HELD] = held.kept, held.total
+            if held.total is not None and profiling_total is not None:
                 charge = record[R_CHARGE] or 0
-                record[R_ABSORBED] = serving_total - (profiling_total - charge)
+                record[R_ABSORBED] = held.total - (profiling_total - charge)
         elif self._extensible:
             totals = figures[R_KIND_TOTALS]
             logger.info(

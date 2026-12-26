@@ -728,9 +728,26 @@ The margin covers the rounding by which a serving call can retain more than an i
 profiling call, which arises per allocator segment over the whole call. Its starting value,
 64 MiB, is an empirical allowance; the first A40 measurement replaces it (Deferred 2). After the
 serving capture, startup fails when the serving call total exceeds the profiling call total, which
-includes `r`. The profiling totals survive `clear_cudagraphs` as plain numbers in the capture
-record, beside `m`, both raw free-memory readings around the margin, `r` and the absorbed rounding
-`serving − (profiling − r)`.
+includes `r`.
+
+A second capture in a process reads far less than the first. On an A40 at `N = 63`, the serving call
+total was about 2.7 GiB (80 ms) and 3.0 GiB (160 ms) below the profiling call total less the margin
+([evidence](../../evidence.md#graph-memory-and-capture-time)). That is too much for rounding. The
+likely cause is that the first capture, its eager warm-ups included, takes device memory outside
+PyTorch's allocator that is not returned when its graphs are released; NVIDIA
+[describes](https://forums.developer.nvidia.com/t/cuda-graph-memory-reservations/233369) this for CUDA
+graphs. The serving reading leaves that memory out, so the comparison above cannot see it.
+
+The model therefore reads free memory once more in `clear_cudagraphs`, after both graph families and
+the margin are released and while the profiling KV cache still exists. The **kept** memory is the
+free memory at the start of the profiling call less that reading. The two families
+share core's graph pool and one call, so it is one figure for the call, added to the serving call
+total once and to neither family's own total. When `kept + serving` exceeds the profiling call total,
+the model logs one WARNING with the figures and the remedies, and startup continues.
+
+The profiling totals survive `clear_cudagraphs` as plain numbers in the capture record, beside `m`,
+both raw free-memory readings around the margin, `r`, `kept`, `kept + serving` and the absorbed
+rounding `kept + serving − (profiling − r)`.
 
 Core's estimate charges what a capture retains, not its transient peak. The serving capture runs
 after the state pages and KV cache are allocated, so its peak must fit beside the memory resident

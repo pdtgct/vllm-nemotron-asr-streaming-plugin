@@ -78,12 +78,18 @@ def test_the_record_checks_name_what_is_missing():
         "serving": figures,
         "margin_bytes": 1,
         "margin_charge": 1,
+        "profiling_kept": 0,
+        "kept_and_serving": 1,
         "absorbed_rounding": 0,
     }
     runs = {(3, n): _with_cells(run, n) for n in (32, 64)}
     assert q.missing_first_run_figures(runs) == []
     del runs[(3, 64)]
     assert q.missing_first_run_figures(runs) == ["run lookahead=3 N=64"]
+    # A record without the kept memory predates it: its absorbed rounding left it out.
+    runs[(3, 64)] = _with_cells(run, 64)
+    del runs[(3, 64)]["profiling_kept"]
+    assert q.missing_first_run_figures(runs) == ["lookahead=3 N=64 profiling_kept"]
 
 
 # @spec TXG-QUAL-020
@@ -106,6 +112,8 @@ def test_the_first_a40_run_is_under_a_fixed_override_with_the_estimate():
         "serving": figures,
         "margin_bytes": 1,
         "margin_charge": 1,
+        "profiling_kept": 0,
+        "kept_and_serving": 1,
         "absorbed_rounding": 0,
     }
     runs = {(3, n): _with_cells(run, n) for n in (32, 64)}
@@ -152,6 +160,8 @@ def test_the_record_checks_require_each_cells_growth():
         "serving": figures,
         "margin_bytes": 1,
         "margin_charge": 1,
+        "profiling_kept": 0,
+        "kept_and_serving": 1,
         "absorbed_rounding": 0,
     }
     good = {(3, n): _with_cells(run, n) for n in (32, 64)}
