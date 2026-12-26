@@ -865,7 +865,9 @@ captures any cell; the remedies are a larger `--kv-cache-memory-bytes`, a larger
 lower admission limit, never a smaller budget. Under `--num-gpu-blocks-override`, and under a
 profiled budget with the extensible KV cache off, core's graph-memory estimate charges the
 profiling capture, and startup fails if the serving capture retains more than the profiling
-capture.
+capture. Some of the profiling capture's memory is not returned when its graphs are released, and
+the serving capture's figure leaves it out. The serving capture's log line reports that memory and
+the sum, and startup logs a WARNING if the sum is more than the profiling capture retained.
 
 Each capture logs one INFO line with the cells, `N`, the call and transaction totals, the transient
 peak and the capture time. Post-warmup verification logs one INFO line when it passes. Shutdown
@@ -1312,6 +1314,7 @@ failed start names every problem. The message begins with one of these prefixes:
 | `language_locales entry ...` | an entry that names no locale of the table, or a locale of another language | correct the entry |
 | `Nemotron segment-graph capture failed (...)` | a segment-graph capture could not allocate; the message names the graph, the memory retained so far, the budget setting and remedies | a smaller `--max-num-seqs`; the eager arms with `--enforce-eager`; with a fixed budget, a smaller `--kv-cache-memory-bytes`; in the serving capture, a lower `--gpu-memory-utilization` |
 | `the serving capture retains more graph memory than the profiling capture core charged to the budget` | the hook configuration's serving capture exceeded its charge | the remedies the message lists |
+| WARNING `the process holds more graph memory than the profiling capture core charged to the budget` | the serving capture plus the memory kept from the profiling capture exceeded the charge; startup continues | the remedies the message lists |
 | `transaction_graph_populations is refused under --enforce-eager` | core runs no capture hook there | remove `--enforce-eager` (hook configuration) or remove the key |
 | `dense-graphed encoder warm-up compiled frames ... expected ...` | `torch.compile` disabled (`TORCHDYNAMO_DISABLE` or `TORCH_COMPILE_DISABLE`) with the default compiled encoder | enable `torch.compile`, or set `encoder_execution_arm` `eager-graphed` in `--hf-overrides` |
 | `transaction_graph_populations needs a graphed encoder and the dense-graphed decoder` | an eager or `compiled-static` encoder, or a decoder other than `dense-graphed`, with transaction graphs | remove the arm override |

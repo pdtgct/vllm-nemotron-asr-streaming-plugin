@@ -162,7 +162,7 @@ class Record:
     TXG-OBS-003). At the top level: ``IDENTITY`` (the configuration identity,
     including the value of ``transaction_graph_populations``), the margin
     figures (``MARGIN``, ``FREE_BEFORE``, ``FREE_AFTER``, ``CHARGE``),
-    ``ABSORBED``, ``EFFECTIVE``, ``REQUIRED``, ``REASON``, ``RAN``,
+    ``KEPT``, ``HELD``, ``ABSORBED``, ``EFFECTIVE``, ``REQUIRED``, ``REASON``, ``RAN``,
     ``SIZING`` (the KV-cache sizing, named as TXG-MEM-010 names it, with its
     value: see :data:`SIZING_NAMES`), ``FINAL_BOUND_COUNT`` (under the
     extensible KV cache, the first dimension of the views the state layer
@@ -171,7 +171,8 @@ class Record:
     ``VERSIONS`` and ``VERIFICATION_SECONDS``.
 
     A field that only a profiling capture produces (``PROFILING``'s figures,
-    ``MARGIN``, ``FREE_BEFORE``, ``FREE_AFTER``, ``CHARGE``, ``ABSORBED``)
+    ``MARGIN``, ``FREE_BEFORE``, ``FREE_AFTER``, ``CHARGE``, ``KEPT``,
+    ``HELD``, ``ABSORBED``)
     holds :data:`NOT_APPLICABLE` when no profiling capture ran, as
     ``FINAL_BOUND_COUNT`` does under every other KV-cache sizing
     (TXG-MEM-006, TXG-OBS-003): never zero, never ``None``.
@@ -192,6 +193,8 @@ class Record:
     FREE_BEFORE = "margin_free_before"
     FREE_AFTER = "margin_free_after"
     CHARGE = "margin_charge"
+    KEPT = "profiling_kept"
+    HELD = "kept_and_serving"
     ABSORBED = "absorbed_rounding"
     EFFECTIVE = "effective_cache"
     REQUIRED = "profiling_required"

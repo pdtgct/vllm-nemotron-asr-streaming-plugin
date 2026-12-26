@@ -111,6 +111,8 @@ PROFILING_ONLY = (
     api.Record.FREE_BEFORE,
     api.Record.FREE_AFTER,
     api.Record.CHARGE,
+    api.Record.KEPT,
+    api.Record.HELD,
     api.Record.ABSORBED,
 )
 

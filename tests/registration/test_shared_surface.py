@@ -48,9 +48,11 @@ RUNTIME = {
         "ROW_STATUS_GEOMETRY",
     ),
     "nemotron_asr.graph_memory": (
+        "HeldMemory",
         "allocate_margin",
         "format_bytes",
         "free_memory",
+        "kept_memory",
         "profiling_requirement",
         "release_error_frames",
         "retained",
