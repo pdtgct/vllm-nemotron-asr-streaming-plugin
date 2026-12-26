@@ -6,7 +6,7 @@ prefix: FILE
 # Transcription
 
 Release scope: this design describes the core-route path, which is not active in v0.2.0rc1
-to v0.2.0rc3. In those releases the model refuses core's `POST /v1/audio/transcriptions` on every
+to v0.2.0rc4. In those releases the model refuses core's `POST /v1/audio/transcriptions` on every
 core (`get_generation_prompt` raises `FILE_TRANSCRIPTION_UNSUPPORTED` for every request), and
 `vllm-riva-frontend` serves files, `Recognize` included, through the session factory's
 `transcribe_file`. Lifting the refusal needs core's exact-sample split and a plugin release that

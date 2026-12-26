@@ -17,6 +17,7 @@ import time
 import tomllib
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -107,6 +108,73 @@ def test_other_architecture_gets_no_factory():
     for arch in ("Nemotron3_5AsrForRNNT", "LlamaForCausalLM"):
         model_config = make_model_config(make_hf_config(architecture=arch))
         assert create_session_factory(FakeEngine(), model_config) is None
+
+
+# @spec SESS-FAC-002, SESS-FAC-010
+@pytest.mark.engine
+def test_another_architecture_is_declined_before_any_check():
+    """No engine or model check runs for another architecture: an engine
+    without ``generate`` and a model without value columns still get ``None``."""
+    from vllm_nemotron_asr_streaming.session import create_session_factory
+
+    model_config = make_model_config(make_hf_config(architecture="AnotherForRNNT"))
+    model_config.token_value_names = None
+    assert create_session_factory(object(), model_config) is None
+
+
+# @spec SESS-FAC-002
+@pytest.mark.parametrize("architecture", [None, ""])
+@pytest.mark.parametrize("architectures", [None, []])
+def test_a_model_that_names_no_architecture_gets_no_factory(
+    architecture, architectures
+):
+    """The frontend calls every installed factory, so a model that names no
+    architecture gets ``None`` rather than an error."""
+    from vllm_nemotron_asr_streaming.session import create_session_factory
+
+    model_config = SimpleNamespace(
+        architecture=architecture, architectures=architectures
+    )
+    assert create_session_factory(object(), model_config) is None
+
+
+# @spec SESS-FAC-010
+@pytest.mark.engine
+def test_build_session_factory_constructs_the_given_class_after_the_checks():
+    from vllm_nemotron_asr_streaming.session.factory import (
+        StreamingSessionFactory,
+        build_session_factory,
+    )
+
+    given = {}
+
+    class Another(StreamingSessionFactory):
+        def __init__(self, engine_client, hf_config, **kwargs):
+            given.update(kwargs, engine=engine_client, hf_config=hf_config)
+            super().__init__(engine_client, hf_config, **kwargs)
+
+    model_config = make_model_config(make_hf_config(architecture="AnotherForRNNT"))
+    engine = FakeEngine()
+    factory = build_session_factory(Another, engine, model_config)
+    assert type(factory) is Another
+    assert set(given) == {"engine", "hf_config", "vocabulary", "value_columns"}
+    assert given["engine"] is engine
+    assert given["hf_config"] is model_config.hf_config
+    assert given["vocabulary"].blank == model_config.hf_config.blank_token_id
+    assert given["value_columns"] == tuple(model_config.token_value_names)
+
+    class NoGenerate:
+        persistent_state = True
+
+    with pytest.raises(TypeError, match="generate"):
+        build_session_factory(Another, NoGenerate(), model_config)
+    client = FakeEngine()
+    client.persistent_state = False
+    with pytest.raises(TypeError, match="persistent_state"):
+        build_session_factory(Another, client, model_config)
+    model_config.token_value_names = ()
+    with pytest.raises(TypeError, match="token_values"):
+        build_session_factory(Another, FakeEngine(), model_config)
 
 
 # @spec SESS-FAC-003

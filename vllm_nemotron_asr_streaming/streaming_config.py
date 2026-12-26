@@ -178,12 +178,15 @@ def _locale_errors(hf_config: Any) -> list[str]:
 
 
 # @spec REG-ENG-037, REG-ENG-038
-def _turn_off_mm_processor_cache(model_config: Any) -> None:
+def _turn_off_mm_processor_cache(
+    model_config: Any, architecture: str = ARCHITECTURE
+) -> None:
     """Set the multimodal processor cache's size to 0 and log it once.
 
     Core reads no per-model setting for the size and records no source for it,
     so an explicit ``--mm-processor-cache-gb`` is replaced like core's default,
-    as core's own override for encoder-decoder models replaces it.
+    as core's own override for encoder-decoder models replaces it. The log
+    names ``architecture``, so another plugin's model can reuse this function.
     """
     mm_config = getattr(model_config, "multimodal_config", None)
     if mm_config is None:
@@ -196,7 +199,7 @@ def _turn_off_mm_processor_cache(model_config: Any) -> None:
         "cache avoids processing a repeated multimodal item again, a purpose "
         "that does not apply to streaming audio, so --mm-processor-cache-gb "
         "has no effect for this model.",
-        ARCHITECTURE,
+        architecture,
         replaced,
     )
 

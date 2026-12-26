@@ -74,7 +74,6 @@ async def transcribe_stream(
     samples: np.ndarray,
     piece: int = 4000,
     opened: asyncio.Event | None = None,
-    model_cls: Any = None,
 ) -> StreamResult:
     """Feed the same samples as one stream on core's ``/v1/realtime`` path.
 
@@ -88,9 +87,7 @@ async def transcribe_stream(
     sends for the same samples, with no ``update_locale``. A stream that
     flushes normally ends with ``stop`` after its final tail. ``opened`` is
     set once core has admitted the stream: core reads the input generator
-    only after admission. ``model_cls`` is the served model's class (its
-    ``buffer_realtime_audio`` and ``realtime_max_tokens``); the default is
-    the cache-aware model's.
+    only after admission.
     """
     from vllm.engine.protocol import StreamingInput
     from vllm.renderers.inputs.preprocess import parse_model_prompt
@@ -98,7 +95,6 @@ async def transcribe_stream(
 
     from vllm_nemotron_asr_streaming.model import Nemotron3_5AsrStreamingForRNNT
 
-    model_cls = model_cls or Nemotron3_5AsrStreamingForRNNT
     model_config = engine.model_config
     input_stream: asyncio.Queue[list[int]] = asyncio.Queue()
 
@@ -109,7 +105,7 @@ async def transcribe_stream(
     async def inputs():
         if opened is not None:
             opened.set()
-        hook = model_cls.buffer_realtime_audio
+        hook = Nemotron3_5AsrStreamingForRNNT.buffer_realtime_audio
         async for prompt in hook(audio(), input_stream, model_config):
             parsed = parse_model_prompt(model_config, prompt)
             (engine_input,) = await engine.renderer.render_cmpl_async([parsed])
@@ -117,7 +113,7 @@ async def transcribe_stream(
 
     params = SamplingParams.from_optional(
         temperature=0.0,
-        max_tokens=model_cls.realtime_max_tokens,
+        max_tokens=Nemotron3_5AsrStreamingForRNNT.realtime_max_tokens,
         output_kind=RequestOutputKind.DELTA,
         skip_clone=True,
     )
@@ -133,37 +129,3 @@ async def transcribe_stream(
         if out.finished:
             finish_reason = out.outputs[0].finish_reason if out.outputs else None
     return StreamResult(text, token_ids, finish_reason)
-
-
-async def stream_units(engine: Any, units: list[Any], request_id: str) -> dict:
-    """Feed prepared units (each with a ``prompt``) as one input-driven
-    stream, as the session sends them: every unit queued at once, under the
-    session's sampling parameters (delta outputs, no detokenization). Every
-    output before the terminal one is a completion report, as the session
-    reads them. Returns ``reports`` (each report's token IDs and finish
-    reason, in order) and ``finish_reason`` and ``terminal`` (the terminal
-    output's finish reason and token IDs)."""
-    from vllm.engine.protocol import StreamingInput
-    from vllm.sampling_params import RequestOutputKind, SamplingParams
-
-    async def inputs():
-        for unit in units:
-            yield StreamingInput(prompt=unit.prompt)
-
-    params = SamplingParams(
-        n=1,
-        temperature=0,
-        output_kind=RequestOutputKind.DELTA,
-        skip_special_tokens=True,
-        detokenize=False,
-    )
-    result: dict[str, Any] = {"reports": [], "finish_reason": None, "terminal": []}
-    async for out in engine.generate(inputs(), params, request_id):
-        completion = out.outputs[0] if out.outputs else None
-        ids = [] if completion is None else list(completion.token_ids)
-        reason = None if completion is None else completion.finish_reason
-        if out.finished:
-            result["finish_reason"], result["terminal"] = reason, ids
-        else:
-            result["reports"].append([ids, reason])
-    return result

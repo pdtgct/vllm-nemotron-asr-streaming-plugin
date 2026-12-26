@@ -35,7 +35,7 @@ lazily.
 | --- | --- |
 | `session` | `create_session_factory(engine_client, model_config)`, `SessionRefused`, `SessionFailed`, `PackerCapacityError` |
 | `session.packer` | `Unit` (`prompt_token_ids`, `row` float32 of width 17,927, `chunk_sequence`, `final_tail`); `Packer(*, right_context, geometry_index, locale_row, carrier_token_id, clock_ms, first_chunk_sequence=0)` with `append(samples) -> list[Unit]`, `close() -> Unit`, `set_locale_row(row)`, `buffered` |
-| `session.factory` | `StreamingSessionFactory(engine_client, hf_config)`; `open(*, locale)`; `sessions` maps caller ID to a record whose `admission` is `pending`, `accepted` or `refused`; `_faults` holds the cleanup faults the next `drain` returns (the seam conformance adapter reads both) |
+| `session.factory` | `StreamingSessionFactory(engine_client, hf_config)`; `open(*, locale)`; `sessions` maps caller ID to a record whose `admission` is `pending`, `accepted` or `refused`; `_faults` holds the cleanup faults the next `drain` returns (the seam conformance adapter reads both); `build_session_factory(factory_cls, engine_client, model_config)` (SESS-FAC-010) |
 
 ## Model internals (`vllm_nemotron_asr_streaming.nemotron_asr`)
 
@@ -60,6 +60,84 @@ lazily.
 | `advance` (flat capture) | `flat_capture()` (the scope of a cell's warm-ups and outer capture), `flat_capture_active()`; `HostStaging` (a ring of `B + 1` buffer sets, each rewritten only after the event behind its last host-to-device copy completed; REG-STAGE-002): `HostStaging.stage`, `stage_bucket` and the un-pooled staging raise inside it and while the current CUDA stream is capturing (TXG-CAP-001, TXG-CAP-002) |
 
 Tests assert the information a spec requires in a log line or error, not its exact wording.
+
+## Modules other plugins import
+
+The Parakeet Unified plugin
+([`vllm-parakeet-unified-plugin`](https://github.com/pdtgct/vllm-parakeet-unified-plugin), import package
+`vllm_parakeet_unified`) is a separate distribution that depends on a pinned commit of this plugin.
+The lists below are what it uses, derived by following imports from its package and its tests;
+module names are relative to `vllm_nemotron_asr_streaming`. The promise covers the runtime names and
+the string-registered targets, and names only: `tests/registration/test_shared_surface.py` imports
+each one, so a removal or rename fails there, and breaking one is a minor-version change. Everything
+else here is protected by the other plugin's pin, which moves only with that plugin's suite rerun,
+on CPU and GPU, against the new commit. That includes the override contracts: the methods the
+subclasses override, and the model state's envelope, pool projection and retirement hooks.
+
+**Runtime names** (promised):
+
+| Module | Names |
+| --- | --- |
+| `capture_sizes` | `KEY`, `capture_size_errors`, `capture_size_for`, `encoder_capture_sizes`, `served_mode` |
+| `engine_flags` | `check_engine_config`, `missing_core_items`, `runner_mode_refusals` |
+| `locales` | `default_locale` |
+| `nemotron_asr.advance` | `ROW_STATUS_BURST_OVERFLOW`, `ROW_STATUS_DECODE_INVARIANT`, `ROW_STATUS_ENVELOPE`, `ROW_STATUS_PLANNED_REJECTION`, `ROW_STATUS_ROLE_MISMATCH`, `ROW_STATUS_STREAM_FAILED`, `write_rejected_rows` |
+| `nemotron_asr.featurizer` | `MelFeaturizer` |
+| `nemotron_asr.frontend` | `ROW_STATUS_CHUNK_SAMPLES`, `ROW_STATUS_FINALIZED`, `ROW_STATUS_GEOMETRY` |
+| `nemotron_asr.graph_memory` | `allocate_margin`, `format_bytes`, `free_memory`, `profiling_requirement`, `release_error_frames`, `retained`, `serving_excess` |
+| `nemotron_asr.label_values` | `CONFIDENCE_COLUMN`, `FRAME_COLUMN`, `TOKEN_VALUE_NAMES` |
+| `nemotron_asr.model_state_v2` | `NemotronASRModelState` (subclassed) |
+| `nemotron_asr.nemotron_asr` | `NemotronASRForRNNT` (not subclassed: its methods are taken as class attributes, below) |
+| `nemotron_asr.output_ring` | `core_carries_token_values` |
+| `nemotron_asr.plan` | `RequestRowFault` |
+| `nemotron_asr.processor` | `FILE_HEADER_KEY`, `NemotronASRDummyInputsBuilder`, `NemotronASRMultiModalProcessor` (subclassed), `NemotronASRProcessingInfo` |
+| `nemotron_asr.rnnt` | `DecodeState`, `Joint`, `Predictor`, `decode_dense_masked_frames`, `greedy_decode_chunk` |
+| `nemotron_asr.state_layer` | `NemotronStateLayer` |
+| `nemotron_asr.state_profile` | `StateDescriptor`, `StateLayout` |
+| `nemotron_asr.state_scatter` | `execute_masked_page_scatter_`, `launch_rejected_row_scatter`, `validate_masked_page_scatter` |
+| `session.errors` | `SessionRefused` |
+| `session.factory` | `FILE_FEED_UNITS`, `FLUSHED`, `OPEN`, `PUNCT_RUN_KEEP`, `SessionLease` (subclassed), `StreamingSessionFactory` (subclassed), `VALUE_COLUMNS`, `build_session_factory` (SESS-FAC-010) |
+| `session.options` | `EndpointingRefused`, `UNSUPPORTED`, `stream_extra_args` |
+| `session.packer` | `ENVELOPE_VERSION`, `HEADER_LIMIT`, `wall_clock_ms` |
+| `session.segments` | `FileTranscript`, `SegmentReport`, `UnitFrames`, `join_finals` |
+| `session.vocabulary` | `Vocabulary` |
+
+A configuration class of the other plugin declares its hook-captured graph with the class attribute
+`hook_captured_graph`, which `engine_flags.selects_hook_captured_graph` reads for the runner check
+and for the model state's `needs_cudagraph_capture` (REG-ENG-025, REG-MEM-019).
+
+**String-registered targets** (promised; registered by name, so absent from an import closure): the
+tokenizer class `vllm_nemotron_asr_streaming.tokenizer_mode:NemotronAsrStreamingTokenizer`, which
+the other plugin registers under its own tokenizer mode.
+
+**Pin-protected names** (used by the package, not promised). The same test checks that each exists,
+so that this list stays true; a change that removes or renames one updates the list:
+
+| Module or class | Names |
+| --- | --- |
+| `nemotron_asr.transaction_graph` | `_all_fit`, `_describe_layouts`, `_views_layout` |
+| `session.factory` | `_check_samples` |
+| `session.packer` | `_drain` |
+| `streaming_config` | `_generation_errors`, `_turn_off_mm_processor_cache` (called with the architecture its log names) |
+| `nemotron_asr.nemotron_asr:NemotronASRForRNNT` | `_endpoint_controls`, `_forward_return`, `_label_confidence`, `_rows_by_position`, `compute_logits`, `embed_input_ids`, `embed_multimodal`, `get_generation_prompt`, `get_speech_to_text_config` |
+| `nemotron_asr.model_state_v2:NemotronASRModelState` | `envelope_fault`, `envelope_geometry_count`, `project_state_pools`, `retire_stream` |
+
+**Borrowed behaviour** (pin-protected). The other plugin's model state reads the inherited
+`_requests` in `retire_stream` and relies on a retiring request having left it by then. Its session
+lease uses the inherited private machinery of `SessionLease` (the call and I/O scopes, sending,
+report collection, failure and cancellation). Its session factory does not call the parent
+constructor: it initializes the factory state itself, overrides `_make_lease` and uses the inherited
+`_segmenter` and `_start_cleanup`. No test here covers these; the other plugin's engine and serving
+tests do.
+
+**Test-only** (used by the other plugin's tests and copied test support; not public API): `register`
+and `Nemotron3_5AsrStreamingForRNNT` of the package; `card_parser.NemotronAsrStreamingConfigParser`;
+`streaming_config.Nemotron3_5AsrStreamingConfig`; `model.Nemotron3_5AsrStreamingForRNNT`;
+`engine_flags.selects_hook_captured_graph`; the `nemotron_asr` modules `decode_graph`,
+`encoder_execution`, `nemotron_asr` and `transaction_graph`, whose `capture_pool` its CUDA double
+replaces; `session.create_session_factory`; `session.errors.SessionFailed`;
+`session.factory.FAILED`; the constructors `Vocabulary.from_pieces` and
+`NemotronAsrStreamingTokenizer.from_pretrained` of two promised classes; and names from the lists above.
 
 ## Future roadmap
 

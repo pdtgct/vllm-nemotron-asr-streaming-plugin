@@ -605,7 +605,7 @@ rejected capture rows, inside its own `capture_cudagraphs` call.
 
 | Hook | Transaction-graph behaviour |
 | --- | --- |
-| `needs_cudagraph_capture()` | True exactly when the platform is CUDA and the configuration selects a hook-captured graph: a graphed encoder arm, the `dense-graphed` decoder or the option on (REG-MEM-019). Configuration only. Under `--enforce-eager` the runner does not ask. |
+| `needs_cudagraph_capture()` | True exactly when the platform is CUDA and the configuration selects a hook-captured graph: a graphed encoder arm, the `dense-graphed` decoder, the option on, or a configuration class that declares one (REG-MEM-019). Configuration only. Under `--enforce-eager` the runner does not ask. |
 | `prepare_execution_memory()` | Allocates nothing: this component's buffers belong to the captures. |
 | profiling forward pass | `registration` runs its profile transaction on the profiling dummy step (REG-MEM-016); it never calls `execute`. No cell is captured or replayed. |
 | core's KV-cache binding and `initialize_kv_cache` | Core binds the state layer's views and sets `state_group_layouts` before `initialize_kv_cache`, first for its profiling KV cache when its estimate runs, then for the serving KV cache. This component records nothing there; each capture call reads the layout itself. |
@@ -909,7 +909,7 @@ judged on net effect, with no fixed ceiling (Pete, 2026-12-12).
 The HLD's tier 5 (Success Metrics) owns the acceptance contract (Pete, 2026-12-12); this section
 gives the procedures that implement it. Tier 5 is met per geometry and per numerical mode (FP32
 with batch-invariant mode off, and FP32 with it on; the HLD names both), on an A40, on the
-build the release supports (the release core for v0.2.0rc2 and v0.2.0rc3; tier 5 has not run there), under the README's plain serve command at that geometry with the encoder set to FP32 (asynchronous scheduling, no
+build the release supports (the release core for v0.2.0rc2 to v0.2.0rc4; tier 5 has not run there), under the README's plain serve command at that geometry with the encoder set to FP32 (asynchronous scheduling, no
 runner flag, core's default KV-cache sizing), with every comparison against `B_hook`. Geometries
 qualify one at a time, in the order 320 ms (the README default), then 160 and 80 ms, then 560 and
 1120 ms. A claim names the geometry, the numerical mode and the clauses it met.

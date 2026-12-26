@@ -42,7 +42,7 @@ from vllm.v1.engine.exceptions import (
     StreamAdmissionError,
 )
 
-from vllm_nemotron_asr_streaming.identity import ARCHITECTURE, PARAKEET_ARCHITECTURE
+from vllm_nemotron_asr_streaming.identity import ARCHITECTURE
 from vllm_nemotron_asr_streaming.locales import default_locale
 from vllm_nemotron_asr_streaming.lookahead import geometry_index, served_lookahead
 
@@ -1120,13 +1120,22 @@ def _vocabulary(model_config: Any) -> Vocabulary:
 
 # @spec SESS-FAC-002, SESS-FAC-003
 def create_session_factory(engine_client: Any, model_config: Any):
-    """The factory for the served model, or ``None`` for another model."""
-    architecture = (
-        getattr(model_config, "architecture", None)
-        or (list(model_config.architectures)[0])
-    )
-    if architecture not in (ARCHITECTURE, PARAKEET_ARCHITECTURE):
+    """The factory for the served model, or ``None`` for any other
+    architecture or for none (checked before anything else)."""
+    architectures = getattr(model_config, "architectures", None) or (None,)
+    architecture = getattr(model_config, "architecture", None) or architectures[0]
+    if architecture != ARCHITECTURE:
         return None
+    return build_session_factory(StreamingSessionFactory, engine_client, model_config)
+
+
+# @spec SESS-FAC-003, SESS-FAC-010
+def build_session_factory(
+    factory_cls: Any, engine_client: Any, model_config: Any
+) -> Any:
+    """``factory_cls`` constructed for the served model after the engine and
+    model checks. Public for another plugin's entry point, which names its own
+    factory class (a subclass of ``StreamingSessionFactory``)."""
     if not callable(getattr(engine_client, "generate", None)):
         raise TypeError("the engine client has no callable generate()")
     if getattr(engine_client, "persistent_state", None) is not True:
@@ -1140,13 +1149,6 @@ def create_session_factory(engine_client: Any, model_config: Any):
             "the served model declares no token_values columns; the session "
             f"needs {VALUE_COLUMNS!r} (a core with token_values is required)"
         )
-    factory_cls: Any = StreamingSessionFactory
-    if architecture == PARAKEET_ARCHITECTURE:
-        from vllm_nemotron_asr_streaming.parakeet_unified.session import (
-            ParakeetSessionFactory,
-        )
-
-        factory_cls = ParakeetSessionFactory
     return factory_cls(
         engine_client,
         model_config.hf_config,

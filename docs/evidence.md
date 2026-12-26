@@ -15,7 +15,7 @@ The [high-level design](high-level-design.md) (Success Metrics) defines the five
 4. Mixed load: the latency goal holds in unprofiled serving measurements.
 5. Transaction graphs: the opt-in option meets its exactness, speed and memory criteria, separately
    at 80 ms and at 160 ms, on the A40 at FP32, on the build the release supports (the release core
-   for v0.2.0rc2 and v0.2.0rc3; the records below that ran on stage 1 are historical).
+   for v0.2.0rc2 to v0.2.0rc4; the records below that ran on stage 1 are historical).
 
 The raw evidence is in the project's private harness repository `pdtgct/nemotron-omni-port`,
 under the experiment directories named below. The [README](../README.md#expected-performance) summarizes the
@@ -55,15 +55,14 @@ the record states; the README's current serve command sets neither flag.
 - [Acceptance tiers on v0.2.0rc2 and the release core](#acceptance-tiers-on-v020rc2-and-the-release-core)
 - [v0.2.0rc3 on an A40](#v020rc3-on-an-a40)
 - [FP16 encoder state on an A40](#fp16-encoder-state-on-an-a40)
-- [Parakeet Unified offline numerics against NeMo](#parakeet-unified-offline-numerics-against-nemo)
-- [Parakeet Unified buffered streaming against NeMo](#parakeet-unified-buffered-streaming-against-nemo)
+- [v0.2.0rc4 with frontend `v0.5.0rc2`](#v020rc4-with-frontend-v050rc2)
 - [Owed](#owed)
 - [Historical entries](#historical-entries)
 - [Future roadmap](#future-roadmap)
 
 ## Builds
 
-- Release core (v0.2.0rc2 and v0.2.0rc3): `pdtgct/vllm` `stage2-d4-token-values-20261214` @
+- Release core (v0.2.0rc2 to v0.2.0rc4): `pdtgct/vllm` `stage2-d4-token-values-20261214` @
   `fab1cba8362a36f888c1fccd2c4e9f6c5b881782` (`fab1cba836`): RFC 1 persistent state with
   input-driven streams (D4), `token_values` (vllm#74077) and RFC 2, over the precompiled wheel of
   upstream `842f74fa8d` (cu132). Chunked prefill is off for this model and core refuses
@@ -76,7 +75,8 @@ the record states; the README's current serve command sets neither flag.
   (whose TF32 leg ran v0.2.0rc2's code). Its acceptance records are
   [Acceptance tiers on v0.2.0rc2 and the release core](#acceptance-tiers-on-v020rc2-and-the-release-core):
   tier 1 achieved, tiers 2 and 5 partly achieved, tier 3 not met and tier 4 inconclusive. v0.2.0rc3's records are
-  in [v0.2.0rc3 on an A40](#v020rc3-on-an-a40).
+  in [v0.2.0rc3 on an A40](#v020rc3-on-an-a40), and v0.2.0rc4's in
+  [v0.2.0rc4 with frontend `v0.5.0rc2`](#v020rc4-with-frontend-v050rc2).
 - Stage 2 (historical): `pdtgct/vllm` `stage2-build-20261208` @ `bd06e77e058fc7baf019087e119d9a5b37551423`
   (`bd06e77e05`), stage 1 (`9503e3b878`) plus RFC 2 applied without moving the upstream base:
   vllm#65546 as merged upstream (`33d6db79bc`) and vllm#67294's own changes (its head `59a263c92b`
@@ -1455,7 +1455,7 @@ Evidence: `pdtgct/nemotron-omni-port` `main`, `experiments/2026-12-24-g160-facto
 
 ## FP16 encoder state on an A40
 
-Recorded 2026-12-25. No acceptance tier was run. Builds after v0.2.0rc3 store the encoder's attention and convolution state at FP16 by
+Recorded 2026-12-25. No acceptance tier was run. Builds after v0.2.0rc3, v0.2.0rc4 included, store the encoder's attention and convolution state at FP16 by
 default. Three rounds, each on one A40 (Secure Cloud), ran on the release core `fab1cba8362a36f888c1fccd2c4e9f6c5b881782` with the
 default precisions unless stated.
 
@@ -1476,51 +1476,45 @@ default precisions unless stated.
 Evidence: `experiments/2026-12-25-fp16-state-default-a40/`, `experiments/2026-12-25-fp16-state-default-2-a40/` and
 `experiments/2026-12-25-fp16-state-default-3-a40/`.
 
-## Parakeet Unified offline numerics against NeMo
+## v0.2.0rc4 with frontend `v0.5.0rc2`
 
-This is development evidence for the Parakeet Unified port, not an acceptance claim: the model is
-not registered with vLLM, and no tier applies yet.
+Recorded 2026-12-26. v0.2.0rc4's package code equals that of plugin commit
+`2336addb7dde07841055fc7b5e6356fe82f726f7`. No GPU acceptance tier (tiers 2 to 5) was run on it.
 
-- Build: plugin branch `parakeet-unified-offline`. Reference: NeMo `fa60262c18`, checkpoint
-  `nvidia/parakeet-unified-en-0.6b` revision `fe53cd88` (SHA-256 `ec23ed91…1da35b`), CPU, fp32,
-  batch 1, `greedy_batch` with `loop_labels` and `max_symbols` 10, set explicitly.
-- Clips: 22 LibriSpeech test-clean utterances (20 up to 20 s, 2 above), digests in the manifest.
-- Command: `tests/parakeet_unified` with `PARAKEET_UNIFIED_CKPT`, `_CLIPS` and `_REF` set;
-  references from `tests/parakeet_unified/make_nemo_reference.py`.
-- Result: 71 passed. Normalized features are bit-equal on every clip. Encoder valid frames differ
-  by at most 4.35e-6 (max abs) and 6.93e-7 (relative L2). Token ids are identical on all 22 clips.
-- Not covered: buffered streaming calls, carried decoder state against NeMo's, batches above 1,
-  GPU and compiled execution.
+- **Achieved, tier 1 (CPU conformance, SESS-FAC-007), on plugin `2336addb7dde07841055fc7b5e6356fe82f726f7`**, with the
+  release core `fab1cba8362a36f888c1fccd2c4e9f6c5b881782` from its source tree on `PYTHONPATH`, on macOS arm64 with
+  Python 3.11.5, against non-editable VCS installs of both frontend distributions at the pinned commit of `v0.5.0rc2`,
+  `1f7a89a87dddef521c83a50e36fd95c755414109` (both `direct_url.json` records name it). This command
+  reported 94 passed (86 in `test_frontend_conformance.py`, 8 in `test_conformance_pin.py`), with none skipped, failed
+  or expected to fail. No log is archived.
 
-## Parakeet Unified buffered streaming against NeMo
+  ```bash
+  NEMOTRON_CONFORMANCE_ACCEPTANCE=1 PYTHONPATH=<release core vLLM tree> \
+    python -m pytest -q -p no:cacheprovider \
+    tests/session/test_frontend_conformance.py tests/session/test_conformance_pin.py
+  ```
+- **The rest of the CPU suite.** On the same package code except for the last change to `create_session_factory` (it returns
+  `None` for a model that names no architecture), the full suite, one process per test file, reported 4,490 passed,
+  720 skipped, 2 xfailed and 2 failed. After that change `tests/session` and the README, shared-surface and
+  hook-predicate tests passed. The later test of a subclass's transaction hooks
+  (`tests/registration/test_execution_memory.py -k subclass_projects`) passed in both its cases. The two failures are
+  `test_translation_route_refuses_before_the_engine[plain]` and `[stream]`: the environment's pydantic cannot
+  import core's OpenAI protocol module. They fail in the same way at `c201f17`, the
+  commit before `2336add`.
+- **Served on an A40 (2026-12-26, one run, not an acceptance tier).** Plugin `2336addb7dde07841055fc7b5e6356fe82f726f7`,
+  installed from its git commit, with frontend `v0.5.0rc2` and the release core, on one A40 with driver 595.112.13. The
+  README's serve command with the frontend's options was ready in 156 s. Three LibriSpeech clips, 23 words in total, were
+  streamed at real-time pace over Riva `StreamingRecognize`, one at a time: every stream returned its finals without an
+  error, and one word differed from the reference ("counseled" for "counselled"). No latency or load was measured.
+  Evidence: `pdtgct/nemotron-omni-port` branch `experiments/parakeet-split-a40-20261226` at `301f9de6`,
+  `experiments/2026-12-26-parakeet-split-a40/`.
 
-Development evidence for the buffered streaming call, not an acceptance claim: the model is not
-registered with vLLM yet.
-
-- Build: plugin branch `parakeet-unified-buffered`. Reference: NeMo `fa60262c18`, its buffered
-  RNN-T streaming loop at batch 1 with the attention context set to `[L, C, R]`, on the checkpoint
-  and decoding settings of the offline entry, CPU, fp32, a fresh model per geometry.
-- Clips: the 22 offline clips, and 6 edge clips: 1.0 s and 0.3 s (shorter than `C + R`), a length
-  that is not a multiple of 1,280 samples, a file that ends on a call boundary, 10 s of silence, and
-  clipped full-scale audio.
-- Geometries `(L, C, R)` in encoder frames: `(70, 7, 7)`, `(70, 1, 7)`, `(70, 2, 7)`, `(70, 13, 7)`,
-  `(70, 13, 13)` and `(70, 2, 2)`.
-- Command: `tests/parakeet_unified` with `PARAKEET_UNIFIED_BUFFERED` naming both clip sets and their
-  references from `tests/parakeet_unified/make_nemo_buffered_reference.py`.
-- Result: 266 passed (45 min on CPU), 168 of them buffered clip and geometry cases. Token ids are identical in all
-  168 cases, and so are each call's samples, encoder length, trimmed and decoded frames and labels.
-  The post-label decoder state and joint projection rebuilt from the page differ from NeMo's carried
-  state by at most 2.86e-6. A live stream that ends on a call boundary drains its right context in
-  one empty final call, and its tokens equal NeMo's file framing on that clip. The page is 501,824
-  bytes, sized for `(70, 13, 13)`, including the stream's stamped geometry.
-- `R = 0` is refused. In NeMo's trace at `(70, 2, 0)` on all 28 clips, the scalar counter keeps the
-  newest chunk as right context on every non-final call (1,379 calls), while the per-row counter
-  moves it into the chunk. The trim follows the scalar count and the decode length the per-row count:
-  the first chunk is decoded twice, and each later non-final call decodes the chunk before the
-  newest. The final call starts at the lagging scalar trim and runs for the per-row length: it
-  overlaps the previous decode by one frame (16 clips), two frames (1 clip) or none (11 clips), and
-  in all 28 clips the last two encoder frames are never decoded.
-- Not covered: batches above 1, serving through vLLM, GPU and compiled execution.
+The FP16 encoder state that this release stores by default was measured on earlier builds
+([FP16 encoder state on an A40](#fp16-encoder-state-on-an-a40)): the service and the GPU tests on `44d0ecf`, and the
+comparison of the two storages on `f1b5bf1`. Between those two builds the package code changed in the dtype at which
+the encoder capture checks itself and in the precision-policy label of the state page. After `f1b5bf1` it changed
+only in the hooks and options through which another plugin's model and session classes reuse this one,
+whose defaults are meant to keep this plugin's behaviour, and in the `create_session_factory` change above.
 
 ## Owed
 
@@ -1528,8 +1522,10 @@ On the release core, tier 1 is achieved, tiers 2 and 5 are partly achieved, tier
 tier 4 is inconclusive
 ([Acceptance tiers on v0.2.0rc2 and the release core](#acceptance-tiers-on-v020rc2-and-the-release-core)).
 The tier results of earlier sections ran on the target core (stage 1, `9503e3b878`) or stage 2,
-which v0.2.0rc3 does not support, with earlier plugin revisions; they are historical.
+which v0.2.0rc4 does not support, with earlier plugin revisions; they are historical.
 
+- Tiers 2 to 5 on v0.2.0rc4: with frontend v0.5.0rc2 (`1f7a89a`), the current compatibility pin, and
+  with the FP16 encoder and its FP16 state. The tier records of v0.2.0rc2 above ran v0.5.0rc1 and FP32.
 - Tier 4 at 320 ms: five more blocks (at least ten complete blocks in one run, under the
   high-level design's rule), with transaction graphs off and, separately, on.
 - Tier 2 at 560 and 1120 ms, and the synchronous runs that precede the asynchronous arm.

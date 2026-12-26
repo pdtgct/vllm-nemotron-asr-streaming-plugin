@@ -1367,6 +1367,55 @@ def test_a_request_caused_envelope_fault_fails_that_request_alone(build, fault):
     assert statuses.get("s1") == 0
 
 
+@pytest.mark.parametrize("overridden", [False, True])
+# @spec REG-STATE-005, REG-STATE-015
+def test_a_subclass_projects_its_own_pools_and_fails_its_own_envelope_faults(
+    build, overridden
+):
+    """Another plugin's model state overrides these hooks: the transaction
+    runs on the pools its ``project_state_pools`` returns, and a row its
+    ``envelope_fault`` names fails alone. The default hooks accept both rows."""
+    from vllm_nemotron_asr_streaming.nemotron_asr.model_state_v2 import (
+        project_nemotron_state_pools,
+    )
+
+    env = build()
+    env.runner.profile_run(core_embeds=False)
+    pool(env)
+    books, checked = [], []
+
+    class Subclass(type(env.state)):
+        def project_state_pools(self, views):
+            pools = project_nemotron_state_pools(
+                views, self.model._state_spec, n_layers=env.config.n_layers
+            )
+            # The same storage behind a tensor only this projection returns.
+            books.append(pools.replay_book[:])
+            return dataclasses.replace(pools, replay_book=books[-1])
+
+        def envelope_fault(self, header, item_width, is_first):
+            checked.append((item_width, is_first))
+            return "a final tail is refused" if header[3] else None
+
+    if overridden:
+        env.state.__class__ = Subclass
+    tail = stream(env, "bad", final=True)
+    error = _step_with_a_clean_row(env, tail, {"bad": [0]})
+    assert error is None, repr(error)
+    statuses, _ = env.runner.commit_log[-1]
+    assert statuses.get("s1") == 0
+    if not overridden:
+        assert statuses.get("bad") == 0
+        assert not any(env.runner.failed_log)
+        return
+    assert env.runner.failed_log == [{"bad"}]
+    _assert_bound_as_planning_failed(env, "bad")
+    width = h.stream_envelope(env.config, geometry=env.max_geometry).numel()
+    assert checked == [(width, True), (width, True)]
+    assert len(books) == 1
+    assert env.advance.kwargs[-1]["book_pool"] is books[0]
+
+
 @pytest.mark.parametrize("fault", list(_REQUEST_FAULTS))
 # @spec REG-STATE-015
 def test_envelope_resolution_classifies_each_request_caused_fault(build, fault):
@@ -3234,6 +3283,12 @@ _PREDICATE = {
     ),
     "empty transaction graphs (off)": (
         {**EAGER_ARMS, "transaction_graph_populations": []},
+        False,
+    ),
+    # A configuration class declares a hook-captured graph; an override key of
+    # the same name, set on the instance, does not.
+    "an override named hook_captured_graph": (
+        {**EAGER_ARMS, "hook_captured_graph": True},
         False,
     ),
 }

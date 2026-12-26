@@ -39,7 +39,7 @@ mode below do not exist and core rejects `--config-format nemotron_asr_streaming
    through which a state layer declares a KV-cache group that its tokens cannot rebuild;
    `MambaAttentionBackendEnum` has the member `PERSISTENT_STATE`;
    and `vllm.model_executor.models.interfaces` defines `SupportsPersistentState` with the setting
-   `persistent_state_stream_mode`. v0.2.0rc3 checks every item but the last; the check of
+   `persistent_state_stream_mode`. v0.2.0rc4 checks every item but the last; the check of
    `persistent_state_stream_mode`, which would refuse stage 1 and stage 2 cores by name, waits for a later plugin release (README, Future roadmap). The core-route design (the `transcription`
    design) would add `SpeechToTextConfig`'s field `stream_chunk_samples`, which the release core
    lacks. None of these checks
@@ -512,7 +512,9 @@ Two runner configurations are accepted:
     `eager-graphed` encoder or the compiled `dense-graphed` encoder), the `dense-graphed`
     decoder, or transaction graphs (remedy: select a graphed encoder arm or the `dense-graphed`
     decoder, or `--enforce-eager`). The eager arms alone capture nothing, so they need
-    `--enforce-eager`.
+    `--enforce-eager`. Another plugin's configuration class declares that its model captures a graph
+    by setting the class attribute `hook_captured_graph`; it is read from the class, so an
+    `--hf-overrides` key, which core sets on the instance, selects nothing.
 
 `enforce_eager` is not core's default, so the hook configuration is the configuration a serve
 command without runner options selects. A refusal names each unmet condition with its remedy;

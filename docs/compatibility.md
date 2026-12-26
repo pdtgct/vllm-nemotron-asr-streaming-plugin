@@ -7,7 +7,7 @@ audio API. It is a living record. Each row carries one status:
 | Status | Meaning |
 | --- | --- |
 | Measured | An [evidence](evidence.md) record shows it; the row links that record |
-| Released | Served by v0.2.0rc3 and specified by the [manual](manual.md), the [session design](intent/session/session-design.md) or the frontend's documentation; the comparison with the reference system is not recorded beyond what the row states |
+| Released | Served by v0.2.0rc4 and specified by the [manual](manual.md), the [session design](intent/session/session-design.md) or the frontend's documentation; the comparison with the reference system is not recorded beyond what the row states |
 | Supported | Served by the plugin or by core and covered by the [manual](manual.md); the row compares no reference behaviour |
 | Differs | Measured to differ from the reference; the row states how |
 | Known gap | Measured; the plugin makes no guarantee there, and the row states what was measured |
@@ -35,7 +35,7 @@ with that plugin's compatibility notes ([Merging with the offline plugin's notes
 | [NeMo Speech](https://github.com/NVIDIA-NeMo/Speech) | Model output: labels, cache-aware streaming, end-of-utterance rule, confidence | The model inside the plugin |
 | NVIDIA NIM ASR and the [Riva API](https://github.com/nvidia-riva/common) | Served behaviour around the model: utterance finals, word times, word confidence, interim results | The plugin's session factory, served by [`vllm-riva-frontend`](https://github.com/pdtgct/vllm-riva-frontend) |
 | Hugging Face Transformers | The card's complete-file model class, `Nemotron3_5AsrForRNNT` | Indirectly, through the offline plugin ([below](#model-output-nemo-speech-and-hugging-face-transformers)) |
-| OpenAI audio API | `POST /v1/audio/transcriptions` request and response shape | vLLM core's `/v1/realtime`, which this plugin serves without a frontend. No core route serves files for v0.2.0rc3: the model refuses core's `POST /v1/audio/transcriptions` on every core, and files go through a frontend ([below](#openai-audio-api)) |
+| OpenAI audio API | `POST /v1/audio/transcriptions` request and response shape | vLLM core's `/v1/realtime`, which this plugin serves without a frontend. No core route serves files for v0.2.0rc4: the model refuses core's `POST /v1/audio/transcriptions` on every core, and files go through a frontend ([below](#openai-audio-api)) |
 
 ## Model output: NeMo Speech and Hugging Face Transformers
 
@@ -67,9 +67,9 @@ the Speech NIM. They state no test result of the NIM itself.
 | gRPC `Recognize` | Measured (historical path) | On plugin `5f1ca15` (historical, before input-driven cores), when `Recognize` ran through core's transcription service, transcripts equal core's whole-file route at matched `en-US` settings on eight AMI clips ([evidence](evidence.md#tier-1-and-the-stage-2-recognize-round-on-plugin-5f1ca15)). `Recognize` now runs through the session factory's `transcribe_file`. On the release core, tiers 3 and 4 measured `transcribe_file` through the frontend's HTTP file route ([evidence](evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)); no GPU round has sent gRPC `Recognize` through it |
 | gRPC `StreamingRecognize`, final transcript | Measured | On the release core, the v0.2.0rc2 round replayed a recorded set of requests over gRPC `StreamingRecognize` at 160 ms, 143 runs ending OK ([evidence](evidence.md#v020rc2-on-an-a40)); historically, the `5f1ca15` record above, eight paced sessions |
 | `Recognize` with endpointing | Refused | The frontend refuses any non-zero `endpointing_config` field |
-| Interim cadence | Released | One interim per unit (160 ms at lookahead 1) once an utterance has text, changed or not |
+| Interim cadence | Released | The session returns the open utterance's text after every unit (160 ms at lookahead 1). From frontend `v0.5.0rc2`, gRPC `StreamingRecognize` answers each audio message with exactly one response, after the model has processed the message's audio: the finals it closed, then, with `interim_results`, at most one interim with the open utterance's latest text, changed or not. A message that yields neither, such as one that completes no unit, gets a response with no results. Frontend `v0.5.0rc1` sent one response per interim or final, and none for such a message. The Realtime WebSocket sends a `delta` only when the text changed |
 | Leading space on later finals | Released | Finals after a stream's first begin with a space, except before a Han, Hiragana or Katakana first word, so finals concatenate into the stream transcript. A per-stream session option, `leading_space`, default on |
-| Session factory conformance | Measured | Seam conformance suite of frontend `v0.5.0rc1`: 94 passed on plugin `v0.2.0rc1` and again on `v0.2.0rc2` and `v0.2.0rc3` with the release core, none skipped or failed ([evidence](evidence.md#tier-1-on-plugin-v020rc1-with-frontend-v050rc1); [evidence](evidence.md#v020rc3-on-an-a40); [evidence](evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)) |
+| Session factory conformance | Measured | Seam conformance suite: 94 passed on plugin `v0.2.0rc4` with frontend `v0.5.0rc2` and the release core, none skipped or failed ([evidence](evidence.md#v020rc4-with-frontend-v050rc2)). With frontend `v0.5.0rc1`, 94 passed on `v0.2.0rc1`, `v0.2.0rc2` and `v0.2.0rc3` ([evidence](evidence.md#tier-1-on-plugin-v020rc1-with-frontend-v050rc1); [evidence](evidence.md#v020rc3-on-an-a40); [evidence](evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)) |
 | Locale | Supported | `en-US` and the card's other locales select rows of the card's locale table; the locale changes transcripts |
 | Utterance finals (`is_final` per utterance) | Released | Model-derived (see End of utterance above) or forced by the client. A forced end pads the remaining audio to a full unit and keeps only labels emitted before the end of the real audio. An empty forced utterance sends no final. Every stream ends with one terminal final, empty when no text remains. Finals are never revised |
 | Word time offsets (`WordInfo.start_time`, `end_time`) | Released | From label frames (see Word times above). The words, joined, equal the transcript with whitespace removed. After a forced end, times stay on the real audio's clock |
@@ -91,7 +91,7 @@ the Speech NIM. They state no test result of the NIM itself.
 
 The plugin serves vLLM core's `/v1/realtime` directly, with no frontend
 ([manual, Clients](manual.md#clients)). The model refuses core's `POST /v1/audio/transcriptions`
-on every core in v0.2.0rc1 to v0.2.0rc3. The rows marked historical describe that route under plugin
+on every core in v0.2.0rc1 to v0.2.0rc4. The rows marked historical describe that route under plugin
 releases before v0.2.0rc1, on cores before input-driven streams.
 
 | Feature | Status | Detail |

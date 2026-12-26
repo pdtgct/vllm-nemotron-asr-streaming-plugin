@@ -6,7 +6,7 @@ rewriting here, before ``test_frontend_conformance`` imports it (SESS-FAC-007).
 
 The session factory's tests drive it through ``support.fake_engine``, the
 repository's double of the target core's persistent-state stream
-(``pdtgct/vllm`` at ``9503e3b878``) as the session design states it; tier 2
+(``pdtgct/vllm`` at ``fab1cba836``) as the session design states it; tier 2
 checks the factory against the real core.
 """
 
