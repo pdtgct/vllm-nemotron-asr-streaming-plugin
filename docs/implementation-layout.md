@@ -88,7 +88,7 @@ subclasses override, and the model state's envelope, pool projection and retirem
 | `nemotron_asr.label_values` | `CONFIDENCE_COLUMN`, `FRAME_COLUMN`, `TOKEN_VALUE_NAMES` |
 | `nemotron_asr.model_state_v2` | `NemotronASRModelState` (subclassed) |
 | `nemotron_asr.nemotron_asr` | `NemotronASRForRNNT` (not subclassed: its methods are taken as class attributes, below) |
-| `nemotron_asr.output_ring` | `core_carries_token_values` |
+| `nemotron_asr.output_ring` | `RingSampler` (subclassed), `core_carries_token_values` |
 | `nemotron_asr.plan` | `RequestRowFault` |
 | `nemotron_asr.processor` | `FILE_HEADER_KEY`, `NemotronASRDummyInputsBuilder`, `NemotronASRMultiModalProcessor` (subclassed), `NemotronASRProcessingInfo` |
 | `nemotron_asr.rnnt` | `DecodeState`, `Joint`, `Predictor`, `decode_dense_masked_frames`, `greedy_decode_chunk` |
@@ -111,7 +111,8 @@ tokenizer class `vllm_nemotron_asr_streaming.tokenizer_mode:NemotronAsrStreaming
 the other plugin registers under its own tokenizer mode.
 
 **Pin-protected names** (used by the package, not promised). The same test checks that each exists,
-so that this list stays true; a change that removes or renames one updates the list:
+so that this list stays true; a change that removes or renames one updates the list. A name of a class
+can be a method, a dataclass field or an attribute that `__init__` sets:
 
 | Module or class | Names |
 | --- | --- |
@@ -120,10 +121,17 @@ so that this list stays true; a change that removes or renames one updates the l
 | `session.packer` | `_drain` |
 | `streaming_config` | `_generation_errors`, `_turn_off_mm_processor_cache` (called with the architecture its log names) |
 | `nemotron_asr.nemotron_asr:NemotronASRForRNNT` | `_endpoint_controls`, `_forward_return`, `_label_confidence`, `_rows_by_position`, `compute_logits`, `embed_input_ids`, `embed_multimodal`, `get_generation_prompt`, `get_speech_to_text_config` |
-| `nemotron_asr.model_state_v2:NemotronASRModelState` | `envelope_fault`, `envelope_geometry_count`, `project_state_pools`, `retire_stream` |
+| `nemotron_asr.model_state_v2` | `_Request`, `_Screen` |
+| `nemotron_asr.model_state_v2:NemotronASRModelState` | `_request_shape_fault`, `_requests`, `_ring`, `_row_features`, `_screen_rows`, `_snapshot`, `custom_sampler`, `envelope_fault`, `envelope_geometry_count`, `get_supported_generation_tasks`, `project_state_pools`, `retire_stream` |
+| `nemotron_asr.model_state_v2:_Request` | `fault`, `metadata`, `planning_failed` |
+| `nemotron_asr.model_state_v2:_Screen` | `encoder_inputs`, `failed`, `headers`, `input_batch` |
+| `nemotron_asr.model_state_v2:ProjectionSnapshot` | `stream_headers` |
 
 **Borrowed behaviour** (pin-protected). The other plugin's model state reads the inherited
-`_requests` in `retire_stream` and relies on a retiring request having left it by then. Its session
+`_requests` in `retire_stream` and relies on a retiring request having left it by then. Its model state
+for whole files overrides `_request_shape_fault` and `_screen_rows`, so it also relies on when the
+inherited planning calls them and on what planning does with a `_Screen`: a request in `failed` fails
+alone, and `headers` becomes the snapshot's `stream_headers`. Its session
 lease uses the inherited private machinery of `SessionLease` (the call and I/O scopes, sending,
 report collection, failure and cancellation). Its session factory does not call the parent
 constructor: it initializes the factory state itself, overrides `_make_lease` and uses the inherited
