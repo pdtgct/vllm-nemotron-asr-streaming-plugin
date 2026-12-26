@@ -210,7 +210,9 @@ class ParakeetSteps:
         """OR-9d: test-only cells over scratch pools, eager against replay."""
         from support import parakeet_graph_checks
 
-        return parakeet_graph_checks.replay_check(_model(self))
+        return parakeet_graph_checks.replay_check(
+            _model(self), speech=parakeet_graph_checks.speech_from_env()
+        )
 
     def parakeet_record_steps(self) -> bool:
         return install(self)

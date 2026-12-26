@@ -134,6 +134,16 @@ def _reader(name: str) -> Callable[[Any], Any]:
     return read
 
 
+def _insecure_serialization() -> bool:
+    """Core's reading of ``VLLM_ALLOW_INSECURE_SERIALIZATION``
+    (``bool(int(...))``, ``vllm/envs.py``); a value core cannot parse is off
+    here, where core would refuse to start."""
+    try:
+        return bool(int(os.environ.get("VLLM_ALLOW_INSECURE_SERIALIZATION", "0")))
+    except ValueError:
+        return False
+
+
 def _target(name: str) -> Callable[[Any], Any] | str:
     """A read of :data:`READS`, or else a worker method of the engine's
     worker extension, called by name. A read of :data:`READS` is a function,
@@ -142,7 +152,7 @@ def _target(name: str) -> Callable[[Any], Any] | str:
     here, with the remedy, rather than at the engine."""
     if name not in READS:
         return name
-    if os.environ.get("VLLM_ALLOW_INSECURE_SERIALIZATION", "0") not in ("1", "true"):
+    if not _insecure_serialization():
         raise ValueError(
             f"{name!r} is a function read, and core refuses to send a function to "
             "the worker under its default serialization: expose it as a method "

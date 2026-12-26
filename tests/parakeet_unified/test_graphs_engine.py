@@ -214,3 +214,33 @@ def test_the_memory_report_names_the_measured_figures(tmp_path, monkeypatch):
     assert memory["profiling_call_total"] > 0 and memory["serving_total"] > 0
     assert memory["margin_bytes"] > 0 and memory["margin_charge"] is not None
     assert memory["serving_excess"] == 0
+
+
+def test_the_replay_check_feeds_speech_to_the_opted_in_streams(tmp_path, monkeypatch):
+    """With an excerpt, the opted-in scratch streams (odd slots) read it, call
+    after call, and the check requires their labels and confidence."""
+    from support import parakeet_graph_checks as checks
+
+    env = build_graphed(monkeypatch, tmp_path, keys={"captured_geometries": [WIDE]})
+    env.core.startup(warmup=True)
+    speech = torch.sin(torch.arange(16000 * 3) * 0.05) * 0.2
+    seen: list[tuple[str, int, float]] = []
+    real = checks._step_rows
+
+    def spying(g, plan, streams=None, done=None):
+        rows = real(g, plan, streams, done)
+        for r in rows:
+            seen.append((r.req, int(r.samples.numel()), float(r.samples.abs().max())))
+        return rows
+
+    monkeypatch.setattr(checks, "_step_rows", spying)
+    result = checks.replay_check(env.model, atol=1e-6, speech=speech)
+    assert result["ok"], result["problems"]
+    assert result["observed"]["opted_labels"] > 0
+    assert result["observed"]["confidence_abs_max"] > 0.0
+    # an opted-in stream's rows are the excerpt (a sine of amplitude 0.2), an
+    # even slot's are noise (0.1 scale, seeded): the two differ
+    sine = [m for r, n, m in seen if r == "s1"]
+    noise = [m for r, n, m in seen if r == "s2"]
+    assert sine and all(abs(m - 0.2) < 0.01 for m in sine)
+    assert noise and all(m > 0.21 or m < 0.19 for m in noise)

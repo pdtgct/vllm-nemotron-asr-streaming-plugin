@@ -121,7 +121,9 @@ def request(model_dir: Path, clips: list[dict], arm: str | None, measured: bool)
         "parakeet_graph_replay_check",
         "parakeet_estimate",
     ]
-    env = {"NVIDIA_TF32_OVERRIDE": "0"}
+    # OR-9d: the opted-in scratch streams carry a real speech excerpt, which a
+    # trained model emits labels for
+    env = {"NVIDIA_TF32_OVERRIDE": "0", "PARAKEET_REPLAY_SPEECH": clips[0]["path"]}
     if measured:
         env["VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS"] = "1"
     built["env"] = env
@@ -175,6 +177,10 @@ def run(tmp_path, arm: str | None, measured: bool) -> None:
     (replay,) = reply["reads"]["parakeet_graph_replay_check"]
     assert replay["ok"], replay["problems"]
     assert replay["observed"]["arm"] == report["arm"]
+    # the opted-in rows emitted labels with nonzero confidence, so the
+    # confidence column was compared on real values on both sides
+    assert replay["observed"]["opted_labels"] > 0, replay["observed"]
+    assert replay["observed"]["confidence_abs_max"] > 0.0, replay["observed"]
     # block 0 of every serving pool is what it was before the streams
     (zero,) = reply["reads"]["parakeet_block_zero_check"]
     assert zero["snapshot"] and zero["pools"] and zero["changed"] == [], zero

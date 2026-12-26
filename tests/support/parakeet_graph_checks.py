@@ -260,8 +260,16 @@ def _pools(cfg: Any, blocks: int, device: Any) -> dict[str, Any]:
     return pools
 
 
-def _step_rows(g: Any, plan: list[tuple[str, int, int, bool, int]]) -> list[Any]:
-    """The step's rows from ``(request, slot, geometry, first, seed)``."""
+def _step_rows(
+    g: Any,
+    plan: list[tuple[str, int, int, bool, int]],
+    speech: dict[str, Any] | None = None,
+    done: dict[str, int] | None = None,
+) -> list[Any]:
+    """The step's rows from ``(request, slot, geometry, first, seed)``: seeded
+    noise, or, for a request in ``speech``, its next samples (``done`` counts
+    what the request has consumed; the excerpt repeats end to end when the
+    stream outlasts it)."""
     import torch
 
     from support import parakeet_graph_rig as R
@@ -270,18 +278,48 @@ def _step_rows(g: Any, plan: list[tuple[str, int, int, bool, int]]) -> list[Any]
     for request, slot, geometry, first, seed in plan:
         geo = g.geometries[geometry]
         count = geo.first_call_samples if first else geo.chunk_samples
-        gen = torch.Generator().manual_seed(seed)
+        if speech and request in speech:
+            start = (done or {}).get(request, 0)
+            source = speech[request]
+            repeats = (start + count) // int(source.numel()) + 1
+            samples = source.repeat(repeats)[start : start + count].clone()
+        else:
+            gen = torch.Generator().manual_seed(seed)
+            samples = torch.randn(count, generator=gen) * 0.1
         # odd slots opt in to label confidence, so that column is compared
-        rows.append(
-            R.Row(
-                request,
-                slot,
-                geometry,
-                torch.randn(count, generator=gen) * 0.1,
-                opt=bool(slot % 2),
-            )
-        )
+        rows.append(R.Row(request, slot, geometry, samples, opt=bool(slot % 2)))
     return rows
+
+
+def speech_from_env() -> Any:
+    """The speech excerpt the request named (``PARAKEET_REPLAY_SPEECH``, a
+    16 kHz audio file), as a float32 tensor, or ``None``."""
+    import os
+
+    import soundfile
+    import torch
+
+    path = os.environ.get("PARAKEET_REPLAY_SPEECH")
+    if not path:
+        return None
+    audio, rate = soundfile.read(path, dtype="float32")
+    if rate != 16000:
+        raise ValueError(f"{path} is at {rate} Hz, not 16000")
+    if audio.ndim > 1:
+        audio = audio[:, 0]
+    return torch.from_numpy(audio.copy())
+
+
+def speech_problems(observed: dict[str, Any]) -> list[str]:
+    """With speech fed to the opted-in scratch streams, those rows must have
+    emitted labels and a nonzero confidence, or the confidence column was
+    compared as zeros on both sides."""
+    problems = []
+    if not observed.get("opted_labels"):
+        problems.append("the opted-in rows emitted no labels from the speech excerpt")
+    if not observed.get("confidence_abs_max"):
+        problems.append("the opted-in rows' confidence is zero: not compared")
+    return problems
 
 
 def _run(sg: Any, pools: dict[str, Any], ring: Any, rows: list[Any], device: Any):
@@ -306,17 +344,19 @@ def _run(sg: Any, pools: dict[str, Any], ring: Any, rows: list[Any], device: Any
     _sync(device)
 
 
-def replay_check(model: Any, atol: float | None = None) -> dict[str, Any]:
+def replay_check(
+    model: Any, atol: float | None = None, speech: Any = None
+) -> dict[str, Any]:
     """OR-9d, run under ``torch.inference_mode()``: the serving frames were
     compiled in inference mode, and a sealed frame refuses to compile again
     for the same input in another mode. See :func:`_replay_check`."""
     import torch
 
     with torch.inference_mode():
-        return _replay_check(model, atol)
+        return _replay_check(model, atol, speech)
 
 
-def _replay_check(model: Any, atol: float | None) -> dict[str, Any]:
+def _replay_check(model: Any, atol: float | None, speech: Any) -> dict[str, Any]:
     """OR-9d. See the module docstring. Returns ``{"ok", "problems",
     "observed", "max_float_diff"}``; every scratch cell and buffer is released
     before it returns. ``atol`` replaces the design's float tolerance (0, bit
@@ -465,9 +505,23 @@ def _replay_check(model: Any, atol: float | None) -> dict[str, Any]:
             ),
         ]
         diff = 0.0
+        # the opted-in streams (odd slots) carry ``speech`` when it is given
+        # (a stream per excerpt offset: a trained model emits only blanks for
+        # noise); the shapes are the serving frames' own, so nothing recompiles
+        streams = None
+        if speech is not None:
+            width = int(speech.numel()) // 3
+            streams = {
+                name: speech.roll(-offset * width)
+                for offset, name in enumerate(("s1", "s3", "s5"))
+            }
+        done: dict[str, int] = {}
+        observed["opted_labels"] = 0
         for index, (name, plan) in enumerate(sequence):
-            rows_a = _step_rows(g, plan)
-            rows_b = _step_rows(g, plan)
+            rows_a = _step_rows(g, plan, streams, done)
+            rows_b = _step_rows(g, plan, streams, done)
+            for row in rows_a:
+                done[row.req] = done.get(row.req, 0) + int(row.samples.numel())
             named = {r.slot for r in rows_a}
             before = [
                 {n: p.clone() for n, p in pools.items()} for pools in (pools_a, pools_b)
@@ -492,6 +546,7 @@ def _replay_check(model: Any, atol: float | None) -> dict[str, Any]:
             opted = [i for i, r in enumerate(rows_a) if r.opt]
             observed.setdefault("confidence_abs_max", 0.0)
             if opted:
+                observed["opted_labels"] += int(ring_b.num_sampled[opted].sum())
                 observed["confidence_abs_max"] = max(
                     observed["confidence_abs_max"],
                     float(ring_b.values[opted, :, CONFIDENCE_COLUMN].abs().max()),
@@ -559,6 +614,8 @@ def _replay_check(model: Any, atol: float | None) -> dict[str, Any]:
         if sorted(x[3] for x in fallback) != [False, True]:
             problems.append(f"fallback: one group should replay, one run: {fallback}")
         observed["max_float_diff"] = diff
+        if speech is not None:
+            problems.extend(speech_problems(observed))
     finally:
         for sg in (replayed, eager):
             if sg is not None:
@@ -739,6 +796,19 @@ def evaluate_memory(
         )
     profile = history.get("profile_peak_bytes")
     steps = history.get("step_peaks") or []
+    # The budget core set aside (``peak_activation_memory``) must hold each
+    # capture's retained graph memory and the incremental peak that runs
+    # beside it: the estimate's tolerance cannot hide an underfunded step.
+    if profile and call + profile > peak_activation:
+        problems.append(
+            f"the profiling total {call} and the profile step's peak {profile} "
+            f"exceed core's activation budget {peak_activation}"
+        )
+    if steps and serving + max(steps) > peak_activation:
+        problems.append(
+            f"the serving total {serving} and a step's peak {max(steps)} exceed "
+            f"core's activation budget {peak_activation}"
+        )
     if not profile:
         problems.append("the profile step's peak was not measured")
     elif not steps:

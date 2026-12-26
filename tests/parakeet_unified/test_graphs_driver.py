@@ -559,3 +559,99 @@ def test_compare_tensors_rejects_non_finite_values():
     assert problems == []
     checks.compare_tensors("x", good, good + 1e-3, atol=1e-4, problems=problems)
     assert problems
+
+
+def test_an_underfunded_serving_peak_fails_within_the_estimate_tolerance():
+    """The reviewer's counterexample, in MiB: profiling total (with margin)
+    200, serving total 200, core's estimate 194 (within the tolerance), core's
+    activation budget 994, profile peak 800, serving step peak 798. The
+    headroom (800) hides it, but the serving capture and its peak need 998."""
+    mib = 1 << 20
+    report = {
+        "memory": {
+            "profiling_ran": True,
+            "profiling_cells_total": 180 * mib,
+            "margin_bytes": 20 * mib,
+            "margin_charge": 20 * mib,
+            "profiling_call_total": 200 * mib,
+            "serving_total": 200 * mib,
+            "serving_excess": 0,
+        },
+        "sizes": {"device_bytes": 300 * mib},
+    }
+    history = {"profile_peak_bytes": 800 * mib, "step_peaks": [798 * mib]}
+    core = {
+        "cudagraph_memory_estimate": 194 * mib,
+        "requested_memory": 20000 * mib,
+        "total_consumed": 3000 * mib,
+        "peak_activation_memory": 994 * mib,
+        "available_kv_cache_memory_bytes": 16006 * mib,
+    }
+    problems = checks.evaluate_memory(report, history, core)
+    assert any("serving total" in p and "activation budget" in p for p in problems), (
+        problems
+    )
+    assert any("profiling total" in p and "activation budget" in p for p in problems)
+    # funded: the same figures with a budget that holds both sums pass
+    core.update(
+        peak_activation_memory=1010 * mib,
+        available_kv_cache_memory_bytes=15990 * mib,
+    )
+    assert checks.evaluate_memory(report, history, core) == []
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        ("1", True),
+        ("0", False),
+        ("true", False),
+        ("", False),
+        ("x", False),
+        (None, False),
+    ],
+)
+def test_insecure_serialization_is_read_as_core_reads_it(monkeypatch, value, expected):
+    if value is None:
+        monkeypatch.delenv("VLLM_ALLOW_INSECURE_SERIALIZATION", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", value)
+    assert engine_child._insecure_serialization() is expected
+    if not expected:
+        with pytest.raises(ValueError, match="worker extension"):
+            engine_child._target("estimate")
+
+
+def test_the_speech_problems_name_what_is_vacuous():
+    assert checks.speech_problems({"opted_labels": 4, "confidence_abs_max": 0.9}) == []
+    assert any(
+        "no labels" in p
+        for p in checks.speech_problems({"opted_labels": 0, "confidence_abs_max": 0.9})
+    )
+    assert any(
+        "confidence is zero" in p
+        for p in checks.speech_problems({"opted_labels": 4, "confidence_abs_max": 0.0})
+    )
+
+
+def test_the_speech_excerpt_is_read_from_the_named_file(tmp_path, monkeypatch):
+    import torch
+
+    monkeypatch.delenv("PARAKEET_REPLAY_SPEECH", raising=False)
+    assert checks.speech_from_env() is None
+    path = tmp_path / "s.wav"
+    soundfile.write(path, np.linspace(-0.5, 0.5, 1600, dtype=np.float32), 16000)
+    monkeypatch.setenv("PARAKEET_REPLAY_SPEECH", str(path))
+    speech = checks.speech_from_env()
+    assert speech.dtype == torch.float32 and speech.numel() == 1600
+    soundfile.write(path, np.zeros(800, np.float32), 8000)
+    with pytest.raises(ValueError, match="not 16000"):
+        checks.speech_from_env()
+
+
+def test_the_graphed_request_names_the_speech_excerpt(tmp_path):
+    from parakeet_unified import test_graphs_gpu as gpu
+
+    clips = [{"id": f"c{n}", "path": str(tmp_path / f"c{n}.wav")} for n in range(3)]
+    built = gpu.request(tmp_path, clips, None, True)
+    assert built["env"]["PARAKEET_REPLAY_SPEECH"] == clips[0]["path"]
