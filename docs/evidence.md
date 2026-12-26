@@ -1484,13 +1484,20 @@ Recorded 2026-12-26. v0.2.0rc4's package code equals that of plugin commit
 - **Achieved, tier 1 (CPU conformance, SESS-FAC-007), on plugin `2336addb7dde07841055fc7b5e6356fe82f726f7`**, with the
   release core `fab1cba8362a36f888c1fccd2c4e9f6c5b881782` from its source tree on `PYTHONPATH`, on macOS arm64 with
   Python 3.11.5, against non-editable VCS installs of both frontend distributions at the pinned commit of `v0.5.0rc2`,
-  `1f7a89a87dddef521c83a50e36fd95c755414109` (both `direct_url.json` records name it). The acceptance command
+  `1f7a89a87dddef521c83a50e36fd95c755414109` (both `direct_url.json` records name it). This command
   reported 94 passed (86 in `test_frontend_conformance.py`, 8 in `test_conformance_pin.py`), with none skipped, failed
   or expected to fail. No log is archived.
+
+  ```bash
+  NEMOTRON_CONFORMANCE_ACCEPTANCE=1 PYTHONPATH=<release core vLLM tree> \
+    python -m pytest -q -p no:cacheprovider \
+    tests/session/test_frontend_conformance.py tests/session/test_conformance_pin.py
+  ```
 - **The rest of the CPU suite.** On the same package code except for the last change to `create_session_factory` (it returns
   `None` for a model that names no architecture), the full suite, one process per test file, reported 4,490 passed,
   720 skipped, 2 xfailed and 2 failed. After that change `tests/session` and the README, shared-surface and
-  hook-predicate tests passed. The two failures are
+  hook-predicate tests passed. The later test of a subclass's transaction hooks
+  (`tests/registration/test_execution_memory.py -k subclass_projects`) passed in both its cases. The two failures are
   `test_translation_route_refuses_before_the_engine[plain]` and `[stream]`: the environment's pydantic cannot
   import core's OpenAI protocol module. They fail in the same way at `c201f17`, the
   commit before `2336add`.
@@ -1498,14 +1505,16 @@ Recorded 2026-12-26. v0.2.0rc4's package code equals that of plugin commit
   installed from its git commit, with frontend `v0.5.0rc2` and the release core, on one A40 with driver 595.112.13. The
   README's serve command with the frontend's options was ready in 156 s. Three LibriSpeech clips, 23 words in total, were
   streamed at real-time pace over Riva `StreamingRecognize`, one at a time: every stream returned its finals without an
-  error, and one word differed from the reference ("counseled" for "counselled"). No latency or load was measured. Raw
-  evidence: `experiments/2026-12-26-parakeet-split-a40`.
+  error, and one word differed from the reference ("counseled" for "counselled"). No latency or load was measured.
+  Evidence: `pdtgct/nemotron-omni-port` branch `experiments/parakeet-split-a40-20261226` at `301f9de6`,
+  `experiments/2026-12-26-parakeet-split-a40/`.
 
 The FP16 encoder state that this release stores by default was measured on earlier builds
-([FP16 encoder state on an A40](#fp16-encoder-state-on-an-a40)). After the last of those builds,
-`f1b5bf1`, the package code changed only in the hooks and options through which another plugin's model and
-session classes reuse this one, whose defaults are meant to keep this plugin's behaviour, and in the
-`create_session_factory` change above.
+([FP16 encoder state on an A40](#fp16-encoder-state-on-an-a40)): the service and the GPU tests on `44d0ecf`, and the
+comparison of the two storages on `f1b5bf1`. Between those two builds the package code changed in the dtype at which
+the encoder capture checks itself and in the precision-policy label of the state page. After `f1b5bf1` it changed
+only in the hooks and options through which another plugin's model and session classes reuse this one,
+whose defaults are meant to keep this plugin's behaviour, and in the `create_session_factory` change above.
 
 ## Owed
 
