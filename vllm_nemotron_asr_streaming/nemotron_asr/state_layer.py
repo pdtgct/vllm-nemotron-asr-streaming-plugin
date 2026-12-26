@@ -30,6 +30,12 @@ from vllm.v1.kv_cache_interface import KVCacheLayerConfig, MambaSpec
 
 from vllm_nemotron_asr_streaming.nemotron_asr.state_profile import StateLayout
 
+# A core whose ``MambaSpec`` aligns each state takes the alignment here; a
+# core without the field packs the states back to back, which is alignment 1.
+_STATE_ALIGNMENT: dict[str, int] = (
+    {"state_alignment": 1} if "state_alignment" in MambaSpec.__dataclass_fields__ else {}
+)
+
 
 # @spec REG-STATE-001, REG-STATE-009
 def state_spec(layout: StateLayout, *, block_size: int) -> MambaSpec:
@@ -39,9 +45,9 @@ def state_spec(layout: StateLayout, *, block_size: int) -> MambaSpec:
     return MambaSpec(
         shapes=layout.shapes,
         dtypes=layout.dtypes,
-        state_alignment=1,
         block_size=block_size,
         mamba_type=MambaAttentionBackendEnum.PERSISTENT_STATE,
+        **_STATE_ALIGNMENT,
     )
 
 

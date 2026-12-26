@@ -1263,7 +1263,8 @@ reports are recorded whole at its planning, so `take_failed_requests` never retu
 The model's state is one page per request in one KV-cache group. The state layer
 (`NemotronStateLayer`, a `MambaBase` layer registered under its prefix in the static forward
 context) declares a `MambaSpec` whose states are the state layout's descriptors in manifest order,
-with `state_alignment` 1 (the manifest publishes its padding explicitly), `block_size` equal to
+with `state_alignment` 1 (the manifest publishes its padding explicitly; a core whose `MambaSpec`
+has no such field packs the states back to back, which is the same layout), `block_size` equal to
 `max_model_len` (so a request holds one block) and `mamba_type` `PERSISTENT_STATE`, and returns
 `MambaManager.layer_config(spec, recomputable=False)` as its KV-cache configuration. The spec's
 page size must equal the layout's page size. Core refuses a group its tokens cannot rebuild
