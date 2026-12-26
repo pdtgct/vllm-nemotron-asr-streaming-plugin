@@ -3236,6 +3236,12 @@ _PREDICATE = {
         {**EAGER_ARMS, "transaction_graph_populations": []},
         False,
     ),
+    # A configuration class declares a hook-captured graph; an override key of
+    # the same name, set on the instance, does not.
+    "an override named hook_captured_graph": (
+        {**EAGER_ARMS, "hook_captured_graph": True},
+        False,
+    ),
 }
 
 

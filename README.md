@@ -47,13 +47,15 @@ includes RFC 3.
 
 ## Builds
 
-**The current release.** Plugin v0.2.0rc3 pairs with `vllm-riva-frontend` v0.5.0rc1 (commit
-`6cd0a5c9e22971b560363959ed207922e72bcd7b`) and runs on the release core, `pdtgct/vllm` branch `stage2-d4-token-values-20261214` at
+**The current release.** Plugin v0.2.0rc3 runs on the release core, `pdtgct/vllm` branch `stage2-d4-token-values-20261214` at
 `fab1cba8362a36f888c1fccd2c4e9f6c5b881782`. That core is RFC 1 persistent state, plus
 input-driven streams (D4), plus `token_values`
 ([vllm#74077](https://github.com/vllm-project/vllm/pull/74077)), plus RFC 2. It is built on the
 same upstream commit, `842f74fa8dff2c6792bd68b021c92d8fbf2b93bc`, as the builds below, so it
-installs over the same precompiled wheel. The previous release, v0.2.0rc2, ran on the same core with the same frontend. v0.1.0b2 paired with
+installs over the same precompiled wheel. The frontend this repository pins is
+`vllm-riva-frontend` v0.5.0rc2 (commit `1f7a89a87dddef521c83a50e36fd95c755414109`). v0.2.0rc3 and the
+previous release, v0.2.0rc2, were released with frontend v0.5.0rc1 on the same core, and their
+frontend records below ran with that frontend. v0.1.0b2 paired with
 frontend v0.4.0b3 and ran on the state-pool build. The stage 1 and stage 2 builds below are the earlier
 builds that most recorded measurements ran on; the evidence document marks each record with its
 build. One A40 round ran v0.2.0rc2's code on the release core
@@ -88,11 +90,12 @@ vllm#67144 nor #67151.
 
 The session factory, through which a frontend serves streams, runs each session as one
 `AsyncLLM.generate` task with an input generator on core's input-driven stream. It
-is paired with `vllm-riva-frontend` v0.5.0rc1 (`6cd0a5c`), the current compatibility pin. Tier 1,
-the CPU run of the frontend's seam conformance suite, qualified the factory for plugin v0.2.0rc1
-with that frontend
+is paired with `vllm-riva-frontend` v0.5.0rc2 (`1f7a89a`), the current compatibility pin, which
+keeps the session protocol of v0.5.0rc1 (`6cd0a5c`); no tier 1 run or GPU round with v0.5.0rc2 is
+recorded yet. Tier 1, the CPU run of the frontend's seam conformance suite, qualified the factory
+for plugin v0.2.0rc1 with v0.5.0rc1
 ([evidence](docs/evidence.md#tier-1-on-plugin-v020rc1-with-frontend-v050rc1)), and tier 1 passed
-again for v0.2.0rc2 with that frontend on the release core, with nothing skipped
+again for v0.2.0rc2 with v0.5.0rc1 on the release core, with nothing skipped
 ([evidence](docs/evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)). Tier 1 passed again for v0.2.0rc3 with the same frontend and core
 ([evidence](docs/evidence.md#v020rc3-on-an-a40)). Two A40 rounds ran v0.2.0rc2 with v0.5.0rc1: the first replayed recorded requests
 ([evidence](docs/evidence.md#v020rc2-on-an-a40)), the second ran the GPU tiers
@@ -312,12 +315,22 @@ the v0.2.0rc2 round measured frontend traffic on the release core at 160 ms
 
 ## Install and test
 
-Install the package with its PEP 735 `test` dependency group. The group pins `vllm-riva-frontend`
-and its conformance suite, `vllm-riva-frontend-dev`, at one commit of the frontend repository. The
+A released vLLM does not contain the engine work this plugin needs. Before the plugin, install:
+
+- **vLLM core with RFC 1 and RFC 2**: `pdtgct/vllm` at
+  `fab1cba8362a36f888c1fccd2c4e9f6c5b881782`, the release core of [Builds](#builds). The
+  [manual's Installation section](docs/manual.md#installation) gives the commands.
+- **`vllm-riva-frontend` v0.5.0rc2**, commit
+  `1f7a89a87dddef521c83a50e36fd95c755414109`: needed for the Riva routes and for this repository's
+  session conformance tests. Core's `/v1/realtime` works without it. The
+  [manual's Stage 2 section](docs/manual.md#stage-2-the-frontends-routes) gives the command.
+
+To develop or test, install the package with its PEP 735 `test` dependency group. The group pins
+`vllm-riva-frontend` and its conformance suite, `vllm-riva-frontend-dev`, at one commit of the frontend repository. The
 `test` extra installs only pytest.
 
-The pinned commit, `6cd0a5c9e22971b560363959ed207922e72bcd7b` (short form `6cd0a5c`), is the frontend release tag
-v0.5.0rc1, which opens streams by locale only and states the utterance finals protocol. The plugin–frontend protocol has no version
+The pinned commit, `1f7a89a87dddef521c83a50e36fd95c755414109` (short form `1f7a89a`), is the frontend release tag
+v0.5.0rc2, which opens streams by locale only and states the utterance finals protocol. The plugin–frontend protocol has no version
 negotiation, so the two are released and qualified as a pair. An earlier frontend that reads the
 factory's served cadences at startup, such as v0.4.0b1, fails its own startup against this plugin.
 The pinned release's seam conformance suite follows the session design: the factory determines retirement from how the generation task ends; an end that does not establish retirement records a cleanup fault and closes admission.

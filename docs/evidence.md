@@ -55,8 +55,6 @@ the record states; the README's current serve command sets neither flag.
 - [Acceptance tiers on v0.2.0rc2 and the release core](#acceptance-tiers-on-v020rc2-and-the-release-core)
 - [v0.2.0rc3 on an A40](#v020rc3-on-an-a40)
 - [FP16 encoder state on an A40](#fp16-encoder-state-on-an-a40)
-- [Parakeet Unified offline numerics against NeMo](#parakeet-unified-offline-numerics-against-nemo)
-- [Parakeet Unified buffered streaming against NeMo](#parakeet-unified-buffered-streaming-against-nemo)
 - [Owed](#owed)
 - [Historical entries](#historical-entries)
 - [Future roadmap](#future-roadmap)
@@ -1476,52 +1474,6 @@ default precisions unless stated.
 Evidence: `experiments/2026-12-25-fp16-state-default-a40/`, `experiments/2026-12-25-fp16-state-default-2-a40/` and
 `experiments/2026-12-25-fp16-state-default-3-a40/`.
 
-## Parakeet Unified offline numerics against NeMo
-
-This is development evidence for the Parakeet Unified port, not an acceptance claim: the model is
-not registered with vLLM, and no tier applies yet.
-
-- Build: plugin branch `parakeet-unified-offline`. Reference: NeMo `fa60262c18`, checkpoint
-  `nvidia/parakeet-unified-en-0.6b` revision `fe53cd88` (SHA-256 `ec23ed91…1da35b`), CPU, fp32,
-  batch 1, `greedy_batch` with `loop_labels` and `max_symbols` 10, set explicitly.
-- Clips: 22 LibriSpeech test-clean utterances (20 up to 20 s, 2 above), digests in the manifest.
-- Command: `tests/parakeet_unified` with `PARAKEET_UNIFIED_CKPT`, `_CLIPS` and `_REF` set;
-  references from `tests/parakeet_unified/make_nemo_reference.py`.
-- Result: 71 passed. Normalized features are bit-equal on every clip. Encoder valid frames differ
-  by at most 4.35e-6 (max abs) and 6.93e-7 (relative L2). Token ids are identical on all 22 clips.
-- Not covered: buffered streaming calls, carried decoder state against NeMo's, batches above 1,
-  GPU and compiled execution.
-
-## Parakeet Unified buffered streaming against NeMo
-
-Development evidence for the buffered streaming call, not an acceptance claim: the model is not
-registered with vLLM yet.
-
-- Build: plugin branch `parakeet-unified-buffered`. Reference: NeMo `fa60262c18`, its buffered
-  RNN-T streaming loop at batch 1 with the attention context set to `[L, C, R]`, on the checkpoint
-  and decoding settings of the offline entry, CPU, fp32, a fresh model per geometry.
-- Clips: the 22 offline clips, and 6 edge clips: 1.0 s and 0.3 s (shorter than `C + R`), a length
-  that is not a multiple of 1,280 samples, a file that ends on a call boundary, 10 s of silence, and
-  clipped full-scale audio.
-- Geometries `(L, C, R)` in encoder frames: `(70, 7, 7)`, `(70, 1, 7)`, `(70, 2, 7)`, `(70, 13, 7)`,
-  `(70, 13, 13)` and `(70, 2, 2)`.
-- Command: `tests/parakeet_unified` with `PARAKEET_UNIFIED_BUFFERED` naming both clip sets and their
-  references from `tests/parakeet_unified/make_nemo_buffered_reference.py`.
-- Result: 266 passed (45 min on CPU), 168 of them buffered clip and geometry cases. Token ids are identical in all
-  168 cases, and so are each call's samples, encoder length, trimmed and decoded frames and labels.
-  The post-label decoder state and joint projection rebuilt from the page differ from NeMo's carried
-  state by at most 2.86e-6. A live stream that ends on a call boundary drains its right context in
-  one empty final call, and its tokens equal NeMo's file framing on that clip. The page is 501,824
-  bytes, sized for `(70, 13, 13)`, including the stream's stamped geometry.
-- `R = 0` is refused. In NeMo's trace at `(70, 2, 0)` on all 28 clips, the scalar counter keeps the
-  newest chunk as right context on every non-final call (1,379 calls), while the per-row counter
-  moves it into the chunk. The trim follows the scalar count and the decode length the per-row count:
-  the first chunk is decoded twice, and each later non-final call decodes the chunk before the
-  newest. The final call starts at the lagging scalar trim and runs for the per-row length: it
-  overlaps the previous decode by one frame (16 clips), two frames (1 clip) or none (11 clips), and
-  in all 28 clips the last two encoder frames are never decoded.
-- Not covered: batches above 1, serving through vLLM, GPU and compiled execution.
-
 ## Owed
 
 On the release core, tier 1 is achieved, tiers 2 and 5 are partly achieved, tier 3 is not met and
@@ -1530,6 +1482,8 @@ tier 4 is inconclusive
 The tier results of earlier sections ran on the target core (stage 1, `9503e3b878`) or stage 2,
 which v0.2.0rc3 does not support, with earlier plugin revisions; they are historical.
 
+- Frontend v0.5.0rc2 (`1f7a89a`), the current compatibility pin: no tier 1 run or GPU round with it
+  is recorded. The records above that name a v0.5 frontend ran v0.5.0rc1.
 - Tier 4 at 320 ms: five more blocks (at least ten complete blocks in one run, under the
   high-level design's rule), with transaction graphs off and, separately, on.
 - Tier 2 at 560 and 1120 ms, and the synchronous runs that precede the asynchronous arm.

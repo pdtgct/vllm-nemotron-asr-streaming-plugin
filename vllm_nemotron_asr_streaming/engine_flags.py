@@ -34,7 +34,6 @@ from typing import Any
 # The transaction-graph checks and predicate are looked up on their module at
 # call time, so they stay the one implementation (TXG-CFG-011, TXG-CFG-014).
 from . import transaction_graph_config as _txg
-from .identity import PARAKEET_ARCHITECTURE
 from .transaction_graph_config import KEY as TRANSACTION_GRAPH_KEY
 
 # Parallel sizes that have to be 1. A size the running vLLM build does not
@@ -174,11 +173,6 @@ def graphed_execution_configured(hf_config: Any) -> bool:
     )
 
 
-def is_parakeet(hf_config: Any) -> bool:
-    """Whether ``hf_config`` is the Parakeet Unified architecture's."""
-    return PARAKEET_ARCHITECTURE in (getattr(hf_config, "architectures", None) or ())
-
-
 # @spec REG-ENG-025, REG-MEM-019
 def selects_hook_captured_graph(hf_config: Any) -> bool:
     """Whether the configuration selects a graph core's capture hook
@@ -187,10 +181,11 @@ def selects_hook_captured_graph(hf_config: Any) -> bool:
     on. The one predicate of hook-captured graphs, for the runner check and
     the model state's ``needs_cudagraph_capture``.
 
-    The Parakeet Unified architecture always selects them: whenever its runner
-    is not eager, its step is captured by the capture hook, in the compiled or
-    the eager arm (``parakeet_execution_arm``)."""
-    if is_parakeet(hf_config):
+    A configuration class that sets the class attribute ``hook_captured_graph``
+    to true selects them whenever its runner is not eager; another plugin's
+    model declares its capture this way. The attribute is read from the class,
+    so an instance attribute (an ``--hf-overrides`` key) cannot set it."""
+    if getattr(type(hf_config), "hook_captured_graph", False):
         return True
     return (
         getattr(hf_config, "encoder_execution_arm", None)

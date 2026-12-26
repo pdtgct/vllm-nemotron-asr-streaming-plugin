@@ -1,7 +1,8 @@
 # User manual
 
-This manual covers `vllm-nemotron-asr-streaming` v0.2.0rc3, which pairs with `vllm-riva-frontend`
-v0.5.0rc1 and runs on the release core, `pdtgct/vllm` branch `stage2-d4-token-values-20261214` at
+This manual covers `vllm-nemotron-asr-streaming` v0.2.0rc3. Its current frontend pin is
+`vllm-riva-frontend` v0.5.0rc2, and it runs on the release core, `pdtgct/vllm` branch
+`stage2-d4-token-values-20261214` at
 `fab1cba8362a36f888c1fccd2c4e9f6c5b881782` (RFC 1 persistent state, input-driven streams (D4),
 `token_values` ([vllm#74077](https://github.com/vllm-project/vllm/pull/74077)) and RFC 2). For the
 shortest path to a running server, use the [quick start](quickstart.md). The measurements this manual
@@ -158,10 +159,11 @@ takes a session's slot as retired only on evidence in how the `generate` task en
 end it records a cleanup fault, which the next `drain` returns, and refuses every later open with
 `retirement_failed`.
 
-The factory is paired with `vllm-riva-frontend` v0.5.0rc1, whose seam conformance suite follows
+The factory is paired with `vllm-riva-frontend` v0.5.0rc2, whose seam conformance suite follows
 the session design (the factory determines retirement from how the generation task ends; an end that
 does not establish retirement records a cleanup fault and closes admission) and states the utterance
-finals protocol. It is the current compatibility pin (`6cd0a5c`). The factory is qualified for the
+finals protocol, both as v0.5.0rc1 (`6cd0a5c`) does. It is the current compatibility pin
+(`1f7a89a`); no tier 1 run or GPU round with it is recorded yet. The factory is qualified for the
 pair `v0.2.0rc1` with `v0.5.0rc1` by tier 1 on CPU, with nothing skipped
 ([evidence](evidence.md#tier-1-on-plugin-v020rc1-with-frontend-v050rc1)), and tier 1 passed again
 for v0.2.0rc2 with `v0.5.0rc1` on the release core, with nothing skipped
@@ -187,7 +189,8 @@ The factory's `open` takes a locale only. The plugin and the frontend are releas
 as a pair, because their protocol has no version negotiation
 ([README, Install and test](../README.md#install-and-test)). The released pair plugin
 `v0.1.0b2` with frontend `v0.4.0b3` ran on the state-pool build; the previous pair is plugin `v0.2.0rc2` and
-the current pair plugin `v0.2.0rc3`, both with frontend `v0.5.0rc1`. The last pair qualified on GPU was plugin
+the current one plugin `v0.2.0rc3`, both released with frontend `v0.5.0rc1`; the current pin,
+`v0.5.0rc2`, keeps that frontend's session protocol. The last pair qualified on GPU was plugin
 `5f1ca15` with frontend `v0.4.0b4`. A frontend that reads the
 factory's served cadences at startup, such as `v0.4.0b1`, fails its own startup against this
 plugin.
@@ -1068,17 +1071,17 @@ model.
 The [`vllm-riva-frontend`](https://github.com/pdtgct/vllm-riva-frontend) plugin serves Riva gRPC
 `StreamingRecognize` and `Recognize`, the Riva Realtime WebSocket and a file route,
 `POST /plugins/riva/v1/audio/transcriptions`, in the same process as core's routes
-([frontend `docs/deployment.md`](https://github.com/pdtgct/vllm-riva-frontend/blob/v0.5.0rc1/docs/deployment.md)).
+([frontend `docs/deployment.md`](https://github.com/pdtgct/vllm-riva-frontend/blob/v0.5.0rc2/docs/deployment.md)).
 Its streaming routes use this plugin's session factory. The release core carries RFC 2, so it
 serves the frontend's routes; the earlier stage 2 build is `bd06e77e05`
 ([The builds](#the-builds)).
 
 Install the release core and the plugin as [Installation](#installation) gives them. Install the
-frontend's runtime distribution at the commit of release `v0.5.0rc1` (`6cd0a5c`), never
+frontend's runtime distribution at the commit of release `v0.5.0rc2` (`1f7a89a`), never
 `vllm-riva-frontend-dev`:
 
 ```bash
-pip install "git+https://github.com/pdtgct/vllm-riva-frontend.git@6cd0a5c9e22971b560363959ed207922e72bcd7b"
+pip install "git+https://github.com/pdtgct/vllm-riva-frontend.git@1f7a89a87dddef521c83a50e36fd95c755414109"
 ```
 
 The following command is historical: it uses the serving configuration of the A40 stage 2 round of 2026-12-08, run on the earlier stage 2 build with frontend `v0.4.0b4`, the plain

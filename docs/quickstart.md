@@ -7,12 +7,14 @@ runs alone: core's `/v1/realtime` serves live streams directly. The model
 refuses core's `POST /v1/audio/transcriptions` on every core
 ([manual, Limits](manual.md#limits-and-the-support-boundary)).
 
-The release pairs with the Riva frontend v0.5.0rc1, whose streaming routes use this plugin's
-session factory. The factory is qualified for v0.2.0rc1 with that frontend by tier 1 (CPU)
+The plugin pairs with the Riva frontend v0.5.0rc2, whose streaming routes use this plugin's
+session factory. The release-core records below ran with v0.5.0rc1, which has the same session
+protocol; none with v0.5.0rc2 is recorded yet. The factory is qualified for v0.2.0rc1 with
+v0.5.0rc1 by tier 1 (CPU)
 ([evidence](evidence.md#tier-1-on-plugin-v020rc1-with-frontend-v050rc1)), and tier 1 passed again
-for v0.2.0rc2 and v0.2.0rc3 with that frontend on the release core
+for v0.2.0rc2 and v0.2.0rc3 with v0.5.0rc1 on the release core
 ([evidence](evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core); [evidence](evidence.md#v020rc3-on-an-a40)). Two A40 rounds ran
-v0.2.0rc2 with that frontend on the release core
+v0.2.0rc2 with v0.5.0rc1 on the release core
 ([evidence](evidence.md#v020rc2-on-an-a40); [evidence](evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)). The earlier qualification's GPU round is the
 historical one, of plugin `5f1ca15` with v0.4.0b4 on stage 2 build `bd06e77e05` through gRPC
 `StreamingRecognize`. That round also exercised gRPC `Recognize`, which then used the frontend's
@@ -169,5 +171,5 @@ event sequence and a client that needs only `websockets`.
   runs the page's install commands as written. Trigger: an evidence record of this page's install
   and serve commands. Shape: the evidence document records them, and this page links it.
 - **A frontend step.** This page installs no frontend. Trigger: a measured install of the release
-  core and frontend v0.5.0rc1, as the [manual's Stage 2 section](manual.md#stage-2-the-frontends-routes)
+  core and frontend v0.5.0rc2, as the [manual's Stage 2 section](manual.md#stage-2-the-frontends-routes)
   gives it. Shape: an optional step installs the frontend and checks a streaming route.

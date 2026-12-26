@@ -29,18 +29,11 @@ ARCHITECTURE = "Nemotron3_5AsrStreamingForRNNT"
 # model-info cache on every module of the package (REG-003, REG-019).
 LAZY_MODEL = "vllm_nemotron_asr_streaming:Nemotron3_5AsrStreamingForRNNT"
 
-# The second architecture: nvidia/parakeet-unified-en-0.6b, served from a
-# directory its converter writes (``parakeet_unified/convert.py``).
-PARAKEET_ARCHITECTURE = "ParakeetUnifiedForRNNT"
-PARAKEET_LAZY_MODEL = "vllm_nemotron_asr_streaming:ParakeetUnifiedForRNNT"
-
 __all__ = [
     "ARCHITECTURE",
     "CONFIG_FORMAT",
     "LAZY_MODEL",
     "OFFLINE_ARCHITECTURE",
     "OFFLINE_MODEL_TYPE",
-    "PARAKEET_ARCHITECTURE",
-    "PARAKEET_LAZY_MODEL",
     "TOKENIZER_MODE",
 ]

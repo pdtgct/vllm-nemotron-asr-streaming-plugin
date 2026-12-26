@@ -387,7 +387,8 @@ docstrings; the leaf designs cite them where they depend on them.
 - **Rollback.** The input-driven mode is fixed per model class, so the rollback is a release pair:
   the last turn-mode plugin `86cc01f` on core `9503e3b878` with frontend `b625886` (v0.4.0b4), tagged as a
   release before this design's port merges. The releases that carry this design are plugin v0.2.0rc2 and
-  v0.2.0rc3 with frontend v0.5.0rc1 on core `fab1cba8362a36f888c1fccd2c4e9f6c5b881782`. Release tags are Pete's.
+  v0.2.0rc3, both released with frontend v0.5.0rc1 on core `fab1cba8362a36f888c1fccd2c4e9f6c5b881782`; the
+  current frontend pin is v0.5.0rc2 (`1f7a89a`), which keeps v0.5.0rc1's session protocol. Release tags are Pete's.
 - **Engine settings.** The resolved engine settings must be no prefix caching, no chunked prefill
   and a runner that captures no CUDA graph over the model's forward and compiles none of the
   model, and the plugin refuses to start otherwise. Asynchronous scheduling is accepted with
