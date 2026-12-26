@@ -30,6 +30,20 @@ The Hub card names the architecture `Nemotron3_5AsrForRNNT`, which is the offlin
 plugin registers `Nemotron3_5AsrStreamingForRNNT` and never writes the card's key, so you can install
 both plugins together. The [high-level design](docs/high-level-design.md) compares the two.
 
+## A second model on the same design
+
+[`vllm-parakeet-unified-plugin`](https://github.com/pdtgct/vllm-parakeet-unified-plugin) serves NVIDIA's
+English [`nvidia/parakeet-unified-en-0.6b`](https://huggingface.co/nvidia/parakeet-unified-en-0.6b)
+on the same vLLM build and frontend. It is a separate package that depends on this one and reuses
+its RNN-T decoder, state layer and session code. The two models keep different state:
+
+| | Nemotron 3.5 ASR streaming (this plugin) | Parakeet Unified |
+| --- | --- | --- |
+| Streaming method | cache-aware: the encoder processes each chunk once | buffered: the encoder runs again over a window of recent audio for each chunk |
+| State kept for each stream | encoder attention and convolution caches, RNN-T decoder state | the audio window, RNN-T decoder state |
+| End of utterance | endpointing, one final per utterance | none, one final when the stream ends |
+| Start here | [quick start](docs/quickstart.md) | [quick start](https://github.com/pdtgct/vllm-parakeet-unified-plugin/blob/main/docs/quickstart.md) |
+
 ## Contribution in progress
 
 Three RFCs propose the interfaces this plugin needs to vLLM. All three RFCs are open and under

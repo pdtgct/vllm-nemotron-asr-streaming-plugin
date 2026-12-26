@@ -166,6 +166,8 @@ event sequence and a client that needs only `websockets`.
   `--max-num-seqs`, graph memory and transaction graphs.
 - [Clients](manual.md#clients): realtime examples, and file transcription through a frontend.
 - [Troubleshooting](manual.md#troubleshooting): what each startup refusal means.
+- [Parakeet Unified quick start](https://github.com/pdtgct/vllm-parakeet-unified-plugin/blob/main/docs/quickstart.md):
+  serve NVIDIA's buffered streaming model on the same vLLM build.
 
 ## Future roadmap
 
