@@ -2,10 +2,10 @@
 """Test tiers.
 
 * unmarked: CPU tests needing only this package and its pure-Python modules.
-* ``engine``: CPU tests that import the stage 1 vLLM build, the target core
-  (``pdtgct/vllm`` at ``9503e3b878``: RFC 1's state layer with vllm#67583's
-  model-state hooks, on ``PYTHONPATH``). Skipped when no state-layer build
-  imports.
+* ``engine``: CPU tests that import the release core (``pdtgct/vllm`` at
+  ``fab1cba836``: RFC 1's state layer with input-driven streams,
+  vllm#67583's model-state hooks, ``token_values`` and RFC 2, on
+  ``PYTHONPATH``). Skipped when no state-layer build imports.
 * ``gpu``: installed-engine tests on a CUDA device (``vllm serve`` with the
   plugin installed). Skipped without CUDA.
 * ``card``: tests against a local copy of the published Hub card, named by

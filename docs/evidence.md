@@ -15,7 +15,7 @@ The [high-level design](high-level-design.md) (Success Metrics) defines the five
 4. Mixed load: the latency goal holds in unprofiled serving measurements.
 5. Transaction graphs: the opt-in option meets its exactness, speed and memory criteria, separately
    at 80 ms and at 160 ms, on the A40 at FP32, on the build the release supports (the release core
-   for v0.2.0rc2 and v0.2.0rc3; the records below that ran on stage 1 are historical).
+   for v0.2.0rc2 to v0.2.0rc4; the records below that ran on stage 1 are historical).
 
 The raw evidence is in the project's private harness repository `pdtgct/nemotron-omni-port`,
 under the experiment directories named below. The [README](../README.md#expected-performance) summarizes the
@@ -55,13 +55,14 @@ the record states; the README's current serve command sets neither flag.
 - [Acceptance tiers on v0.2.0rc2 and the release core](#acceptance-tiers-on-v020rc2-and-the-release-core)
 - [v0.2.0rc3 on an A40](#v020rc3-on-an-a40)
 - [FP16 encoder state on an A40](#fp16-encoder-state-on-an-a40)
+- [v0.2.0rc4 with frontend `v0.5.0rc2`](#v020rc4-with-frontend-v050rc2)
 - [Owed](#owed)
 - [Historical entries](#historical-entries)
 - [Future roadmap](#future-roadmap)
 
 ## Builds
 
-- Release core (v0.2.0rc2 and v0.2.0rc3): `pdtgct/vllm` `stage2-d4-token-values-20261214` @
+- Release core (v0.2.0rc2 to v0.2.0rc4): `pdtgct/vllm` `stage2-d4-token-values-20261214` @
   `fab1cba8362a36f888c1fccd2c4e9f6c5b881782` (`fab1cba836`): RFC 1 persistent state with
   input-driven streams (D4), `token_values` (vllm#74077) and RFC 2, over the precompiled wheel of
   upstream `842f74fa8d` (cu132). Chunked prefill is off for this model and core refuses
@@ -74,7 +75,8 @@ the record states; the README's current serve command sets neither flag.
   (whose TF32 leg ran v0.2.0rc2's code). Its acceptance records are
   [Acceptance tiers on v0.2.0rc2 and the release core](#acceptance-tiers-on-v020rc2-and-the-release-core):
   tier 1 achieved, tiers 2 and 5 partly achieved, tier 3 not met and tier 4 inconclusive. v0.2.0rc3's records are
-  in [v0.2.0rc3 on an A40](#v020rc3-on-an-a40).
+  in [v0.2.0rc3 on an A40](#v020rc3-on-an-a40), and v0.2.0rc4's in
+  [v0.2.0rc4 with frontend `v0.5.0rc2`](#v020rc4-with-frontend-v050rc2).
 - Stage 2 (historical): `pdtgct/vllm` `stage2-build-20261208` @ `bd06e77e058fc7baf019087e119d9a5b37551423`
   (`bd06e77e05`), stage 1 (`9503e3b878`) plus RFC 2 applied without moving the upstream base:
   vllm#65546 as merged upstream (`33d6db79bc`) and vllm#67294's own changes (its head `59a263c92b`
@@ -1453,7 +1455,7 @@ Evidence: `pdtgct/nemotron-omni-port` `main`, `experiments/2026-12-24-g160-facto
 
 ## FP16 encoder state on an A40
 
-Recorded 2026-12-25. No acceptance tier was run. Builds after v0.2.0rc3 store the encoder's attention and convolution state at FP16 by
+Recorded 2026-12-25. No acceptance tier was run. Builds after v0.2.0rc3, v0.2.0rc4 included, store the encoder's attention and convolution state at FP16 by
 default. Three rounds, each on one A40 (Secure Cloud), ran on the release core `fab1cba8362a36f888c1fccd2c4e9f6c5b881782` with the
 default precisions unless stated.
 
@@ -1474,16 +1476,47 @@ default precisions unless stated.
 Evidence: `experiments/2026-12-25-fp16-state-default-a40/`, `experiments/2026-12-25-fp16-state-default-2-a40/` and
 `experiments/2026-12-25-fp16-state-default-3-a40/`.
 
+## v0.2.0rc4 with frontend `v0.5.0rc2`
+
+Recorded 2026-12-26. v0.2.0rc4's package code equals that of plugin commit
+`2336addb7dde07841055fc7b5e6356fe82f726f7`. No GPU acceptance tier (tiers 2 to 5) was run on it.
+
+- **Achieved, tier 1 (CPU conformance, SESS-FAC-007), on plugin `2336addb7dde07841055fc7b5e6356fe82f726f7`**, with the
+  release core `fab1cba8362a36f888c1fccd2c4e9f6c5b881782` from its source tree on `PYTHONPATH`, on macOS arm64 with
+  Python 3.11.5, against non-editable VCS installs of both frontend distributions at the pinned commit of `v0.5.0rc2`,
+  `1f7a89a87dddef521c83a50e36fd95c755414109` (both `direct_url.json` records name it). The acceptance command
+  reported 94 passed (86 in `test_frontend_conformance.py`, 8 in `test_conformance_pin.py`), with none skipped, failed
+  or expected to fail. No log is archived.
+- **The rest of the CPU suite.** On the same package code except for the last change to `create_session_factory` (it returns
+  `None` for a model that names no architecture), the full suite, one process per test file, reported 4,490 passed,
+  720 skipped, 2 xfailed and 2 failed. After that change `tests/session` and the README, shared-surface and
+  hook-predicate tests passed. The two failures are
+  `test_translation_route_refuses_before_the_engine[plain]` and `[stream]`: the environment's pydantic cannot
+  import core's OpenAI protocol module. They fail in the same way at `c201f17`, the
+  commit before `2336add`.
+- **Served on an A40 (2026-12-26, one run, not an acceptance tier).** Plugin `2336addb7dde07841055fc7b5e6356fe82f726f7`,
+  installed from its git commit, with frontend `v0.5.0rc2` and the release core, on one A40 with driver 595.112.13. The
+  README's serve command with the frontend's options was ready in 156 s. Three LibriSpeech clips, 23 words in total, were
+  streamed at real-time pace over Riva `StreamingRecognize`, one at a time: every stream returned its finals without an
+  error, and one word differed from the reference ("counseled" for "counselled"). No latency or load was measured. Raw
+  evidence: `experiments/2026-12-26-parakeet-split-a40`.
+
+The FP16 encoder state that this release stores by default was measured on earlier builds
+([FP16 encoder state on an A40](#fp16-encoder-state-on-an-a40)). After the last of those builds,
+`f1b5bf1`, the package code changed only in the hooks and options through which another plugin's model and
+session classes reuse this one, whose defaults are meant to keep this plugin's behaviour, and in the
+`create_session_factory` change above.
+
 ## Owed
 
 On the release core, tier 1 is achieved, tiers 2 and 5 are partly achieved, tier 3 is not met and
 tier 4 is inconclusive
 ([Acceptance tiers on v0.2.0rc2 and the release core](#acceptance-tiers-on-v020rc2-and-the-release-core)).
 The tier results of earlier sections ran on the target core (stage 1, `9503e3b878`) or stage 2,
-which v0.2.0rc3 does not support, with earlier plugin revisions; they are historical.
+which v0.2.0rc4 does not support, with earlier plugin revisions; they are historical.
 
-- Frontend v0.5.0rc2 (`1f7a89a`), the current compatibility pin: no tier 1 run or GPU round with it
-  is recorded. The records above that name a v0.5 frontend ran v0.5.0rc1.
+- Tiers 2 to 5 on v0.2.0rc4: with frontend v0.5.0rc2 (`1f7a89a`), the current compatibility pin, and
+  with the FP16 encoder and its FP16 state. The tier records of v0.2.0rc2 above ran v0.5.0rc1 and FP32.
 - Tier 4 at 320 ms: five more blocks (at least ten complete blocks in one run, under the
   high-level design's rule), with transaction graphs off and, separately, on.
 - Tier 2 at 560 and 1120 ms, and the synchronous runs that precede the asynchronous arm.

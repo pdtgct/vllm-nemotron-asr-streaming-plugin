@@ -1,7 +1,7 @@
 # User manual
 
-This manual covers `vllm-nemotron-asr-streaming` v0.2.0rc3. Its current frontend pin is
-`vllm-riva-frontend` v0.5.0rc2, and it runs on the release core, `pdtgct/vllm` branch
+This manual covers `vllm-nemotron-asr-streaming` v0.2.0rc4, which pairs with
+`vllm-riva-frontend` v0.5.0rc2 and runs on the release core, `pdtgct/vllm` branch
 `stage2-d4-token-values-20261214` at
 `fab1cba8362a36f888c1fccd2c4e9f6c5b881782` (RFC 1 persistent state, input-driven streams (D4),
 `token_values` ([vllm#74077](https://github.com/vllm-project/vllm/pull/74077)) and RFC 2). For the
@@ -15,7 +15,9 @@ inconclusive ([evidence](evidence.md#acceptance-tiers-on-v020rc2-and-the-release
 Three A40 rounds on 2026-12-23 and 2026-12-24 (UTC) ran
 v0.2.0rc3's package code or, in the first, that code before one startup-check change ([evidence](evidence.md#v020rc3-on-an-a40)):
 they compared the FP16 encoder with FP32 and tested isolation, recovery and starts, and ran no GPU acceptance
-tier.
+tier. Three later A40 rounds ran builds with the FP16 encoder state that v0.2.0rc4 stores by default
+([evidence](evidence.md#fp16-encoder-state-on-an-a40)), again with no acceptance tier. v0.2.0rc4's own record is
+[v0.2.0rc4 with frontend `v0.5.0rc2`](evidence.md#v020rc4-with-frontend-v050rc2).
 Earlier pre-release plugin builds also ran on it: `5b582ed` for the default encoder arm
 ([evidence](evidence.md#default-encoder-arm-on-an-a40)) and the cuDNN precision round
 ([evidence](evidence.md#cudnn-fp32-precision-and-repeatability-on-an-a40)), and `83a24c9` for the
@@ -30,7 +32,7 @@ transcripts differ from the streamed ones in whitespace and punctuation at utter
 on three of eight clips); tier 4 (mixed load) at 320 ms is inconclusive, with five of the ten
 blocks its rule needs; and tier 5's served comparison passed at 80 and 160 ms with batch-invariant
 mode off ([evidence](evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)). The other tier records below are historical: they ran on
-the target core, stage 1 (`9503e3b878`), which v0.2.0rc3 does not support, with earlier plugin
+the target core, stage 1 (`9503e3b878`), which v0.2.0rc4 does not support, with earlier plugin
 revisions. There, tier 2 (the installed-engine cycle) was met at all five chunk sizes for
 `--enforce-eager` and the hook configuration, both with `--no-async-scheduling` and chunked prefill
 off ([evidence](evidence.md#tier-2-on-the-target-core)). Tier 2's serving checks passed at all five
@@ -82,7 +84,8 @@ same model serves:
 
 A frontend's streaming routes use the session factory (Riva gRPC `StreamingRecognize` uses it).
 Tier 1 (CPU) qualified it for v0.2.0rc1 with v0.5.0rc1 and passed again
-for v0.2.0rc2 and v0.2.0rc3 on the release core; no A40 round ran v0.2.0rc3 with v0.5.0rc1; two A40 rounds ran v0.2.0rc2 with v0.5.0rc1
+with that frontend for v0.2.0rc2 and v0.2.0rc3, and with v0.5.0rc2 for v0.2.0rc4
+([evidence](evidence.md#v020rc4-with-frontend-v050rc2)), on the release core; no A40 round ran v0.2.0rc3 with v0.5.0rc1; two A40 rounds ran v0.2.0rc2 with v0.5.0rc1
 ([evidence](evidence.md#v020rc2-on-an-a40); [evidence](evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)); the A40 stage 2 round of 2026-12-08
 is historical.
 [The session factory](#the-session-factory) states the coverage.
@@ -126,11 +129,11 @@ on a fork branch of upstream vLLM `main`, which carries changes that upstream ha
 
 | Build | `pdtgct/vllm` branch | Commit | Carries |
 | --- | --- | --- | --- |
-| The release core (v0.2.0rc2 and v0.2.0rc3) | `stage2-d4-token-values-20261214` | `fab1cba8362a36f888c1fccd2c4e9f6c5b881782` | RFC 1 persistent state, input-driven streams (D4), `token_values` ([vllm#74077](https://github.com/vllm-project/vllm/pull/74077)) and RFC 2, on upstream `main` at `842f74fa8dff2c6792bd68b021c92d8fbf2b93bc` |
+| The release core (v0.2.0rc2 to v0.2.0rc4) | `stage2-d4-token-values-20261214` | `fab1cba8362a36f888c1fccd2c4e9f6c5b881782` | RFC 1 persistent state, input-driven streams (D4), `token_values` ([vllm#74077](https://github.com/vllm-project/vllm/pull/74077)) and RFC 2, on upstream `main` at `842f74fa8dff2c6792bd68b021c92d8fbf2b93bc` |
 | Stage 1 (the target core) | `pstate-impl-20261122` | `9503e3b878f3b0c8e2ce4a308721971bbd524a91` | RFC 1's state layer, vllm#67583's model-state hooks and the state-group layout accessor `ModelState.state_group_layouts`, on upstream `main` at `842f74fa8dff2c6792bd68b021c92d8fbf2b93bc` |
 | Stage 2 | `stage2-build-20261208` | `bd06e77e058fc7baf019087e119d9a5b37551423` | stage 1 plus RFC 2 (#65546 as merged upstream, `33d6db79bc`, and #67294's own changes, its head `59a263c92b` against its main parent, without its `/health_generate` changes, which need upstream code newer than the base) and a frontend endpoint plugin |
 
-The release core, not stage 1 or stage 2, is the build that plugin v0.2.0rc3 runs on; it carries
+The release core, not stage 1 or stage 2, is the build that plugin v0.2.0rc4 runs on; it carries
 a single-use encoder cache manager that input-driven streams need. The two earlier builds are the
 ones most recorded measurements ran on.
 
@@ -145,7 +148,8 @@ every core, so their limits do not apply to this release
 ([Limits](#limits-and-the-support-boundary)). Stage 1 changes no compiled code, so it installs over vLLM's precompiled wheel of its upstream base. Stage 2 installs over the same wheel
 (`842f74fa8d`, `cu132`) and carries neither vllm#67144 nor #67151. The frontend's streaming routes
 use the session factory. Tier 1 (CPU) qualified it for v0.2.0rc1 with v0.5.0rc1 and passed again
-for v0.2.0rc2 and v0.2.0rc3 on the release core; no A40 round ran v0.2.0rc3 with v0.5.0rc1; two A40 rounds ran v0.2.0rc2 with v0.5.0rc1; the A40 stage 2
+with that frontend for v0.2.0rc2 and v0.2.0rc3, and with v0.5.0rc2 for v0.2.0rc4
+([evidence](evidence.md#v020rc4-with-frontend-v050rc2)), on the release core; no A40 round ran v0.2.0rc3 with v0.5.0rc1; two A40 rounds ran v0.2.0rc2 with v0.5.0rc1; the A40 stage 2
 round of 2026-12-08 is historical ([The session factory](#the-session-factory)).
 
 ### The session factory
@@ -163,11 +167,12 @@ The factory is paired with `vllm-riva-frontend` v0.5.0rc2, whose seam conformanc
 the session design (the factory determines retirement from how the generation task ends; an end that
 does not establish retirement records a cleanup fault and closes admission) and states the utterance
 finals protocol, both as v0.5.0rc1 (`6cd0a5c`) does. It is the current compatibility pin
-(`1f7a89a`); no tier 1 run or GPU round with it is recorded yet. The factory is qualified for the
+(`1f7a89a`). Tier 1 passed for v0.2.0rc4 with it on the release core, with nothing skipped
+([evidence](evidence.md#v020rc4-with-frontend-v050rc2)). The factory was first qualified for the
 pair `v0.2.0rc1` with `v0.5.0rc1` by tier 1 on CPU, with nothing skipped
 ([evidence](evidence.md#tier-1-on-plugin-v020rc1-with-frontend-v050rc1)), and tier 1 passed again
 for v0.2.0rc2 with `v0.5.0rc1` on the release core, with nothing skipped
-([evidence](evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)). Tier 1 passed again for v0.2.0rc3 with the same frontend and core
+([evidence](evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)). Tier 1 passed again for v0.2.0rc3 with `v0.5.0rc1` on that core
 ([evidence](evidence.md#v020rc3-on-an-a40)). Two A40
 rounds ran v0.2.0rc2 with `v0.5.0rc1`: one replayed recorded requests
 ([evidence](evidence.md#v020rc2-on-an-a40)), the other ran the GPU tiers ([evidence](evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)). The historical
@@ -188,9 +193,9 @@ exercised the frontend's file route and mixed concurrent traffic at 320 ms ([evi
 The factory's `open` takes a locale only. The plugin and the frontend are released and qualified
 as a pair, because their protocol has no version negotiation
 ([README, Install and test](../README.md#install-and-test)). The released pair plugin
-`v0.1.0b2` with frontend `v0.4.0b3` ran on the state-pool build; the previous pair is plugin `v0.2.0rc2` and
-the current one plugin `v0.2.0rc3`, both released with frontend `v0.5.0rc1`; the current pin,
-`v0.5.0rc2`, keeps that frontend's session protocol. The last pair qualified on GPU was plugin
+`v0.1.0b2` with frontend `v0.4.0b3` ran on the state-pool build; plugin `v0.2.0rc2` and
+`v0.2.0rc3` were released with frontend `v0.5.0rc1`; the current pair is plugin `v0.2.0rc4` with frontend
+`v0.5.0rc2`, which keeps `v0.5.0rc1`'s session protocol. The last pair qualified on GPU was plugin
 `5f1ca15` with frontend `v0.4.0b4`. A frontend that reads the
 factory's served cadences at startup, such as `v0.4.0b1`, fails its own startup against this
 plugin.
@@ -201,7 +206,7 @@ plugin.
 | --- | --- |
 | A released vLLM, the state-pool build (`hook-build-20261114b`), or another build without RFC 1's state layer or vllm#67583's hooks | `register()` raises `RuntimeError`: `vllm-nemotron-asr-streaming requires a vLLM build with RFC 1's state layer and vllm#67583's model-state hooks; this build lacks ...`, naming each missing item |
 | A state-layer build without the state-group layout accessor | the model serves; transaction graphs are refused, naming `ModelState.state_group_layouts` |
-| Stage 1 (`9503e3b878`) or stage 2 (`bd06e77e05`) | not supported by v0.2.0rc3: neither carries input-driven streams. `register()` does not refuse these cores by name, so a failure there need not name the missing mode ([Future roadmap](#future-roadmap)). Earlier plugin revisions served them |
+| Stage 1 (`9503e3b878`) or stage 2 (`bd06e77e05`) | not supported by v0.2.0rc4: neither carries input-driven streams. `register()` does not refuse these cores by name, so a failure there need not name the missing mode ([Future roadmap](#future-roadmap)). Earlier plugin revisions served them |
 
 ## Installation
 
@@ -224,17 +229,18 @@ Use a fresh virtual environment, with Python 3.11 or 3.12. The plugin declares P
    cd ..
    ```
 
-2. Install the plugin at the release tag `v0.2.0rc3`, never from `main`. The earlier release
+2. Install the plugin at the release tag `v0.2.0rc4`, never from `main`. The earlier release
    `v0.1.0b2` needs the state-pool build and does not run on the release core. The A40 stage 2
    round of 2026-12-08 ran the earlier plugin commit `5f1ca15d28b71a159aeef795b9703dca90e4437e`
    (branch `feat/core-graphs-20261123`). The v0.2.0rc2 A40 round ran plugin `5daf67c`, whose
    package code equals the `v0.2.0rc2` tag's. The last two A40 rounds before v0.2.0rc3 ran plugin
    `b6934ba`, whose package code equals the `v0.2.0rc3` tag's, except for comments in one file.
+   v0.2.0rc4's package code equals that of plugin `2336add`.
 
    ```bash
-   pip install "git+https://github.com/pdtgct/vllm-nemotron-asr-streaming-plugin.git@v0.2.0rc3"
+   pip install "git+https://github.com/pdtgct/vllm-nemotron-asr-streaming-plugin.git@v0.2.0rc4"
    # or uv
-   uv pip install "git+https://github.com/pdtgct/vllm-nemotron-asr-streaming-plugin.git@v0.2.0rc3"
+   uv pip install "git+https://github.com/pdtgct/vllm-nemotron-asr-streaming-plugin.git@v0.2.0rc4"
    ```
 
    Do not install `vllm-riva-frontend-dev` into a serving environment. It is the frontend's
@@ -608,8 +614,8 @@ graphs ([Transaction graphs (opt-in)](#transaction-graphs-opt-in)) as the replac
 
 ### Encoder precision
 
-The encoder computes at FP16, and its attention and convolution state is stored at FP16. The FP16
-state is on `main` and will be in the release after v0.2.0rc3; v0.2.0rc3 stores that state at FP32.
+The encoder computes at FP16, and its attention and convolution state is stored at FP16. v0.2.0rc3
+stores that state at FP32.
 The rest of the model, all other stored state and `--dtype` stay at FP32. To compute the encoder and
 store its state at FP32, as v0.2.0rc2 does by default, add this to the serve command:
 

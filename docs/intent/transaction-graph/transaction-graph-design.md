@@ -909,7 +909,7 @@ judged on net effect, with no fixed ceiling (Pete, 2026-12-12).
 The HLD's tier 5 (Success Metrics) owns the acceptance contract (Pete, 2026-12-12); this section
 gives the procedures that implement it. Tier 5 is met per geometry and per numerical mode (FP32
 with batch-invariant mode off, and FP32 with it on; the HLD names both), on an A40, on the
-build the release supports (the release core for v0.2.0rc2 and v0.2.0rc3; tier 5 has not run there), under the README's plain serve command at that geometry with the encoder set to FP32 (asynchronous scheduling, no
+build the release supports (the release core for v0.2.0rc2 to v0.2.0rc4; tier 5 has not run there), under the README's plain serve command at that geometry with the encoder set to FP32 (asynchronous scheduling, no
 runner flag, core's default KV-cache sizing), with every comparison against `B_hook`. Geometries
 qualify one at a time, in the order 320 ms (the README default), then 160 and 80 ms, then 560 and
 1120 ms. A claim names the geometry, the numerical mode and the clauses it met.

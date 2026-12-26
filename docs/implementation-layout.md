@@ -63,7 +63,8 @@ Tests assert the information a spec requires in a log line or error, not its exa
 
 ## Modules other plugins import
 
-The Parakeet Unified plugin (`vllm-parakeet-unified-plugin`, import package
+The Parakeet Unified plugin
+([`vllm-parakeet-unified-plugin`](https://github.com/pdtgct/vllm-parakeet-unified-plugin), import package
 `vllm_parakeet_unified`) is a separate distribution that depends on a pinned commit of this plugin.
 The lists below are what it uses, derived by following imports from its package and its tests;
 module names are relative to `vllm_nemotron_asr_streaming`. The promise covers the runtime names and
@@ -135,7 +136,8 @@ and `Nemotron3_5AsrStreamingForRNNT` of the package; `card_parser.NemotronAsrStr
 `engine_flags.selects_hook_captured_graph`; the `nemotron_asr` modules `decode_graph`,
 `encoder_execution`, `nemotron_asr` and `transaction_graph`, whose `capture_pool` its CUDA double
 replaces; `session.create_session_factory`; `session.errors.SessionFailed`;
-`session.factory.FAILED`; and names from the lists above.
+`session.factory.FAILED`; the constructors `Vocabulary.from_pieces` and
+`NemotronAsrStreamingTokenizer.from_pretrained` of two promised classes; and names from the lists above.
 
 ## Future roadmap
 

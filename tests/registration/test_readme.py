@@ -173,14 +173,14 @@ def test_readme_defines_stage_1(readme):
 
 
 # @spec REG-DOC-001
-def test_readme_says_v020rc3_is_not_supported_on_stage_1_or_stage_2(readme):
+def test_readme_says_v020rc4_is_not_supported_on_stage_1_or_stage_2(readme):
     assert find(
         readme,
         "not supported on stage 1 or stage 2",
         "register()",
         "does not refuse them by name",
     ), (
-        "no passage states that v0.2.0rc3 is not supported on stage 1 or stage 2 "
+        "no passage states that v0.2.0rc4 is not supported on stage 1 or stage 2 "
         "and that register() does not refuse them by name"
     )
     assert not find(readme, "stage 1 serves the model"), (
@@ -204,16 +204,17 @@ def test_readme_defines_stage_2_with_its_commit(readme):
 
 # @spec REG-DOC-001
 def test_readme_separates_pin_historical_record_and_current_qualification(readme):
-    """Kept apart: the current pin (v0.5.0rc2 at 1f7a89a), which has no
-    record yet, the historical record (5f1ca15 with v0.4.0b4, 2026-12-08), the
-    v0.2.0rc1 tier 1 qualification with v0.5.0rc1, tier 1 passed again for
-    v0.2.0rc2 in the tiers round on the release core, and the v0.2.0rc2 A40
-    round."""
+    """Kept apart: the current pin (v0.5.0rc2 at 1f7a89a) and its tier 1 run
+    with v0.2.0rc4, the historical record (5f1ca15 with v0.4.0b4,
+    2026-12-08), the v0.2.0rc1 tier 1 qualification with v0.5.0rc1, tier 1
+    passed again for v0.2.0rc2 in the tiers round on the release core, and
+    the v0.2.0rc2 A40 round."""
     assert find(
         readme,
         "factory",
         "v0.5.0rc2 (`1f7a89a`), the current compatibility pin",
-        "no tier 1 run or GPU round with v0.5.0rc2 is recorded yet",
+        "Tier 1 passed for v0.2.0rc4 with v0.5.0rc2",
+        "#v020rc4-with-frontend-v050rc2",
         "qualified the factory for plugin v0.2.0rc1 with v0.5.0rc1",
         "passed again for v0.2.0rc2",
         "#acceptance-tiers-on-v020rc2-and-the-release-core",
@@ -503,7 +504,8 @@ def test_manual_builds_section_separates_pin_historical_record_and_qualification
         "factory",
         "paired with `vllm-riva-frontend` v0.5.0rc2",
         "current compatibility pin (`1f7a89a`)",
-        "no tier 1 run or GPU round with it is recorded yet",
+        "Tier 1 passed for v0.2.0rc4 with it",
+        "#v020rc4-with-frontend-v050rc2",
         "qualified for the pair `v0.2.0rc1` with `v0.5.0rc1`",
         "tier 1 on CPU",
         "passed again for v0.2.0rc2",
@@ -544,7 +546,7 @@ def test_evidence_records_tier_1_for_the_rc1_pair(evidence):
 
 # @spec REG-DOC-006
 def test_manual_installs_the_plugin_at_the_release_tag(manual):
-    tag = "v0.2.0rc3"
+    tag = "v0.2.0rc4"
     install = section(manual, "Installation")
     assert f"vllm-nemotron-asr-streaming-plugin.git@{tag}" in install, (
         "the installation does not pin the plugin at the release tag"
@@ -554,7 +556,7 @@ def test_manual_installs_the_plugin_at_the_release_tag(manual):
 
 # @spec REG-DOC-006
 def test_quickstart_installs_the_plugin_at_the_release_tag(quickstart):
-    tag = "v0.2.0rc3"
+    tag = "v0.2.0rc4"
     assert f"vllm-nemotron-asr-streaming-plugin.git@{tag}" in quickstart, (
         "the quick start's install command does not pin the plugin release tag"
     )
@@ -566,7 +568,7 @@ def test_quickstart_installs_the_plugin_at_the_release_tag(quickstart):
 # @spec REG-DOC-006
 def test_manual_opening_names_the_release_and_its_core(manual):
     opening = manual.split("\n## ", 1)[0]
-    assert "vllm-nemotron-asr-streaming` v0.2.0rc3" in opening
+    assert "vllm-nemotron-asr-streaming` v0.2.0rc4" in opening
     assert "fab1cba8362a36f888c1fccd2c4e9f6c5b881782" in opening
     assert "at `main`" not in opening
 
