@@ -119,6 +119,10 @@ and names each missing hook.
 Frontends load the session factory through the second entry point
 ([The session factory](#the-session-factory)).
 
+The [Parakeet Unified plugin](https://github.com/pdtgct/vllm-parakeet-unified-plugin) depends on this
+package and has its own two entry points, both named `parakeet_unified`. A server of that model does
+not need `nemotron_asr_streaming` in `VLLM_PLUGINS`. This manual covers the Nemotron model only.
+
 ## Builds and compatibility
 
 ### The builds

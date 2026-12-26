@@ -2,7 +2,9 @@
 
 This document states how the plugin's output and served APIs compare with four reference
 systems: NeMo Speech, NVIDIA NIM ASR with its Riva API, Hugging Face Transformers, and the OpenAI
-audio API. It is a living record. Each row carries one status:
+audio API. It covers the Nemotron model only; the
+[Parakeet Unified plugin](https://github.com/pdtgct/vllm-parakeet-unified-plugin) states its own checks
+against NeMo in its evidence document. It is a living record. Each row carries one status:
 
 | Status | Meaning |
 | --- | --- |
