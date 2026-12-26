@@ -22,26 +22,9 @@ from vllm.model_executor.models.interfaces import (
 )
 from vllm.multimodal import MULTIMODAL_REGISTRY
 
-from vllm_nemotron_asr_streaming import engine_flags
-from vllm_nemotron_asr_streaming.nemotron_asr.advance import (
-    ROW_STATUS_BURST_OVERFLOW,
-    ROW_STATUS_DECODE_INVARIANT,
-    ROW_STATUS_ENVELOPE,
-    ROW_STATUS_PLANNED_REJECTION,
-    ROW_STATUS_ROLE_MISMATCH,
-    ROW_STATUS_STREAM_FAILED,
-    write_rejected_rows,
-)
-from vllm_nemotron_asr_streaming.nemotron_asr.frontend import (
-    ROW_STATUS_CHUNK_SAMPLES,
-    ROW_STATUS_FINALIZED,
-    ROW_STATUS_GEOMETRY,
-)
-from vllm_nemotron_asr_streaming.nemotron_asr.label_values import (
-    CONFIDENCE_COLUMN,
-    FRAME_COLUMN,
-    TOKEN_VALUE_NAMES,
-)
+from vllm_nemotron_asr_streaming import capture_sizes, engine_flags
+from vllm_nemotron_asr_streaming.nemotron_asr.advance import write_rejected_rows
+from vllm_nemotron_asr_streaming.nemotron_asr.label_values import TOKEN_VALUE_NAMES
 from vllm_nemotron_asr_streaming.nemotron_asr.model_state_v2 import (
     NemotronASRModelState,
 )
@@ -57,7 +40,7 @@ from vllm_nemotron_asr_streaming.nemotron_asr.processor import (
     NemotronASRProcessingInfo,
 )
 from vllm_nemotron_asr_streaming.nemotron_asr.state_layer import NemotronStateLayer
-from vllm_nemotron_asr_streaming.parakeet_unified import batched
+from vllm_nemotron_asr_streaming.parakeet_unified import graphs
 from vllm_nemotron_asr_streaming.parakeet_unified.buffered import (
     LEFT_SAMPLES,
     RING_SAMPLES,
@@ -83,16 +66,6 @@ ENVELOPE_VERSION = 3
 #: Header slots (``plan.py``): version, valid samples, geometry index, final
 #: flag, prompt index, reserved, admission stamp.
 _VERSION, _VALID, _GEOMETRY, _FINAL, _PROMPT, _RESERVED, _STAMP = range(7)
-
-#: Each batched-call status bit as the shared row-status vocabulary names it.
-_STATUS_MAP = (
-    (batched.STATUS_STREAM_FAILED, ROW_STATUS_STREAM_FAILED),
-    (batched.STATUS_ENDED, ROW_STATUS_FINALIZED),
-    (batched.STATUS_GEOMETRY, ROW_STATUS_GEOMETRY),
-    (batched.STATUS_LENGTH, ROW_STATUS_CHUNK_SAMPLES),
-    (batched.STATUS_OVERFLOW, ROW_STATUS_DECODE_INVARIANT),
-    (batched.STATUS_NONFINITE, ROW_STATUS_DECODE_INVARIANT),
-)
 
 #: The profile step's geometry: the widest window and the most frames.
 PROFILE_GEOMETRY = max(GEOMETRY_TABLE, key=lambda g: (sum(g), g[1] + g[2]))
@@ -230,6 +203,7 @@ class ParakeetUnifiedForRNNT(nn.Module, SupportsTranscription, SupportsPersisten
         self._geometries = tuple(Geometry(*g) for g in GEOMETRY_TABLE)
         self._max_num_seqs = int(vllm_config.scheduler_config.max_num_seqs)
         self._vllm_config = vllm_config
+        self._graphs = self._build_graphs(vllm_config, numerics)
         self._working_memory_prepared = False
         self._execution_memory_prepared = False
         self._execution_memory_failed = False
@@ -238,6 +212,40 @@ class ParakeetUnifiedForRNNT(nn.Module, SupportsTranscription, SupportsPersisten
         #: Each bound page's live stream, by slot: a page belongs to one
         #: stream from its first step until the stream retires.
         self._slot_owners: dict[int, str] = {}
+
+    def _build_graphs(self, vllm_config: Any, numerics: Any) -> graphs.ParakeetGraphs:
+        """The step's buffers and cells: the configured arm, captured
+        geometries and capture sizes, or none under ``--enforce-eager``."""
+        hf_config = self.config
+        arm = captured = sizes = None
+        if not vllm_config.model_config.enforce_eager:
+            arm = getattr(hf_config, graphs.ARM_KEY, graphs.ARM_COMPILED)
+            captured = tuple(
+                int(i)
+                for i in getattr(hf_config, graphs.GEOMETRIES_KEY, None)
+                or [hf_config.default_geometry_index()]
+            )
+            sizes = capture_sizes.encoder_capture_sizes(
+                self._max_num_seqs, capture_sizes.served_mode(hf_config)
+            )
+        dims = graphs.dimensions(
+            rows=self._max_num_seqs,
+            numerics=numerics,
+            geometries=self._geometries,
+            bound=self.row_bound,
+            carrier=int(hf_config.hidden_size),
+        )
+        return graphs.ParakeetGraphs(
+            self.core,
+            dims=dims,
+            geometries=self._geometries,
+            layer=self._persistent_state_layer,
+            vllm_config=vllm_config,
+            carrier_token_id=int(hf_config.audio_chunk_token_id),
+            arm=arm,
+            captured=captured or (),
+            sizes=sizes,
+        )
 
     # -------------------------------------------------------------- weights
 
@@ -323,27 +331,82 @@ class ParakeetUnifiedForRNNT(nn.Module, SupportsTranscription, SupportsPersisten
     def prepare_execution_memory_hook(
         self, device: torch.device, *, graphs_by_core: bool
     ) -> None:
-        """Nothing is captured, and each group's staged call is allocated by
-        the step itself (the profile step measures its largest shape)."""
-        if graphs_by_core:
-            raise RuntimeError(f"{ARCHITECTURE} captures no graph in step 3a")
-        del device
+        """Allocate the step's long-lived buffers (the arena, its pinned host
+        copies, the cell inputs and the workspace), and with the compiled arm
+        compile the captured geometries' encoders, before core's memory
+        profile, so the profile counts them. Captures nothing."""
+        if self._working_memory_prepared or self._execution_memory_failed:
+            return
+        if graphs_by_core != self._graphs.graphed:
+            raise RuntimeError(
+                f"{ARCHITECTURE} is configured "
+                + (
+                    f"for the {self._graphs.arm} arm, whose graphs core's "
+                    "capture hook captures"
+                    if self._graphs.graphed
+                    else "for --enforce-eager, which captures no graph"
+                )
+                + f", but core prepared it with graphs_by_core={graphs_by_core}"
+            )
         self._working_memory_prepared = True
+        try:
+            hosts = int(getattr(self._vllm_config, "max_concurrent_batches", 1)) + 1
+            self._graphs.allocate(device, hosts)
+        except Exception:
+            self._execution_memory_failed = True
+            raise
 
-    def capture_graphs_hook(self, *args: Any, **kwargs: Any) -> None:
-        raise RuntimeError(f"{ARCHITECTURE} captures no graph in step 3a")
+    def capture_graphs_hook(
+        self,
+        device: torch.device,
+        *,
+        graph_pool: Any,
+        stream: Any,
+        profile_only: bool,
+        state_group_layouts: Any = None,
+        output_ring: Any = None,
+    ) -> None:
+        """Core's ``capture_cudagraphs``: capture every cell into
+        ``graph_pool`` on ``stream`` (see :meth:`graphs.ParakeetGraphs.capture`)."""
+        if self._execution_memory_failed or not self._execution_memory_prepared:
+            raise RuntimeError(
+                "execution memory is not prepared on this worker (core's "
+                "profiling step prepares it before the capture hook)"
+            )
+        with torch.inference_mode():
+            self._graphs.capture(
+                device,
+                graph_pool=graph_pool,
+                stream=stream,
+                profile_only=profile_only,
+                state_group_layouts=state_group_layouts,
+                output_ring=output_ring,
+            )
 
     def clear_graphs_hook(self) -> None:
-        return None
+        """Core's ``clear_cudagraphs``: release the profiling capture."""
+        self._graphs.release_profiling()
 
     def post_warmup_hook(self) -> None:
+        """Core's ``post_warmup``: with graphs, every expected cell holds its
+        graph and fits the bound pools; under ``--enforce-eager``, the scatter
+        kernels of the serving pools are compiled before the first step."""
         if self._execution_memory_failed:
             raise RuntimeError(
                 "execution memory preparation failed; a fresh worker is required"
             )
+        graph = self._graphs
+        if graph.buf is None:
+            return
+        if graph.graphed:
+            graph.verify_post_warmup(self._persistent_state_layer.component_pools)
+        elif graph.buf.device.type == "cuda":
+            graphs.warm_scatters(self._persistent_state_layer.component_pools)
 
     def shutdown_graphs_hook(self) -> None:
-        return None
+        graph = getattr(self, "_graphs", None)
+        if graph is not None:
+            graph.shutdown()
 
     # -------------------------------------------------------------- profile
 
@@ -359,7 +422,9 @@ class ParakeetUnifiedForRNNT(nn.Module, SupportsTranscription, SupportsPersisten
         if self._execution_memory_prepared:
             return
         if not self._working_memory_prepared:
-            self.prepare_execution_memory_hook(device, graphs_by_core=False)
+            self.prepare_execution_memory_hook(
+                device, graphs_by_core=self._graphs.graphed
+            )
         try:
             self._run_profile_call(device)
         except Exception:
@@ -378,18 +443,14 @@ class ParakeetUnifiedForRNNT(nn.Module, SupportsTranscription, SupportsPersisten
         pools["counters"][:, RING_SAMPLES] = geometry.window_samples
         pools["counters"][:, LEFT_SAMPLES] = geometry.left * SAMPLES_PER_FRAME
         pools["geometry"][:] = torch.tensor(geometry.as_context(), device=device)
-        slots = torch.arange(1, rows + 1, device=device)
-        samples = torch.zeros(rows, geometry.first_call_samples, device=device)
-        n_new = torch.full((rows,), geometry.chunk_samples, device=device)
-        final = torch.ones(rows, dtype=torch.bool, device=device)
-        staged = batched.stage(self.core, geometry, pools, slots, samples, n_new, final)
-        batched.commit(pools, staged)
+        self._graphs.profile_step(pools, GEOMETRY_TABLE.index(PROFILE_GEOMETRY))
         self.profile_shape = {
             "rows": rows,
             "geometry": geometry.as_context(),
-            "window_samples": int(staged.window.shape[1]),
+            "window_samples": int(geometry.window_samples),
             "decode_frames": geometry.chunk + geometry.right + 1,
-            "labels_width": int(staged.labels.shape[1]),
+            "labels_width": (geometry.chunk + geometry.right + 1)
+            * int(self.core.cfg.max_symbols),
         }
 
     # -------------------------------------------------------------- forward
@@ -429,6 +490,9 @@ class ParakeetUnifiedForRNNT(nn.Module, SupportsTranscription, SupportsPersisten
         state_batch = projection.state_batch
         if state_batch is None:
             raise RuntimeError("the projection carries no state views")
+        # The views fit the captured ones before any slot is claimed or page
+        # initialized, whether or not a row will run.
+        self._graphs.check_pools(state_batch.pools)
         self._claim_slots(projection.bindings)
         state_batch.initialize_fresh_pages()
         row_ids, row_embeds, _ = self._rows_by_position(
@@ -479,113 +543,32 @@ class ParakeetUnifiedForRNNT(nn.Module, SupportsTranscription, SupportsPersisten
         row_embeds: torch.Tensor,
         req_ids: tuple[str, ...],
     ) -> None:
-        device = row_embeds.device
-        pools = projection.state_batch.pools
         failed = projection.planning_failed
         headers = projection.stream_headers
         metadata = projection.request_metadata or {}
-        rows = len(req_ids)
-        bound = self.row_bound
-        carrier = int(self.config.audio_chunk_token_id)
-        width = int(row_embeds.shape[1])
-
-        # Host grouping by the screened header's geometry index.
-        groups: dict[int, list[int]] = {}
-        for position, req_id in enumerate(req_ids):
-            if req_id not in failed:
-                groups.setdefault(int(headers[req_id][_GEOMETRY]), []).append(position)
-
-        staged_groups: list[tuple[torch.Tensor, batched.Staged]] = []
-        for index, positions in groups.items():
-            geometry = self._geometries[index]
-            rows_dev = torch.tensor(positions, dtype=torch.long, device=device)
-            header_rows = [headers[req_ids[p]] for p in positions]
-            screened = torch.tensor(header_rows, dtype=torch.float32, device=device)
-            valid = screened[:, _VALID].long()
-            final = screened[:, _FINAL] != 0
-            embeds = row_embeds.index_select(0, rows_dev)
-            # Device checks: the stream carrier, the header as screened, and
-            # nothing past the valid samples.
-            status = torch.zeros(len(positions), dtype=torch.int32, device=device)
-            role = row_ids.index_select(0, rows_dev) != carrier
-            status |= role.to(torch.int32) * ROW_STATUS_ROLE_MISMATCH
-            header_moved = (embeds[:, :ENVELOPE_HEADER_VALUES] != screened).any(dim=1)
-            j = torch.arange(width - ENVELOPE_HEADER_VALUES, device=device)
-            tail = (j.unsqueeze(0) >= valid.unsqueeze(1)) & (
-                embeds[:, ENVELOPE_HEADER_VALUES:] != 0
+        bindings = projection.bindings
+        if int(row_embeds.shape[1]) != int(self.config.hidden_size):
+            raise ValueError(
+                f"a step's carrier rows are {int(row_embeds.shape[1])} wide, not "
+                f"{int(self.config.hidden_size)}"
             )
-            status |= (header_moved | tail.any(dim=1)).to(torch.int32) * (
-                ROW_STATUS_ENVELOPE
-            )
-            samples = embeds[
-                :,
-                ENVELOPE_HEADER_VALUES : ENVELOPE_HEADER_VALUES
-                + geometry.first_call_samples,
-            ]
-            slots = torch.tensor(
-                [projection.bindings[p].slot_id for p in positions],
-                dtype=torch.long,
-                device=device,
-            )
-            staged = batched.stage(
-                self.core, geometry, pools, slots, samples, valid, final
-            )
-            for bit, shared in _STATUS_MAP:
-                status |= ((staged.status & bit) != 0).to(torch.int32) * shared
-            over = staged.num_labels > bound
-            status |= over.to(torch.int32) * ROW_STATUS_BURST_OVERFLOW
-            staged.status = status
-            staged_groups.append((rows_dev, staged))
-
-        # One commit phase, after every group has staged.
-        for _, staged in staged_groups:
-            batched.commit(pools, staged)
-
-        labels = torch.zeros(rows, bound, dtype=torch.int64, device=device)
-        values = torch.zeros(
-            rows, bound, len(TOKEN_VALUE_NAMES), dtype=torch.float32, device=device
-        )
-        counts = torch.zeros(rows, dtype=torch.int32, device=device)
-        status = torch.full(
-            (rows,), ROW_STATUS_PLANNED_REJECTION, dtype=torch.int32, device=device
-        )
-        opted = torch.tensor(
-            [
+        # A row that failed at planning has no slot, header or opt-in: its
+        # effective slot is 0, and it stages and commits nothing.
+        self._graphs.run_step(
+            projection.state_batch.pools,
+            slot,
+            row_ids,
+            row_embeds,
+            slots=[
+                0 if r in failed else int(bindings[p].slot_id)
+                for p, r in enumerate(req_ids)
+            ],
+            headers=[None if r in failed else headers[r] for r in req_ids],
+            opted=[
                 bool(r not in failed and self._label_confidence(metadata[r]))
                 for r in req_ids
             ],
-            dtype=torch.bool,
-            device=device,
+            requests=[
+                (r, int(projection.admission_generations.get(r, 0))) for r in req_ids
+            ],
         )
-        for rows_dev, staged in staged_groups:
-            k = min(int(staged.labels.shape[1]), bound)
-            group_labels = torch.zeros(
-                len(rows_dev), bound, dtype=torch.int64, device=device
-            )
-            group_labels[:, :k] = staged.labels[:, :k].to(torch.int64)
-            group_values = torch.zeros(
-                len(rows_dev), bound, len(TOKEN_VALUE_NAMES), device=device
-            )
-            group_values[:, :k, CONFIDENCE_COLUMN] = staged.confidence[:, :k]
-            group_values[:, :k, FRAME_COLUMN] = staged.frames[:, :k].to(torch.float32)
-            labels.index_copy_(0, rows_dev, group_labels)
-            values.index_copy_(0, rows_dev, group_values)
-            counts.index_copy_(0, rows_dev, staged.num_labels.to(torch.int32))
-            status.index_copy_(0, rows_dev, staged.status)
-        is_failed = status != 0
-        # A failed row reports no label, except that an overflowed row keeps
-        # its count, above the bound, so core sees the overflow.
-        overflowed = (status & ROW_STATUS_BURST_OVERFLOW) != 0
-        counts = torch.where(is_failed & ~overflowed, torch.zeros_like(counts), counts)
-        labels.masked_fill_(is_failed.unsqueeze(1), 0)
-        values.masked_fill_(is_failed.view(-1, 1, 1), 0.0)
-        values[:, :, CONFIDENCE_COLUMN] = torch.where(
-            opted.unsqueeze(1),
-            values[:, :, CONFIDENCE_COLUMN],
-            torch.zeros_like(values[:, :, CONFIDENCE_COLUMN]),
-        )
-        slot.labels[:rows].copy_(labels)
-        slot.values[:rows].copy_(values)
-        slot.num_sampled[:rows].copy_(counts)
-        slot.failed[:rows].copy_(is_failed)
-        slot.status[:rows].copy_(status)

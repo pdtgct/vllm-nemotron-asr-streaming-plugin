@@ -13,6 +13,11 @@ each row's slot, new-sample count and final flag.
 Step 2's :func:`buffered_call` is this call's oracle: for every row they must
 agree on labels, counters, window, stamp and flags, and on ``(h, c)`` within
 1e-5.
+
+``commit`` is step 3a's commit: the reference the graphed commit is tested
+against, and the oracle of those tests. The served commit is
+``graphs.commit_call``, which writes the same pages through predicated
+scatters, so that one recorded function commits any number of live rows.
 """
 
 from __future__ import annotations
@@ -98,13 +103,17 @@ def stage(
     samples: torch.Tensor,
     n_new: torch.Tensor,
     final: torch.Tensor,
+    stamp: torch.Tensor | None = None,
 ) -> Staged:
     """Advance the rows at ``slots`` by one call each, writing no page.
 
     ``pools`` are the state layer's views by name, each ``(blocks, *shape)``.
     ``samples`` is ``(B, S)``; row ``b``'s new audio is ``samples[b, :n_new[b]]``.
     ``final`` is ``(B,)`` bool. Every input is a device tensor; nothing here
-    reads a value on the host.
+    reads a value on the host. ``stamp`` is the geometry's stamp vector, a
+    ``(3,)`` long device tensor equal to ``geometry.as_context()``; a caller
+    that records this function in a CUDA graph passes it, so that nothing is
+    built from host data inside the recording.
     """
     device = samples.device
     cs, rs = geometry.chunk_samples, geometry.right_samples
@@ -114,7 +123,9 @@ def stage(
     left = counters[:, LEFT_SAMPLES]
     flags = counters[:, FLAGS]
     stamp_old = pools["geometry"][slots]
-    want = torch.tensor(geometry.as_context(), dtype=torch.long, device=device)
+    want = stamp
+    if want is None:
+        want = torch.tensor(geometry.as_context(), dtype=torch.long, device=device)
     started = ring > 0
 
     status = torch.zeros(slots.shape[0], dtype=torch.int32, device=device)
