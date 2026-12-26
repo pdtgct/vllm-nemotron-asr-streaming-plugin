@@ -5,6 +5,13 @@ the published
 [`nvidia/nemotron-3.5-asr-streaming-0.6b`](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b)
 card, unmodified, to live streams and to complete files.
 
+Thanks to Sohaib Ahmad, whose work serves this checkpoint's complete-audio transcription in vLLM:
+[vllm#59827](https://github.com/vllm-project/vllm/pull/59827), merged upstream, and the plugin
+[`Sohaib-Ahmed21/vllm-nemotron-asr-plugin`](https://github.com/Sohaib-Ahmed21/vllm-nemotron-asr-plugin).
+To transcribe complete audio on released vLLM, start with that plugin. It is also this project's
+independent reference for whole-file transcripts
+([how the two plugins relate](#relation-to-complete-audio-transcription-in-vllm)).
+
 The model keeps its encoder caches and RNN-T decoder state in one page of a state group that the
 engine allocates per request. A stream's state persists between engine steps for as long as the
 client sends audio. No released vLLM provides the interfaces the plugin needs. The plugin runs on
