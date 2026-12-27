@@ -3,24 +3,22 @@
 An out-of-tree vLLM plugin for cache-aware streaming Nemotron ASR. One `vllm serve` process serves
 the published
 [`nvidia/nemotron-3.5-asr-streaming-0.6b`](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b)
-card, unmodified, and transcribes both live audio streams and finished audio files (offline
-transcription).
-
-For live streaming, a client sends audio while it is being recorded and receives text before the
-recording ends. With the
-[`vllm-riva-frontend`](https://github.com/pdtgct/vllm-riva-frontend) plugin installed, the same server
-also accepts NVIDIA Riva clients and transcribes files while it serves live streams.
+card, unmodified. It transcribes live audio streams: a client sends audio as it is recorded and can
+receive text before the recording ends. With the
+[`vllm-riva-frontend`](https://github.com/pdtgct/vllm-riva-frontend) plugin installed and enabled, the
+same server also accepts NVIDIA Riva clients and, while it serves live streams, transcribes finished
+audio files (offline transcription).
 
 | Audio | Endpoint | Protocol | Needs `vllm-riva-frontend` |
 | --- | --- | --- | --- |
 | Live | `/v1/realtime` | WebSocket, vLLM's realtime protocol | no |
-| Live | `/plugins/riva/v1/realtime` | WebSocket, Riva Realtime | yes |
+| Live | `/plugins/riva/v1/realtime?intent=transcription` | WebSocket, Riva Realtime | yes |
 | Live | `StreamingRecognize` | gRPC, Riva, on the frontend's gRPC port | yes |
 | File | `/plugins/riva/v1/audio/transcriptions` | HTTP `POST`, in the format of vLLM's `/v1/audio/transcriptions` | yes |
 | File | `Recognize` | gRPC, Riva, on the frontend's gRPC port | yes |
 
-This plugin refuses files on vLLM's own `/v1/audio/transcriptions`; send them to one of the two file
-endpoints above.
+When this plugin serves the model, vLLM's own `/v1/audio/transcriptions` refuses files. Send them to
+one of the two file endpoints in the table.
 
 Thanks to Sohaib Ahmad, who added offline transcription of this model to vLLM: a client uploads a
 finished audio file and receives its transcript. Both
@@ -88,10 +86,10 @@ includes RFC 3.
 
 ## What you can serve
 
-The table at the top of this page lists the endpoints; all of them run in one `vllm serve` process.
-On the release core, the frontend's streaming routes and its file routes use this plugin's session
-factory, the file routes through `transcribe_file`. The model refuses vLLM's own
-`POST /v1/audio/transcriptions` on every core
+All endpoints in the table at the top of this page run in one `vllm serve` process. Through the
+frontend, both live streams and files use this plugin's streaming path, on the vLLM build that
+[Builds](#builds) names. When this plugin serves the model, vLLM's own
+`POST /v1/audio/transcriptions` refuses files on every build
 ([manual, Limits](docs/manual.md#limits-and-the-support-boundary)).
 
 The [user manual's Clients section](docs/manual.md#clients) documents core-route clients and stage 2 setup.
