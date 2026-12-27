@@ -139,7 +139,10 @@ on a fork branch of upstream vLLM `main`, which carries changes that upstream ha
 
 The release core, not stage 1 or stage 2, is the build that plugin v0.2.0rc4 runs on; it carries
 a single-use encoder cache manager that input-driven streams need. The two earlier builds are the
-ones most recorded measurements ran on.
+ones most recorded measurements ran on. No build in the table includes RFC 3 (vLLM-Omni on Model
+Runner V2). Plugin v0.1.0b2 ran on an older build, the state-pool build, which carried the state pool
+of vllm#67374 and the stream admission of vllm#67375. Both are closed; RFC 1's state layer replaces
+them.
 
 RFC 1's state layer keeps each request's state in one page of a non-recomputable state group:
 core allocates the page when it first schedules the request, never preempts the request, keeps

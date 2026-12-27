@@ -22,12 +22,12 @@ one of the two file endpoints in the table.
 
 Thanks to Sohaib Ahmad, who added offline transcription of this model to vLLM: a client uploads a
 finished audio file and receives its transcript. Both
-[vllm#59827](https://github.com/vllm-project/vllm/pull/59827), merged upstream, and the plugin
+[vllm#59827](https://github.com/vllm-project/vllm/pull/59827), merged upstream on October 5, 2026, and
+the plugin
 [`Sohaib-Ahmed21/vllm-nemotron-asr-plugin`](https://github.com/Sohaib-Ahmed21/vllm-nemotron-asr-plugin)
 serve it on `/v1/audio/transcriptions`. This plugin adds live streaming. For offline transcription on
 released vLLM, start with Sohaib's plugin. It is also this project's independent reference for file
-transcripts
-([how the two plugins relate](#relation-to-the-offline-plugin)).
+transcripts ([how the two plugins relate](#relation-to-the-offline-plugin)).
 
 The engine keeps the state of each stream (the encoder's caches and the decoder's state) in GPU
 memory while the client sends audio, so each new chunk continues from the last one without
@@ -55,8 +55,7 @@ The endpoints that need the frontend also need this package, which the quick sta
 
 ## Serve
 
-This command serves live streams on `/v1/realtime` with the default settings. For files and Riva
-clients, enable the frontend as well ([Quick start](#quick-start)).
+This command serves live streams on `/v1/realtime` with the default settings:
 
 <!-- @spec REG-ENG-007 -->
 ```bash
@@ -69,7 +68,7 @@ vllm serve nvidia/nemotron-3.5-asr-streaming-0.6b \
 ```
 
 - **Chunk size.** The server processes audio in chunks of one fixed duration, 320 ms by default. The
-  option `num_lookahead_tokens` selects 80, 160, 560 or 1120 ms at startup
+  option `num_lookahead_tokens` in `--hf-overrides` selects 80, 160, 560 or 1120 ms at startup
   ([manual](docs/manual.md#lookahead-selection)).
 - **Precision.** The encoder computes and stores its state at FP16; the rest of the model runs at FP32.
   To run the encoder at FP32, add
@@ -86,10 +85,13 @@ vllm serve nvidia/nemotron-3.5-asr-streaming-0.6b \
   ([manual](docs/manual.md#serving-streams-only)).
 - **Multimodal processor cache.** The plugin turns vLLM's multimodal processor cache off for this model,
   so `--mm-processor-cache-gb` has no effect. The cache saves work on a repeated multimodal item, such
-  as an image sent again in a chat; streaming audio has none, and no processor or IPC reuse occurs.
-- **Transaction graphs (opt-in).** This option replays a whole streaming step from CUDA graphs, which
-  lowered final latency in the tests at 80 and 160 ms and adds startup time. The other chunk sizes
-  accept it but are unmeasured ([manual](docs/manual.md#transaction-graphs-opt-in)).
+  as an image sent again in a chat; streaming audio has none, and no processor or IPC reuse occurs
+  (IPC is the transfer between the server's processes).
+- **Transaction graphs (opt-in).** The option `transaction_graph_populations` in `--hf-overrides`
+  replays a whole streaming step from CUDA graphs. It lowered final latency at 80 and 160 ms
+  ([evidence](docs/evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)) and adds startup
+  time. The other chunk sizes accept it but are unmeasured
+  ([manual](docs/manual.md#transaction-graphs-opt-in)).
 
 The manual's [Serving configurations](docs/manual.md#serving-configurations) explains every flag, how to
 size `--max-num-seqs`, the token budget and the settings that the plugin refuses.
@@ -105,10 +107,10 @@ latency is the time from the client's signal that its audio has ended to the fin
 | Final latency | p50 79.0 to 83.4 ms, p95 104.9 to 108.8 ms | 32 sessions, 320 ms chunks, five passes ([evidence](docs/evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)) |
 | Time to first transcript | p95 1,087.2 to 1,101.7 ms | the same runs |
 | Final latency beside a file | p95 higher by a factor of 1.057 (95 % upper bound 1.069) | the same load, with one 304.5 s file in progress |
-| Final latency with transaction graphs | p50 75.2 against 113.3 ms at 80 ms, and 58.2 against 86.7 ms at 160 ms | 32 sessions, with and without the option; transcripts were equal ([evidence](docs/evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)) |
+| Final latency with transaction graphs | p50 74.2 to 75.2 ms against 106.6 to 113.3 ms without them at 80 ms, and 55.9 to 58.2 ms against 82.3 to 86.7 ms at 160 ms | 32 sessions, two passes with the option and two without; transcripts were equal ([evidence](docs/evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)) |
 | Word error rate, LibriSpeech test-clean | 3.867 % at FP16, 3.865 % at FP32 | 160 ms chunks; the FP16 encoder stored its state at FP32 ([evidence](docs/evidence.md#v020rc3-on-an-a40)) |
 | Word error rate, LibriSpeech test-other | 8.588 % at FP16, 8.622 % at FP32 | the same runs |
-| Startup | 183 to 192 s, against 15 to 23 s for the uncompiled encoder | `--max-num-seqs 64`; the difference is compile time ([evidence](docs/evidence.md#default-encoder-arm-on-an-a40)) |
+| Startup | 183 to 192 s, against 15 to 23 s for the uncompiled encoder | `--max-num-seqs 64`, on a build made before v0.2.0rc2; the difference is compile time ([evidence](docs/evidence.md#default-encoder-arm-on-an-a40)) |
 | Graph memory | 1,210 MiB retained | `--max-num-seqs 64`, 320 ms chunks ([evidence](docs/evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)) |
 
 The [evidence document](docs/evidence.md) records every measurement, with the exact build of each. It
@@ -118,24 +120,26 @@ includes the FP16 encoder's latency ([with FP32 state](docs/evidence.md#v020rc3-
 
 ### What is tested and what is not
 
-The project tests releases against five acceptance tiers, which the
-[evidence document](docs/evidence.md) defines. The GPU tiers last ran on v0.2.0rc2, with the encoder at
-FP32:
+The project tests releases against five acceptance tiers, which the [high-level
+design](docs/high-level-design.md#success-metrics) defines. The GPU tiers last ran on v0.2.0rc2, with
+the encoder at FP32:
 
 | Tier | What it checks | Status ([evidence](docs/evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)) |
 | --- | --- | --- |
 | Tier 1, conformance | without a GPU, the plugin passes the frontend's conformance tests | passed, on v0.2.0rc4 too ([evidence](docs/evidence.md#v020rc4-with-frontend-v050rc2)) |
-| Tier 2, serving | every stream reaches its final transcript and frees its memory | passed at 80, 160 and 320 ms with `--max-num-seqs 64`; 560 and 1120 ms, and synchronous scheduling, were not run |
-| Tier 3, equivalence | a file's transcript equals the transcript of the same audio streamed | not met at 320 ms: three of eight files differ, in whitespace or punctuation between utterances; every word is equal |
+| Tier 2, serving | every stream reaches its final transcript and frees its memory | partly achieved: the serving checks passed at 80, 160 and 320 ms with `--max-num-seqs 64`; 560 and 1120 ms, and the runs with synchronous scheduling, are still to do |
+| Tier 3, equivalence | a file's transcript equals the transcript of the same audio streamed | not met at 320 ms: three of eight files differ, in punctuation or spacing where an utterance or the stream ends; every word is equal |
 | Tier 4, mixed load | a file in progress raises the streams' p95 final latency by at most 10 % | inconclusive at 320 ms: five of the ten measurement blocks that the rule needs were run |
 | Tier 5, transaction graphs | the option changes no output and improves latency | the serving comparison passed at 80 and 160 ms; the remaining checks were not run |
 
-No latency tier is met for the serve command, which uses asynchronous scheduling.
+No latency tier is met for the serve command. It uses asynchronous scheduling, and the tier 2 rule
+asks for five runs with synchronous scheduling first.
 
 No GPU tier has run on v0.2.0rc3 or v0.2.0rc4, so none covers the FP16 encoder. v0.2.0rc4 itself has
 served three short clips on an A40, through the frontend's `StreamingRecognize`
-([evidence](docs/evidence.md#v020rc4-with-frontend-v050rc2)). Two cases have no GPU record on the current
-code: gRPC `Recognize`, and a server that shuts down while streams are open.
+([evidence](docs/evidence.md#v020rc4-with-frontend-v050rc2)). The GPU records of the WebSocket and
+HTTP file endpoints are from v0.2.0rc2. Two cases have no GPU record on any build with input-driven
+streams: gRPC `Recognize`, and a server that shuts down while streams are open.
 
 ## Relation to the offline plugin
 
@@ -156,12 +160,13 @@ vllm#65546 is merged upstream at `33d6db79bc`; every other pull request listed i
 
 | RFC | Proposal | Pull requests |
 | --- | --- | --- |
-| RFC 1, [vllm#65543](https://github.com/vllm-project/vllm/issues/65543) | state that the engine keeps for each request, and streams that take input as it arrives | [vllm#74669](https://github.com/vllm-project/vllm/pull/74669) (the implementation, a draft), [vllm#67583](https://github.com/vllm-project/vllm/pull/67583) (model-state hooks) |
+| RFC 1, [vllm#65543](https://github.com/vllm-project/vllm/issues/65543) | state that the engine keeps for each request, and streams that take input as it arrives | [vllm#74669](https://github.com/vllm-project/vllm/pull/74669) (the state layer with input-driven streams, a draft), [vllm#67583](https://github.com/vllm-project/vllm/pull/67583) (model-state hooks) |
 | RFC 2, [vllm#65545](https://github.com/vllm-project/vllm/issues/65545) | startup, readiness and shutdown of endpoint plugins, such as the frontend | [vllm#65546](https://github.com/vllm-project/vllm/pull/65546), [vllm#67294](https://github.com/vllm-project/vllm/pull/67294) |
 | RFC 3, [vllm-omni#9848](https://github.com/vllm-project/vllm-omni/issues/9848) | vLLM-Omni on Model Runner V2 | [vllm#65549](https://github.com/vllm-project/vllm/pull/65549), [vllm-omni#9849](https://github.com/vllm-project/vllm-omni/pull/9849) |
 
-The release core also carries [vllm#74077](https://github.com/vllm-project/vllm/pull/74077), which
-returns a value with each output token. It does not include RFC 3.
+The release core also carries `token_values`, proposed in
+[vllm#74077](https://github.com/vllm-project/vllm/pull/74077), which returns values with each output
+token. The release core does not include RFC 3.
 
 ## Related model: Parakeet Unified
 
@@ -174,7 +179,7 @@ its RNN-T decoder, state layer and session code. The two models keep different s
 | --- | --- | --- |
 | Streaming method | cache-aware: the encoder processes each chunk once | buffered: the encoder runs again over a window of recent audio for each chunk |
 | State kept for each stream | encoder attention and convolution caches, RNN-T decoder state | the audio window, RNN-T decoder state |
-| End of utterance | detected during the stream, with a final transcript for each utterance | not detected; one final transcript when the stream ends |
+| End of utterance | on the Riva streaming endpoints, detected during the stream, with a final transcript for each utterance; on `/v1/realtime`, one final transcript when the stream ends | not detected; one final transcript when the stream ends |
 | Start here | [quick start](docs/quickstart.md) | [quick start](https://github.com/pdtgct/vllm-parakeet-unified-plugin/blob/main/docs/quickstart.md) |
 
 ## Development and testing
@@ -195,12 +200,12 @@ installs, as tier 1 requires.
 
 Run the suite with `pytest`.
 
-Unmarked tests need only this package. Tests marked `engine` need the release core's source tree on
-`PYTHONPATH`, `gpu` tests need an installed engine on CUDA, and `card` tests need
+Unmarked tests need this package and the `test` group. Tests marked `engine` need the release core's
+source tree on `PYTHONPATH`, `gpu` tests need an installed engine on CUDA, and `card` tests need
 `NEMOTRON_CARD_DIR` set to a local copy of the published card, which is never committed.
 
-The tier 1 acceptance run executes the frontend conformance tests and the pin tests together, with
-`NEMOTRON_CONFORMANCE_ACCEPTANCE=1`:
+The tier 1 acceptance run executes the frontend conformance tests together with the pin tests, which
+check that the installed frontend is the pinned one, with `NEMOTRON_CONFORMANCE_ACCEPTANCE=1`:
 
 ```bash
 NEMOTRON_CONFORMANCE_ACCEPTANCE=1 PYTHONPATH=<release core vLLM tree> \
@@ -231,8 +236,8 @@ expected to fail.
   document lists [what is owed](docs/evidence.md#owed).
 - **Files on vLLM's own `/v1/audio/transcriptions`.** This needs a change in vLLM that splits a file at
   exact sample positions ([manual](docs/manual.md#future-roadmap)).
-- **A clear refusal of older builds.** The next release's startup check will name the stage 1 and stage 2
-  builds, which v0.2.0rc4 does not support ([Builds](#builds)).
+- **A clear refusal of older builds.** The next release's startup check will name the older vLLM builds
+  that the plugin no longer supports ([Builds](#builds)).
 
 The [manual](docs/manual.md#future-roadmap) and the
 [high-level design](docs/high-level-design.md#future-roadmap) list the remaining items and what each one
@@ -250,7 +255,8 @@ The current release, v0.2.0rc4, stores the encoder's state at FP16. It runs on t
 | `vllm-riva-frontend` | v0.5.0rc2, the current compatibility pin | `1f7a89a87dddef521c83a50e36fd95c755414109` |
 
 The release core is upstream vLLM `main` at `842f74fa8dff2c6792bd68b021c92d8fbf2b93bc` with RFC 1's
-state layer and input-driven streams, vllm#67583's model-state hooks, `token_values` and RFC 2.
+state layer and input-driven streams, vllm#67583's model-state hooks, the accessor
+`ModelState.state_group_layouts`, which transaction graphs need, `token_values` and RFC 2.
 
 Earlier releases:
 
@@ -260,8 +266,8 @@ Earlier releases:
 | v0.2.0rc2 | v0.5.0rc1 | the release core | compiled, FP32 |
 | v0.1.0b2 | v0.4.0b3 | an earlier build with a separate state pool | uncompiled, FP32 |
 
-The evidence document also names two earlier vLLM builds, on which most of its measurements ran: stage 1,
-also called the target core, and stage 2. Neither has input-driven streams, so v0.2.0rc4 is not supported
-on stage 1 or stage 2; `register()` does not refuse them by name. The manual's
-[Builds and compatibility](docs/manual.md#builds-and-compatibility) section gives their commits, and the
-frontend versions that each plugin release was tested with.
+The evidence document also names two earlier vLLM builds, on which most of its measurements ran: stage
+1, also called the target core, and stage 2. Neither has input-driven streams, so v0.2.0rc4 is not
+supported on stage 1 or stage 2; `register()`, the plugin's check at startup, does not refuse them by
+name. The manual's [Builds and compatibility](docs/manual.md#builds-and-compatibility) section gives
+their commits, and the frontend versions that each plugin release was tested with.

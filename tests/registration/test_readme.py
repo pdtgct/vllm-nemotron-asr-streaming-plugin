@@ -168,6 +168,7 @@ def test_readme_names_the_release_core_and_the_frontend_pin(readme):
         "state layer",
         "input-driven streams",
         "67583",
+        "ModelState.state_group_layouts",
         "token_values",
         "RFC 2",
     ), "no passage says what the release core carries"
@@ -177,6 +178,7 @@ def test_readme_names_the_release_core_and_the_frontend_pin(readme):
 def test_readme_says_v020rc4_is_not_supported_on_stage_1_or_stage_2(readme):
     assert find(
         readme,
+        "Neither has input-driven streams",
         "not supported on stage 1 or stage 2",
         "register()",
         "does not refuse them by name",
@@ -213,6 +215,17 @@ def test_readme_quick_start_names_the_core_and_the_frontend(readme, repo_root):
     assert find(install, "vllm-riva-frontend` v0.5.0rc2", commit)
 
 
+# @spec REG-DOC-004
+def test_readme_states_the_cases_without_a_gpu_record(readme):
+    assert find(
+        readme,
+        "no GPU tier has run on v0.2.0rc3 or v0.2.0rc4",
+        "no GPU record",
+        "gRPC `Recognize`",
+        "shuts down while streams are open",
+    ), "no passage names the releases and cases that no GPU run covers"
+
+
 # @spec REG-DOC-006
 def test_manual_states_which_stage_2_routes_have_no_record(manual):
     covered = [
@@ -223,15 +236,15 @@ def test_manual_states_which_stage_2_routes_have_no_record(manual):
             "`StreamingRecognize`",
             "file route",
             "mixed concurrent traffic",
-            "shutdown with open streams",
-            "no stage 2 record",
+            "`Recognize` through `transcribe_file` and shutdown with open streams "
+            "have no stage 2 record",
         )
         if re.search(r"`Recognize`", p)
     ]
     assert covered, (
-        "no passage states the stage 2 rounds' coverage (`StreamingRecognize` and "
-        "`Recognize`) and the routes without a stage 2 record (file route, mixed "
-        "concurrent traffic, shutdown with open streams)"
+        "no passage states the rounds' coverage (`StreamingRecognize`, the file "
+        "route and mixed concurrent traffic) and the cases without a stage 2 "
+        "record (`Recognize` through `transcribe_file`, shutdown with open streams)"
     )
     assert find(manual, "Riva Realtime WebSocket", "v0.2.0rc2", "#v020rc2-on-an-a40"), (
         "the Riva Realtime WebSocket's v0.2.0rc2 record is not cited"
@@ -450,6 +463,7 @@ def test_manual_builds_section_separates_pin_historical_record_and_qualification
         "paired with `vllm-riva-frontend` v0.5.0rc2",
         "current compatibility pin (`1f7a89a`)",
         "Tier 1 passed for v0.2.0rc4 with it",
+        "Tier 1 passed again for v0.2.0rc3 with `v0.5.0rc1`",
         "#v020rc4-with-frontend-v050rc2",
         "qualified for the pair `v0.2.0rc1` with `v0.5.0rc1`",
         "tier 1 on CPU",

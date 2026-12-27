@@ -38,7 +38,7 @@ frontend distributions (README "Development and testing"), in which no test fail
 is skipped or is an expected failure; the record names the pinned reference
 and the command::
 
-    NEMOTRON_CONFORMANCE_ACCEPTANCE=1 PYTHONPATH=<stage 1 vLLM tree> \\
+    NEMOTRON_CONFORMANCE_ACCEPTANCE=1 PYTHONPATH=<release core vLLM tree> \\
         python -m pytest -q -p no:cacheprovider \\
         tests/session/test_frontend_conformance.py \\
         tests/session/test_conformance_pin.py
