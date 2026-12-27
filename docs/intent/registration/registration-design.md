@@ -656,8 +656,9 @@ default compiled encoder (`dense-graphed`) runs under the serve command and comp
 frame and one batch-dynamic frame at startup, and the override that selects the uncompiled
 graphed encoder (`encoder_execution_arm` `eager-graphed`); and that a fixed
 `--kv-cache-memory-bytes` must leave room for the segment graphs. The transaction-graph section of
-the user manual belongs to that component. The README carries the overview, the build definitions, this serve
-command and a performance summary; acceptance claims and their figures are in `docs/evidence.md` (REG-DOC-002, REG-DOC-004).
+the user manual belongs to that component. The README carries the overview, the current release's builds, this serve
+command and a performance summary; the user manual defines the earlier builds and states the session
+factory's qualification (REG-DOC-006); acceptance claims and their figures are in `docs/evidence.md` (REG-DOC-002, REG-DOC-004).
 
 The plain default's tier 2 serving checks verified `--max-num-seqs` 64 (evidence, Second round:
 split limit and plain default), so the serve command carries no interim value.

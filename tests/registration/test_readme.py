@@ -3,9 +3,10 @@
 REG-DOC-008, REG-ENG-007, REG-ENG-010). Text checks only: each looks for one
 passage (a paragraph or a list item) that carries every element of the
 required statement in the document that owns it, or reads the README's serve
-command. The README owns the overview, the build definitions, the serve
-command and the performance summary; ``docs/manual.md`` owns the serving
-detail and the transcription-route caveats; ``docs/evidence.md`` owns the
+command. The README owns the overview, the current release's builds, the serve
+command and the performance summary; ``docs/manual.md`` owns the earlier
+builds, the factory's qualification, the serving detail and the
+transcription-route caveats; ``docs/evidence.md`` owns the
 acceptance claims."""
 
 from __future__ import annotations
@@ -151,25 +152,25 @@ def section(text: str, title: str) -> str:
 
 
 # @spec REG-DOC-001
-def test_readme_defines_stage_1(readme):
-    """Stage 1 is ``pdtgct/vllm`` at ``9503e3b878`` alone: RFC 1's state
-    layer with vllm#67583's model-state hooks and the state-group layout
-    accessor, without input-driven streams."""
+def test_readme_names_the_release_core_and_the_frontend_pin(readme):
+    """The builds of the current release: the release core and the current
+    compatibility pin, each at its full commit, with what the core carries."""
     assert find(
         readme,
-        "stage 1",
-        "pdtgct/vllm",
-        "9503e3b878",
-        "alone",
+        "release core",
+        "fab1cba8362a36f888c1fccd2c4e9f6c5b881782",
+        "v0.5.0rc2, the current compatibility pin",
+        "1f7a89a87dddef521c83a50e36fd95c755414109",
+    ), "no passage gives the release core and the frontend pin with their commits"
+    assert find(
+        readme,
+        "release core",
         "state layer",
+        "input-driven streams",
         "67583",
-        "ModelState.state_group_layouts",
-        "without input-driven streams",
-    ), (
-        "no passage defines stage 1 as pdtgct/vllm at 9503e3b878 alone, with "
-        "RFC 1's state layer, vllm#67583's hooks and the state-group layout "
-        "accessor, without input-driven streams"
-    )
+        "token_values",
+        "RFC 2",
+    ), "no passage says what the release core carries"
 
 
 # @spec REG-DOC-001
@@ -179,9 +180,11 @@ def test_readme_says_v020rc4_is_not_supported_on_stage_1_or_stage_2(readme):
         "not supported on stage 1 or stage 2",
         "register()",
         "does not refuse them by name",
+        "docs/manual.md#builds-and-compatibility",
     ), (
         "no passage states that v0.2.0rc4 is not supported on stage 1 or stage 2 "
-        "and that register() does not refuse them by name"
+        "and that register() does not refuse them by name, and links the manual's "
+        "builds section"
     )
     assert not find(readme, "stage 1 serves the model"), (
         "a passage presents stage 1 as a build that serves this release"
@@ -189,48 +192,7 @@ def test_readme_says_v020rc4_is_not_supported_on_stage_1_or_stage_2(readme):
 
 
 # @spec REG-DOC-001
-def test_readme_defines_stage_2_with_its_commit(readme):
-    assert find(readme, "stage 2", "bd06e77e05", "stage 1", "65546", "67294"), (
-        "no passage defines stage 2 as stage 1 plus RFC 2 (#65546, #67294) at "
-        "commit bd06e77e05"
-    )
-    assert find(
-        readme, "bd06e77e05", "65546", "merged upstream", "33d6db79bc", "67294"
-    ), "the stage 2 definition does not state that #65546 is merged upstream"
-    assert find(readme, "bd06e77e05", "without", "/health_generate"), (
-        "the stage 2 definition does not exclude #67294's /health_generate changes"
-    )
-
-
-# @spec REG-DOC-001
-def test_readme_separates_pin_historical_record_and_current_qualification(readme):
-    """Kept apart: the current pin (v0.5.0rc2 at 1f7a89a) and its tier 1 run
-    with v0.2.0rc4, the historical record (5f1ca15 with v0.4.0b4,
-    2026-12-08), the v0.2.0rc1 tier 1 qualification with v0.5.0rc1, tier 1
-    passed again for v0.2.0rc2 in the tiers round on the release core, and
-    the v0.2.0rc2 A40 round."""
-    assert find(
-        readme,
-        "factory",
-        "v0.5.0rc2 (`1f7a89a`), the current compatibility pin",
-        "Tier 1 passed for v0.2.0rc4 with v0.5.0rc2",
-        "#v020rc4-with-frontend-v050rc2",
-        "qualified the factory for plugin v0.2.0rc1 with v0.5.0rc1",
-        "passed again for v0.2.0rc2",
-        "#acceptance-tiers-on-v020rc2-and-the-release-core",
-        "#v020rc2-on-an-a40",
-        "v0.4.0b4",
-        "5f1ca15",
-        "2026-12-08",
-        "historical",
-    ), (
-        "no passage separates the current pin, the v0.2.0rc1 tier 1 "
-        "qualification, the v0.2.0rc2 round and the historical 2026-12-08 record"
-    )
-
-
-# @spec REG-DOC-001
-def test_readme_install_section_names_the_core_and_the_frontend(readme, repo_root):
+def test_readme_quick_start_names_the_core_and_the_frontend(readme, repo_root):
     """A released vLLM is not enough: the install steps name the core with
     RFC 1 and RFC 2 and the frontend, each at its full commit, the frontend's
     being the test group's pin."""
@@ -239,7 +201,7 @@ def test_readme_install_section_names_the_core_and_the_frontend(readme, repo_roo
     commit = next(
         p.rpartition("@")[2] for p in pins if p.startswith("vllm-riva-frontend @")
     )
-    install = section(readme, "Install and test")
+    install = section(readme, "Quick start")
     assert find(install, "released vLLM does not contain")
     assert find(
         install,
@@ -251,12 +213,12 @@ def test_readme_install_section_names_the_core_and_the_frontend(readme, repo_roo
     assert find(install, "vllm-riva-frontend` v0.5.0rc2", commit)
 
 
-# @spec REG-DOC-001
-def test_readme_states_which_stage_2_routes_have_no_record(readme):
+# @spec REG-DOC-006
+def test_manual_states_which_stage_2_routes_have_no_record(manual):
     covered = [
         p
         for p in find(
-            readme,
+            manual,
             "exercised",
             "`StreamingRecognize`",
             "file route",
@@ -271,42 +233,25 @@ def test_readme_states_which_stage_2_routes_have_no_record(readme):
         "`Recognize`) and the routes without a stage 2 record (file route, mixed "
         "concurrent traffic, shutdown with open streams)"
     )
-    assert find(readme, "Riva Realtime WebSocket", "v0.2.0rc2", "#v020rc2-on-an-a40"), (
+    assert find(manual, "Riva Realtime WebSocket", "v0.2.0rc2", "#v020rc2-on-an-a40"), (
         "the Riva Realtime WebSocket's v0.2.0rc2 record is not cited"
     )
-    assert not stale_realtime(readme), (
+    assert not stale_realtime(manual), (
         "a passage lists the Riva Realtime WebSocket among routes with no "
         "stage 2 record"
     )
-    assert not find(readme, "qualified for the current pair"), (
+    assert not find(manual, "qualified for the current pair"), (
         "a passage says the factory is qualified for the current pair"
     )
-    assert not find(readme, "Riva Realtime WebSocket", "qualified"), (
+    assert not find(manual, "Riva Realtime WebSocket", "qualified"), (
         "a passage pairs the Riva Realtime WebSocket with qualification"
     )
 
 
 # @spec REG-DOC-001
-def test_readme_names_neither_state_pool_draft_as_part_of_a_build(readme):
-    """vllm#67374 and #67375 are the drafts the state layer replaces: no
-    passage that defines stage 1 or stage 2 names them."""
-    defining = [
-        p
-        for p in passages(readme)
-        if re.search(r"\bstage [12]\b", p, re.I)
-        and re.search(r"\bstage [12]\b[^.]*\b(is|adds|plus)\b", p, re.I)
-    ]
-    assert defining, "no passage defines a build"
-    bad = [p for p in defining if "67374" in p or "67375" in p]
-    assert not bad, "a build definition names #67374 or #67375:\n" + "\n".join(bad)
-
-
-# @spec REG-DOC-001
-def test_readme_defines_stage_2(readme):
-    assert find(readme, "stage 2", "stage 1", "65546", "67294", "frontend"), (
-        "no passage defines stage 2 as stage 1 plus RFC 2 (#65546, #67294) and a "
-        "frontend endpoint plugin"
-    )
+def test_readme_names_neither_state_pool_draft(readme):
+    """vllm#67374 and #67375 are the closed drafts the state layer replaces."""
+    assert "67374" not in readme and "67375" not in readme
 
 
 CLAIM = re.compile(r"^(achieved|partly achieved|not met)\b", re.I)
@@ -411,7 +356,7 @@ def test_readme_names_the_complete_audio_work_and_how_this_plugin_differs(readme
 def test_readme_lists_the_rfcs_and_their_prs_with_merge_status(readme):
     for number in ("65543", "65545", "9848"):
         assert number in readme, f"RFC issue {number} missing"
-    assert "pstate-impl-20261122" in readme, "RFC 1's state-layer implementation"
+    assert "74669" in readme, "RFC 1's state-layer implementation"
     for number in ("67583", "65546", "67294", "65549", "9849"):
         assert number in readme, f"PR {number} missing"
     assert find(

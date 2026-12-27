@@ -34,7 +34,7 @@ equivalent once the factory is closed (ING-CORE-034).
 The suite needs a vLLM tree to run, so its tests are ``engine`` tier. Tier 1
 is met only by an acceptance run of these tests together with
 ``test_conformance_pin.py``, against non-editable installs of the pinned
-frontend distributions (README "Install and test"), in which no test fails,
+frontend distributions (README "Development and testing"), in which no test fails,
 is skipped or is an expected failure; the record names the pinned reference
 and the command::
 
