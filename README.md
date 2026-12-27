@@ -3,18 +3,11 @@
 An out-of-tree vLLM plugin for cache-aware streaming Nemotron ASR. One `vllm serve` process serves
 the published
 [`nvidia/nemotron-3.5-asr-streaming-0.6b`](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b)
-card, unmodified, and transcribes live audio streams and audio files.
+card, unmodified, and transcribes both live audio streams and finished audio files (offline
+transcription).
 
-Thanks to Sohaib Ahmad, who added offline transcription of this model to vLLM: a client uploads a
-finished audio file and receives its transcript. Both
-[vllm#59827](https://github.com/vllm-project/vllm/pull/59827), merged upstream, and the plugin
-[`Sohaib-Ahmed21/vllm-nemotron-asr-plugin`](https://github.com/Sohaib-Ahmed21/vllm-nemotron-asr-plugin)
-serve it on `/v1/audio/transcriptions`. For offline transcription on released vLLM, start with that
-plugin. It is also this project's independent reference for file transcripts
-([how the two plugins relate](#relation-to-complete-audio-transcription-in-vllm)).
-
-This plugin adds live streaming: a client sends audio while it is being recorded and receives text
-before the recording ends. With the
+For live streaming, a client sends audio while it is being recorded and receives text before the
+recording ends. With the
 [`vllm-riva-frontend`](https://github.com/pdtgct/vllm-riva-frontend) plugin installed, the same server
 also accepts NVIDIA Riva clients and transcribes files while it serves live streams.
 
@@ -29,10 +22,19 @@ also accepts NVIDIA Riva clients and transcribes files while it serves live stre
 This plugin refuses files on vLLM's own `/v1/audio/transcriptions`; send them to one of the two file
 endpoints above.
 
+Thanks to Sohaib Ahmad, who added offline transcription of this model to vLLM: a client uploads a
+finished audio file and receives its transcript. Both
+[vllm#59827](https://github.com/vllm-project/vllm/pull/59827), merged upstream, and the plugin
+[`Sohaib-Ahmed21/vllm-nemotron-asr-plugin`](https://github.com/Sohaib-Ahmed21/vllm-nemotron-asr-plugin)
+serve it on `/v1/audio/transcriptions`. This plugin adds live streaming. For offline transcription on
+released vLLM, start with Sohaib's plugin. It is also this project's independent reference for file
+transcripts
+([how the two plugins relate](#relation-to-complete-audio-transcription-in-vllm)).
+
 The model keeps its encoder caches and RNN-T decoder state in one page of a state group that the
 engine allocates per request. A stream's state persists between engine steps for as long as the
 client sends audio. No released vLLM provides the interfaces the plugin needs. The plugin runs on
-the release core described below, a build of RFC 1's state layer with input-driven streams. On a
+the release core ([Builds](#builds)), a build of RFC 1's state layer with input-driven streams. On a
 build without the state layer or vllm#67583's model-state hooks, `register()` fails with a message
 that names what is missing. `register()` does not refuse the earlier stage 1 and stage 2 builds,
 which have both but no input-driven streams, by name, and v0.2.0rc4 is not supported on them.
@@ -81,95 +83,16 @@ not merged.
 | RFC 2, [vllm#65545](https://github.com/vllm-project/vllm/issues/65545) | endpoint plugin lifecycle | [vllm#65546](https://github.com/vllm-project/vllm/pull/65546), [#67294](https://github.com/vllm-project/vllm/pull/67294) |
 | RFC 3, [vllm-omni#9848](https://github.com/vllm-project/vllm-omni/issues/9848) | vLLM-Omni on Model Runner V2 | [vllm#65549](https://github.com/vllm-project/vllm/pull/65549), [vllm-omni#9849](https://github.com/vllm-project/vllm-omni/pull/9849) |
 
-The builds below, the release core, stage 1 and stage 2, are defined on `pdtgct/vllm`. None
+The release core, stage 1 and stage 2 are builds of `pdtgct/vllm`, defined in [Builds](#builds). None
 includes RFC 3.
-
-## Builds
-
-**The current release.** Plugin v0.2.0rc4 runs on the release core, `pdtgct/vllm` branch `stage2-d4-token-values-20261214` at
-`fab1cba8362a36f888c1fccd2c4e9f6c5b881782`. That core is RFC 1 persistent state, plus
-input-driven streams (D4), plus `token_values`
-([vllm#74077](https://github.com/vllm-project/vllm/pull/74077)), plus RFC 2. It is built on the
-same upstream commit, `842f74fa8dff2c6792bd68b021c92d8fbf2b93bc`, as the builds below, so it
-installs over the same precompiled wheel. The release pairs with
-`vllm-riva-frontend` v0.5.0rc2 (commit `1f7a89a87dddef521c83a50e36fd95c755414109`). The previous
-release, v0.2.0rc3, and v0.2.0rc2 before it were released with frontend v0.5.0rc1 on the same core.
-v0.1.0b2 paired with
-frontend v0.4.0b3 and ran on the state-pool build. The stage 1 and stage 2 builds below are the earlier
-builds that most recorded measurements ran on; the evidence document marks each record with its
-build. One A40 round ran v0.2.0rc2's code on the release core
-([evidence](docs/evidence.md#v020rc2-on-an-a40)), and a later A40 round ran the acceptance tiers there:
-tier 1 is achieved, tiers 2 and 5 are partly achieved, tier 3 is not met and tier 4 is
-inconclusive ([evidence](docs/evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)).
-Three A40 rounds on 2026-12-23 and 2026-12-24 (UTC) ran
-v0.2.0rc3's package code or, in the first, that code before one startup-check change ([evidence](docs/evidence.md#v020rc3-on-an-a40)):
-they compared the FP16 encoder with FP32 and tested isolation, recovery and starts, and ran no GPU acceptance
-tier. Three later A40 rounds ran builds with the FP16 encoder state that v0.2.0rc4 stores by default
-([evidence](docs/evidence.md#fp16-encoder-state-on-an-a40)), again with no acceptance tier. v0.2.0rc4's package code
-also served three short clips through frontend v0.5.0rc2 on an A40, a check that the pair works and not an acceptance tier ([evidence](docs/evidence.md#v020rc4-with-frontend-v050rc2)).
-Earlier pre-release plugin builds also ran on it: `5b582ed` for the default encoder arm
-([evidence](docs/evidence.md#default-encoder-arm-on-an-a40)) and the cuDNN precision round
-([evidence](docs/evidence.md#cudnn-fp32-precision-and-repeatability-on-an-a40)), and `83a24c9` for the
-IEEE FP32 label and confidence comparison
-([evidence](docs/evidence.md#labels-against-nemos-cache-aware-inference-pipeline)).
-
-Stage 1 and stage 2 are the earlier build targets. Stage 1 is `pdtgct/vllm` at `9503e3b878`
-(branch `pstate-impl-20261122`) alone, called the target core: RFC 1's state layer with
-vllm#67583's model-state hooks and the state-group layout accessor
-`ModelState.state_group_layouts`, without input-driven streams. Stage 2 adds RFC 2 to it. Neither
-carries input-driven streams, so v0.2.0rc4 is not supported on stage 1 or stage 2; `register()`
-does not refuse them by name
-([manual, Mismatched vLLM builds](docs/manual.md#mismatched-vllm-builds)). Most records in the
-evidence document were measured on them with earlier plugin revisions.
-
-Stage 2 adds a frontend. It is stage 1 plus RFC 2 (#65546 and #67294, the endpoint plugin
-lifecycle) and a frontend endpoint plugin. The stage 2 build is `pdtgct/vllm` at `bd06e77e05`
-(branch `stage2-build-20261208`): stage 1 plus vllm#65546 as merged upstream (`33d6db79bc`) and
-vllm#67294's own changes, without #67294's `/health_generate` changes, which need upstream code
-newer than the base. It installs over the same precompiled wheel as stage 1 and carries neither
-vllm#67144 nor #67151.
-
-The session factory, through which a frontend serves streams, runs each session as one
-`AsyncLLM.generate` task with an input generator on core's input-driven stream. It
-is paired with `vllm-riva-frontend` v0.5.0rc2 (`1f7a89a`), the current compatibility pin, which
-keeps the session protocol of v0.5.0rc1 (`6cd0a5c`). Tier 1 passed for v0.2.0rc4 with v0.5.0rc2 on the
-release core, with nothing skipped ([evidence](docs/evidence.md#v020rc4-with-frontend-v050rc2)). Before that, tier 1, the CPU run of the frontend's seam conformance suite, qualified the factory
-for plugin v0.2.0rc1 with v0.5.0rc1
-([evidence](docs/evidence.md#tier-1-on-plugin-v020rc1-with-frontend-v050rc1)), and tier 1 passed
-again for v0.2.0rc2 with v0.5.0rc1 on the release core, with nothing skipped
-([evidence](docs/evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)). Tier 1 passed again for v0.2.0rc3 with v0.5.0rc1 on that core
-([evidence](docs/evidence.md#v020rc3-on-an-a40)). Two A40 rounds ran v0.2.0rc2 with v0.5.0rc1: the first replayed recorded requests
-([evidence](docs/evidence.md#v020rc2-on-an-a40)), the second ran the GPU tiers
-([evidence](docs/evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)). The
-qualification before these, a tier 1 run against v0.4.0b4 and an A40 stage 2 round, both of
-2026-12-08, for plugin `5f1ca15` on the stage 2 build, is historical, as are its GPU rounds
-([evidence](docs/evidence.md#tier-1-and-the-stage-2-recognize-round-on-plugin-5f1ca15)).
-
-Through the frontend, the historical round exercised gRPC `StreamingRecognize`, which uses the
-factory, and gRPC `Recognize`, which then ran through the frontend's file path to core's
-transcription service. `Recognize` now runs through the session factory's `transcribe_file`. The
-v0.2.0rc2 round replayed a recorded set of requests over gRPC `StreamingRecognize` (143 runs) and
-the Riva Realtime WebSocket (155 runs) at 160 ms, each run ending OK
-([evidence](docs/evidence.md#v020rc2-on-an-a40)). The tiers round exercised the frontend's file route
-and mixed concurrent traffic (streams beside a file request) at 320 ms
-([evidence](docs/evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)). gRPC `Recognize` through `transcribe_file` and shutdown with open streams have
-no stage 2 record.
-
-The [user manual](docs/manual.md#builds-and-compatibility) gives the stage 1 and stage 2 commits and how to
-install them.
 
 ## What you can serve
 
-Without a frontend, core's own routes serve the model: live streams on `/v1/realtime`. The model
-refuses core's `POST /v1/audio/transcriptions` on every core; a frontend's file routes serve
-complete files
+The table at the top of this page lists the endpoints; all of them run in one `vllm serve` process.
+On the release core, the frontend's streaming routes and its file routes use this plugin's session
+factory, the file routes through `transcribe_file`. The model refuses vLLM's own
+`POST /v1/audio/transcriptions` on every core
 ([manual, Limits](docs/manual.md#limits-and-the-support-boundary)).
-
-The [`vllm-riva-frontend`](https://github.com/pdtgct/vllm-riva-frontend) plugin serves Riva gRPC
-`StreamingRecognize` and `Recognize`, the Riva Realtime WebSocket, and a file route,
-`POST /plugins/riva/v1/audio/transcriptions`, in the same `vllm serve` process, so Riva clients can
-send both streaming audio and whole files. On the release core, its streaming routes and its file
-routes use this plugin's session factory, the file routes through `transcribe_file`.
 
 The [user manual's Clients section](docs/manual.md#clients) documents core-route clients and stage 2 setup.
 [Compatibility](docs/compatibility.md) compares the plugin with NeMo Speech, NIM ASR and the Riva API,
@@ -433,3 +356,79 @@ deferred items it carries with their trigger and shape. The items that change th
 - **Latency tier for the serve command.** No latency tier is met for the plain default, which runs
   asynchronous scheduling. Trigger: a served latency run with repeats on the release core. Shape:
   Expected performance cites that record.
+
+## Release notes
+
+### Builds
+
+**The current release.** Plugin v0.2.0rc4 runs on the release core, `pdtgct/vllm` branch `stage2-d4-token-values-20261214` at
+`fab1cba8362a36f888c1fccd2c4e9f6c5b881782`. That core is RFC 1 persistent state, plus
+input-driven streams (D4), plus `token_values`
+([vllm#74077](https://github.com/vllm-project/vllm/pull/74077)), plus RFC 2. It is built on the
+same upstream commit, `842f74fa8dff2c6792bd68b021c92d8fbf2b93bc`, as the builds below, so it
+installs over the same precompiled wheel. The release pairs with
+`vllm-riva-frontend` v0.5.0rc2 (commit `1f7a89a87dddef521c83a50e36fd95c755414109`). The previous
+release, v0.2.0rc3, and v0.2.0rc2 before it were released with frontend v0.5.0rc1 on the same core.
+v0.1.0b2 paired with
+frontend v0.4.0b3 and ran on the state-pool build. The stage 1 and stage 2 builds below are the earlier
+builds that most recorded measurements ran on; the evidence document marks each record with its
+build. One A40 round ran v0.2.0rc2's code on the release core
+([evidence](docs/evidence.md#v020rc2-on-an-a40)), and a later A40 round ran the acceptance tiers there:
+tier 1 is achieved, tiers 2 and 5 are partly achieved, tier 3 is not met and tier 4 is
+inconclusive ([evidence](docs/evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)).
+Three A40 rounds on 2026-12-23 and 2026-12-24 (UTC) ran
+v0.2.0rc3's package code or, in the first, that code before one startup-check change ([evidence](docs/evidence.md#v020rc3-on-an-a40)):
+they compared the FP16 encoder with FP32 and tested isolation, recovery and starts, and ran no GPU acceptance
+tier. Three later A40 rounds ran builds with the FP16 encoder state that v0.2.0rc4 stores by default
+([evidence](docs/evidence.md#fp16-encoder-state-on-an-a40)), again with no acceptance tier. v0.2.0rc4's package code
+also served three short clips through frontend v0.5.0rc2 on an A40, a check that the pair works and not an acceptance tier ([evidence](docs/evidence.md#v020rc4-with-frontend-v050rc2)).
+Earlier pre-release plugin builds also ran on it: `5b582ed` for the default encoder arm
+([evidence](docs/evidence.md#default-encoder-arm-on-an-a40)) and the cuDNN precision round
+([evidence](docs/evidence.md#cudnn-fp32-precision-and-repeatability-on-an-a40)), and `83a24c9` for the
+IEEE FP32 label and confidence comparison
+([evidence](docs/evidence.md#labels-against-nemos-cache-aware-inference-pipeline)).
+
+Stage 1 and stage 2 are the earlier build targets. Stage 1 is `pdtgct/vllm` at `9503e3b878`
+(branch `pstate-impl-20261122`) alone, called the target core: RFC 1's state layer with
+vllm#67583's model-state hooks and the state-group layout accessor
+`ModelState.state_group_layouts`, without input-driven streams. Stage 2 adds RFC 2 to it. Neither
+carries input-driven streams, so v0.2.0rc4 is not supported on stage 1 or stage 2; `register()`
+does not refuse them by name
+([manual, Mismatched vLLM builds](docs/manual.md#mismatched-vllm-builds)). Most records in the
+evidence document were measured on them with earlier plugin revisions.
+
+Stage 2 adds a frontend. It is stage 1 plus RFC 2 (#65546 and #67294, the endpoint plugin
+lifecycle) and a frontend endpoint plugin. The stage 2 build is `pdtgct/vllm` at `bd06e77e05`
+(branch `stage2-build-20261208`): stage 1 plus vllm#65546 as merged upstream (`33d6db79bc`) and
+vllm#67294's own changes, without #67294's `/health_generate` changes, which need upstream code
+newer than the base. It installs over the same precompiled wheel as stage 1 and carries neither
+vllm#67144 nor #67151.
+
+The session factory, through which a frontend serves streams, runs each session as one
+`AsyncLLM.generate` task with an input generator on core's input-driven stream. It
+is paired with `vllm-riva-frontend` v0.5.0rc2 (`1f7a89a`), the current compatibility pin, which
+keeps the session protocol of v0.5.0rc1 (`6cd0a5c`). Tier 1 passed for v0.2.0rc4 with v0.5.0rc2 on the
+release core, with nothing skipped ([evidence](docs/evidence.md#v020rc4-with-frontend-v050rc2)). Before that, tier 1, the CPU run of the frontend's seam conformance suite, qualified the factory
+for plugin v0.2.0rc1 with v0.5.0rc1
+([evidence](docs/evidence.md#tier-1-on-plugin-v020rc1-with-frontend-v050rc1)), and tier 1 passed
+again for v0.2.0rc2 with v0.5.0rc1 on the release core, with nothing skipped
+([evidence](docs/evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)). Tier 1 passed again for v0.2.0rc3 with v0.5.0rc1 on that core
+([evidence](docs/evidence.md#v020rc3-on-an-a40)). Two A40 rounds ran v0.2.0rc2 with v0.5.0rc1: the first replayed recorded requests
+([evidence](docs/evidence.md#v020rc2-on-an-a40)), the second ran the GPU tiers
+([evidence](docs/evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)). The
+qualification before these, a tier 1 run against v0.4.0b4 and an A40 stage 2 round, both of
+2026-12-08, for plugin `5f1ca15` on the stage 2 build, is historical, as are its GPU rounds
+([evidence](docs/evidence.md#tier-1-and-the-stage-2-recognize-round-on-plugin-5f1ca15)).
+
+Through the frontend, the historical round exercised gRPC `StreamingRecognize`, which uses the
+factory, and gRPC `Recognize`, which then ran through the frontend's file path to core's
+transcription service. `Recognize` now runs through the session factory's `transcribe_file`. The
+v0.2.0rc2 round replayed a recorded set of requests over gRPC `StreamingRecognize` (143 runs) and
+the Riva Realtime WebSocket (155 runs) at 160 ms, each run ending OK
+([evidence](docs/evidence.md#v020rc2-on-an-a40)). The tiers round exercised the frontend's file route
+and mixed concurrent traffic (streams beside a file request) at 320 ms
+([evidence](docs/evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)). gRPC `Recognize` through `transcribe_file` and shutdown with open streams have
+no stage 2 record.
+
+The [user manual](docs/manual.md#builds-and-compatibility) gives the stage 1 and stage 2 commits and how to
+install them.
