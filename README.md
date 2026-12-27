@@ -132,13 +132,15 @@ the encoder at FP32:
 | Tier 4, mixed load | a file in progress raises the streams' p95 final latency by at most 10 % | inconclusive at 320 ms: five of the ten measurement blocks that the rule needs were run |
 | Tier 5, transaction graphs | the option changes no output and improves latency | the serving comparison passed at 80 and 160 ms; the remaining checks were not run |
 
-No latency tier is met for the serve command, because the tier 4 result at 320 ms is inconclusive.
+No latency tier is met for the serve command, which uses asynchronous scheduling, because the tier 4
+result is inconclusive
+([evidence](docs/evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)).
 
 No GPU tier has run on v0.2.0rc3 or v0.2.0rc4, so none covers the FP16 encoder. v0.2.0rc4 itself has
 served three short clips on an A40, through the frontend's `StreamingRecognize`
 ([evidence](docs/evidence.md#v020rc4-with-frontend-v050rc2)). The GPU records of the
-frontend's Riva Realtime WebSocket and HTTP file endpoints are from v0.2.0rc2. Two cases have no GPU record on any build with input-driven
-streams: gRPC `Recognize`, and a server that shuts down while streams are open.
+frontend's Riva Realtime WebSocket and HTTP file endpoints are from v0.2.0rc2. Two cases have no GPU
+record on any build with input-driven streams: gRPC `Recognize`, and a server that shuts down while streams are open.
 
 ## Relation to the offline plugin
 
