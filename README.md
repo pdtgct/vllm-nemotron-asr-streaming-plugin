@@ -6,8 +6,8 @@ the published
 card, unmodified. It transcribes live audio streams: a client sends audio as it is recorded and can
 receive text before the recording ends. With the
 [`vllm-riva-frontend`](https://github.com/pdtgct/vllm-riva-frontend) plugin installed and enabled, the
-same server also accepts NVIDIA Riva clients and, while it serves live streams, transcribes finished
-audio files (offline transcription).
+same server also accepts NVIDIA Riva clients and transcribes finished audio files (offline
+transcription) alongside live streams.
 
 | Audio | Endpoint | Protocol | Needs `vllm-riva-frontend` |
 | --- | --- | --- | --- |
@@ -92,7 +92,7 @@ frontend, both live streams and files use this plugin's streaming path, on the v
 `POST /v1/audio/transcriptions` refuses files on every build
 ([manual, Limits](docs/manual.md#limits-and-the-support-boundary)).
 
-The [user manual's Clients section](docs/manual.md#clients) documents core-route clients and stage 2 setup.
+The [user manual's Clients section](docs/manual.md#clients) gives client examples and the frontend setup.
 [Compatibility](docs/compatibility.md) compares the plugin with NeMo Speech, NIM ASR and the Riva API,
 Hugging Face Transformers and the OpenAI audio API.
 
