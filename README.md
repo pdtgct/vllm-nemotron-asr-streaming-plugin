@@ -3,14 +3,31 @@
 An out-of-tree vLLM plugin for cache-aware streaming Nemotron ASR. One `vllm serve` process serves
 the published
 [`nvidia/nemotron-3.5-asr-streaming-0.6b`](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b)
-card, unmodified, to live streams and to complete files.
+card, unmodified, and transcribes live audio streams and audio files.
 
-Thanks to Sohaib Ahmad, whose work serves this checkpoint's complete-audio transcription in vLLM:
+Thanks to Sohaib Ahmad, who added offline transcription of this model to vLLM: a client uploads a
+finished audio file and receives its transcript. Both
 [vllm#59827](https://github.com/vllm-project/vllm/pull/59827), merged upstream, and the plugin
-[`Sohaib-Ahmed21/vllm-nemotron-asr-plugin`](https://github.com/Sohaib-Ahmed21/vllm-nemotron-asr-plugin).
-To transcribe complete audio on released vLLM, start with that plugin. It is also this project's
-independent reference for whole-file transcripts
+[`Sohaib-Ahmed21/vllm-nemotron-asr-plugin`](https://github.com/Sohaib-Ahmed21/vllm-nemotron-asr-plugin)
+serve it on `/v1/audio/transcriptions`. For offline transcription on released vLLM, start with that
+plugin. It is also this project's independent reference for file transcripts
 ([how the two plugins relate](#relation-to-complete-audio-transcription-in-vllm)).
+
+This plugin adds live streaming: a client sends audio while it is being recorded and receives text
+before the recording ends. With the
+[`vllm-riva-frontend`](https://github.com/pdtgct/vllm-riva-frontend) plugin installed, the same server
+also accepts NVIDIA Riva clients and transcribes files while it serves live streams.
+
+| Audio | Endpoint | Protocol | Needs `vllm-riva-frontend` |
+| --- | --- | --- | --- |
+| Live | `/v1/realtime` | WebSocket, vLLM's realtime protocol | no |
+| Live | `/plugins/riva/v1/realtime` | WebSocket, Riva Realtime | yes |
+| Live | `StreamingRecognize` | gRPC, Riva, on the frontend's gRPC port | yes |
+| File | `/plugins/riva/v1/audio/transcriptions` | HTTP `POST`, in the format of vLLM's `/v1/audio/transcriptions` | yes |
+| File | `Recognize` | gRPC, Riva, on the frontend's gRPC port | yes |
+
+This plugin refuses files on vLLM's own `/v1/audio/transcriptions`; send them to one of the two file
+endpoints above.
 
 The model keeps its encoder caches and RNN-T decoder state in one page of a state group that the
 engine allocates per request. A stream's state persists between engine steps for as long as the
@@ -23,9 +40,10 @@ which have both but no input-driven streams, by name, and v0.2.0rc4 is not suppo
 ## Relation to complete-audio transcription in vLLM
 
 Sohaib Ahmad's [vllm#59827](https://github.com/vllm-project/vllm/pull/59827), "[Model] Add Nemotron
-3.5 ASR transcription support", merged on 2026-10-05. It adds complete-audio transcription for this
-checkpoint on `/v1/audio/transcriptions`, and its description puts native cache-aware realtime
-streaming out of scope. He also publishes the out-of-tree plugin
+3.5 ASR transcription support", merged on 2026-10-05. It adds complete-audio transcription, that is,
+offline transcription of a whole file, for this checkpoint on `/v1/audio/transcriptions`, and its
+description puts native cache-aware realtime streaming out of scope. He also publishes the
+out-of-tree plugin
 [`Sohaib-Ahmed21/vllm-nemotron-asr-plugin`](https://github.com/Sohaib-Ahmed21/vllm-nemotron-asr-plugin)
 for complete-audio transcription on released vLLM.
 
