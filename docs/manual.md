@@ -139,7 +139,10 @@ on a fork branch of upstream vLLM `main`, which carries changes that upstream ha
 
 The release core, not stage 1 or stage 2, is the build that plugin v0.2.0rc4 runs on; it carries
 a single-use encoder cache manager that input-driven streams need. The two earlier builds are the
-ones most recorded measurements ran on.
+ones most recorded measurements ran on. No build in the table includes RFC 3 (vLLM-Omni on Model
+Runner V2). Plugin v0.1.0b2 ran on an older build, the state-pool build, which carried the state pool
+of vllm#67374 and the stream admission of vllm#67375. Both are closed; RFC 1's state layer replaces
+them.
 
 RFC 1's state layer keeps each request's state in one page of a non-recomputable state group:
 core allocates the page when it first schedules the request, never preempts the request, keeps
@@ -184,6 +187,7 @@ qualification record is a tier 1 run against v0.4.0b4 and an A40 stage 2 round, 
 2026-12-08, for plugin `5f1ca15`
 ([evidence](evidence.md#tier-1-and-the-stage-2-recognize-round-on-plugin-5f1ca15);
 [session design, Compatibility with frontends](intent/session/session-design.md#compatibility-with-frontends)).
+
 gRPC `StreamingRecognize` uses the factory. In the historical round, gRPC `Recognize` ran through
 the frontend's file path to core's transcription service; it now runs through the session
 factory's `transcribe_file` ([Limits](#limits-and-the-support-boundary)). The historical round
@@ -196,7 +200,7 @@ exercised the frontend's file route and mixed concurrent traffic at 320 ms ([evi
 
 The factory's `open` takes a locale only. The plugin and the frontend are released and qualified
 as a pair, because their protocol has no version negotiation
-([README, Install and test](../README.md#install-and-test)). The released pair plugin
+([README, Quick start](../README.md#quick-start)). The released pair plugin
 `v0.1.0b2` with frontend `v0.4.0b3` ran on the state-pool build; plugin `v0.2.0rc2` and
 `v0.2.0rc3` were released with frontend `v0.5.0rc1`; the current pair is plugin `v0.2.0rc4` with frontend
 `v0.5.0rc2`, which keeps `v0.5.0rc1`'s session protocol. The last pair qualified on GPU was plugin
@@ -1482,7 +1486,7 @@ which only a client that bypasses the plugin's packer and processor can send.
 
 ## Testing the plugin
 
-The [README's Install and test section](../README.md#install-and-test) gives the test markers, the
+The [README's Development and testing section](../README.md#development-and-testing) gives the test markers, the
 install and test commands, and the tier 1 acceptance run. That run tests frontend distributions
 installed from the pinned commit.
 
