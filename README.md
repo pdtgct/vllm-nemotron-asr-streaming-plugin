@@ -110,7 +110,7 @@ latency is the time from the client's signal that its audio has ended to the fin
 | Final latency with transaction graphs | p50 74.2 to 75.2 ms against 106.6 to 113.3 ms without them at 80 ms, and 55.9 to 58.2 ms against 82.3 to 86.7 ms at 160 ms | 32 sessions, two passes with the option and two without; transcripts were equal ([evidence](docs/evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)) |
 | Word error rate, LibriSpeech test-clean | 3.867 % at FP16, 3.865 % at FP32 | 160 ms chunks; the FP16 encoder stored its state at FP32 ([evidence](docs/evidence.md#v020rc3-on-an-a40)) |
 | Word error rate, LibriSpeech test-other | 8.588 % at FP16, 8.622 % at FP32 | the same runs |
-| Startup | 183 to 192 s, against 15 to 23 s for the uncompiled encoder | `--max-num-seqs 64`, on a build made before v0.2.0rc2; the difference is compile time ([evidence](docs/evidence.md#default-encoder-arm-on-an-a40)) |
+| Startup | 183 to 192 s, against 15 to 23 s for the uncompiled encoder | `--max-num-seqs 64`, plugin `5b582ed`, before the v0.2.0rc2 tag, on the release core; the difference is compile time ([evidence](docs/evidence.md#default-encoder-arm-on-an-a40)) |
 | Graph memory | 1,210 MiB retained | `--max-num-seqs 64`, 320 ms chunks ([evidence](docs/evidence.md#acceptance-tiers-on-v020rc2-and-the-release-core)) |
 
 The [evidence document](docs/evidence.md) records every measurement, with the exact build of each. It
@@ -132,13 +132,12 @@ the encoder at FP32:
 | Tier 4, mixed load | a file in progress raises the streams' p95 final latency by at most 10 % | inconclusive at 320 ms: five of the ten measurement blocks that the rule needs were run |
 | Tier 5, transaction graphs | the option changes no output and improves latency | the serving comparison passed at 80 and 160 ms; the remaining checks were not run |
 
-No latency tier is met for the serve command. It uses asynchronous scheduling, and the tier 2 rule
-asks for five runs with synchronous scheduling first.
+No latency tier is met for the serve command, because the tier 4 result at 320 ms is inconclusive.
 
 No GPU tier has run on v0.2.0rc3 or v0.2.0rc4, so none covers the FP16 encoder. v0.2.0rc4 itself has
 served three short clips on an A40, through the frontend's `StreamingRecognize`
-([evidence](docs/evidence.md#v020rc4-with-frontend-v050rc2)). The GPU records of the WebSocket and
-HTTP file endpoints are from v0.2.0rc2. Two cases have no GPU record on any build with input-driven
+([evidence](docs/evidence.md#v020rc4-with-frontend-v050rc2)). The GPU records of the
+frontend's Riva Realtime WebSocket and HTTP file endpoints are from v0.2.0rc2. Two cases have no GPU record on any build with input-driven
 streams: gRPC `Recognize`, and a server that shuts down while streams are open.
 
 ## Relation to the offline plugin

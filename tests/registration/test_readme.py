@@ -228,10 +228,11 @@ def test_readme_states_the_cases_without_a_gpu_record(readme):
 
 # @spec REG-DOC-006
 def test_manual_states_which_stage_2_routes_have_no_record(manual):
+    builds = section(manual, "Builds and compatibility")
     covered = [
         p
         for p in find(
-            manual,
+            builds,
             "exercised",
             "`StreamingRecognize`",
             "file route",
@@ -246,7 +247,7 @@ def test_manual_states_which_stage_2_routes_have_no_record(manual):
         "route and mixed concurrent traffic) and the cases without a stage 2 "
         "record (`Recognize` through `transcribe_file`, shutdown with open streams)"
     )
-    assert find(manual, "Riva Realtime WebSocket", "v0.2.0rc2", "#v020rc2-on-an-a40"), (
+    assert find(builds, "Riva Realtime WebSocket", "v0.2.0rc2", "#v020rc2-on-an-a40"), (
         "the Riva Realtime WebSocket's v0.2.0rc2 record is not cited"
     )
     assert not stale_realtime(manual), (
