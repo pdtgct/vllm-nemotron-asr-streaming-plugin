@@ -655,6 +655,58 @@ def test_open_maps_request_queue_limits_to_capacity(build, kind):
     assert factory.sessions == {} and faults == []
 
 
+# @spec SESS-OPEN-004, SESS-ERR-001
+@pytest.mark.engine
+@pytest.mark.parametrize("signal", ["check-admission", "admission-call"])
+def test_open_maps_a_shutdown_refusal_to_engine_shutting_down(build, signal):
+    """Both ways core refuses a new stream while the server shuts down: its
+    admission check raises, or the engine rejects the admission call."""
+    from vllm.exceptions import RetryableRequestError
+
+    admission = {
+        "check-admission": RetryableRequestError("Server is shutting down."),
+        "admission-call": Exception("Server shutting down"),
+    }[signal]
+
+    async def scenario():
+        engine, factory = build(FakeEngine(admission=admission))
+        error = await raised(factory.open(locale=LOCALE))
+        sessions = dict(factory.sessions)
+        faults = await factory.drain(time.monotonic() + 1)
+        engine.admission = None
+        return error, sessions, faults, await factory.open(locale=LOCALE)
+
+    error, sessions, faults, again = run(scenario())
+    assert reason_of(error) == ("refused", "engine_shutting_down")
+    assert sessions == {} and faults == []
+    assert again is not None, "the refusal does not close admission"
+
+
+# @spec SESS-OPEN-004
+@pytest.mark.engine
+def test_the_shutdown_message_is_cores_own():
+    """Core's engine rejects the admission call with the message the factory
+    matches, and its client raises it as the exception's whole text."""
+    import queue
+    from concurrent.futures import Future
+
+    from vllm.v1.engine import core, core_client
+
+    from vllm_nemotron_asr_streaming.session.factory import ENGINE_SHUTDOWN_MESSAGE
+
+    outputs: queue.Queue = queue.Queue()
+    engine = SimpleNamespace(
+        shutdown_state=core.EngineShutdownState.SHUTTING_DOWN, output_queue=outputs
+    )
+    assert core.EngineCoreProc._reject_utility_in_shutdown(
+        engine, 0, 7, "admit_stream"
+    )
+    _, sent = outputs.get_nowait()
+    reply: Future = Future()
+    core_client._process_utility_output(sent.utility_output, {7: reply})
+    assert str(reply.exception()) == ENGINE_SHUTDOWN_MESSAGE
+
+
 # @spec SESS-OPEN-005, SESS-OWN-002
 @pytest.mark.engine
 @pytest.mark.parametrize("where", ["before-admission", "during-admission"])

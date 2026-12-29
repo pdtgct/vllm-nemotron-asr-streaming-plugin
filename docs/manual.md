@@ -164,7 +164,8 @@ round of 2026-12-08 is historical ([The session factory](#the-session-factory)).
 The session factory serves a frontend's streams. It runs each session as one `AsyncLLM.generate`
 task given an input generator, and core admits the stream before the task reads its first input.
 A refused open raises `SessionRefused` with core's `StreamAdmissionError` reason (`engine_paused`
-or `active_limit`), or with `capacity` for a queue limit. A later input that core refuses ends the
+or `active_limit`), with `capacity` for a queue limit, or with `engine_shutting_down` when core
+refuses the stream because the server is shutting down. A later input that core refuses ends the
 stream and fails the session with `rejected_input`. Core offers no retirement signal, so the factory
 takes a session's slot as retired only on evidence in how the `generate` task ended. On any other
 end it records a cleanup fault, which the next `drain` returns, and refuses every later open with

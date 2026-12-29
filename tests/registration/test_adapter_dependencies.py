@@ -166,6 +166,7 @@ CLIENT_SURFACE = {
         "GenerationError",
         "MaxQueuedTokensError",
         "QueueOverflowError",
+        "RetryableRequestError",
         "VLLMValidationError",
     },
 }

@@ -351,8 +351,8 @@ raises it. An idle end by
 
 Exceptions raised by `open` or a lease carry two attributes the frontend reads with `getattr`:
 - `session_error = "refused"`, with `reason` one of `capacity`, `active_limit`, `engine_paused`,
-  `locale`, `retirement_failed` (the factory closed its admission, Unestablished retirement), or
-  another reason `StreamAdmissionError` carries;
+  `engine_shutting_down`, `locale`, `retirement_failed` (the factory closed its admission,
+  Unestablished retirement), or another reason `StreamAdmissionError` carries;
 - `session_error = "failed"`, with `reason` one of `rejected_input`, `abnormal_end`, `expired`,
   `engine_dead`, `cancelled`, `output_capacity`, `input_capacity`, `state`. No path of this
   plugin raises `input_capacity`, because a stream has no input limit (Packer, Limits); the reason
@@ -365,6 +365,16 @@ an unknown reason as an internal error. The plugin defines `SessionRefused` and 
 carrying the two attributes. Other exceptions (`ValueError` for bad audio, `RuntimeError` for
 concurrent calls, `TypeError` for an `open` call with an argument that does not bind to its signature) carry
 neither and indicate a caller bug.
+
+Once the server is shutting down, core refuses a new stream, and no work has started on it, so the
+client can send it again to another replica. `open` reports this as `refused` with reason
+`engine_shutting_down`. Core signals it in one of two ways: `check_admission` raises
+`RetryableRequestError`, or the engine rejects the admission call, which `generate()` raises as an
+`EngineGenerateError` caused by an exception with the message `Server shutting down`. Core gives
+the second case no type of its own, so the factory matches the message, and a test runs core's own
+rejection to pin it. In both cases the engine never held the stream, so the refusal establishes
+retirement. An accepted stream is not affected: these errors are read as refusals only before the
+first input is read.
 
 ## Packer
 

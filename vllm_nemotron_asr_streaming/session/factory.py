@@ -33,6 +33,7 @@ from vllm.exceptions import (
     GenerationError,
     MaxQueuedTokensError,
     QueueOverflowError,
+    RetryableRequestError,
     VLLMValidationError,
 )
 from vllm.sampling_params import RequestOutputKind, SamplingParams
@@ -98,9 +99,9 @@ ALLOWED: dict[str, frozenset[str]] = {
 
 PENDING, ACCEPTED, REFUSED = "pending", "accepted", "refused"
 
-#: Errors the task raises before the first read that ``open`` reports as
-#: ``SessionRefused`` (SESS-OPEN-004).
-ADMISSION_REFUSALS = (StreamAdmissionError, QueueOverflowError, MaxQueuedTokensError)
+#: What core answers a stream's admission with once the engine is shutting
+#: down. It reaches the task as the cause of an ``EngineGenerateError``.
+ENGINE_SHUTDOWN_MESSAGE = "Server shutting down"
 #: Request errors: core refused an input (SESS-ENG-009).
 REQUEST_ERRORS = (VLLMValidationError, GenerationError)
 
@@ -109,6 +110,22 @@ class RetirementUnestablishedError(Exception):
     """The cleanup fault recorded when a session's ``generate()`` task ended
     without evidence that its stream retired, and its own exception is a
     cancellation or reached a caller (SESS-OWN-012)."""
+
+
+def _refusal_reason(error: BaseException | None) -> str | None:
+    """The ``SessionRefused`` reason of an error the task raised before the
+    first read, or ``None`` when the error is not a refusal of the stream
+    (SESS-OPEN-004)."""
+    if isinstance(error, StreamAdmissionError):
+        return error.reason
+    if isinstance(error, (QueueOverflowError, MaxQueuedTokensError)):
+        return "capacity"
+    if isinstance(error, RetryableRequestError) or (
+        isinstance(error, EngineGenerateError)
+        and str(error.__cause__) == ENGINE_SHUTDOWN_MESSAGE
+    ):
+        return "engine_shutting_down"
+    return None
 
 
 def _check_samples(samples: Any) -> None:
@@ -257,7 +274,7 @@ class SessionLease:
         except BaseException as error:
             self._end_error = error
             self._end_context = error.__context__
-            if isinstance(error, ADMISSION_REFUSALS) and not self._first_read:
+            if not self._first_read and _refusal_reason(error) is not None:
                 self.admission = REFUSED
                 self._factory._drop(self)
             raise
@@ -368,8 +385,8 @@ class SessionLease:
         error = self._end_error
         if error is None:
             return False
-        if not self._first_read and isinstance(
-            error, (*ADMISSION_REFUSALS, EngineFaultedError)
+        if not self._first_read and (
+            isinstance(error, EngineFaultedError) or _refusal_reason(error) is not None
         ):
             return True
         if isinstance(error, (EngineDeadError, *REQUEST_ERRORS)):
@@ -805,10 +822,9 @@ class StreamingSessionFactory:
             # Core admitted the stream and then ended it (SESS-EXP-001).
             raise lease._failure(lease._idle_reason())
         error = lease._end_error
-        if isinstance(error, StreamAdmissionError):
-            raise SessionRefused(error.reason, str(error)) from error
-        if isinstance(error, (QueueOverflowError, MaxQueuedTokensError)):
-            raise SessionRefused("capacity", str(error)) from error
+        refusal = _refusal_reason(error)
+        if refusal is not None:
+            raise SessionRefused(refusal, str(error)) from error
         reason = "engine_dead" if isinstance(error, EngineDeadError) else "abnormal_end"
         raise SessionFailed(reason, f"the stream ended before admission: {reason}")
 
@@ -1001,7 +1017,7 @@ class StreamingSessionFactory:
         if not lease.started or lease._shutdown_cancelled:
             return
         error = lease._end_error
-        if isinstance(error, ADMISSION_REFUSALS) and not lease._first_read:
+        if not lease._first_read and _refusal_reason(error) is not None:
             # A refusal is the opener's, never a cleanup fault, whether or not
             # ``open`` raises it (SESS-OWN-011); it establishes retirement.
             return
