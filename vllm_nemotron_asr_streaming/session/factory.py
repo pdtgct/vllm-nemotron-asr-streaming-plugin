@@ -129,10 +129,14 @@ def _refusal_reason(error: BaseException | None) -> str | None:
 
 def _is_shutdown_answer(cause: BaseException | None) -> bool:
     """Whether ``cause`` is the exception core's client builds from the
-    engine's shutdown answer: a plain ``Exception`` of that message. It reads
-    the arguments and formats nothing, because an exception whose ``str``
-    raises would end the task's accounting before its fault is recorded."""
-    return type(cause) is Exception and cause.args == (ENGINE_SHUTDOWN_MESSAGE,)
+    engine's shutdown answer: a plain ``Exception`` whose only argument is that
+    message. It compares only a ``str``, and formats nothing, because an
+    exception raised here would end the task's accounting before its fault is
+    recorded."""
+    if type(cause) is not Exception or len(cause.args) != 1:
+        return False
+    message = cause.args[0]
+    return type(message) is str and message == ENGINE_SHUTDOWN_MESSAGE
 
 
 def _check_samples(samples: Any) -> None:

@@ -145,8 +145,8 @@ EXCLUDED = {
 #: ``AsyncLLM``, ``StreamingInput``, ``SamplingParams``, ``RequestOutputKind``,
 #: and the errors by which the session design reads how a stream's
 #: ``generate()`` task ended: ``StreamAdmissionError``, ``EngineDeadError`` and
-#: ``EngineGenerateError`` from ``vllm.v1.engine.exceptions``, the request
-#: and queue-limit errors and ``EngineFaultedError`` from ``vllm.exceptions``,
+#: ``EngineGenerateError`` from ``vllm.v1.engine.exceptions``, the request,
+#: retryable and queue-limit errors and ``EngineFaultedError`` from ``vllm.exceptions``,
 #: and ``cached_tokenizer_from_config``, by which the session factory reads the
 #: served tokenizer, SESS-TOK-001); outside the adapter, so only these files
 #: may use it.

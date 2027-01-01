@@ -696,13 +696,23 @@ class _Unprintable(Exception):
         RuntimeError("Server shutting down"),
         Exception("Server shutting down", "and more"),
         Exception("Server shutting down."),
+        Exception(np.array(["a", "b"])),
+        Exception(np.array(["Server shutting down"])),
     ],
-    ids=["unprintable", "other-type", "other-arguments", "other-text"],
+    ids=[
+        "unprintable",
+        "other-type",
+        "other-arguments",
+        "other-text",
+        "no-truth-value",
+        "equal-but-no-string",
+    ],
 )
 def test_only_cores_shutdown_answer_is_a_refusal(build, cause):
     """Any other failure of the admission call leaves retirement unestablished:
     one fault, and the factory admits no later stream. An exception whose text
-    cannot be read does not escape that accounting."""
+    cannot be read, or whose argument cannot be compared, does not escape that
+    accounting."""
 
     async def scenario():
         engine, factory = build(FakeEngine(admission=cause))
