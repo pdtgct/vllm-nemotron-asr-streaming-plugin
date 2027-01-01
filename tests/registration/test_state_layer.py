@@ -167,7 +167,8 @@ def test_state_layer_declares_one_non_recomputable_mamba_page(layout):
     spec = config.spec
     assert isinstance(spec, MambaSpec)
     assert spec.block_size == 777
-    assert spec.state_alignment == 1
+    # A core without the field packs the states back to back.
+    assert getattr(spec, "state_alignment", 1) == 1
     assert spec.shapes == layout.shapes and spec.dtypes == layout.dtypes
     assert spec.page_size_bytes == layout.page_size_bytes
 
