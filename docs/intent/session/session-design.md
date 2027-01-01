@@ -231,7 +231,7 @@ output, when it refuses.
 
 | Call | Behaviour |
 | --- | --- |
-| `open(locale, ...)` | Check, in order: the closed factory (`failed`, `cancelled`), the factory's own closed admission (`refused`, `retirement_failed`; Unestablished retirement), the locale: refuse one not in `locales` (`refused`, `locale`), then the endpointing options (`refused`, `endpointing`, naming the Riva field; Endpointing). None of these checks calls the engine, inserts a record or starts a task. Mint the caller ID, insert the session record, start the `generate()` task. Admission is signalled by the input generator's first read, which core makes only after it has admitted the stream. Return the lease on that signal. If the task has ended by the time `open` resumes after that signal (core admitted the stream and then ended it), `open` raises the lease's failure (Engine aborts while idle) and removes the record. If the task ends before the signal: `StreamAdmissionError` → `refused` with its `reason`; `QueueOverflowError` or `MaxQueuedTokensError` (core's request-queue limits, which `generate()` checks before admission) → `refused` with `capacity`; `EngineDeadError` → `failed` (`engine_dead`); another exception (among them `EngineFaultedError`, which core raises at admission while it awaits fault-tolerance recovery) or a normal end → `failed` (`abnormal_end`); in each of these cases `open` removes the record. |
+| `open(locale, ...)` | Check, in order: the closed factory (`failed`, `cancelled`), the factory's own closed admission (`refused`, `retirement_failed`; Unestablished retirement), the locale: refuse one not in `locales` (`refused`, `locale`), then the endpointing options (`refused`, `endpointing`, naming the Riva field; Endpointing). None of these checks calls the engine, inserts a record or starts a task. Mint the caller ID, insert the session record, start the `generate()` task. Admission is signalled by the input generator's first read, which core makes only after it has admitted the stream. Return the lease on that signal. If the task has ended by the time `open` resumes after that signal (core admitted the stream and then ended it), `open` raises the lease's failure (Engine aborts while idle) and removes the record. If the task ends before the signal: `StreamAdmissionError` → `refused` with its `reason`; `QueueOverflowError` or `MaxQueuedTokensError` (core's request-queue limits, which `generate()` checks before admission) → `refused` with `capacity`; core's shutdown refusal (Error contract) → `refused` with `engine_shutting_down`; `EngineDeadError` → `failed` (`engine_dead`); another exception (among them `EngineFaultedError`, which core raises at admission while it awaits fault-tolerance recovery) or a normal end → `failed` (`abnormal_end`); in each of these cases `open` removes the record. |
 | cancellation of `open` | Cancel the `generate()` task and hand the session to the factory's cleanup (below), which owns it until the task has ended. The record is removed at once only if the task never started. Once `open` has returned the lease, the caller owns cleanup. |
 | stream end while a unit is outstanding | If the `generate()` task ends while `feed` or `flush` awaits a unit's outcome, the lease fails with `engine_dead` for `EngineDeadError`; with `rejected_input` for `VLLMValidationError` or `RetryableRequestError`, which is how core reports an input it refused (PSTATE-END-013, PSTATE-END-014, PSTATE-FAIL-016); with `abnormal_end` for any other `GenerationError`, among them the codes `model_failure` (the model failed a row) and `row_bound_exceeded` (a row over the bound); otherwise with `abnormal_end` (a terminal output with finish reason `error`, `abort` or `length`, another exception, or any end before the unit's completion report). Reports that arrived before the end keep their outcomes; every unit still outstanding fails with the lease's reason. |
 | `feed(samples, on_accepted, force_segment)` | Call `on_accepted(len(samples))`; if it returns, append to the packer. Queue every unit the samples complete, in order, each with its future (Engine binding, Per-unit accounting), then await the futures in order. Return the segment reports they caused, in unit order; with no complete unit and no `force_segment`, return `[]` at once. With `force_segment`, then send the padded remainder, if any, and append the forced report (Segments). |
@@ -269,8 +269,8 @@ raises it. An idle end by
 - **Session table.** One record per session, keyed by caller ID, inserted before `generate()`
   starts. Its admission state is `pending` until the outcome is known, then `accepted` (the input
   generator's first read) or `refused` (the task ended with `StreamAdmissionError`,
-  `QueueOverflowError` or `MaxQueuedTokensError` before that read). A task that is cancelled, or
-  ends with another exception, before either signal leaves the state `pending`: core may already
+  `QueueOverflowError`, `MaxQueuedTokensError` or core's shutdown refusal (Error contract) before
+  that read). A task that is cancelled, or ends with another exception, before either signal leaves the state `pending`: core may already
   have admitted the stream, and the task's cancellation handler aborts it.
 - **Retirement.** Core frees a stream's slot, removing it from the counts its admission check
   reads, before it publishes the stream's terminal output; it frees an aborted stream when it
@@ -286,7 +286,8 @@ raises it. An idle end by
   Retirement is established only on evidence:
   - the task observed a finished output (core freed the slot before publishing it);
   - the task never started, or ended before its input generator was first read with a refusal
-    (`StreamAdmissionError`, `QueueOverflowError`, `MaxQueuedTokensError`) or with
+    (`StreamAdmissionError`, `QueueOverflowError`, `MaxQueuedTokensError`, or core's shutdown
+    refusal, which the engine answers without handling the admission) or with
     `EngineFaultedError`, which core's admission check raises before core or the output processor
     registers the stream: core never held the stream;
   - the task ended with `EngineDeadError`, wherever that arose (the engine is gone);
@@ -299,8 +300,8 @@ raises it. An idle end by
     cancellation handler re-raised it after its abort returned).
 
   Every other end leaves retirement unestablished: among them an exception from an abort that
-  raised, `EngineGenerateError` before the first read (raised when admission's abort failed), a
-  `CancelledError` whose context is another exception (a cancellation interrupted an abort), and
+  raised, `EngineGenerateError` before the first read other than core's shutdown refusal (raised
+  when admission's call or its abort failed), a `CancelledError` whose context is another exception (a cancellation interrupted an abort), and
   any end not listed. A send that fails without the factory seeing it leaves the stream held in
   core with no deadline (Future roadmap 3).
 - **Unestablished retirement.** When a task end does not establish retirement, the factory records
@@ -351,8 +352,8 @@ raises it. An idle end by
 
 Exceptions raised by `open` or a lease carry two attributes the frontend reads with `getattr`:
 - `session_error = "refused"`, with `reason` one of `capacity`, `active_limit`, `engine_paused`,
-  `locale`, `retirement_failed` (the factory closed its admission, Unestablished retirement), or
-  another reason `StreamAdmissionError` carries;
+  `engine_shutting_down`, `locale`, `retirement_failed` (the factory closed its admission,
+  Unestablished retirement), or another reason `StreamAdmissionError` carries;
 - `session_error = "failed"`, with `reason` one of `rejected_input`, `abnormal_end`, `expired`,
   `engine_dead`, `cancelled`, `output_capacity`, `input_capacity`, `state`. No path of this
   plugin raises `input_capacity`, because a stream has no input limit (Packer, Limits); the reason
@@ -365,6 +366,18 @@ an unknown reason as an internal error. The plugin defines `SessionRefused` and 
 carrying the two attributes. Other exceptions (`ValueError` for bad audio, `RuntimeError` for
 concurrent calls, `TypeError` for an `open` call with an argument that does not bind to its signature) carry
 neither and indicate a caller bug.
+
+Once the server is shutting down, core refuses a new stream, and no work has started on it, so the
+client can send it again to another replica. `open` reports this as `refused` with reason
+`engine_shutting_down`. In the release core the engine rejects the admission call, which
+`generate()` raises as an `EngineGenerateError` caused by a plain `Exception` whose only argument is
+`Server shutting down`. Core gives this no type of its own, so the factory matches the exception's
+type and argument, and a test runs core's own rejection to pin them. It formats no exception's text,
+because one whose text cannot be read would otherwise escape the accounting of Factory ownership.
+The factory also accepts `RetryableRequestError`, which `check_admission` would raise at shutdown
+with vllm-project/vllm#78534; no path of the release core raises it before the first read. In both
+cases the engine never held the stream, so the refusal establishes retirement. An accepted stream is
+not affected: these errors are read as refusals only before the first input is read.
 
 ## Packer
 

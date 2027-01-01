@@ -1810,7 +1810,7 @@ logging and Hub file helpers, which out-of-tree models use, are outside this tab
 client surface that the session and `register()` use (`AsyncLLM`, `StreamingInput`, `SamplingParams`,
 `RequestOutputKind`; `StreamAdmissionError`, `EngineDeadError` and `EngineGenerateError` from
 `vllm.v1.engine.exceptions`; and `EngineFaultedError`, `GenerationError`, `MaxQueuedTokensError`,
-`QueueOverflowError` and `VLLMValidationError` from `vllm.exceptions`, by which the session reads
+`QueueOverflowError`, `RetryableRequestError` and `VLLMValidationError` from `vllm.exceptions`, by which the session reads
 how a stream's `generate()` task ended; and `cached_tokenizer_from_config` from `vllm.tokenizers`, by which
 the session factory reads the served tokenizer once, SESS-TOK-001; see the HLD's Engine surface constraint). Adding a dependency means
 adding it here and to the import-time check.

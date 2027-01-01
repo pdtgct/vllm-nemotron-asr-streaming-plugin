@@ -11,11 +11,13 @@ from __future__ import annotations
 
 #: ``active_limit`` and ``engine_paused`` are the reasons core's
 #: ``StreamAdmissionError`` names; ``open`` passes any reason it carries
-#: through unchanged (SESS-OPEN-004).
+#: through unchanged. ``engine_shutting_down`` is a new stream core refused
+#: because the server is shutting down (SESS-OPEN-004).
 REFUSED_REASONS = (
     "capacity",
     "active_limit",
     "engine_paused",
+    "engine_shutting_down",
     "locale",
     "retirement_failed",
     "endpointing",

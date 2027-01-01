@@ -782,6 +782,7 @@ class FakeEngine:
             v.EngineFaultedError,
             v.QueueOverflowError,
             v.MaxQueuedTokensError,
+            v.RetryableRequestError,
             v.VLLMValidationError,
             v.EngineDeadError,
         )
