@@ -121,11 +121,18 @@ def _refusal_reason(error: BaseException | None) -> str | None:
     if isinstance(error, (QueueOverflowError, MaxQueuedTokensError)):
         return "capacity"
     if isinstance(error, RetryableRequestError) or (
-        isinstance(error, EngineGenerateError)
-        and str(error.__cause__) == ENGINE_SHUTDOWN_MESSAGE
+        isinstance(error, EngineGenerateError) and _is_shutdown_answer(error.__cause__)
     ):
         return "engine_shutting_down"
     return None
+
+
+def _is_shutdown_answer(cause: BaseException | None) -> bool:
+    """Whether ``cause`` is the exception core's client builds from the
+    engine's shutdown answer: a plain ``Exception`` of that message. It reads
+    the arguments and formats nothing, because an exception whose ``str``
+    raises would end the task's accounting before its fault is recorded."""
+    return type(cause) is Exception and cause.args == (ENGINE_SHUTDOWN_MESSAGE,)
 
 
 def _check_samples(samples: Any) -> None:

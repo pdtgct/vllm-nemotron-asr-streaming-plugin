@@ -682,11 +682,47 @@ def test_open_maps_a_shutdown_refusal_to_engine_shutting_down(build, signal):
     assert again is not None, "the refusal does not close admission"
 
 
+class _Unprintable(Exception):
+    def __str__(self):
+        raise ValueError("this exception has no text")
+
+
+# @spec SESS-OPEN-004, SESS-OPEN-005, SESS-OWN-012
+@pytest.mark.engine
+@pytest.mark.parametrize(
+    "cause",
+    [
+        _Unprintable("Server shutting down"),
+        RuntimeError("Server shutting down"),
+        Exception("Server shutting down", "and more"),
+        Exception("Server shutting down."),
+    ],
+    ids=["unprintable", "other-type", "other-arguments", "other-text"],
+)
+def test_only_cores_shutdown_answer_is_a_refusal(build, cause):
+    """Any other failure of the admission call leaves retirement unestablished:
+    one fault, and the factory admits no later stream. An exception whose text
+    cannot be read does not escape that accounting."""
+
+    async def scenario():
+        engine, factory = build(FakeEngine(admission=cause))
+        error = await raised(factory.open(locale=LOCALE))
+        engine.admission = None
+        later = await raised(factory.open(locale=LOCALE))
+        return error, later, await factory.drain(time.monotonic() + 1)
+
+    error, later, faults = run(scenario())
+    assert reason_of(error) == ("failed", "abnormal_end")
+    assert reason_of(later) == ("refused", "retirement_failed")
+    assert len(faults) == 1
+
+
 # @spec SESS-OPEN-004
 @pytest.mark.engine
 def test_the_shutdown_message_is_cores_own():
     """Core's engine rejects the admission call with the message the factory
-    matches, and its client raises it as the exception's whole text."""
+    matches, its client raises it as the exception's only argument, and
+    ``generate()`` keeps that exception as its error's cause."""
     import queue
     from concurrent.futures import Future
 
@@ -698,13 +734,29 @@ def test_the_shutdown_message_is_cores_own():
     engine = SimpleNamespace(
         shutdown_state=core.EngineShutdownState.SHUTTING_DOWN, output_queue=outputs
     )
-    assert core.EngineCoreProc._reject_utility_in_shutdown(
-        engine, 0, 7, "admit_stream"
-    )
+    assert core.EngineCoreProc._reject_utility_in_shutdown(engine, 0, 7, "admit_stream")
     _, sent = outputs.get_nowait()
     reply: Future = Future()
     core_client._process_utility_output(sent.utility_output, {7: reply})
-    assert str(reply.exception()) == ENGINE_SHUTDOWN_MESSAGE
+    answer = reply.exception()
+    assert type(answer) is Exception and answer.args == (ENGINE_SHUTDOWN_MESSAGE,)
+
+    # ``generate()`` raises it as the cause of its own error, which the factory
+    # reads as the refusal.
+    from vllm.v1.engine.async_llm import AsyncLLM
+
+    from vllm_nemotron_asr_streaming.session.factory import _refusal_reason
+
+    async def add_request(*args, **kwargs):
+        raise answer
+
+    client = SimpleNamespace(add_request=add_request, log_requests=False)
+
+    async def generate():
+        async for _ in AsyncLLM.generate(client, None, None, "a-request"):
+            pass
+
+    assert _refusal_reason(run(raised(generate()))) == "engine_shutting_down"
 
 
 # @spec SESS-OPEN-005, SESS-OWN-002
